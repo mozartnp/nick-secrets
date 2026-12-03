@@ -1482,8 +1482,9 @@ impl App {
             match self.db.list_tickets(id, true) {
                 Ok(list) => {
                     // One query per open project (or with a live agent), not one per ticket:
-                    // this runs after every key (review of the NS-38, P2). Ordered by id, so
-                    // each ticket and epic keeps its agents in the order they were opened.
+                    // this runs after every key (review of the NS-38, P2). The database gives
+                    // them by id (the order they were opened); the order on the screen is
+                    // tree.rs's (NS-64: the newest first), as for the tickets and the epics.
                     if self.tree.is_open(NodeId::Project(id)) || live_projects.contains(&id) {
                         match self.db.list_project_agents(id) {
                             Ok(found) => {
@@ -5094,7 +5095,7 @@ pub(crate) mod tests {
         assert_eq!(f.keys(), ["NS-2"]);
         assert_eq!(f.ch('f'), Action::None);
         assert!(f.app.tree.show_hidden);
-        assert_eq!(f.keys(), ["NS-1", "NS-2"]);
+        assert_eq!(f.keys(), ["NS-2", "NS-1"]);
         f.select_key("NS-1");
         assert_eq!(f.ch('o'), Action::None);
         assert_eq!(f.app.dialog, None, "no confirmation to restore");
@@ -5102,7 +5103,7 @@ pub(crate) mod tests {
         assert!(f.all_tickets().iter().all(|t| t.hidden_at.is_none()));
         assert_eq!(f.ch('f'), Action::None);
         assert!(!f.app.tree.show_hidden);
-        assert_eq!(f.keys(), ["NS-1", "NS-2"]);
+        assert_eq!(f.keys(), ["NS-2", "NS-1"]);
     }
 
     #[test]
@@ -5436,8 +5437,8 @@ pub(crate) mod tests {
         f.app.launcher = launcher;
         f.app.agents_dir = Some(f.root.join("state/agents"));
         f.app.prompt_logs = Some(f.root.join("state"));
-        f.key(KeyCode::Up);
-        assert_eq!(f.keys(), ["NS-1", "NS-2"]);
+        f.select(f.tnode("NS-1"));
+        assert_eq!(f.keys(), ["NS-2", "NS-1"]);
         (f, p)
     }
 
@@ -5609,7 +5610,8 @@ pub(crate) mod tests {
     #[test]
     fn g_runs_the_check_before_the_menu() {
         let (mut f, p) = with_agents();
-        let ticket = f.visible_tickets()[0].clone();
+        // The selected one (`with_agents`), not the first listed (NS-64: NS-2 is above).
+        let ticket = f.ticket_of("NS-1");
         assert_eq!(
             f.ch('g'),
             Action::CheckAgent {
@@ -5679,7 +5681,7 @@ pub(crate) mod tests {
     #[test]
     fn the_id_comes_from_the_ticket_and_is_editable() {
         let (mut f, _) = with_agents();
-        f.key(KeyCode::Down);
+        f.select_key("NS-2");
         f.g(&mut FakeLauncher::new(false));
         f.pick(StageType::Development);
         assert_eq!(
@@ -6129,9 +6131,9 @@ pub(crate) mod tests {
         f.ch('o');
         f.ch('s');
         f.ch('f');
-        assert_eq!(f.visible_tickets()[0].key, "NS-1");
-        assert!(f.visible_tickets()[0].hidden_at.is_some());
-        f.key(KeyCode::Up);
+        assert_eq!(f.keys(), ["NS-2", "NS-1"]);
+        assert!(f.visible_tickets()[1].hidden_at.is_some());
+        f.select_key("NS-1");
         assert_eq!(f.ch('g'), Action::None);
         assert_eq!(f.app.dialog, None);
         assert_eq!(
@@ -6273,7 +6275,7 @@ pub(crate) mod tests {
     fn running() -> (Fixture, FakeLauncher) {
         let (mut f, _) = with_agents();
         let mut launcher = FakeLauncher::new(true);
-        f.key(KeyCode::Down);
+        f.select(f.tnode("NS-2"));
         f.open_agent(1, &mut launcher);
         assert_eq!(f.app.focus, Focus::Terminal);
         (f, launcher)
@@ -7367,7 +7369,8 @@ pub(crate) mod tests {
     fn selecting_a_ticket_reads_its_detail_and_another_node_drops_it() {
         let (mut f, _) = with_agents();
         assert_eq!(f.detail().ticket.key, "NS-1");
-        f.key(KeyCode::Down);
+        // NS-2 is above (NS-64).
+        f.key(KeyCode::Up);
         assert_eq!(f.detail().ticket.key, "NS-2");
         f.key(KeyCode::Left);
         assert_eq!(f.app.ticket_detail, None, "the project selected");
@@ -7473,7 +7476,8 @@ pub(crate) mod tests {
         assert_eq!(f.app.focus, Focus::Terminal);
         assert_eq!(f.app.selected, NodeId::Agent(launcher.ids[0]));
         f.shortcut();
-        f.key(KeyCode::Down);
+        // The newest agent is above (NS-64).
+        f.key(KeyCode::Up);
         assert_eq!(f.app.selected, NodeId::Agent(launcher.ids[1]));
         assert_eq!(f.key(KeyCode::Right), Action::None);
         assert_eq!(f.app.focus, Focus::List);
@@ -7494,8 +7498,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         // A first key reads it (the refresh comes after the key), the next one reaches it.
+        // It is the newest: above (NS-64).
         f.key(KeyCode::Char('z'));
-        f.key(KeyCode::Down);
+        f.key(KeyCode::Up);
         let other = f.app.owner_agents[&Owner::Ticket(f.tnode_id("NS-1"))][2].id;
         assert_eq!(f.app.selected, NodeId::Agent(other));
         f.key(KeyCode::Enter);
@@ -7586,7 +7591,7 @@ pub(crate) mod tests {
         f.choose_ticket_stage(TicketStage::Done);
         f.ch('s');
         f.key(KeyCode::Esc);
-        assert_eq!(f.keys(), ["NS-1", "NS-2"]);
+        assert_eq!(f.keys(), ["NS-2", "NS-1"]);
     }
 
     impl Fixture {
@@ -7956,7 +7961,7 @@ pub(crate) mod tests {
         );
         assert_eq!(f.ch('n'), Action::None);
         assert_eq!(f.app.dialog, None);
-        assert_eq!(f.keys(), ["NS-1", "NS-2"]);
+        assert_eq!(f.keys(), ["NS-2", "NS-1"]);
         // With the folder: it says so, and another key cancels without renaming.
         let docs = p.join(".nick/docs/NS-1");
         fs::create_dir_all(&docs).unwrap();
@@ -8133,13 +8138,14 @@ pub(crate) mod tests {
             assert_eq!(f.app.selected, a, "down to the first child");
             f.key(open);
             let (a1, a2) = (f.tnode("A-1"), f.tnode("A-2"));
-            assert_eq!(f.rows(), [MODULE, a, a1, a2, b]);
+            // By key, decreasing (NS-64).
+            assert_eq!(f.rows(), [MODULE, a, a2, a1, b]);
             f.key(open);
-            assert_eq!(f.app.selected, a1);
+            assert_eq!(f.app.selected, a2);
             // A ticket without agents is a leaf: nothing happens.
             f.key(open);
-            assert_eq!(f.app.selected, a1);
-            assert_eq!(f.rows(), [MODULE, a, a1, a2, b]);
+            assert_eq!(f.app.selected, a2);
+            assert_eq!(f.rows(), [MODULE, a, a2, a1, b]);
         }
     }
 
@@ -8242,12 +8248,12 @@ pub(crate) mod tests {
         f.key(KeyCode::Char('z'));
         assert_eq!(f.app.selected, b1);
         // The selected ticket hidden: the next sibling, else the previous, else the parent.
-        // The list of `a` is A-1, A-2, A-0 (in the order they were created).
+        // The list of `a` is A-2, A-1, A-0 (by key, decreasing: NS-64).
         f.select(f.tnode("A-1"));
         f.ch('o');
         f.ch('s');
-        assert_eq!(f.app.selected, f.tnode("A-2"), "the next one");
-        f.select(f.tnode("A-0"));
+        assert_eq!(f.app.selected, f.tnode("A-0"), "the next one");
+        assert_eq!(f.keys(), ["A-2", "A-0"]);
         f.ch('o');
         f.ch('s');
         assert_eq!(f.app.selected, f.tnode("A-2"), "the last: the previous one");
@@ -10188,7 +10194,11 @@ pub(crate) mod tests {
             !f.rows().contains(&f.tnode("NS-5")),
             "its tickets go with it"
         );
-        assert_eq!(f.app.selected, f.tnode("NS-1"), "the next sibling");
+        assert_eq!(
+            f.app.selected,
+            f.tnode("NS-2"),
+            "the next sibling (NS-64: NS-2 before NS-1)"
+        );
         assert!(
             f.ticket_of("NS-5").hidden_at.is_none(),
             "the ticket is not hidden"
@@ -11001,8 +11011,13 @@ pub(crate) mod tests {
     #[test]
     fn capital_letters_do_on_the_tree_what_the_small_ones_do() {
         let module: fn() -> Fixture = fixture;
-        // NS-1 selected, between the project and NS-2; no agent running.
-        let global: fn() -> Fixture = || with_agents().0;
+        // NS-2 selected, between the project and NS-1 (NS-64: by key, decreasing); no agent
+        // running.
+        let global: fn() -> Fixture = || {
+            let (mut f, _) = with_agents();
+            f.select_key("NS-2");
+            f
+        };
         let project: fn() -> Fixture = || {
             let (mut f, _) = with_agents();
             f.on_project();
@@ -11041,7 +11056,7 @@ pub(crate) mod tests {
         );
         let mut f = global();
         f.mods(KeyCode::Char('J'), KeyModifiers::SHIFT);
-        assert_eq!(f.selected_key().as_deref(), Some("NS-2"));
+        assert_eq!(f.selected_key().as_deref(), Some("NS-1"));
     }
 
     #[test]
@@ -12710,7 +12725,8 @@ pub(crate) mod tests {
             });
             f.g(&mut launcher);
             let precheck = launcher.check.clone().unwrap();
-            let ticket = f.visible_tickets()[0].clone();
+            // The selected one (`with_agents`), not the first listed (NS-64: NS-2 is above).
+            let ticket = f.ticket_of("NS-1");
             let holder: Holder = (&ticket).into();
             f.open_session_choice(kind);
             assert_eq!(f.key(KeyCode::Enter), Action::None);
@@ -13184,5 +13200,68 @@ pub(crate) mod tests {
         assert_eq!(f.lock_files(), 0, "the lock was released");
         assert!(f.app.agents().is_empty());
         assert_eq!(f.stage_of("NS-1"), "open", "no advance");
+    }
+
+    // ---- the selection follows a node whose key changes (NS-64, D6) ----
+
+    impl Fixture {
+        /// The position of `id` among the visible rows.
+        fn row_of(&self, id: NodeId) -> usize {
+            self.rows()
+                .iter()
+                .position(|&row| row == id)
+                .unwrap_or_else(|| panic!("{id:?} not on the tree"))
+        }
+    }
+
+    #[test]
+    fn the_selection_follows_a_ticket_from_a_jira_key_to_another() {
+        let (mut f, _) = with_tickets("proj");
+        for key in ["NS-1", "NS-5", "NS-9"] {
+            f.new_ticket("t", key);
+        }
+        let node = f.tnode("NS-1");
+        f.select(node);
+        assert_eq!(f.keys(), ["NS-9", "NS-5", "NS-1"]);
+        let before = f.row_of(node);
+        f.edit_id_to("NS-10");
+        assert_eq!(f.app.selected, node, "the same node");
+        assert_eq!(f.keys(), ["NS-10", "NS-9", "NS-5"]);
+        assert_eq!(f.visible_tickets()[0].id, f.tnode_id("NS-10"));
+        assert_eq!(f.row_of(node), before - 2, "the first ticket now");
+    }
+
+    #[test]
+    fn the_selection_follows_a_provisional_ticket_that_gets_a_jira_key() {
+        let (mut f, _) = with_tickets("proj");
+        for key in ["NS-1", "NS-3", "NS-9"] {
+            f.new_ticket("t", key);
+        }
+        f.new_ticket("Provisório", "");
+        let ticket = f.detail().ticket.clone();
+        assert!(ticket.is_provisional);
+        let node = NodeId::Ticket(ticket.id);
+        assert_eq!(f.app.selected, node);
+        assert_eq!(f.keys(), ["NS-9", "NS-3", "NS-1", ticket.key.as_str()]);
+        let before = f.row_of(node);
+        f.edit_id_to("NS-5");
+        assert_eq!(f.app.selected, node, "the same node");
+        assert!(!f.ticket_of("NS-5").is_provisional);
+        assert_eq!(f.keys(), ["NS-9", "NS-5", "NS-3", "NS-1"]);
+        assert_eq!(f.row_of(node), before - 2, "in the middle of the Jira ones");
+    }
+
+    #[test]
+    fn the_selection_follows_an_epic_whose_key_takes_it_to_the_top() {
+        let (mut f, _) = with_tickets("proj");
+        f.new_epic("a", "EPIC-5");
+        f.new_epic("b", "EPIC-2");
+        let (top, node) = (f.epic_node("EPIC-5"), f.epic_node("EPIC-2"));
+        f.select(node);
+        assert!(f.row_of(top) < f.row_of(node), "EPIC-2 below EPIC-5");
+        f.edit_id_to("EPIC-9");
+        assert_eq!(f.app.selected, node, "the same node");
+        assert_eq!(f.epic_node("EPIC-9"), node);
+        assert!(f.row_of(node) < f.row_of(top), "EPIC-9 on top");
     }
 }

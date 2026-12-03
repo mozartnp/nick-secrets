@@ -2,12 +2,13 @@
 //! since the NS-40), as a pure model, with no database, no screen and no disk. The App fills a
 //! `TreeData` from the database and its running agents; here are the nodes by identity (`NodeId`,
 //! the selection survives a refresh), the open/closed state of the branches, the flattening into
-//! the visible rows with their depth, the three filters (the hidden tickets and epics,
-//! `show_hidden`; the done tickets and epics, `hide_done`, NS-54, with the rejected tickets, NS-61;
-//! only the live agents, `only_active`), the "saída nova" mark that goes up to the closed
-//! ancestors, and where the selection goes when its node is gone (`reselect`). ui.rs draws the
-//! rows; app.rs moves on them.
+//! the visible rows with their depth and in the order of the keys (NS-64), the three filters (the
+//! hidden tickets and epics, `show_hidden`; the done tickets and epics, `hide_done`, NS-54, with
+//! the rejected tickets, NS-61; only the live agents, `only_active`), the "saída nova" mark that
+//! goes up to the closed ancestors, and where the selection goes when its node is gone
+//! (`reselect`). ui.rs draws the rows; app.rs moves on them.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use crate::agents::{Agent, AgentState, Owner};
@@ -59,8 +60,8 @@ pub struct TreeData<'a> {
     pub tickets: &'a HashMap<i64, Vec<Ticket>>,
     /// The epics of each project (by project id), the hidden ones included (NS-40).
     pub epics: &'a HashMap<i64, Vec<Epic>>,
-    /// The agents of each ticket and epic (by owner), of every stage and state, in the order they
-    /// were opened.
+    /// The agents of each ticket and epic (by owner), of every stage and state, as the database
+    /// gives them (by id); the tree shows them the newest first (NS-64).
     pub agents: &'a HashMap<Owner, Vec<Agent>>,
     /// The agents this nick runs.
     pub live: &'a [LiveAgent],
@@ -131,13 +132,91 @@ pub struct Visible {
     pub unseen_below: bool,
 }
 
+/// Where an epic or a ticket goes among its siblings (NS-64, D2): the Jira keys first, by prefix
+/// (alphabetical, case ignored), then by number (decreasing; a key without number after the
+/// numbered ones of its prefix); then the provisional keys, the newest (greatest `id`) first. The
+/// `id`, decreasing, breaks every tie.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum KeyOrder<'a> {
+    // The variants and the fields are compared in the order they are declared.
+    Jira {
+        /// The prefix in lower case (ASCII): `ns-3` and `NS-4` are one group.
+        group: String,
+        /// `None` (no number) after every number.
+        number: Reverse<Option<u64>>,
+        /// The prefix as it is, for the order to be total.
+        prefix: &'a str,
+        newest: Reverse<i64>,
+    },
+    Provisional {
+        newest: Reverse<i64>,
+    },
+}
+
+/// The order of a key among its siblings: see `KeyOrder`. `provisional` comes from the database
+/// (`is_provisional`), never from the shape of the key.
+fn key_order(key: &str, provisional: bool, id: i64) -> KeyOrder<'_> {
+    if provisional {
+        return KeyOrder::Provisional {
+            newest: Reverse(id),
+        };
+    }
+    let (prefix, number) = split_key(key);
+    KeyOrder::Jira {
+        group: prefix.to_ascii_lowercase(),
+        number: Reverse(number),
+        prefix,
+        newest: Reverse(id),
+    }
+}
+
+/// The prefix and the number of a Jira key (NS-64, D3), split at the last `-`: the number when
+/// the suffix is only ASCII digits and fits a `u64`; else the whole key is the prefix, without
+/// number. Total: never panics.
+fn split_key(key: &str) -> (&str, Option<u64>) {
+    let number = |suffix: &str| {
+        let digits = !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| suffix.parse::<u64>().ok()).flatten()
+    };
+    match key.rsplit_once('-') {
+        Some((prefix, suffix)) => match number(suffix) {
+            Some(n) => (prefix, Some(n)),
+            None => (key, None),
+        },
+        None => (key, None),
+    }
+}
+
+/// `items` in the order of `key` (NS-64, D2: the epics and the tickets, by `key_order`). The key
+/// is computed once per item (review of the NS-64, N1: `key_order` allocates).
+fn sorted_by_key<'a, T>(
+    items: impl Iterator<Item = &'a T>,
+    key: impl Fn(&'a T) -> KeyOrder<'a>,
+) -> Vec<&'a T> {
+    let mut items: Vec<&T> = items.collect();
+    items.sort_by_cached_key(|item| key(item));
+    items
+}
+
+/// The order of an epic among its siblings.
+fn epic_order(epic: &Epic) -> KeyOrder<'_> {
+    key_order(&epic.key, epic.is_provisional, epic.id)
+}
+
+/// The order of a ticket among its siblings.
+fn ticket_order(ticket: &Ticket) -> KeyOrder<'_> {
+    key_order(&ticket.key, ticket.is_provisional, ticket.id)
+}
+
 impl Tree {
     /// The rows on the screen, in order: each module (the root, even alone); its projects (an
     /// unavailable one does not open, but for one with a live agent); in an open project, first
     /// its epics (NS-40, decision 3), then its tickets without epic; in an open epic, first its
-    /// agents, then its tickets. A hidden ticket or epic shows only with `show_hidden` or with a
-    /// live agent of this nick in it (decision 7 of NS-38, decision 9 of NS-40). The agents of an
-    /// open ticket or epic, in the order they were opened, without the archived ones unless
+    /// tickets, then its agents (NS-64, D5). The epics and the tickets go by key (`KeyOrder`:
+    /// the Jira keys by prefix and then by number, decreasing; then the provisional ones, the
+    /// newest first), and the agents the newest first (NS-64). A hidden ticket or epic shows only
+    /// with `show_hidden` or with a live agent of this nick in it (decision 7 of NS-38, decision 9
+    /// of NS-40). The agents of an open ticket or epic, without the archived ones unless
     /// `show_hidden` (NS-39; a node with only archived agents is then a leaf). With `only_active`,
     /// only the branches with a live agent and only the live agents, every branch open, whatever
     /// the state kept. With `hide_done` (NS-54, D5), a closed ticket (done or rejected, NS-61; at
@@ -215,17 +294,17 @@ impl Tree {
                 }
                 let epics = data.epics.get(&project).map_or(&[][..], Vec::as_slice);
                 let tickets = data.tickets.get(&project).map_or(&[][..], Vec::as_slice);
-                for epic in epics {
+                for epic in sorted_by_key(epics.iter(), epic_order) {
                     self.push_epic(&mut rows, data, epic, tickets);
                 }
                 // The tickets without epic (or of an epic this data does not know).
-                for ticket in tickets {
-                    let in_epic = ticket
+                let loose = tickets.iter().filter(|ticket| {
+                    !ticket
                         .epic_id
-                        .is_some_and(|e| epics.iter().any(|epic| epic.id == e));
-                    if !in_epic {
-                        self.push_ticket(&mut rows, data, ticket, 2);
-                    }
+                        .is_some_and(|e| epics.iter().any(|epic| epic.id == e))
+                });
+                for ticket in sorted_by_key(loose, ticket_order) {
+                    self.push_ticket(&mut rows, data, ticket, 2);
                 }
             }
         }
@@ -238,16 +317,20 @@ impl Tree {
         self.hide_done && !self.only_active
     }
 
-    /// The agents of `owner` that show (the filters `v` and `f`).
+    /// The agents of `owner` that show (the filters `v` and `f`), the newest (greatest `id`)
+    /// first (NS-64, D4).
     fn agents_of<'a>(&self, data: &'a TreeData, owner: Owner) -> Vec<&'a Agent> {
-        data.agents
+        let mut agents: Vec<&Agent> = data
+            .agents
             .get(&owner)
             .map_or(&[][..], Vec::as_slice)
             .iter()
             .filter(|agent| !self.only_active || data.live.iter().any(|a| a.id == agent.id))
             // An archived agent only with the hidden ones (`f`, NS-39).
             .filter(|agent| self.show_hidden || agent.state != AgentState::Archived.key())
-            .collect()
+            .collect();
+        agents.sort_by_key(|agent| Reverse(agent.id));
+        agents
     }
 
     /// Whether a ticket or an epic with `hidden_at` shows, `live` telling whether a live agent of
@@ -297,7 +380,8 @@ impl Tree {
         }
     }
 
-    /// An epic (depth 2) and, open, its agents (depth 3) and then its tickets (depth 3).
+    /// An epic (depth 2) and, open, its tickets (depth 3, by key) and then its agents (depth 3, the
+    /// newest first; NS-64, D5).
     fn push_epic(&self, rows: &mut Vec<Visible>, data: &TreeData, epic: &Epic, tickets: &[Ticket]) {
         if self.hides_done() && epic.done_at.is_some() {
             return;
@@ -307,12 +391,13 @@ impl Tree {
         if !self.shows(epic.hidden_at.is_some(), has_live) {
             return;
         }
-        let agents = self.agents_of(data, Owner::Epic(epic.id));
         let mut children = Vec::new();
-        Tree::push_agents(&mut children, &agents, 3);
-        for ticket in tickets.iter().filter(|t| t.epic_id == Some(epic.id)) {
+        let own = tickets.iter().filter(|t| t.epic_id == Some(epic.id));
+        for ticket in sorted_by_key(own, ticket_order) {
             self.push_ticket(&mut children, data, ticket, 3);
         }
+        let agents = self.agents_of(data, Owner::Epic(epic.id));
+        Tree::push_agents(&mut children, &agents, 3);
         let expandable = !children.is_empty();
         let open = expandable && (self.only_active || self.is_open(NodeId::Epic(epic.id)));
         rows.push(Visible {
@@ -584,15 +669,16 @@ mod tests {
         );
         tree.open(NodeId::Project(1));
         tree.open(NodeId::Ticket(10));
+        // By key, decreasing (T-12 before T-10), and the newest agent first (NS-64).
         assert_eq!(
             rows(&tree, &data),
             [
                 (M, 0),
                 (NodeId::Project(1), 1),
-                (NodeId::Ticket(10), 2),
-                (NodeId::Agent(100), 3),
-                (NodeId::Agent(101), 3),
                 (NodeId::Ticket(12), 2),
+                (NodeId::Ticket(10), 2),
+                (NodeId::Agent(101), 3),
+                (NodeId::Agent(100), 3),
                 (NodeId::Project(2), 1),
             ]
         );
@@ -639,19 +725,19 @@ mod tests {
         };
         assert_eq!(
             tickets(&tree, &data),
-            [NodeId::Ticket(10), NodeId::Ticket(12)]
+            [NodeId::Ticket(12), NodeId::Ticket(10)]
         );
         tree.show_hidden = true;
         assert_eq!(
             tickets(&tree, &data),
-            [NodeId::Ticket(10), NodeId::Ticket(11), NodeId::Ticket(12)]
+            [NodeId::Ticket(12), NodeId::Ticket(11), NodeId::Ticket(10)]
         );
         // Decision 7: a hidden ticket with a live agent of this nick stays.
         tree.show_hidden = false;
         let data = Data::new().live(110, 11, 1, false);
         assert_eq!(
             tickets(&tree, &data),
-            [NodeId::Ticket(10), NodeId::Ticket(11), NodeId::Ticket(12)]
+            [NodeId::Ticket(12), NodeId::Ticket(11), NodeId::Ticket(10)]
         );
     }
 
@@ -807,9 +893,9 @@ mod tests {
             [
                 (M, 0),
                 (NodeId::Project(1), 1),
+                (NodeId::Ticket(12), 2),
                 (NodeId::Ticket(10), 2),
                 (NodeId::Agent(101), 3),
-                (NodeId::Ticket(12), 2),
                 (NodeId::Project(2), 1),
             ]
         );
@@ -824,12 +910,12 @@ mod tests {
             [
                 (M, 0),
                 (NodeId::Project(1), 1),
-                (NodeId::Ticket(10), 2),
-                (NodeId::Agent(100), 3),
-                (NodeId::Agent(101), 3),
-                (NodeId::Ticket(11), 2),
                 (NodeId::Ticket(12), 2),
                 (NodeId::Agent(120), 3),
+                (NodeId::Ticket(11), 2),
+                (NodeId::Ticket(10), 2),
+                (NodeId::Agent(101), 3),
+                (NodeId::Agent(100), 3),
                 (NodeId::Project(2), 1),
             ]
         );
@@ -905,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn the_epics_come_before_the_tickets_and_the_agents_of_an_epic_before_its_tickets() {
+    fn the_epics_come_before_the_tickets_and_the_tickets_of_an_epic_before_its_agents() {
         let data = with_epics();
         let mut tree = Tree::default();
         tree.open(M);
@@ -916,11 +1002,12 @@ mod tests {
                 (M, 0),
                 (P1, 1),
                 (E5, 2),
-                (NodeId::Ticket(10), 2),
                 (NodeId::Ticket(12), 2),
+                (NodeId::Ticket(10), 2),
                 (NodeId::Project(2), 1)
             ],
-            "the epics first (by creation), then the tickets without epic; the hidden epic 6 out"
+            "the epics first, then the tickets without epic, each by key (NS-64); the hidden epic \
+             6 out"
         );
         assert!(find(&tree, &data, E5).expandable);
         tree.open(E5);
@@ -929,13 +1016,13 @@ mod tests {
             rows(&tree, &data)[2..8],
             [
                 (E5, 2),
-                (NodeId::Agent(500), 3),
-                (NodeId::Agent(501), 3),
-                (NodeId::Ticket(13), 3),
                 (NodeId::Ticket(14), 3),
                 (NodeId::Agent(140), 4),
+                (NodeId::Ticket(13), 3),
+                (NodeId::Agent(501), 3),
+                (NodeId::Agent(500), 3),
             ],
-            "the depths 2, 3 and 4"
+            "the depths 2, 3 and 4; the tickets (by key) before the agents (the newest first)"
         );
     }
 
@@ -954,10 +1041,10 @@ mod tests {
             [
                 (M, 0),
                 (P1, 1),
-                (NodeId::Ticket(10), 2),
-                (NodeId::Agent(100), 3),
-                (NodeId::Agent(101), 3),
                 (NodeId::Ticket(12), 2),
+                (NodeId::Ticket(10), 2),
+                (NodeId::Agent(101), 3),
+                (NodeId::Agent(100), 3),
                 (NodeId::Project(2), 1)
             ]
         );
@@ -1160,10 +1247,10 @@ mod tests {
                 (M, 0),
                 (P1, 1),
                 (E5, 2),
-                (NodeId::Agent(500), 3),
-                (NodeId::Agent(501), 3),
                 (T(14), 3),
                 (NodeId::Agent(140), 4),
+                (NodeId::Agent(501), 3),
+                (NodeId::Agent(500), 3),
                 (T(10), 2),
                 (NodeId::Project(2), 1),
             ],
@@ -1272,7 +1359,7 @@ mod tests {
         let before = tree.visible(&data.data());
         tree.hide_done = true;
         let after = tree.visible(&data.data());
-        // The ticket 12 (done): the previous sibling, the ticket 10 (no next one).
+        // The ticket 12 (done): the next sibling, the ticket 10 (NS-64: T-12 comes before T-10).
         assert_eq!(Tree::reselect(&before, &after, T(12)), T(10));
         // The agent of the done epic: the closest ancestor left, the project.
         assert_eq!(Tree::reselect(&before, &after, NodeId::Agent(140)), P1);
@@ -1337,6 +1424,335 @@ mod tests {
                 (NodeId::Agent(130), 4)
             ],
             "reachable by the v"
+        );
+    }
+
+    // ---- the order of the keys (NS-64, D2 and D3) ----
+
+    /// The keys of `items` (key, provisional, id) in the order of `key_order`.
+    fn by_key<'a>(items: &[(&'a str, bool, i64)]) -> Vec<&'a str> {
+        let mut items = items.to_vec();
+        items.sort_by_cached_key(|&(key, provisional, id)| key_order(key, provisional, id));
+        items.into_iter().map(|(key, _, _)| key).collect()
+    }
+
+    /// Jira keys, with the ids in the order given.
+    fn jira<'a>(keys: &[&'a str]) -> Vec<(&'a str, bool, i64)> {
+        keys.iter()
+            .zip(1..)
+            .map(|(&key, id)| (key, false, id))
+            .collect()
+    }
+
+    #[test]
+    fn the_jira_keys_go_by_number_decreasing_not_by_text() {
+        assert_eq!(
+            by_key(&jira(&["NS-1", "NS-10", "NS-9", "NS-5"])),
+            ["NS-10", "NS-9", "NS-5", "NS-1"]
+        );
+    }
+
+    #[test]
+    fn the_prefixes_go_in_alphabetical_order_and_each_one_by_number_decreasing() {
+        assert_eq!(
+            by_key(&jira(&["SC-3", "NS-2", "NS-10", "AB-1", "SC-12"])),
+            ["AB-1", "NS-10", "NS-2", "SC-12", "SC-3"]
+        );
+    }
+
+    #[test]
+    fn the_prefix_is_compared_without_the_case() {
+        assert_eq!(by_key(&jira(&["ns-3", "NS-4"])), ["NS-4", "ns-3"]);
+        // One group: the number decides before the case of the prefix.
+        assert_eq!(by_key(&jira(&["NS-4", "ns-5"])), ["ns-5", "NS-4"]);
+        assert_eq!(by_key(&jira(&["ab-1", "NS-2"])), ["ab-1", "NS-2"]);
+    }
+
+    #[test]
+    fn the_provisional_keys_come_after_the_jira_ones_the_newest_first() {
+        let items = [
+            ("a1b2c3d4", true, 1),
+            ("NS-1", false, 2),
+            ("zz999999", true, 9),
+            ("AB-7", false, 5),
+        ];
+        assert_eq!(by_key(&items), ["AB-7", "NS-1", "zz999999", "a1b2c3d4"]);
+        // The database decides, not the shape of the key: a provisional key that looks like a
+        // Jira one is still provisional, and the other way round.
+        // (`a1b2c3d4`, as a Jira key, is a whole key as prefix: before `ns`.)
+        let items = [
+            ("NS-99", true, 1),
+            ("a1b2c3d4", false, 2),
+            ("NS-1", false, 3),
+        ];
+        assert_eq!(by_key(&items), ["a1b2c3d4", "NS-1", "NS-99"]);
+    }
+
+    #[test]
+    fn a_key_out_of_the_format_does_not_panic_and_follows_the_d3() {
+        assert_eq!(split_key("NS-10"), ("NS", Some(10)));
+        assert_eq!(split_key("ABC-DEF-7"), ("ABC-DEF", Some(7)));
+        assert_eq!(split_key("NS-"), ("NS-", None));
+        assert_eq!(split_key("PROJETO"), ("PROJETO", None));
+        assert_eq!(split_key("NS-ABC"), ("NS-ABC", None));
+        assert_eq!(split_key("NS-1a"), ("NS-1a", None));
+        assert_eq!(split_key("NS-+5"), ("NS-+5", None), "only ASCII digits");
+        assert_eq!(split_key("NS-١٢"), ("NS-١٢", None), "only ASCII digits");
+        assert_eq!(split_key("-5"), ("", Some(5)));
+        assert_eq!(split_key(""), ("", None));
+        let huge = "NS-99999999999999999999999";
+        assert_eq!(split_key(huge), (huge, None));
+        assert_eq!(
+            split_key("NS-18446744073709551615"),
+            ("NS", Some(u64::MAX)),
+            "the greatest u64 still fits"
+        );
+        // A key without number goes after the numbered ones of its prefix.
+        assert_eq!(
+            by_key(&jira(&["NS", "NS-1", "NS-10"])),
+            ["NS-10", "NS-1", "NS"]
+        );
+        // The others are whole keys as prefixes, in alphabetical order, with no panic.
+        assert_eq!(
+            by_key(&jira(&["PROJETO", "NS-", huge, "NS-ABC", "NS-2"])),
+            ["NS-2", "NS-", huge, "NS-ABC", "PROJETO"]
+        );
+    }
+
+    #[test]
+    fn the_same_number_is_broken_by_the_id_decreasing() {
+        let items = [("NS-10", false, 1), ("NS-010", false, 2)];
+        assert_eq!(by_key(&items), ["NS-010", "NS-10"]);
+        let items = [("NS-010", false, 1), ("NS-10", false, 2)];
+        assert_eq!(by_key(&items), ["NS-10", "NS-010"]);
+    }
+
+    // ---- the order of the children (NS-64, D1, D4 and D5) ----
+
+    fn ticket_with_key(id: i64, project_id: i64, key: &str, provisional: bool) -> Ticket {
+        Ticket {
+            key: key.into(),
+            is_provisional: provisional,
+            ..ticket(id, project_id, false)
+        }
+    }
+
+    fn epic_with_key(id: i64, project_id: i64, key: &str, provisional: bool) -> Epic {
+        Epic {
+            key: key.into(),
+            is_provisional: provisional,
+            ..epic(id, project_id, false)
+        }
+    }
+
+    /// Projects 1 and 2 (unavailable, empty), and in project 1, created (by id) out of the order
+    /// of the keys:
+    /// - the epics 30 `NS-10`, 31 (provisional), 32 `NS-9`, 33 (provisional) and 34 `AB-3`;
+    /// - the tickets without epic 40 `NS-12`, 41 `NS-2`, 42 (provisional), 43 `SC-1`,
+    ///   44 (provisional) and 45 `NS-20`;
+    /// - the tickets of the epic 30: 50 `NS-5`, 51 (provisional) and 52 `NS-11`;
+    /// - the agents 600, 601 and 602 of the epic 30, 700, 701 and 702 of the ticket 52 and 800
+    ///   and 801 of the ticket 40 (each in the order of the database, by id).
+    fn keyed() -> Data {
+        let epics = [
+            (30, "NS-10", false),
+            (31, "e0000001", true),
+            (32, "NS-9", false),
+            (33, "e0000002", true),
+            (34, "AB-3", false),
+        ];
+        let mut tickets: Vec<Ticket> = [
+            (40, "NS-12", false),
+            (41, "NS-2", false),
+            (42, "p0000001", true),
+            (43, "SC-1", false),
+            (44, "p0000002", true),
+            (45, "NS-20", false),
+        ]
+        .into_iter()
+        .map(|(id, key, provisional)| ticket_with_key(id, 1, key, provisional))
+        .collect();
+        for (id, key, provisional) in [
+            (50, "NS-5", false),
+            (51, "q0000001", true),
+            (52, "NS-11", false),
+        ] {
+            tickets.push(Ticket {
+                epic_id: Some(30),
+                ..ticket_with_key(id, 1, key, provisional)
+            });
+        }
+        Data {
+            projects: vec![row(1, true), row(2, false)],
+            tickets: HashMap::from([(1, tickets)]),
+            epics: HashMap::from([(
+                1,
+                epics
+                    .into_iter()
+                    .map(|(id, key, provisional)| epic_with_key(id, 1, key, provisional))
+                    .collect(),
+            )]),
+            agents: HashMap::from([
+                (
+                    Owner::Epic(30),
+                    vec![
+                        epic_agent(600, 30),
+                        epic_agent(601, 30),
+                        epic_agent(602, 30),
+                    ],
+                ),
+                (
+                    Owner::Ticket(52),
+                    vec![agent(700, 52), agent(701, 52), agent(702, 52)],
+                ),
+                (Owner::Ticket(40), vec![agent(800, 40), agent(801, 40)]),
+            ]),
+            live: Vec::new(),
+        }
+    }
+
+    const A: fn(i64) -> NodeId = NodeId::Agent;
+    const E: fn(i64) -> NodeId = NodeId::Epic;
+
+    #[test]
+    fn in_a_project_the_epics_then_the_tickets_each_by_key() {
+        let data = keyed();
+        let mut tree = Tree::default();
+        tree.open(M);
+        tree.open(P1);
+        assert_eq!(
+            rows(&tree, &data),
+            [
+                (M, 0),
+                (P1, 1),
+                (E(34), 2), // AB-3
+                (E(30), 2), // NS-10
+                (E(32), 2), // NS-9
+                (E(33), 2), // provisional, the newest
+                (E(31), 2), // provisional
+                (T(45), 2), // NS-20
+                (T(40), 2), // NS-12
+                (T(41), 2), // NS-2
+                (T(43), 2), // SC-1
+                (T(44), 2), // provisional, the newest
+                (T(42), 2), // provisional
+                (NodeId::Project(2), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn in_an_epic_its_tickets_by_key_then_its_agents_the_newest_first() {
+        let data = keyed();
+        let mut tree = Tree::default();
+        for id in [M, P1, E(30), T(52)] {
+            tree.open(id);
+        }
+        let at = rows(&tree, &data)
+            .iter()
+            .position(|&(id, _)| id == E(30))
+            .unwrap();
+        assert_eq!(
+            rows(&tree, &data)[at..at + 10],
+            [
+                (E(30), 2),
+                (T(52), 3), // NS-11
+                (A(702), 4),
+                (A(701), 4),
+                (A(700), 4),
+                (T(50), 3), // NS-5
+                (T(51), 3), // provisional
+                (A(602), 3),
+                (A(601), 3),
+                (A(600), 3),
+            ]
+        );
+        assert_eq!(rows(&tree, &data)[at + 10], (E(32), 2), "the next epic");
+    }
+
+    #[test]
+    fn in_a_ticket_its_agents_the_newest_first() {
+        let data = keyed();
+        let mut tree = Tree::default();
+        for id in [M, P1, T(40)] {
+            tree.open(id);
+        }
+        let rows = rows(&tree, &data);
+        let at = rows.iter().position(|&(id, _)| id == T(40)).unwrap();
+        assert_eq!(
+            rows[at..at + 4],
+            [(T(40), 2), (A(801), 3), (A(800), 3), (T(41), 2)]
+        );
+    }
+
+    #[test]
+    fn with_the_hidden_ones_an_archived_agent_goes_in_the_place_of_its_id() {
+        let mut data = keyed();
+        for owner in [Owner::Epic(30), Owner::Ticket(52)] {
+            data.agents.get_mut(&owner).unwrap()[1].state = AgentState::Archived.key().into();
+        }
+        let mut tree = Tree::default();
+        for id in [M, P1, E(30), T(52)] {
+            tree.open(id);
+        }
+        let in_epic = |tree: &Tree| -> Vec<NodeId> {
+            ids(tree, &data)
+                .into_iter()
+                .skip_while(|&id| id != E(30))
+                .skip(1)
+                .take_while(|&id| id != E(32))
+                .collect()
+        };
+        assert_eq!(
+            in_epic(&tree),
+            [T(52), A(702), A(700), T(50), T(51), A(602), A(600)]
+        );
+        tree.show_hidden = true;
+        assert_eq!(
+            in_epic(&tree),
+            [
+                T(52),
+                A(702),
+                A(701),
+                A(700),
+                T(50),
+                T(51),
+                A(602),
+                A(601),
+                A(600)
+            ]
+        );
+    }
+
+    #[test]
+    fn with_only_active_the_same_order_among_the_ones_that_show() {
+        let mut data = keyed();
+        data.agents.insert(Owner::Ticket(41), vec![agent(900, 41)]);
+        let mut data = live_of_epic(data, 600, Owner::Epic(30), 30, false);
+        data = live_of_epic(data, 602, Owner::Epic(30), 30, false);
+        data = live_of_epic(data, 701, Owner::Ticket(52), 30, false);
+        data = data.live(800, 40, 1, false).live(801, 40, 1, false);
+        data = data.live(900, 41, 1, false);
+        let tree = Tree {
+            only_active: true,
+            ..Tree::default()
+        };
+        assert_eq!(
+            rows(&tree, &data),
+            [
+                (M, 0),
+                (P1, 1),
+                (E(30), 2),
+                (T(52), 3),
+                (A(701), 4),
+                (A(602), 3),
+                (A(600), 3),
+                (T(40), 2), // NS-12
+                (A(801), 3),
+                (A(800), 3),
+                (T(41), 2), // NS-2
+                (A(900), 3),
+            ]
         );
     }
 }

@@ -220,7 +220,7 @@ fn an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends() {
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 2);
     // The header, in the panel beside the list: wrapped there (NS-34), so read as one line.
-    nick.wait_for_panel(&format!("proj · Dev · NS-1 · {OFF_JAIL}"));
+    nick.wait_for_panel(&format!("proj · Dev · NS-1 · Primeiro · {OFF_JAIL}"));
     nick.wait_for("READY");
     // Active while it runs, with the lock held.
     let agents = world.agents();
@@ -309,7 +309,7 @@ fn an_agent_in_the_jail_goes_through_ai_jail() {
     let mut nick = spawn(&world, "sleep", &[]);
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 1);
-    nick.wait_for("proj · Tech Leader · NS-1 · na jail");
+    nick.wait_for("proj · Tech Leader · NS-1 · Primeiro · na jail");
     nick.wait_for("READY");
     assert!(!nick.screen().contains("FORA DA JAIL"));
     let jail = read(&logs(&world).jail);
@@ -884,7 +884,7 @@ fn wait_flat(nick: &Nick, text: &str) {
 fn open_both(nick: &mut Nick) {
     open_tickets(nick, "alfa");
     open_agent(nick, 1);
-    nick.wait_for_panel("alfa · Tech Leader · NS-1 · na jail");
+    nick.wait_for_panel("alfa · Tech Leader · NS-1 · Primeiro · na jail");
     nick.wait_for_panel("READY");
     open_beta(nick, 1);
     nick.wait_for_panel("READY");
@@ -897,7 +897,7 @@ fn open_beta(nick: &mut Nick, running: usize) {
     wait_flat(nick, &format!("v agentes ativos ({running})"));
     open_tickets(nick, "beta");
     open_agent(nick, 2);
-    nick.wait_for_panel(&format!("beta · Dev · NS-1 · {OFF_JAIL}"));
+    nick.wait_for_panel(&format!("beta · Dev · NS-1 · Primeiro · {OFF_JAIL}"));
 }
 
 fn lock_of(world: &World, session_id: &str) -> PathBuf {
@@ -1029,7 +1029,7 @@ fn a_hidden_agent_whose_text_changed_is_marked_until_it_is_shown() {
     // The agent row, marked or not once shown (NS-45: the ticket row has `[Tech Leader]` now,
     // advanced by the opening).
     nick.select("Tech Leader  ●");
-    nick.wait_for_panel("alfa · Tech Leader · NS-1 · na jail");
+    nick.wait_for_panel("alfa · Tech Leader · NS-1 · Primeiro · na jail");
     nick.wait_for_panel("NOVO");
     nick.wait_until("the mark gone", || !nick.screen().contains("saída nova"));
     nick.send("q");
@@ -1065,7 +1065,7 @@ fn toggling_the_focus_neither_resizes_nor_marks_a_hidden_agent() {
     );
     // Shown by selecting its node on the tree (NS-38).
     nick.select("Tech Leader");
-    nick.wait_for_panel("alfa · Tech Leader · NS-1 · na jail");
+    nick.wait_for_panel("alfa · Tech Leader · NS-1 · Primeiro · na jail");
     let panel = nick.panel();
     assert_eq!(
         panel.matches("SIZE").count(),
@@ -1335,7 +1335,7 @@ fn an_agent_ended_from_the_view_dies_alone() {
     wait_flat(&nick, "v agentes ativos (2)");
     // `x` on the node of the agent (NS-38; before, on the view).
     nick.select("Tech Leader");
-    nick.wait_for_panel("alfa · Tech Leader · NS-1 · na jail");
+    nick.wait_for_panel("alfa · Tech Leader · NS-1 · Primeiro · na jail");
     // n: nothing changes.
     nick.send("x");
     nick.wait_for("Encerrar o agente alfa · Tech Leader · NS-1? (s/N)");
@@ -2147,7 +2147,7 @@ fn from_the_module_to_the_terminal_of_a_live_agent_only_with_the_arrows_and_ente
         });
     }
     nick.keep_screen("agente vivo selecionado na árvore");
-    nick.wait_for_panel("proj · PO · NS-1 · FORA DA JAIL");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · FORA DA JAIL");
     nick.send(ENTER);
     nick.wait_for("Ctrl+\\ voltar à lista");
     wait_for_focus_border(&nick, true);
@@ -2237,6 +2237,97 @@ fn moving_on_the_tree_sends_no_sigwinch_to_claude() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     nick.wait_for_panel("SIZE 22 58");
     let panel = nick.panel();
+    assert_eq!(panel.matches("SIZE").count(), 1, "never resized: {panel}");
+    nick.send("q");
+    nick.wait_for("Encerrar e sair? (s/N)");
+    nick.send("s");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// NS-63: the header of the agent has the title of its ticket between the key and the warning
+/// (whole), and editing the title (`e`) shows the new one there without reopening the agent and
+/// without a SIGWINCH to claude (one `SIZE` only), with the positive control of a real resize.
+#[test]
+fn editing_the_title_shows_it_in_the_header_and_sends_no_sigwinch_to_claude() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let mut nick = spawn(&world, "winsize", &[]);
+    open_tickets(&mut nick, "proj");
+    open_agent(&mut nick, 0);
+    nick.wait_for_panel("SIZE 22 58");
+    nick.wait_for_panel(&format!("proj · PO · NS-1 · Primeiro · {OFF_JAIL}"));
+    nick.keep_screen("NS-63: o cabeçalho com o título do ticket, fora da jail");
+    nick.send(SHORTCUT);
+    wait_flat(&nick, "Enter ir ao terminal");
+    nick.send(LEFT);
+    wait_flat(&nick, "p épico");
+    nick.send("e");
+    nick.wait_for(" Editar título ");
+    nick.send(&"\x7f".repeat("Primeiro".len()));
+    // Long: counted in the size of the terminal, it would take one more row (a SIGWINCH).
+    let title = "Título editado e longo o bastante para ser cortado no cabeçalho";
+    nick.send(title);
+    nick.send(ENTER);
+    nick.wait_for_flat("Título atualizado: NS-1.");
+    assert_eq!(world.tickets(Some(&proj))[0].1, title);
+    nick.send(DOWN);
+    wait_flat(&nick, "Enter ir ao terminal");
+    nick.wait_for_panel("proj · PO · NS-1 · Título editado e longo");
+    // Only the title is cut, the warning is whole.
+    nick.wait_for_panel(&format!("… · {OFF_JAIL}"));
+    nick.keep_screen("NS-63: o título editado (longo, cortado) no cabeçalho, sem reabrir o agente");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let panel = nick.panel();
+    assert!(
+        !panel.contains("Primeiro"),
+        "the old title is gone: {panel}"
+    );
+    assert_eq!(panel.matches("SIZE").count(), 1, "never resized: {panel}");
+    // Control: a real resize does reach it.
+    nick.resize(40, 120);
+    nick.wait_for("SIZE 33 78");
+    nick.send("q");
+    nick.wait_for("Encerrar e sair? (s/N)");
+    nick.send("s");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// NS-63: the agent of an epic has the title of the epic in its header, and the title of the
+/// epic edited (`e`) shows there too, without a SIGWINCH to claude (the opening of the agent of
+/// `an_epic_from_its_creation_to_the_resume_of_its_agent`).
+#[test]
+fn the_agent_of_an_epic_has_the_title_of_the_epic_in_its_header() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    world.epic(&proj, "EPIC-1", "Plano longo", &[]);
+    let mut nick = spawn(&world, "winsize", &[]);
+    nick.open_project("proj");
+    nick.select("EPIC-1");
+    assert!(open_menu(&mut nick));
+    choose_type(&mut nick, "PO - Conversar para definir ticket");
+    nick.send("Assunto do épico");
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    nick.send("s");
+    nick.wait_for_panel("SIZE 22 58");
+    nick.wait_for_panel(&format!("proj · PO · EPIC-1 · Plano longo · {OFF_JAIL}"));
+    nick.keep_screen("NS-63: o cabeçalho do agente de épico com o título do épico");
+    nick.send(SHORTCUT);
+    wait_flat(&nick, "Enter ir ao terminal");
+    nick.select("EPIC-1");
+    nick.send("e");
+    nick.wait_for(" Editar título do épico ");
+    nick.send(&"\x7f".repeat("Plano longo".len()));
+    nick.send("Plano novo");
+    nick.send(ENTER);
+    nick.wait_for_flat("Título atualizado: EPIC-1.");
+    nick.send(DOWN);
+    wait_flat(&nick, "Enter ir ao terminal");
+    nick.wait_for_panel(&format!("proj · PO · EPIC-1 · Plano novo · {OFF_JAIL}"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let panel = nick.panel();
+    assert!(
+        !panel.contains("Plano longo"),
+        "the old title is gone: {panel}"
+    );
     assert_eq!(panel.matches("SIZE").count(), 1, "never resized: {panel}");
     nick.send("q");
     nick.wait_for("Encerrar e sair? (s/N)");
@@ -2705,7 +2796,7 @@ fn the_resume_uses_the_config_of_now() {
     fs::write(proj.join(".nick/nick.conf"), "JAIL_ENABLED=\"true\"\n").unwrap();
     keep_conversation(&world, &proj, &session);
     nick.send("r");
-    nick.wait_for_panel("proj · PO · NS-1 · na jail");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · na jail");
     nick.wait_for("READY");
     let jail = read(&logs(&world).jail);
     assert!(jail.contains(&format!("--resume\n{session}\n")), "{jail}");
@@ -4057,7 +4148,7 @@ fn l_releases_a_live_agent_and_jails_it_again_in_the_same_conversation() {
     let mut nick = spawn(&world, "winsize", &[]);
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
-    nick.wait_for_panel("proj · PO · NS-1 · na jail");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · na jail");
     nick.wait_for_panel("SIZE");
     let size = size_line(&nick);
     let session = world.agents()[0].0.clone();
@@ -4077,7 +4168,7 @@ fn l_releases_a_live_agent_and_jails_it_again_in_the_same_conversation() {
         &nick,
         "O agente proj · PO · NS-1 foi retomado fora da jail.",
     );
-    nick.wait_for_panel(&format!("proj · PO · NS-1 · {OFF_JAIL}"));
+    nick.wait_for_panel(&format!("proj · PO · NS-1 · Primeiro · {OFF_JAIL}"));
     nick.wait_for_panel("SIZE");
     assert_eq!(size_line(&nick), size, "the same size out of the jail");
     assert_resumed(&world, &session, "proj · PO · NS-1");
@@ -4102,7 +4193,7 @@ fn l_releases_a_live_agent_and_jails_it_again_in_the_same_conversation() {
         "NS-57: confirmação vermelha de prender na jail",
     );
     wait_flat(&nick, "O agente proj · PO · NS-1 foi retomado na jail.");
-    nick.wait_for_panel("proj · PO · NS-1 · na jail");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · na jail");
     nick.wait_for_panel("SIZE");
     assert_eq!(size_line(&nick), size, "the same size in the jail again");
     let jail = read(&logs(&world).jail);
@@ -4128,7 +4219,7 @@ fn l_releases_a_live_agent_and_jails_it_again_in_the_same_conversation() {
     fs::remove_file(logs(&world).jail).unwrap();
     nick.send("r");
     wait_flat(&nick, "O agente proj · PO · NS-1 foi retomado.");
-    nick.wait_for_panel("proj · PO · NS-1 · na jail");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · na jail");
     nick.wait_until("the resume by the ai-jail (the nick.conf)", || {
         logs(&world).jail.exists()
     });
@@ -4152,7 +4243,7 @@ fn releasing_one_agent_leaves_the_other_of_the_project_in_the_jail() {
     wait_flat(&nick, "Enter ir ao terminal");
     nick.select("NS-1");
     open_agent(&mut nick, 1);
-    nick.wait_for_panel("proj · Tech Leader · NS-1 · na jail");
+    nick.wait_for_panel("proj · Tech Leader · NS-1 · Primeiro · na jail");
     nick.wait_for_panel("READY");
     let session = world.agents()[1].0.clone();
     keep_conversation(&world, &proj, &session);
@@ -4168,11 +4259,13 @@ fn releasing_one_agent_leaves_the_other_of_the_project_in_the_jail() {
         &nick,
         "O agente proj · Tech Leader · NS-1 foi retomado fora da jail.",
     );
-    nick.wait_for_panel(&format!("proj · Tech Leader · NS-1 · {OFF_JAIL}"));
+    nick.wait_for_panel(&format!(
+        "proj · Tech Leader · NS-1 · Primeiro · {OFF_JAIL}"
+    ));
     nick.send(SHORTCUT);
     wait_flat(&nick, "Enter ir ao terminal");
     nick.select("PO  ● vivo");
-    nick.wait_for_panel("proj · PO · NS-1 · na jail");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · na jail");
     wait_flat(&nick, "l liberar jail");
     nick.keep_screen("NS-57: o outro agente do projeto continua na jail");
     nick.send("q");
@@ -4228,7 +4321,7 @@ fn cancelling_the_release_keeps_the_agent_running_in_the_same_process() {
     });
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!logs(&world).claude.exists(), "no second launch");
-    nick.wait_for_panel("proj · PO · NS-1 · na jail");
+    nick.wait_for_panel("proj · PO · NS-1 · Primeiro · na jail");
     assert_eq!(nick.panel().matches("SIZE").count(), 1, "the same screen");
     assert_eq!(world.agents()[0].3, "active");
     nick.send("q");
@@ -4258,7 +4351,7 @@ fn a_stopped_agent_of_a_project_in_the_jail_is_resumed_out_of_it_by_l() {
         &nick,
         "O agente proj · PO · NS-1 foi retomado fora da jail.",
     );
-    nick.wait_for_panel(&format!("proj · PO · NS-1 · {OFF_JAIL}"));
+    nick.wait_for_panel(&format!("proj · PO · NS-1 · Primeiro · {OFF_JAIL}"));
     assert_resumed(&world, &session, "proj · PO · NS-1");
     assert!(!logs(&world).jail.exists(), "not by the ai-jail");
     nick.send("z");
@@ -4333,7 +4426,7 @@ fn an_outside_session_is_linked_to_a_new_agent_resumed_in_the_jail() {
     nick.send(ESC);
     nick.wait_for_flat("g abrir agente");
     link_session(&mut nick, "Desenvolvimento", &format!("  {OUTSIDE} \n"));
-    nick.wait_for("proj · Dev · NS-1 · na jail");
+    nick.wait_for("proj · Dev · NS-1 · Primeiro · na jail");
     nick.wait_for("READY");
     nick.wait_for_flat(&format!(
         "O agente proj · Dev · NS-1 foi aberto na sessão vinculada {OUTSIDE}. Etapa do ticket \

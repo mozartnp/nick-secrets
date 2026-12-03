@@ -6484,7 +6484,9 @@ na seção do NS-34. O motivo: o aviso fora da jail é bem mais longo que `na ja
 dependendo da jail, o mesmo agente mudaria de tamanho ao ser liberado (e o spawn teria de seguir a
 jail efetiva). A linha fica reservada e pode servir a mais informação no futuro. **O custo, aceito
 pelo usuário:** um agente **na jail** perde para o cabeçalho as linhas que a versão fora da jail
-ocuparia (num painel de 58 colunas, uma linha).
+ocuparia (num painel de 58 colunas, uma linha). **Desde o NS-63**, essas linhas de sobra na jail
+podem receber a continuação do título do ticket ou do épico (ver "Rust no projeto: título no
+cabeçalho do agente (NS-63)"); sem título, continuam em branco.
 
 **Ajuda** (D9): `Place::LiveAgent` (projeto sem jail, a ajuda de antes), `LiveAgentInJail`
 (`... x encerrar · l liberar jail · {atalho} alternar`), `LiveAgentReleased` (`l prender na jail`),
@@ -6909,3 +6911,77 @@ existente, salvo os nomes dos helpers):
   vínculo é recusado. Antes valia o último, e um objeto aninhado depois do campo seria escolhido;
 - o cabeçalho do `bin/nick-agent` sobre o formato do UUID ficou numa frase só, quebrada em 100
   colunas (P5).
+
+## Rust no projeto: título no cabeçalho do agente (NS-63)
+
+História filha do épico NS-28. O cabeçalho do painel do agente passou a mostrar o título do
+ticket (ou do épico, no agente de épico) entre a chave e o aviso de jail:
+
+```
+<projeto> · <Etapa> · <ID> · <título> · na jail
+<projeto> · <Etapa> · <ID> · <título> · FORA DA JAIL: o agente roda direto no seu shell.
+```
+
+Só o aviso fora da jail fica em vermelho e negrito (o ponto final não, como antes); o título tem o
+estilo da linha. O título passa por `paths::printable` (um caractere de controle vira `?`), como o
+nome.
+
+**Decisões, cada uma com o porquê:**
+- **A altura do cabeçalho não depende do título** (D1). `header_rows(name, panel)` e
+  `terminal_in_panel(panel, name)` não mudaram de assinatura nem de cálculo: contam só o nome e as
+  duas versões do aviso (NS-57, D11). O título entra só no desenho (`header_lines_titled`, chamada
+  por `draw_agent`). Como o tamanho do PTY sai de `terminal_in_panel` (a contagem única do desenho,
+  do mouse e do spawn), editar o título nunca manda SIGWINCH ao `claude`, por construção.
+- **A regra do corte** (D2, decisão do usuário no planejamento: usar as linhas que o cabeçalho já
+  tem). O texto `<nome> · <título> · <aviso>` tem de caber, com `wrap_words`, nas linhas do
+  cabeçalho sem título (`header_rows`). O título é tentado inteiro; se não cabe, é encurtado do
+  fim, grafema a grafema, com `…` no lugar do que saiu (`marquee::ellipsize`, do NS-55, usado como
+  está: não parte grafema largo nem com acento combinante e não passa da largura); o último
+  recurso é o título só `…`. Se nem `<nome> · … · <aviso>` cabe, o título some e o cabeçalho é o de
+  antes, byte a byte (`header_lines`). O mesmo vale quando o cabeçalho sem título já passa do teto
+  de `header_rows` (um terço do painel): aí o título some e vale o `take(rows)` de antes. Assim o
+  aviso de jail nunca é cortado por causa do título, com e sem jail.
+  - **Busca linear, do mais longo para o mais curto**, e não binária: o número de linhas de
+    `wrap_words` não é monotônico no tamanho do texto (quebra por palavra), e uma busca binária
+    poderia pular um corte que cabe. Títulos são curtos; o custo por desenho é desprezível.
+  - **Na jail, em painel estreito**, o título pode quebrar para as linhas que a versão fora da jail
+    ocuparia (e que até aqui ficavam em branco: NS-57, D11), mas nunca para uma linha a mais. Fora
+    da jail, o título só ocupa o espaço que o aviso vermelho deixa.
+  - Um título vazio é tratado como ausente (o cabeçalho de antes). Na prática não acontece: o
+    `tickets::check_title` e o `epics` recusam título vazio.
+- **O título é lido na hora do desenho, sem estado novo** (D3). `App::agent_title(agent)` acha o
+  título pelo `RunningAgent.owner` (`App::ticket` / `App::epic`) na árvore, que o `refresh_tree`
+  recarrega depois de toda tecla. O título não é guardado no `RunningAgent`: ficaria velho depois
+  do `e`. Com a leitura no desenho, o título editado aparece sem reabrir o agente, inclusive se
+  outro nick renomear. Sem o dono na árvore, `None`: o cabeçalho de antes.
+
+**Fora do escopo:** o letreiro (NS-55) no cabeçalho e o título em outros lugares.
+
+**Impactos aceitos:** num painel estreito, o título aparece muito cortado, só `…`, ou some (o
+cabeçalho de antes); na jail, pode ocupar as linhas de sobra do cabeçalho.
+
+**Testes:**
+- `nick/src/ui.rs`: o cabeçalho com título na jail e fora dela (só o aviso em vermelho e negrito,
+  o título e o ponto final não); o corte em uma linha com o aviso inteiro (na jail e fora); o
+  título só `…` e o título omitido (igual ao `header_lines` de antes, inclusive fora da jail e sem
+  título ou com título vazio); o grafema largo, o acento combinante e o caractere de controle; na
+  jail, a 58 colunas, o título usando as 2 linhas e nunca uma terceira; uma propriedade sobre 8
+  larguras × 5 alturas × jail × 4 títulos (o cabeçalho cabe nas linhas de `header_rows`, ou é o de
+  antes quando ele já passa do teto; o aviso inteiro onde ele é inteiro sem título; controles
+  positivos de título inteiro, cortado e omitido); o terminal no mesmo lugar com e sem título
+  (`the_size_of_the_terminal_does_not_depend_on_the_title`, pelo cursor do programa desenhado); e
+  o render pelo `App` com o título do ticket e do épico renomeados (`tickets::rename` /
+  `epics::rename` + `refresh_tree`) e o mesmo terminal;
+- `nick/src/app.rs`: `App::agent_title` para o agente de ticket, o de épico, depois de renomear, e
+  com o dono fora da árvore (`None`);
+- PTY (`nick/tests/agent.rs`): `editing_the_title_shows_it_in_the_header_and_sends_no_sigwinch_to_
+  claude` (o título no cabeçalho, o `e` com um título longo que aparece cortado com o aviso
+  inteiro, um só `SIZE` e o controle positivo do resize) e `the_agent_of_an_epic_has_the_title_of_
+  the_epic_in_its_header` (o roteiro de abertura do agente de épico de
+  `an_epic_from_its_creation_to_the_resume_of_its_agent`, o título do épico editado e um só
+  `SIZE`). As buscas do cabeçalho inteiro dos testes de PTY existentes ganharam o título (`·
+  Primeiro ·`), e dois testes de render do `ui.rs` pelo `App` (`with_running`, ticket de título
+  `t`) ganharam o `· t ·`: só a expectativa mudou.
+
+As sabotagens (feitas em cópias fora do repositório) ficam em `.nick/docs/NS-63/sabotagens.md`, e
+as telas em `.nick/docs/NS-63/telas.txt` (com cores em `.nick/docs/NS-63/telas_ansi/`).

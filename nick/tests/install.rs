@@ -65,10 +65,11 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// From the menu, the PO discussion with its subject, and `s` on the preview.
+/// From the menu, the PO discussion with its subject (NS-67: from the fake EDITOR, saved it goes
+/// on to the preview), and `s` on the preview.
 fn open_po_discussion(nick: &mut Nick) {
     choose_type(nick, "PO - Conversar para definir ticket");
-    nick.send("Assunto de teste");
+    nick.wait_for("(vazio — Enter abre o editor)");
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o claude? (s/N)");
     nick.send("s");
@@ -141,10 +142,16 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     let path = common::fake_path();
     let claude = claude_log.display().to_string();
     let elsewhere = world.dir("outro-lugar", false);
+    // NS-67: the subject of the PO discussion comes from the fake EDITOR of the checkout.
+    let editor = repo
+        .join("nick/tests/fixtures/bin/editor")
+        .display()
+        .to_string();
     let env = [
         ("PATH", path.as_str()),
         ("FAKE_CLAUDE_MODE", "exit"),
         ("FAKE_CLAUDE_LOG", claude.as_str()),
+        ("EDITOR", editor.as_str()),
     ];
     let mut nick = world.spawn_bin(&installed, &elsewhere, &env);
     // The version of the installed binary on the screen "Configurações".
@@ -168,11 +175,11 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     let prompts = files(&logs);
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     let prompt = fs::read_to_string(logs.join(&prompts[0])).unwrap();
-    assert!(prompt.contains("Assunto de teste"), "{prompt}");
+    // NS-67: the subject from the fake EDITOR.
+    let subject = "Descrição do editor falso\ncom duas linhas.";
+    assert!(prompt.contains(subject), "{prompt}");
     assert!(
-        fs::read_to_string(&claude_log)
-            .unwrap()
-            .contains("Assunto de teste"),
+        fs::read_to_string(&claude_log).unwrap().contains(subject),
         "the prompt reached claude"
     );
     assert!(

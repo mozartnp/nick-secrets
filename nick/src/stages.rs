@@ -39,13 +39,19 @@ pub enum Input {
     Editor,
 }
 
-/// The rule of a field.
+/// The rule of a field, the same words as `type_answers` of `bin/nick-agent` (NS-67, D4). What
+/// counts as empty for `Required` and `Optional` is what `read` leaves of the answer: a line is
+/// trimmed (`trim_read`), and an editor text made only of spaces, tabs and line breaks is empty
+/// too, though a text that is not is sent as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// `read_required` (or `read_via_editor`): empty is refused.
+    /// `read_required` (`required`): empty is refused.
     Required,
-    /// `read_optional`: empty is not sent.
+    /// `read_optional` (`optional`): empty is not sent.
     Optional,
+    /// `read_via_editor` (`text`): only the real empty is refused; a text of only blanks is
+    /// taken. The long descriptions of PO and Tech Leader.
+    Text,
     /// `read_jira_id`: required, and `jira_id_valid` must accept it.
     JiraId,
     /// The plan of Dev and Review: optional; its label shows the default with the current ID.
@@ -76,14 +82,14 @@ const TITLE_PO: Field = Field {
 const DESCRIPTION_PO: Field = Field {
     label: "Descrição do pedido",
     flag: "--description",
-    rule: Rule::Required,
+    rule: Rule::Text,
     input: Input::Editor,
 };
 const SUBJECT: Field = Field {
     label: "Assunto para discutir",
     flag: "--title",
     rule: Rule::Required,
-    input: Input::Line,
+    input: Input::Editor,
 };
 const JIRA_LINK: Field = Field {
     label: "Link do ticket no Jira",
@@ -92,10 +98,10 @@ const JIRA_LINK: Field = Field {
     input: Input::Line,
 };
 const EXTRA_DESCRIPTION: Field = Field {
-    label: "Descrição extra (opcional, Enter para pular)",
+    label: "Descrição extra (opcional: editor vazio não envia nada)",
     flag: "--description",
     rule: Rule::Optional,
-    input: Input::Line,
+    input: Input::Editor,
 };
 const SENTRY_LINK: Field = Field {
     label: "Link do issue no Sentry",
@@ -118,14 +124,14 @@ const TITLE_TASK: Field = Field {
 const DESCRIPTION_CONTEXT: Field = Field {
     label: "Descrição / contexto",
     flag: "--description",
-    rule: Rule::Required,
+    rule: Rule::Text,
     input: Input::Editor,
 };
 const EXTRA_CONTEXT: Field = Field {
-    label: "Contexto extra (opcional, Enter para pular)",
+    label: "Contexto extra (opcional: editor vazio não envia nada)",
     flag: "--description",
     rule: Rule::Optional,
-    input: Input::Line,
+    input: Input::Editor,
 };
 const PLAN: Field = Field {
     label: PLAN_LABEL_START,
@@ -267,8 +273,10 @@ pub struct Refusal {
 }
 
 /// The arguments of `bin/nick-agent --render` for the answers `values` of `kind` (one per field,
-/// in order), with the rules of the script: a line trimmed as `read` does, an editor text as it
-/// is; an empty required one (or Jira ID) refused, an empty optional one left out, a Jira ID that
+/// in order), with the rules of `type_answers` (`bin/nick-agent`, NS-67): a line trimmed as `read`
+/// does, an editor text as it is; an empty required one (or Jira ID) refused, an empty optional
+/// one left out, where empty is what `read` would leave (an editor text of only spaces, tabs and
+/// line breaks too), but for `Rule::Text`, refused only when really empty; a Jira ID that
 /// `jira_id_valid` refuses refused with `INVALID_ID_MESSAGE`. The first refusal, in the order of
 /// the fields, is returned.
 pub fn render_args(
@@ -292,10 +300,16 @@ pub fn render_args(
             field: index,
             message,
         };
-        if value.is_empty() {
+        let empty = match field.rule {
+            Rule::Text => value.is_empty(),
+            Rule::Required | Rule::Optional | Rule::JiraId | Rule::Plan => {
+                trim_read(value).is_empty()
+            }
+        };
+        if empty {
             match field.rule {
                 Rule::Optional | Rule::Plan => continue,
-                Rule::Required | Rule::JiraId => {
+                Rule::Required | Rule::Text | Rule::JiraId => {
                     return Err(refuse(required_message(&field_label(field, jira_id))));
                 }
             }
@@ -394,22 +408,22 @@ mod tests {
             summary(StageType::Po),
             [
                 ("Título do pedido", "--title", Required, Line),
-                ("Descrição do pedido", "--description", Required, Editor)
+                ("Descrição do pedido", "--description", Text, Editor)
             ]
         );
         assert_eq!(
             summary(StageType::PoDiscussion),
-            [("Assunto para discutir", "--title", Required, Line)]
+            [("Assunto para discutir", "--title", Required, Editor)]
         );
         assert_eq!(
             summary(StageType::PoJira),
             [
                 ("Link do ticket no Jira", "--jira-link", Required, Line),
                 (
-                    "Descrição extra (opcional, Enter para pular)",
+                    "Descrição extra (opcional: editor vazio não envia nada)",
                     "--description",
                     Optional,
-                    Line
+                    Editor
                 )
             ]
         );
@@ -418,10 +432,10 @@ mod tests {
             [
                 ("Link do issue no Sentry", "--sentry-link", Required, Line),
                 (
-                    "Descrição extra (opcional, Enter para pular)",
+                    "Descrição extra (opcional: editor vazio não envia nada)",
                     "--description",
                     Optional,
-                    Line
+                    Editor
                 )
             ]
         );
@@ -430,7 +444,7 @@ mod tests {
             [
                 ("ID do Jira (ex: SC-123)", "--jira-id", JiraId, Line),
                 ("Título da tarefa", "--title", Required, Line),
-                ("Descrição / contexto", "--description", Required, Editor)
+                ("Descrição / contexto", "--description", Text, Editor)
             ]
         );
         assert_eq!(
@@ -438,10 +452,10 @@ mod tests {
             [
                 ("Link do ticket no Jira", "--jira-link", Required, Line),
                 (
-                    "Contexto extra (opcional, Enter para pular)",
+                    "Contexto extra (opcional: editor vazio não envia nada)",
                     "--description",
                     Optional,
-                    Line
+                    Editor
                 )
             ]
         );
@@ -552,6 +566,67 @@ mod tests {
         );
     }
 
+    /// NS-67, D4: the rules of an editor field are the ones of `type_answers` (bin/nick-agent):
+    /// `Required` refuses what `read` leaves empty (only spaces, tabs and line breaks), `Optional`
+    /// does not send it, `Text` refuses only the real empty; what is sent goes as it is.
+    #[test]
+    fn render_args_of_the_editor_fields_follows_the_rules_of_nick_agent() {
+        assert_eq!(
+            render_args(StageType::PoDiscussion, &values(&["   \n\t"])),
+            Err(Refusal {
+                field: 0,
+                message: "Esse campo é obrigatório: Assunto para discutir.".into()
+            })
+        );
+        assert_eq!(
+            render_args(StageType::PoDiscussion, &values(&[""])),
+            Err(Refusal {
+                field: 0,
+                message: "Esse campo é obrigatório: Assunto para discutir.".into()
+            })
+        );
+        assert_eq!(
+            render_args(StageType::PoDiscussion, &values(&[" linha 1\nlinha 2 "])),
+            Ok(vec![("--title", " linha 1\nlinha 2 ".to_string())]),
+            "as it is"
+        );
+        for kind in [
+            StageType::PoJira,
+            StageType::PoSentry,
+            StageType::TechLeaderJira,
+        ] {
+            assert_eq!(
+                render_args(kind, &values(&["https://j/1", "  \n"])),
+                Ok(vec![(kind.fields()[0].flag, "https://j/1".to_string())]),
+                "{kind:?}: only blanks are not sent"
+            );
+            assert_eq!(
+                render_args(kind, &values(&["https://j/1", "a\nb "])),
+                Ok(vec![
+                    (kind.fields()[0].flag, "https://j/1".to_string()),
+                    ("--description", "a\nb ".to_string())
+                ]),
+                "{kind:?}: as it is"
+            );
+        }
+        // `Text` (the descriptions of PO and Tech Leader): blanks are taken, as before.
+        assert_eq!(
+            render_args(StageType::Po, &values(&["Título", "   "])),
+            Ok(vec![
+                ("--title", "Título".to_string()),
+                ("--description", "   ".to_string())
+            ])
+        );
+        assert_eq!(
+            render_args(StageType::TechLeader, &values(&["NS-1", "Título", " \n"])),
+            Ok(vec![
+                ("--jira-id", "NS-1".to_string()),
+                ("--title", "Título".to_string()),
+                ("--description", " \n".to_string())
+            ])
+        );
+    }
+
     #[test]
     fn render_args_refuses_the_first_bad_field() {
         assert_eq!(
@@ -642,9 +717,15 @@ mod tests {
         let script = std::fs::read_to_string(auto_scrum_sh()).unwrap();
         for kind in StageType::ALL {
             for field in kind.fields() {
-                let label = match field.rule {
+                let label = match (field.rule, field.input) {
                     // The default path of the plan is dynamic in both: only its start is fixed.
-                    Rule::Plan => PLAN_LABEL_START,
+                    (Rule::Plan, _) => PLAN_LABEL_START,
+                    // NS-67: the optional fields of the editor say how to skip them in their own
+                    // words (the script still reads them with `read`): only the name is common.
+                    (Rule::Optional, Input::Editor) => field
+                        .label
+                        .split_once(" (opcional")
+                        .map_or(field.label, |(name, _)| name),
                     _ => field.label,
                 };
                 assert!(

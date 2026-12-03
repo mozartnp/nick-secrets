@@ -1,10 +1,12 @@
 //! Entering and leaving the TUI (raw mode and the alternate screen), suspending it to run a
 //! program on the normal terminal (bin/nick-init, and `$EDITOR` since the NS-35:
-//! `run_suspended`, immune to Ctrl+C and Ctrl+\\ meanwhile), the modes of the agent screen
-//! (mouse capture and bracketed paste, only while an agent is on screen), the gate that pauses
-//! the input thread and the panic hook. Also the keyboard mode of the kitty protocol (flag 1,
-//! disambiguate, NS-49): turned on when the terminal supports it, on the whole time the TUI is
-//! (the list included), off while suspended and when leaving, so the Shift+Enter arrives.
+//! `run_suspended`, immune to Ctrl+C and Ctrl+\\ meanwhile), the bracketed paste (on the whole
+//! time the TUI is, off while suspended and when leaving, NS-67: a paste always arrives whole, as
+//! `Event::Paste`, never as keys), the mouse capture (only while the focus is on the terminal of
+//! an agent), the gate that pauses the input thread and the panic hook. Also the keyboard mode of
+//! the kitty protocol (flag 1, disambiguate, NS-49): turned on when the terminal supports it, on
+//! the whole time the TUI is (the list included), off while suspended and when leaving, so the
+//! Shift+Enter arrives.
 
 use std::ffi::OsStr;
 use std::io::{self, Stdout, Write};
@@ -63,15 +65,15 @@ pub fn restore() {
     let _ = disable_raw_mode();
 }
 
-/// The modes of the agent screen: the mouse (the wheel scrolls the history, or goes to the
-/// program) and the bracketed paste (a paste arrives whole, for `keys::encode_paste`).
-pub fn enter_agent_modes() -> io::Result<()> {
-    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)
+/// The mode of the terminal of an agent: the mouse (the wheel scrolls the history, or goes to
+/// the program). Since the NS-67 only the mouse: the bracketed paste is on the whole time.
+pub fn enter_mouse_mode() -> io::Result<()> {
+    execute!(io::stdout(), EnableMouseCapture)
 }
 
-/// Back from the agent screen: both modes off.
-pub fn leave_agent_modes() -> io::Result<()> {
-    execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste)
+/// Back from the terminal of an agent: the mouse off (the outer terminal's again).
+pub fn leave_mouse_mode() -> io::Result<()> {
+    execute!(io::stdout(), DisableMouseCapture)
 }
 
 /// Whether the keyboard mode of the kitty protocol is on (NS-49). Global, like `PANICKING`,
@@ -193,9 +195,9 @@ impl InputGate {
     }
 }
 
-/// RAII guard of the TUI: entering puts the terminal in raw mode and on the alternate screen
-/// (and in the keyboard mode, if supported), and dropping it restores all and shows the cursor,
-/// also when `run` returns an error.
+/// RAII guard of the TUI: entering puts the terminal in raw mode, on the alternate screen, in
+/// the bracketed paste (NS-67) and in the keyboard mode, if supported; dropping it restores all
+/// and shows the cursor, also when `run` returns an error.
 pub struct TerminalGuard {
     terminal: Tui,
     /// Whether the terminal supports the kitty keyboard protocol (asked once, in `enter`).
@@ -203,15 +205,16 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    /// Enters raw mode and the alternate screen, then asks the terminal once whether it
-    /// supports the kitty keyboard protocol (`ESC[?u` + DA1, up to 2 s) and, if it does, turns
-    /// the keyboard mode on. No answer or an error counts as no support, silently: nothing
-    /// changes. Must run before the input thread exists (main.rs, `spawn_input`): the query
-    /// reads the input and would compete with it for the bytes.
+    /// Enters raw mode, the alternate screen and the bracketed paste (NS-67: a paste arrives
+    /// whole in any focus, and the App decides where it goes), then asks the terminal once
+    /// whether it supports the kitty keyboard protocol (`ESC[?u` + DA1, up to 2 s) and, if it
+    /// does, turns the keyboard mode on. No answer or an error counts as no support, silently:
+    /// nothing changes. Must run before the input thread exists (main.rs, `spawn_input`): the
+    /// query reads the input and would compete with it for the bytes.
     pub fn enter() -> io::Result<TerminalGuard> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
             restore();
             return Err(err);
         }
@@ -235,15 +238,16 @@ impl TerminalGuard {
         &mut self.terminal
     }
 
-    /// Runs `f` on the normal terminal: turns the keyboard mode off, leaves the alternate
-    /// screen and raw mode, shows the cursor (`restore`), runs it, and then enters both again
-    /// (and the keyboard mode, if supported, without asking again) with a full redraw,
-    /// whatever `f` did.
+    /// Runs `f` on the normal terminal: turns the keyboard mode, the mouse and the bracketed
+    /// paste off, leaves the alternate screen and raw mode, shows the cursor (`restore`), runs it,
+    /// and then enters raw mode, the alternate screen and the bracketed paste again (and the
+    /// keyboard mode, if supported, without asking again) with a full redraw, whatever `f` did.
+    /// The mouse comes back by the focus (`Shell::after_change`).
     pub fn suspend<T>(&mut self, f: impl FnOnce() -> T) -> io::Result<T> {
         restore();
         let result = f();
         enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
         if self.keyboard_enhancement {
             push_keyboard_enhancement();
         }

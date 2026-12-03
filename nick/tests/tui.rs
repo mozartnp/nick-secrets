@@ -18,6 +18,15 @@ use nick::mascot::MASCOT_ROWS;
 const ALT_ON: &str = "\x1b[?1049h";
 const ALT_OFF: &str = "\x1b[?1049l";
 const CURSOR_ON: &str = "\x1b[?25h";
+/// The bracketed paste of the outer terminal (on the whole time the TUI is, NS-67) and the
+/// mouse capture (only on the terminal of an agent).
+const PASTE_ON: &str = "\x1b[?2004h";
+const PASTE_OFF: &str = "\x1b[?2004l";
+const MOUSE_ON: &str = "\x1b[?1000h";
+/// A paste as the outer terminal sends it with the bracketed paste on.
+fn bracketed(text: &str) -> String {
+    format!("\x1b[200~{text}\x1b[201~")
+}
 
 /// Opens the module on the tree (NS-38; before, the Projects screen), the module selected.
 fn open_projects(nick: &mut common::Nick) {
@@ -46,6 +55,13 @@ fn assert_restored_at_the_end(raw: &str) {
     );
     let tail = &raw[off + ALT_OFF.len()..];
     assert!(tail.starts_with(CURSOR_ON), "the cursor is shown: {tail:?}");
+    // NS-67: the bracketed paste, on the whole time, is off at the end.
+    if let Some(last_on) = raw.rfind(PASTE_ON) {
+        assert!(
+            raw.rfind(PASTE_OFF).is_some_and(|o| o > last_on),
+            "the bracketed paste was turned off: {raw:?}"
+        );
+    }
 }
 
 // ---- any cwd, and where the database lives ----
@@ -138,6 +154,108 @@ fn q_exits_with_0_and_restores_the_terminal() {
     let raw = nick.raw();
     assert!(raw.contains(ALT_ON));
     assert_restored_at_the_end(&raw);
+}
+
+// ---- NS-67: the bracketed paste outside the agent ----
+
+/// D1: the bracketed paste is on from the opening, before any agent, without the mouse, and off
+/// on the way out.
+#[test]
+fn the_bracketed_paste_is_on_from_the_opening_and_off_at_the_end() {
+    let world = World::new();
+    let mut nick = world.spawn(&world.root, &[]);
+    nick.wait_for(" Navegação ");
+    nick.wait_for_raw(PASTE_ON);
+    let raw = nick.raw();
+    assert_in_order(&raw, 0, &[ALT_ON, PASTE_ON]);
+    assert!(
+        !raw.contains(MOUSE_ON),
+        "no mouse outside the agent: {raw:?}"
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+    let raw = nick.raw();
+    assert!(
+        raw.rfind(PASTE_OFF).unwrap() > raw.rfind(PASTE_ON).unwrap(),
+        "off at the end: {raw:?}"
+    );
+    assert!(!raw.contains(MOUSE_ON), "{raw:?}");
+    assert_restored_at_the_end(&raw);
+}
+
+/// D1: off while the init runs on the normal terminal, and on again after it.
+#[test]
+fn the_bracketed_paste_is_off_during_the_init_and_on_after() {
+    let world = World::new();
+    let bare = world.dir("bare", false);
+    let mut nick = world.spawn(&world.root, &[("FAKE_INIT_MODE", "create")]);
+    press_create(&mut nick, &bare);
+    nick.wait_for("Criar a configuração? (s/N)");
+    nick.send("s\r");
+    nick.wait_for("Pressione Enter para voltar ao nick.");
+    nick.send(ENTER);
+    nick.wait_for(&format!("Projeto cadastrado: bare ({}).", bare.display()));
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+    let raw = nick.raw();
+    let back = assert_in_order(
+        &raw,
+        0,
+        &[
+            PASTE_ON,
+            PASTE_OFF,
+            "init falso: configuração criada",
+            PASTE_ON,
+        ],
+    );
+    assert_in_order(&raw, back, &[PASTE_OFF]);
+    assert_restored_at_the_end(&raw);
+}
+
+/// D2 end to end: a paste with the shortcuts (`x`, `o`, `r`, `m`, `s`, `q`) and line breaks on
+/// a ticket of the tree does nothing (no dialog, nothing hidden, no quit); in the field of a
+/// new project it becomes one line and the dialog stays open.
+#[test]
+fn a_paste_on_the_tree_does_nothing_and_in_a_field_is_one_line() {
+    let world = World::new();
+    let proj = world.dir("proj", true);
+    world.register(&proj);
+    world.ticket(&proj, "NS-1", "Primeiro");
+    world.ticket(&proj, "NS-2", "Segundo");
+    let mut nick = world.spawn(&world.root, &[]);
+    open_tickets(&mut nick, "proj");
+    nick.select("NS-1");
+    nick.wait_for_flat("e editar título");
+    let (tickets, stored) = (world.tickets(None), world.stored());
+    let (rows, selected) = (nick.tree_rows(), nick.selected_row());
+    nick.send(&bracketed("x\no\nr\nm\ns\nq\n\r\n"));
+    // `e` after the paste: its dialog shows that the paste opened nothing (an `m`, an `o` or a
+    // `q` taken as keys would be on screen, or would have quit) and was handled.
+    nick.send("e");
+    nick.wait_for("Editar título");
+    nick.wait_for("ID: NS-1");
+    nick.keep_screen("NS-67: depois da colagem com x o r m s q na árvore, o e abre o título");
+    assert_eq!(world.tickets(None), tickets, "nothing hidden or changed");
+    assert_eq!(world.stored(), stored);
+    nick.send(ESC);
+    nick.wait_for_flat("e editar título");
+    assert_eq!(nick.tree_rows(), rows);
+    assert_eq!(nick.selected_row(), selected);
+    // The field of a new project: one line, the dialog open.
+    nick.select("auto_scrum");
+    nick.wait_for_flat("a adicionar projeto");
+    nick.send("a");
+    nick.wait_for("Caminho da pasta do projeto:");
+    nick.send(&bracketed("/tmp\n/outro"));
+    nick.wait_for("/tmp /outro");
+    nick.keep_screen("NS-67: a colagem de duas linhas no campo do caminho vira uma linha");
+    assert!(nick.screen().contains("Caminho da pasta do projeto:"));
+    assert_eq!(world.stored(), stored, "nothing added");
+    nick.send(ESC);
+    nick.wait_for_flat("a adicionar projeto");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+    assert_restored_at_the_end(&nick.raw());
 }
 
 #[test]

@@ -1336,6 +1336,17 @@ impl App {
         self.epics.values().flatten().find(|epic| epic.id == id)
     }
 
+    /// The title of the ticket or the epic of `agent` (NS-63), as the tree has it now: read at
+    /// each drawing, never kept in the agent, so a title edited (`e`, here or in another nick)
+    /// shows at the next `refresh_tree`. None when the tree does not have it (the header is then
+    /// the one without a title).
+    pub fn agent_title(&self, agent: &RunningAgent) -> Option<&str> {
+        match agent.owner {
+            Owner::Ticket(id) => self.ticket(id).map(|ticket| ticket.title.as_str()),
+            Owner::Epic(id) => self.epic(id).map(|epic| epic.title.as_str()),
+        }
+    }
+
     /// The epic of the branch of `owner` (NS-40): the epic itself, or the epic of the ticket.
     pub fn epic_of_owner(&self, owner: Owner) -> Option<i64> {
         match owner {
@@ -10300,6 +10311,45 @@ pub(crate) mod tests {
         let at = |id: NodeId| f.app.visible().iter().find(|r| r.id == id).unwrap().depth;
         assert_eq!(at(NodeId::Agent(id)), 3, "under the epic");
         assert_eq!(f.app.agents[0].owner, Owner::Epic(epic.id));
+    }
+
+    /// NS-63, D3: the title of the header of an agent is the one of its ticket or epic as the
+    /// tree has it now (renamed, the new one), and None when the tree does not have its owner.
+    #[test]
+    fn the_title_of_an_agent_is_the_one_of_its_ticket_or_epic_now() {
+        let (mut f, _) = with_epic();
+        let mut launcher = FakeLauncher::new(true);
+        let epic = f.epic_of("EPIC-1");
+        f.app.select(NodeId::Epic(epic.id));
+        f.open_kind(StageType::TechLeader, &mut launcher);
+        let ticket = f.ticket_of("NS-1");
+        f.app.select(NodeId::Ticket(ticket.id));
+        f.open_kind(StageType::Development, &mut launcher);
+        let of = |f: &Fixture, owner: Owner| {
+            let agent = f.app.agents.iter().find(|a| a.owner == owner).unwrap();
+            f.app.agent_title(agent).map(str::to_string)
+        };
+        assert_eq!(of(&f, Owner::Epic(epic.id)).as_deref(), Some("Plano longo"));
+        assert_eq!(
+            of(&f, Owner::Ticket(ticket.id)).as_deref(),
+            Some("Primeiro")
+        );
+        tickets::rename(&f.app.db, &ticket, "Primeiro renomeado").unwrap();
+        epics::rename(&f.app.db, &epic, "Plano renomeado").unwrap();
+        f.app.refresh_tree();
+        assert_eq!(
+            of(&f, Owner::Ticket(ticket.id)).as_deref(),
+            Some("Primeiro renomeado")
+        );
+        assert_eq!(
+            of(&f, Owner::Epic(epic.id)).as_deref(),
+            Some("Plano renomeado")
+        );
+        // The owner not in the tree: no title.
+        f.app.tickets.clear();
+        f.app.epics.clear();
+        assert_eq!(of(&f, Owner::Ticket(ticket.id)), None);
+        assert_eq!(of(&f, Owner::Epic(epic.id)), None);
     }
 
     #[test]

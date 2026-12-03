@@ -367,6 +367,7 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
             frame,
             areas.panel,
             &agent.name,
+            app.agent_title(agent),
             agent.jail,
             focused(app) == Focused::Terminal,
             terminal,
@@ -743,11 +744,58 @@ fn agents_count(app: &App) -> String {
 /// bold in its header.
 const OFF_JAIL: &str = "FORA DA JAIL: o agente roda direto no seu shell";
 
-/// The header of an agent, word wrapped at `width` (decision of the user in the NS-34: the
-/// warning out of the jail is never cut): its name and whether it runs in the jail; out of it,
-/// the warning in red and bold.
+/// The header of an agent without a title, word wrapped at `width` (decision of the user in the
+/// NS-34: the warning out of the jail is never cut): its name and whether it runs in the jail;
+/// out of it, the warning in red and bold. The one `header_rows` counts (NS-63, D1: the height
+/// of the header never depends on the title).
 fn header_lines(name: &str, jail: bool, width: u16) -> Vec<Line<'static>> {
-    let start = format!("{} · ", printable(name));
+    styled_header(&format!("{} · ", printable(name)), jail, width)
+}
+
+/// The header of an agent with the `title` of its ticket or epic between its name and the
+/// warning (NS-63): `<name> · <title> · <warning>`, word wrapped at `width`. NS-63, D2: it must
+/// fit in the `rows` the header has without a title (`header_rows`), so only the title is cut:
+/// whole when it fits, else shortened grapheme by grapheme from its end with `…`
+/// (`marquee::ellipsize`), down to `…` alone; when not even that fits (or the header without a
+/// title does not fit either, capped), the title is left out and the header is `header_lines`.
+/// In the jail, a title may wrap into the rows the warning out of the jail would take.
+fn header_lines_titled(
+    name: &str,
+    title: Option<&str>,
+    jail: bool,
+    width: u16,
+    rows: u16,
+) -> Vec<Line<'static>> {
+    let name = printable(name);
+    let title = title.map(printable).filter(|title| !title.is_empty());
+    let Some(title) = title else {
+        return header_lines(&name, jail, width);
+    };
+    let warning = if jail { "na jail" } else { OFF_JAIL };
+    let end = if jail { "" } else { "." };
+    let fits = |title: &str| {
+        let text = format!("{name} · {title} · {warning}{end}");
+        wrap_words(&text, width).len() <= usize::from(rows)
+    };
+    let title = [Span::raw(title)];
+    // Linear, from the longest to the shortest (D2): the rows of `wrap_words` do not always go
+    // down with the text (it breaks at words), so a binary search could skip one that fits.
+    let fitting = (1..=marquee::width(&title)).rev().find_map(|room| {
+        let cut: String = marquee::ellipsize(&title, room)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        fits(&cut).then_some(cut)
+    });
+    match fitting {
+        Some(cut) => styled_header(&format!("{name} · {cut} · "), jail, width),
+        None => header_lines(&name, jail, width),
+    }
+}
+
+/// The header `<start><warning>`, word wrapped at `width`: out of the jail, the warning in red
+/// and bold (and the final dot not), the rest with the style of the row.
+fn styled_header(start: &str, jail: bool, width: u16) -> Vec<Line<'static>> {
     let warning = if jail { "na jail" } else { OFF_JAIL };
     let text = format!("{start}{warning}{}", if jail { "" } else { "." });
     // The characters of the warning, in `text`, to paint red.
@@ -784,7 +832,10 @@ fn header_lines(name: &str, jail: bool, width: u16) -> Vec<Line<'static>> {
 /// the panel (at least one). NS-57, D11 (decision of the user): the most of its version in the
 /// jail and of its version out of it (in practice, the one out of it), so the height does not
 /// depend on the jail; in the jail, the rows to spare stay blank (and may serve more
-/// information some day).
+/// information some day). NS-63, D1: it never counts the title of the ticket or epic (the
+/// size of the PTY comes from here, through `terminal_in_panel`), so editing a title never
+/// resizes the agent; without a title the rows to spare stay blank, with one they may get the
+/// rest of the title (`header_lines_titled`).
 fn header_rows(name: &str, panel: Rect) -> u16 {
     let lines = [true, false]
         .map(|jail| header_lines(name, jail, panel.width).len())
@@ -798,12 +849,14 @@ fn header_rows(name: &str, panel: Rect) -> u16 {
 }
 
 /// The panel of an agent in `area`: its border (`pane_block`, thick and cyan when `focused`),
-/// and inside it its header (wrapped, `header_rows`) and its terminal below it, the same split
-/// as `layout` (`terminal_in_panel`).
+/// and inside it its header (wrapped, `header_rows`, with the `title` of its ticket or epic when
+/// there is one: `header_lines_titled`, NS-63) and its terminal below it, the same split as
+/// `layout` (`terminal_in_panel`, which never counts the title: NS-63, D1).
 pub fn draw_agent(
     frame: &mut Frame,
     area: Rect,
     name: &str,
+    title: Option<&str>,
     jail: bool,
     focused: bool,
     terminal: Option<&vt100::Screen>,
@@ -811,7 +864,7 @@ pub fn draw_agent(
     frame.render_widget(pane_block(focused), area);
     let below = terminal_in_panel(area, name);
     let header = header_in_panel(area, below);
-    let lines: Vec<Line> = header_lines(name, jail, header.width)
+    let lines: Vec<Line> = header_lines_titled(name, title, jail, header.width, header.height)
         .into_iter()
         .take(usize::from(header.height))
         .collect();
@@ -2837,10 +2890,15 @@ mod tests {
 
     /// The panel of an agent over a 100x30 screen, with the focus. Its border (NS-37) takes
     /// the first and the last row and column: the header is on row 1, from column 1.
-    fn render_agent(name: &str, jail: bool, screen: Option<&vt100::Screen>) -> Buffer {
+    fn render_agent(
+        name: &str,
+        title: Option<&str>,
+        jail: bool,
+        screen: Option<&vt100::Screen>,
+    ) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|frame| draw_agent(frame, frame.area(), name, jail, true, screen))
+            .draw(|frame| draw_agent(frame, frame.area(), name, title, jail, true, screen))
             .unwrap();
         terminal.backend().buffer().clone()
     }
@@ -2860,7 +2918,7 @@ mod tests {
 
     #[test]
     fn the_agent_header_in_the_jail() {
-        let buffer = render_agent("proj · Dev · NS-1", true, None);
+        let buffer = render_agent("proj · Dev · NS-1", None, true, None);
         assert_eq!(inside_row(&buffer, 1), "proj · Dev · NS-1 · na jail");
         let (y, x) = find(&buffer, "na jail").unwrap();
         assert_ne!(buffer[(x, y)].fg, Color::Red);
@@ -2869,7 +2927,7 @@ mod tests {
 
     #[test]
     fn the_agent_header_out_of_the_jail_is_red_and_bold() {
-        let buffer = render_agent("proj · Dev · NS-1", false, None);
+        let buffer = render_agent("proj · Dev · NS-1", None, false, None);
         assert_eq!(
             inside_row(&buffer, 1),
             "proj · Dev · NS-1 · FORA DA JAIL: o agente roda direto no seu shell."
@@ -2884,6 +2942,205 @@ mod tests {
         }
     }
 
+    /// NS-63: the title of the ticket (or of the epic) between the key and the warning.
+    #[test]
+    fn the_agent_header_has_the_title_in_the_jail() {
+        let buffer = render_agent("proj · Dev · NS-1", Some("Título do ticket"), true, None);
+        assert_eq!(
+            inside_row(&buffer, 1),
+            "proj · Dev · NS-1 · Título do ticket · na jail"
+        );
+        let (y, x) = find(&buffer, "Título").unwrap();
+        assert_eq!(buffer[(x, y)].fg, Color::Reset);
+        assert_eq!(inside_row(&buffer, 2), "", "no row more for the title");
+    }
+
+    /// NS-63: out of the jail, only the warning is red and bold, the title is not.
+    #[test]
+    fn the_agent_header_has_the_title_out_of_the_jail_and_only_the_warning_is_red() {
+        let buffer = render_agent("proj · Dev · NS-1", Some("Título do ticket"), false, None);
+        assert_eq!(
+            inside_row(&buffer, 1),
+            "proj · Dev · NS-1 · Título do ticket · FORA DA JAIL: o agente roda direto no seu \
+             shell."
+        );
+        let (y, x) = find(&buffer, "Título do ticket").unwrap();
+        for column in x..x + "Título do ticket · ".chars().count() as u16 {
+            assert_eq!(buffer[(column, y)].fg, Color::Reset, "column {column}");
+            assert!(!buffer[(column, y)].modifier.contains(Modifier::BOLD));
+        }
+        let (y, x) = find(&buffer, "FORA DA JAIL").unwrap();
+        let end = x + OFF_JAIL.chars().count() as u16;
+        for column in x..end {
+            assert_eq!(buffer[(column, y)].fg, Color::Red, "column {column}");
+            assert!(buffer[(column, y)].modifier.contains(Modifier::BOLD));
+        }
+        assert_ne!(buffer[(end, y)].fg, Color::Red, "the final dot, as before");
+    }
+
+    /// The text of each line of a header.
+    fn header_texts(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// NS-63, D2: in one row, only the title is cut, with `…`; the warning stays whole.
+    #[test]
+    fn a_title_that_does_not_fit_is_cut_and_the_warning_stays_whole() {
+        let name = "proj · Dev · NS-1";
+        let title = Some("Título do ticket");
+        let lines = header_lines_titled(name, title, true, 40, 1);
+        assert_eq!(
+            header_texts(&lines),
+            ["proj · Dev · NS-1 · Título do… · na jail"]
+        );
+        let lines = header_lines_titled(name, title, false, 80, 1);
+        assert_eq!(
+            header_texts(&lines),
+            ["proj · Dev · NS-1 · Título d… · FORA DA JAIL: o agente roda direto no seu shell."]
+        );
+        // The warning keeps its red, the cut title not.
+        let red: String = lines[0]
+            .spans
+            .iter()
+            .filter(|span| span.style.fg == Some(Color::Red))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(red, OFF_JAIL);
+        // Control: the whole title where it fits.
+        let lines = header_lines_titled(name, title, true, 46, 1);
+        assert_eq!(
+            header_texts(&lines),
+            ["proj · Dev · NS-1 · Título do ticket · na jail"]
+        );
+    }
+
+    /// NS-63, D2: the last resort is the title `…` alone; below it, the header of before.
+    #[test]
+    fn a_title_is_only_an_ellipsis_or_left_out_when_nothing_else_fits() {
+        let name = "proj · Dev · NS-1";
+        let title = Some("Título do ticket");
+        let lines = header_lines_titled(name, title, true, 31, 1);
+        assert_eq!(header_texts(&lines), ["proj · Dev · NS-1 · … · na jail"]);
+        let lines = header_lines_titled(name, title, true, 30, 1);
+        assert_eq!(header_texts(&lines), ["proj · Dev · NS-1 · na jail"]);
+        assert_eq!(lines, header_lines(name, true, 30), "the header of before");
+        // Out of the jail too: the header of before fills its row, the title is left out and the
+        // warning is whole.
+        let lines = header_lines_titled(name, title, false, 68, 1);
+        assert_eq!(lines, header_lines(name, false, 68));
+        assert_eq!(
+            header_texts(&lines),
+            ["proj · Dev · NS-1 · FORA DA JAIL: o agente roda direto no seu shell."]
+        );
+        assert!(!header_texts(&lines).concat().contains('…'));
+        // No title (or an empty one): the header of before.
+        assert_eq!(
+            header_lines_titled(name, None, false, 100, 1),
+            header_lines(name, false, 100)
+        );
+        assert_eq!(
+            header_lines_titled(name, Some(""), true, 100, 1),
+            header_lines(name, true, 100)
+        );
+    }
+
+    /// NS-63, D2: the cut never splits a grapheme (wide or with a combining accent) nor passes
+    /// the width; a control character of the title shows as `?`.
+    #[test]
+    fn the_cut_of_the_title_keeps_whole_graphemes_and_the_width() {
+        let name = "proj · Dev · NS-1";
+        let lines = header_lines_titled(name, Some("日本語 título"), true, 34, 1);
+        assert_eq!(header_texts(&lines), ["proj · Dev · NS-1 · 日… · na jail"]);
+        assert!(lines[0].width() <= 34);
+        let lines = header_lines_titled(name, Some("e\u{301}xito longo"), true, 32, 1);
+        assert_eq!(
+            header_texts(&lines),
+            ["proj · Dev · NS-1 · e\u{301}… · na jail"]
+        );
+        assert!(lines[0].width() <= 32);
+        let lines = header_lines_titled(name, Some("a\tb"), true, 100, 1);
+        assert_eq!(header_texts(&lines), ["proj · Dev · NS-1 · a?b · na jail"]);
+    }
+
+    /// NS-63, D2 (decision of the user): in the jail, in a narrow panel, the title takes the rows
+    /// the warning out of the jail would take, never one more.
+    #[test]
+    fn in_the_jail_a_title_takes_the_rows_to_spare_and_no_more() {
+        let name = "proj · Dev · NS-1";
+        let rows = header_rows(name, Rect::new(0, 0, 58, 22));
+        assert_eq!(rows, 2, "the warning out of the jail wraps in 2 rows");
+        assert_eq!(header_lines(name, true, 58).len(), 1, "control");
+        let title = "Título do ticket que é longo o bastante para não caber numa linha";
+        let lines = header_lines_titled(name, Some(title), true, 58, rows);
+        assert_eq!(lines.len(), 2);
+        let texts = header_texts(&lines);
+        assert!(texts.join(" ").contains(title), "{texts:?}");
+        assert!(texts[1].ends_with(" · na jail"), "{texts:?}");
+        let longer = format!("{title} {title}");
+        let lines = header_lines_titled(name, Some(&longer), true, 58, rows);
+        assert_eq!(lines.len(), 2, "cut, not one row more");
+        let texts = header_texts(&lines);
+        assert!(texts[1].ends_with("… · na jail"), "{texts:?}");
+    }
+
+    /// NS-63, D1/D2: whatever the title, the header fits in the rows it has without one
+    /// (`header_rows`), and the warning is whole wherever it is whole without the title.
+    #[test]
+    fn the_title_never_takes_a_row_nor_cuts_the_warning() {
+        let name = "proj · Dev · NS-1";
+        let titles = [
+            "x",
+            "Título do ticket",
+            "Um título bem longo, com muitas palavras, que não cabe em nenhum painel estreito \
+             deste mundo",
+            "Umapalavraenormesemnenhumespaçoquenãocabeemlinhanenhumadopainel",
+        ];
+        let (mut cut, mut whole, mut left_out) = (false, false, false);
+        let squeeze = |text: &str| text.replace(' ', "");
+        for width in [12, 22, 32, 42, 60, 80, 100, 140] {
+            for height in [1, 3, 9, 27, 40] {
+                let inner = Block::bordered().inner(Rect::new(40, 0, width, height));
+                let rows = header_rows(name, inner);
+                for jail in [true, false] {
+                    let warning = if jail { "na jail" } else { OFF_JAIL };
+                    let before = header_lines(name, jail, inner.width);
+                    for title in titles {
+                        let lines = header_lines_titled(name, Some(title), jail, inner.width, rows);
+                        let case = format!("{inner:?} {jail} {title:?}");
+                        if before.len() <= usize::from(rows) {
+                            assert!(lines.len() <= usize::from(rows), "{case}");
+                        } else {
+                            assert_eq!(lines, before, "capped: the header of before: {case}");
+                        }
+                        let text = squeeze(&header_texts(&lines).concat());
+                        if squeeze(&header_texts(&before).concat()).contains(&squeeze(warning)) {
+                            assert!(text.contains(&squeeze(warning)), "{case}");
+                        }
+                        if text.contains(&squeeze(title)) {
+                            whole = true;
+                        } else if text.contains('…') {
+                            cut = true;
+                        } else {
+                            left_out = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            cut && whole && left_out,
+            "controls: {cut} {whole} {left_out}"
+        );
+    }
+
     #[test]
     fn the_agent_terminal_takes_the_rest_of_the_screen() {
         // The header takes one row when it fits, and the terminal the rest (in a panel of one
@@ -2894,7 +3151,7 @@ mod tests {
         // Inside the border (NS-37): 98x28, the header on its first row.
         let mut parser = vt100::Parser::new(27, 98, 0);
         parser.process(b"\x1b[31mlinha um\x1b[0m\r\nlinha dois\x1b[27;1Hfim");
-        let buffer = render_agent("proj · PO · NS-1", true, Some(parser.screen()));
+        let buffer = render_agent("proj · PO · NS-1", None, true, Some(parser.screen()));
         assert!(inside_row(&buffer, 2).starts_with("linha um"));
         assert!(inside_row(&buffer, 3).starts_with("linha dois"));
         assert_eq!(
@@ -3465,7 +3722,11 @@ mod tests {
         let mut parser = vt100::Parser::new(22, 58, 0);
         parser.process(b"primeira\x1b[22;1Hultima");
         let buffer = render_at(&f.app, 100, 30, Some(parser.screen()));
-        assert_eq!(find(&buffer, "proj · Dev · NS-1 · na jail"), Some((1, 41)));
+        // NS-63: with the title of the ticket (`t`) between the key and the warning.
+        assert_eq!(
+            find(&buffer, "proj · Dev · NS-1 · t · na jail"),
+            Some((1, 41))
+        );
         assert_eq!(find(&buffer, "primeira"), Some((3, 41)));
         assert_eq!(
             find(&buffer, "ultima"),
@@ -3532,9 +3793,10 @@ mod tests {
                     .to_string()
             })
             .collect();
+        // NS-63: with the title of the ticket (`t`) between the key and the warning.
         assert_eq!(
             header.join(" "),
-            "fora · Dev · NS-1 · FORA DA JAIL: o agente roda direto no seu shell."
+            "fora · Dev · NS-1 · t · FORA DA JAIL: o agente roda direto no seu shell."
         );
         for word in ["FORA DA JAIL", "shell"] {
             let (y, x) = find(&buffer, word).unwrap();
@@ -4146,8 +4408,44 @@ mod tests {
         }
     }
 
+    /// NS-63, D1: the terminal of an agent is where `terminal_in_panel` says, whatever its title
+    /// (none, short or huge), in the jail and out of it: the program's cursor at (0, 0) is drawn
+    /// on the first row of that terminal, never pushed down by the title.
+    #[test]
+    fn the_size_of_the_terminal_does_not_depend_on_the_title() {
+        let name = "proj · Dev · NS-1";
+        let huge = "Um título enorme que não cabe em lugar nenhum ".repeat(6);
+        let mut cut = false;
+        for (width, height) in [(22, 30), (42, 30), (60, 24), (100, 30), (140, 40)] {
+            let panel = Rect::new(0, 0, width, height);
+            let terminal = terminal_in_panel(panel, name);
+            for jail in [true, false] {
+                for title in [None, Some("Curto"), Some(huge.as_str())] {
+                    let mut screen = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    let parser = vt100::Parser::new(terminal.height, terminal.width, 0);
+                    screen
+                        .draw(|frame| {
+                            draw_agent(frame, panel, name, title, jail, true, Some(parser.screen()))
+                        })
+                        .unwrap();
+                    let buffer = screen.backend().buffer().clone();
+                    let case = format!("{panel:?} {jail} {title:?}");
+                    assert_eq!(
+                        buffer[(terminal.x, terminal.y)].symbol(),
+                        "█",
+                        "{case}\n{}",
+                        text(&buffer)
+                    );
+                    cut |= title.is_some_and(|t| t.len() > 100) && text(&buffer).contains('…');
+                }
+            }
+        }
+        assert!(cut, "control: the huge title is drawn, cut");
+    }
+
     /// NS-57, D11: in the jail, the rows the header has to spare are blank, below the first one,
-    /// with `na jail`; the terminal starts below them, where it starts out of the jail.
+    /// with `na jail`; the terminal starts below them, where it starts out of the jail. NS-63:
+    /// blank without a title (`None`, as here); with one, they may get the rest of the title.
     #[test]
     fn the_header_in_the_jail_leaves_its_extra_rows_blank() {
         let name = "proj · Dev · NS-1";
@@ -4156,7 +4454,15 @@ mod tests {
             let parser = vt100::Parser::new(30, 40, 0);
             terminal
                 .draw(|frame| {
-                    draw_agent(frame, frame.area(), name, jail, true, Some(parser.screen()))
+                    draw_agent(
+                        frame,
+                        frame.area(),
+                        name,
+                        None,
+                        jail,
+                        true,
+                        Some(parser.screen()),
+                    )
                 })
                 .unwrap();
             terminal.backend().buffer().clone()
@@ -5856,6 +6162,62 @@ mod tests {
             removal_question("alfa", "/w/alfa", 0, 0, 0, 3),
             "Remover o projeto alfa (/w/alfa) do nick? Os arquivos do projeto não são tocados. \
              Os 3 épicos dele (inclusive os ocultos) serão apagados do banco. (s/N)"
+        );
+    }
+
+    /// NS-63, D3: the header of the shown agent has the title of its ticket, or of its epic, as
+    /// the tree has it now: renamed (and the tree refreshed, as after every key), the new title
+    /// shows and the old one is gone, with the same terminal.
+    #[test]
+    fn the_header_shows_the_title_of_the_ticket_or_epic_renamed() {
+        let (mut f, root) = with_running(&["proj"]);
+        let db = Db::open(&root.join("nick.db")).unwrap();
+        let area = Rect::new(0, 0, 100, 30);
+        let terminal = layout(&f.app, area).terminal;
+        let buffer = render(&f.app);
+        assert_has(&buffer, "proj · Dev · NS-1 · t · na jail");
+        let Owner::Ticket(id) = f.app.agents[0].owner else {
+            panic!("a ticket agent")
+        };
+        let ticket = f.app.ticket(id).unwrap().clone();
+        tickets::rename(&db, &ticket, "Título novo").unwrap();
+        f.app.refresh_tree();
+        let buffer = render(&f.app);
+        assert_has(&buffer, "proj · Dev · NS-1 · Título novo · na jail");
+        assert!(find(&buffer, "NS-1 · t ·").is_none(), "{}", text(&buffer));
+        assert_eq!(layout(&f.app, area).terminal, terminal, "the same terminal");
+        // An agent of an epic: the title of the epic.
+        let project = f.app.agents[0].project_id;
+        let epic = db
+            .insert_epic(project, "EPIC-1", false, "Plano do épico")
+            .unwrap();
+        f.app.refresh_tree();
+        f.app.open_agent(
+            &root.join("proj"),
+            &Holder::from(&epic),
+            crate::app::Opening::Prompt {
+                kind: StageType::TechLeader,
+                log: Path::new("/log.md"),
+            },
+            precheck(true),
+            &mut NoSpawn,
+        );
+        assert_eq!(f.app.shown_agent().unwrap().owner, Owner::Epic(epic.id));
+        assert_has(
+            &render(&f.app),
+            "proj · Tech Leader · EPIC-1 · Plano do épico · na jail",
+        );
+        crate::epics::rename(&db, &epic, "Épico renomeado").unwrap();
+        f.app.refresh_tree();
+        let buffer = render(&f.app);
+        assert_has(
+            &buffer,
+            "proj · Tech Leader · EPIC-1 · Épico renomeado · na jail",
+        );
+        assert!(
+            find(&buffer, "Plano do épico").is_none(),
+            "{}",
+            text(&buffer)
         );
     }
 

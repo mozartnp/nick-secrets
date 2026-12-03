@@ -907,6 +907,71 @@ impl Db {
         )
     }
 
+    /// Stores an agent of `owner` linked to a session of claude opened out of the nick (NS-62),
+    /// `active`, like `insert_agent` (which does not change) plus the `resume_session_id`
+    /// (`resume_session_id`: the last session of its chain, NS-50, only when it differs from
+    /// `session_id`). The check "no agent has either session" is inside the same INSERT (`INSERT
+    /// ... SELECT ... WHERE NOT EXISTS`, one statement, atomic in SQLite): the UNIQUE of
+    /// `session_id` and the unique index of `resume_session_id` don't cross each other, and
+    /// another nick may link the same session between the check of the field and this write.
+    /// `None` when some agent, of any project and state, has `session_id` or the last session as
+    /// its `session_id` or `resume_session_id`: nothing is written. It never updates a row, so no
+    /// agent ever gets its session swapped. An epic agent of Dev or Review fails with the CHECK.
+    pub fn insert_linked_agent(
+        &self,
+        owner: Owner,
+        stage: &str,
+        session_id: &str,
+        resume_session_id: Option<&str>,
+        name: &str,
+        opened_key: &str,
+    ) -> rusqlite::Result<Option<Agent>> {
+        let (ticket_id, epic_id) = owner.columns();
+        let latest = resume_session_id.unwrap_or(session_id);
+        self.conn
+            .query_row(
+                &format!(
+                    "INSERT INTO agents \
+                     (ticket_id, epic_id, stage, session_id, resume_session_id, name, opened_at, \
+                      state, opened_key) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?7, ?8 \
+                     WHERE NOT EXISTS (SELECT 1 FROM agents \
+                                       WHERE session_id IN (?4, ?9) \
+                                          OR resume_session_id IN (?4, ?9)) \
+                     RETURNING {AGENT_COLUMNS}"
+                ),
+                params![
+                    ticket_id,
+                    epic_id,
+                    stage,
+                    session_id,
+                    resume_session_id,
+                    name,
+                    AgentState::Active.key(),
+                    opened_key,
+                    latest
+                ],
+                agent_from_row,
+            )
+            .optional()
+    }
+
+    /// The first agent (by id), of any project and state, whose `session_id` or
+    /// `resume_session_id` is `session` (NS-62: the session the operator pastes to link already
+    /// belongs to an agent); None when no agent has it.
+    pub fn agent_with_session(&self, session: &str) -> rusqlite::Result<Option<Agent>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {AGENT_COLUMNS} FROM agents \
+                     WHERE session_id = ?1 OR resume_session_id = ?1 ORDER BY id LIMIT 1"
+                ),
+                params![session],
+                agent_from_row,
+            )
+            .optional()
+    }
+
     /// Marks the agent as `stopped` (only the state changes; the `end_agent` of before the
     /// NS-39). `false` when the agent is no longer in the database.
     pub fn stop_agent(&self, id: i64) -> rusqlite::Result<bool> {
@@ -1177,6 +1242,26 @@ impl Db {
             "SELECT {AGENT_COLUMNS} FROM agents WHERE state = ?1 ORDER BY id"
         ))?;
         stmt.query_map(params![AgentState::Active.key()], agent_from_row)?
+            .collect()
+    }
+}
+
+/// Helpers shared by the tests of more than one module (review of the NS-62: a single snapshot
+/// of the agents, used by db and app). Before the `mod tests`, like `agents::test_support`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Every row of `agents`, whole and in the order of the id, in one query: the snapshot that
+    /// proves no agent changed (NS-62).
+    pub(crate) fn all_agents(db: &Db) -> Vec<Agent> {
+        let mut stmt = db
+            .conn
+            .prepare(&format!("SELECT {AGENT_COLUMNS} FROM agents ORDER BY id"))
+            .unwrap();
+        stmt.query_map([], agent_from_row)
+            .unwrap()
+            .map(Result::unwrap)
             .collect()
     }
 }
@@ -2304,6 +2389,186 @@ ALTER TABLE epics ADD COLUMN done_at TEXT;  -- RFC 3339, in UTC; NULL while open
         assert_eq!(agent.opened_key.as_deref(), Some("NS-1"));
         assert_rfc3339_utc(&agent.opened_at);
         assert_eq!(db.list_active_agents().unwrap(), [agent]);
+    }
+
+    // ---- NS-62: the link of a session opened out of the nick ----
+
+    #[test]
+    fn agent_with_session_finds_the_session_or_the_resume_one_in_any_project_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, _, ticket) = with_ticket(&tmp);
+        let other = db.insert_project("auto_scrum", "q", "/q").unwrap();
+        let elsewhere = db.insert_ticket(other.id, "Q-1", false, "t", None).unwrap();
+        let mine = db
+            .insert_agent(Owner::Ticket(ticket), "po", "s-1", "p · PO · NS-1", "NS-1")
+            .unwrap();
+        let theirs = db
+            .insert_agent(
+                Owner::Ticket(elsewhere.id),
+                "po",
+                "s-2",
+                "q · PO · Q-1",
+                "Q-1",
+            )
+            .unwrap();
+        let swapped = db
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "review",
+                "s-3",
+                "p · Review · NS-1",
+                "NS-1",
+            )
+            .unwrap();
+        db.resume_agent(swapped.id, "s-4").unwrap();
+        let archived = db
+            .insert_agent(Owner::Ticket(ticket), "po", "s-5", "p · PO · NS-1", "NS-1")
+            .unwrap();
+        db.stop_agent(archived.id).unwrap();
+        db.archive_agent(archived.id).unwrap();
+        db.stop_agent(theirs.id).unwrap();
+        let found = |session: &str| db.agent_with_session(session).unwrap().map(|a| a.id);
+        assert_eq!(found("s-1"), Some(mine.id), "the session of an active one");
+        assert_eq!(found("s-2"), Some(theirs.id), "of another project, stopped");
+        assert_eq!(found("s-3"), Some(swapped.id), "the session of the opening");
+        assert_eq!(
+            found("s-4"),
+            Some(swapped.id),
+            "the session of the resume (NS-50)"
+        );
+        assert_eq!(found("s-5"), Some(archived.id), "an archived one");
+        assert_eq!(found("s-9"), None, "an id that no agent has");
+        assert_eq!(
+            db.agent_with_session("s-4").unwrap().unwrap(),
+            db.get_agent(swapped.id).unwrap().unwrap(),
+            "the whole row"
+        );
+    }
+
+    #[test]
+    fn insert_linked_agent_stores_an_active_row_with_the_resume_session_only_when_it_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, _, ticket) = with_ticket(&tmp);
+        let same = db
+            .insert_linked_agent(
+                Owner::Ticket(ticket),
+                "development",
+                "l-1",
+                None,
+                "p · Dev · NS-1",
+                "NS-1",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.owner, Owner::Ticket(ticket));
+        assert_eq!(same.stage, "development");
+        assert_eq!(same.session_id, "l-1");
+        assert_eq!(same.resume_session_id, None);
+        assert_eq!(same.name, "p · Dev · NS-1");
+        assert_eq!(same.state, "active");
+        assert_eq!(same.opened_key.as_deref(), Some("NS-1"));
+        assert_rfc3339_utc(&same.opened_at);
+        let chained = db
+            .insert_linked_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "l-2",
+                Some("l-3"),
+                "p · PO · NS-1",
+                "NS-1",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(chained.session_id, "l-2");
+        assert_eq!(chained.resume_session_id.as_deref(), Some("l-3"));
+        assert_eq!(chained.effective_session(), "l-3");
+        assert_eq!(test_support::all_agents(&db), [same, chained]);
+    }
+
+    /// The INSERT never writes over an agent: each collision (the pasted id or the last session of
+    /// the chain, as the `session_id` or the `resume_session_id` of another agent) gives `None` and
+    /// leaves every row as it was.
+    #[test]
+    fn insert_linked_agent_refuses_every_collision_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, _, ticket) = with_ticket(&tmp);
+        let other = db.insert_project("auto_scrum", "q", "/q").unwrap();
+        let elsewhere = db.insert_ticket(other.id, "Q-1", false, "t", None).unwrap();
+        let a = db
+            .insert_agent(
+                Owner::Ticket(elsewhere.id),
+                "po",
+                "a-open",
+                "q · PO · Q-1",
+                "Q-1",
+            )
+            .unwrap();
+        db.resume_agent(a.id, "a-resume").unwrap();
+        db.stop_agent(a.id).unwrap();
+        db.archive_agent(a.id).unwrap();
+        let before = test_support::all_agents(&db);
+        assert_eq!(before[0].resume_session_id.as_deref(), Some("a-resume"));
+        for (session, latest, what) in [
+            ("a-open", None, "the id is the session_id of another"),
+            (
+                "a-resume",
+                None,
+                "the id is the resume_session_id of another",
+            ),
+            (
+                "x-1",
+                Some("a-open"),
+                "the last session is the session_id of another",
+            ),
+            (
+                "x-1",
+                Some("a-resume"),
+                "the last session is the resume_session_id of another",
+            ),
+            ("a-open", Some("x-2"), "the id collides even with a chain"),
+        ] {
+            let linked = db
+                .insert_linked_agent(
+                    Owner::Ticket(ticket),
+                    "po",
+                    session,
+                    latest,
+                    "p · PO · NS-1",
+                    "NS-1",
+                )
+                .unwrap();
+            assert_eq!(linked, None, "{what}");
+            assert_eq!(
+                test_support::all_agents(&db),
+                before,
+                "{what}: no row changed nor was added"
+            );
+        }
+        // Control: free sessions are stored.
+        assert!(
+            db.insert_linked_agent(Owner::Ticket(ticket), "po", "x-1", Some("x-2"), "n", "NS-1")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(test_support::all_agents(&db).len(), 2);
+    }
+
+    #[test]
+    fn insert_linked_agent_of_an_epic_of_dev_is_refused_by_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, project, _) = with_ticket(&tmp);
+        let epic = db.insert_epic(project, "E-1", false, "Um").unwrap();
+        assert!(
+            db.insert_linked_agent(Owner::Epic(epic.id), "development", "l-1", None, "n", "E-1")
+                .is_err()
+        );
+        assert_eq!(test_support::all_agents(&db), Vec::<Agent>::new());
+        assert!(
+            db.insert_linked_agent(Owner::Epic(epic.id), "tech_leader", "l-1", None, "n", "E-1")
+                .unwrap()
+                .is_some(),
+            "control: Tech Leader is an epic stage"
+        );
     }
 
     #[test]

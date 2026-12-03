@@ -36,7 +36,9 @@ use crate::editor::{EditorOutcome, EditorRunner};
 use crate::epics;
 use crate::init::{InitOutcome, InitRunner};
 use crate::keys::{self, Shortcut, TermModes};
-use crate::launch::{AgentLauncher, HolderKey, Launch, Precheck, RenderRequest, Rendered};
+use crate::launch::{
+    self, AgentLauncher, HolderKey, Launch, LinkCheck, Precheck, RenderRequest, Rendered,
+};
 use crate::marquee::Marquee;
 use crate::mascot::{Mascot, Palette, SystemDice};
 use crate::modules::ModuleKind;
@@ -155,6 +157,37 @@ pub enum Dialog {
         types: Vec<StageType>,
         index: usize,
     },
+    /// NS-62: after the type `kind`, the session of the agent: `Sessão nova` (index 0, the
+    /// default: the form, as before) or `Vincular sessão existente` (index 1: the field of the id
+    /// of a claude opened out of the nick).
+    ChooseSession {
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+        index: usize,
+    },
+    /// NS-62: the id of the session of claude to link (`input`, one line); a refusal stays on the
+    /// bar with the field open (the mold of `EditId`).
+    LinkSession {
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+        input: String,
+    },
+    /// NS-62, D8: the `(s/N)` confirmation of linking `session` (its chain goes to `latest`) whose
+    /// file changed `age` seconds ago, less than `LINK_RECENT_SECS`: it may be open in a claude
+    /// out of the nick.
+    ConfirmLinkInUse {
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+        session: String,
+        latest: String,
+        age: u64,
+    },
     /// The form of `kind`: one value per field (stages.rs), `focus` the field being answered.
     StageForm {
         project: PathBuf,
@@ -243,6 +276,7 @@ impl Dialog {
             | Dialog::EditEpicId { .. }
             | Dialog::EditId { .. }
             | Dialog::RejectReason { .. }
+            | Dialog::LinkSession { .. }
             | Dialog::StageForm { .. } => true,
             Dialog::NeedsConfig { .. }
             | Dialog::ConfirmRemove { .. }
@@ -251,6 +285,8 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseSession { .. }
+            | Dialog::ConfirmLinkInUse { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
@@ -274,8 +310,9 @@ impl Dialog {
             Dialog::ConfirmRemove { .. } => true,
             // Hiding, archiving, editing an ID, ending an agent (resumable, NS-39), rejecting a
             // ticket (it leaves Rejeitado by `m`, and its ended agents resume then: NS-61),
-            // releasing or jailing an agent (NS-57: red by `touches_jail`) and quitting have a
-            // way back; the others are forms, choices and alerts.
+            // releasing or jailing an agent (NS-57: red by `touches_jail`), linking a session
+            // (NS-62: a new agent, which is archived like any other) and quitting have a way
+            // back; the others are forms, choices and alerts.
             Dialog::AddPath { .. }
             | Dialog::NeedsConfig { .. }
             | Dialog::NewTicket { .. }
@@ -287,6 +324,9 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseSession { .. }
+            | Dialog::LinkSession { .. }
+            | Dialog::ConfirmLinkInUse { .. }
             | Dialog::StageForm { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
@@ -323,6 +363,9 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseSession { .. }
+            | Dialog::LinkSession { .. }
+            | Dialog::ConfirmLinkInUse { .. }
             | Dialog::StageForm { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
@@ -350,6 +393,29 @@ pub enum ResumeJail {
     Off,
     BackIn,
 }
+
+/// How `App::open_agent` opens a new agent (NS-62, D9): the one function that opens a new agent,
+/// so the advance of the stage (NS-45) has a single call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening<'a> {
+    /// The flow of the NS-35: the type and the prompt confirmed on the preview, in a new session.
+    Prompt { kind: StageType, log: &'a Path },
+    /// NS-62: the stage of the type chosen, the session pasted (the `session_id`, the key of the
+    /// lock) and the last session of its chain (`--link-check`), opened by the resume.
+    Linked {
+        stage: agents::Stage,
+        session: &'a str,
+        latest: &'a str,
+    },
+}
+
+/// NS-62, D8: a conversation whose file changed less than this many seconds ago may be open in a
+/// claude out of the nick, so the link asks first (`Dialog::ConfirmLinkInUse`).
+pub const LINK_RECENT_SECS: u64 = 120;
+
+/// NS-62, D11: the refusal of an id pasted to link that is not a lowercase UUID.
+pub const INVALID_LINK_ID_MESSAGE: &str =
+    "O ID da sessão não é um UUID válido (ex: 1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e).";
 
 /// What the loop must do after a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +445,25 @@ pub enum Action {
         holder: Holder,
         kind: StageType,
         log: PathBuf,
+        precheck: Precheck,
+    },
+    /// NS-62: check, by the launcher (`--link-check`), the `session` of claude pasted to link
+    /// to a new agent of the stage of `kind` for `holder`; the loop calls `check_link`.
+    CheckLink {
+        project: PathBuf,
+        holder: Holder,
+        kind: StageType,
+        session: String,
+        precheck: Precheck,
+    },
+    /// NS-62: open the agent linked to `session` (its chain goes to `latest`), confirmed on the
+    /// warning of a recent conversation; the loop calls `open_agent` with `Opening::Linked`.
+    OpenLinked {
+        project: PathBuf,
+        holder: Holder,
+        kind: StageType,
+        session: String,
+        latest: String,
         precheck: Precheck,
     },
     /// Write these bytes to the agent's terminal.
@@ -916,6 +1001,8 @@ impl App {
             | Action::EditDescription
             | Action::RenderPrompt
             | Action::OpenAgent { .. }
+            | Action::CheckLink { .. }
+            | Action::OpenLinked { .. }
             | Action::Send(_)
             | Action::ScrollPageUp
             | Action::ScrollPageDown
@@ -1007,6 +1094,43 @@ impl App {
                 types,
                 index,
             }) => self.key_choose_type(key, project, holder, precheck, types, index),
+            Some(Dialog::ChooseSession {
+                project,
+                holder,
+                precheck,
+                kind,
+                index,
+            }) => self.key_choose_session(key, project, holder, precheck, kind, index),
+            Some(Dialog::LinkSession {
+                project,
+                holder,
+                precheck,
+                kind,
+                input,
+            }) => self.key_link_session(key, project, holder, precheck, kind, input),
+            Some(Dialog::ConfirmLinkInUse {
+                project,
+                holder,
+                precheck,
+                kind,
+                session,
+                latest,
+                ..
+            }) => {
+                // Only s/S open; any other key cancels, writing nothing.
+                if is_yes(key) {
+                    return Action::OpenLinked {
+                        project,
+                        holder,
+                        kind,
+                        session,
+                        latest,
+                        precheck,
+                    };
+                }
+                self.status = Some("Cancelado. Nada foi vinculado.".into());
+                Action::None
+            }
             Some(Dialog::StageForm {
                 project,
                 holder,
@@ -2578,10 +2702,7 @@ impl App {
         let launch = Launch::Resume {
             stage,
             opened_key: opened.as_deref(),
-            holder_key: match holder.owner {
-                Owner::Ticket(_) => HolderKey::Ticket(&holder.key),
-                Owner::Epic(_) => HolderKey::Epic(&holder.key),
-            },
+            holder_key: holder_key(&holder),
             jail_off: jail == ResumeJail::Off,
         };
         let id = record.agent.id;
@@ -2716,21 +2837,13 @@ impl App {
             KeyCode::Esc => return Action::None,
             KeyCode::Enter => {
                 if let Some(kind) = types.get(index).copied() {
-                    // The link from the check of this `g` (NS-53), never from the row.
-                    let link = tickets::jira_link(
-                        precheck.jira_url.as_deref(),
-                        &holder.key,
-                        holder.provisional,
-                    );
-                    let values = kind.initial_values(&holder.key, link.as_deref());
-                    self.dialog = Some(Dialog::StageForm {
-                        plan_missing: plan_missing(&project, kind, &values),
-                        values,
+                    // NS-62: the session first; `Sessão nova` is the form of before.
+                    self.dialog = Some(Dialog::ChooseSession {
                         project,
                         holder,
                         precheck,
                         kind,
-                        focus: 0,
+                        index: 0,
                     });
                     return Action::None;
                 }
@@ -2749,6 +2862,197 @@ impl App {
             index,
         });
         Action::None
+    }
+
+    /// The choice of the session after the type (NS-62, D1): `Sessão nova` (0) opens the form
+    /// exactly as the Enter on the type opened it before (the same values, `plan_missing` and
+    /// link of the check of this `g`); `Vincular sessão existente` (1) opens the empty field of the
+    /// id; Esc closes it writing nothing.
+    fn key_choose_session(
+        &mut self,
+        key: KeyEvent,
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+        mut index: usize,
+    ) -> Action {
+        match key.code {
+            KeyCode::Esc => return Action::None,
+            KeyCode::Enter if index == 0 => {
+                // The link from the check of this `g` (NS-53), never from the row.
+                let link = tickets::jira_link(
+                    precheck.jira_url.as_deref(),
+                    &holder.key,
+                    holder.provisional,
+                );
+                let values = kind.initial_values(&holder.key, link.as_deref());
+                self.dialog = Some(Dialog::StageForm {
+                    plan_missing: plan_missing(&project, kind, &values),
+                    values,
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    focus: 0,
+                });
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                self.dialog = Some(Dialog::LinkSession {
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    input: String::new(),
+                });
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => index = 0,
+            KeyCode::Down | KeyCode::Char('j') => index = 1,
+            _ => {}
+        }
+        self.dialog = Some(Dialog::ChooseSession {
+            project,
+            holder,
+            precheck,
+            kind,
+            index,
+        });
+        Action::None
+    }
+
+    /// The field of the session to link (NS-62): Enter trims the pasted text at the ends (D3:
+    /// `stages::trim_read`, nothing else is normalized) and refuses, with the field open and the
+    /// text kept, an id that is not a lowercase UUID (`launch::is_session_id`) or that is already
+    /// the session of an agent, of any project and state (D4, `Db::agent_with_session`, named).
+    /// Then the check of the launcher (`Action::CheckLink`). Esc closes it writing nothing.
+    fn key_link_session(
+        &mut self,
+        key: KeyEvent,
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+        mut input: String,
+    ) -> Action {
+        match key.code {
+            KeyCode::Esc => {
+                self.status = None;
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let session = stages::trim_read(&input).to_string();
+                if !launch::is_session_id(session.as_bytes()) {
+                    self.status = Some(INVALID_LINK_ID_MESSAGE.into());
+                } else {
+                    match self.db.agent_with_session(&session) {
+                        Ok(Some(agent)) => {
+                            self.status = Some(agents::owned_message(&session, Some(&agent)));
+                        }
+                        Ok(None) => {
+                            self.status = None;
+                            return Action::CheckLink {
+                                project,
+                                holder,
+                                kind,
+                                session,
+                                precheck,
+                            };
+                        }
+                        Err(err) => self.status = Some(projects::db_error_message(&err)),
+                    }
+                }
+            }
+            _ => {
+                edit_text(&mut input, key);
+            }
+        }
+        self.dialog = Some(Dialog::LinkSession {
+            project,
+            holder,
+            precheck,
+            kind,
+            input,
+        });
+        Action::None
+    }
+
+    /// `Action::CheckLink` (NS-62), from the loop, in the mold of `check_resume`: claude and the
+    /// launcher must be found, then `--link-check` (out of the PTY; a failure is the alert "Agente
+    /// não aberto"). A conversation missing from the claude folder of the project, whose cwd can't
+    /// be read or is another folder is refused on the bar, with the field reopened with the id.
+    /// A ready one changed less than `LINK_RECENT_SECS` ago asks first
+    /// (`Dialog::ConfirmLinkInUse`); otherwise it opens by `open_agent` with `Opening::Linked`
+    /// (the stage of `kind`: a resume has no prompt, and the type is not stored).
+    pub fn check_link(
+        &mut self,
+        project: &Path,
+        holder: &Holder,
+        kind: StageType,
+        session: &str,
+        precheck: Precheck,
+        launcher: &mut dyn AgentLauncher,
+    ) {
+        if !self.claude_found() || !self.launcher_found() {
+            return;
+        }
+        let shown = || printable(&project.display().to_string());
+        let refusal = match launcher.link_check(&self.launcher, project, session) {
+            Err(message) => return self.agent_failed(&message),
+            Ok(LinkCheck::Missing) => format!(
+                "Não achei a conversa {} na pasta do claude deste projeto. Confira o ID e se a \
+                 conversa foi aberta em {}.",
+                printable(session),
+                shown()
+            ),
+            Ok(LinkCheck::UnknownCwd) => format!(
+                "Não consegui ler a pasta (cwd) gravada na conversa {}: o formato do arquivo do \
+                 claude pode ter mudado. Nada foi vinculado.",
+                printable(session)
+            ),
+            Ok(LinkCheck::OtherCwd(cwd)) => format!(
+                "A conversa {} foi aberta em {}, e não em {}. O nick só vincula conversas do \
+                 próprio projeto.",
+                printable(session),
+                printable(&cwd),
+                shown()
+            ),
+            Ok(LinkCheck::Ready { latest, age }) if age < LINK_RECENT_SECS => {
+                self.dialog = Some(Dialog::ConfirmLinkInUse {
+                    project: project.to_path_buf(),
+                    holder: holder.clone(),
+                    precheck,
+                    kind,
+                    session: session.to_string(),
+                    latest,
+                    age,
+                });
+                return;
+            }
+            Ok(LinkCheck::Ready { latest, .. }) => {
+                let opening = Opening::Linked {
+                    stage: kind.stage(),
+                    session,
+                    latest: &latest,
+                };
+                self.open_agent(project, holder, opening, precheck, launcher);
+                // From the loop, not from `handle_key`: a link refused at the opening reads
+                // the tree again, as `check_resume` does.
+                if self.dialog.is_none() && self.focus == Focus::List {
+                    self.refresh_tree();
+                }
+                return;
+            }
+        };
+        self.status = Some(refusal);
+        self.dialog = Some(Dialog::LinkSession {
+            project: project.to_path_buf(),
+            holder: holder.clone(),
+            precheck,
+            kind,
+            input: session.to_string(),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2940,21 +3244,25 @@ impl App {
         Action::None
     }
 
-    /// Opens an agent of `kind` for `ticket` with the cwd at `project`, with the prompt of `log`
-    /// (confirmed on the preview), and the jail and the warning of `precheck` (plan D9 of NS-33,
-    /// D7 of NS-35): the check is not run again (the launch repeats the checks in bash). It
-    /// generates the session ID and the name (the stage of the type and the ID of the ticket),
-    /// takes the lock and stores the `active` row (agents.rs), and only then starts the PTY. A
-    /// failing start ends the row and releases the lock. The agent joins the running ones, its
-    /// node is selected (its branches open), and it is shown with the focus on its terminal. An
-    /// agent of a ticket, once started, advances the stage of the ticket to its own when it is a
-    /// later one (`tickets::advance_on_agent_opening`, NS-45), with the message on the bar.
+    /// Opens a new agent for `holder` with the cwd at `project`, and the jail and the warning of
+    /// `precheck` (plan D9 of NS-33, D7 of NS-35): the check is not run again (the launch repeats
+    /// the checks in bash). With `Opening::Prompt` it is of the type `kind`, with the prompt of
+    /// `log` (confirmed on the preview): it generates the session ID and the name (the stage of the
+    /// type and the ID of the ticket), takes the lock and stores the `active` row (agents.rs), and
+    /// only then starts the PTY (`Launch::New`). NS-62, D9: with `Opening::Linked` the session is
+    /// the one pasted, with no new ID: `agents::link` takes its lock and stores the new row only
+    /// when no agent has the session nor the last one of its chain, and the PTY resumes the
+    /// effective session of the row (`Launch::Resume`, with the key of now as the key of the
+    /// opening: no notice of a new ID). A failing start ends the row and releases the lock. The
+    /// agent joins the running ones, its node is selected (its branches open), and it is shown
+    /// with the focus on its terminal. An agent of a ticket, once started, advances the stage of
+    /// the ticket to its own when it is a later one (`tickets::advance_on_agent_opening`, NS-45),
+    /// with the message on the bar (after the one of the link).
     pub fn open_agent(
         &mut self,
         project: &Path,
         holder: &Holder,
-        kind: StageType,
-        log: &Path,
+        opening: Opening,
         check: Precheck,
         launcher: &mut dyn AgentLauncher,
     ) {
@@ -2962,31 +3270,51 @@ impl App {
         if self.rejected_now(holder.owner) {
             return;
         }
-        let stage = kind.stage();
+        let stage = match opening {
+            Opening::Prompt { kind, .. } => kind.stage(),
+            Opening::Linked { stage, .. } => stage,
+        };
         let project_name = self
             .project_of_holder(holder)
             .map_or("", |p| p.name.as_str());
         let name = agents::agent_name(project_name, stage, &holder.key);
-        let session_id = match self.db.random_session_id() {
-            Ok(id) => id,
-            Err(err) => {
-                self.status = Some(projects::db_error_message(&err));
-                return;
-            }
+        // A new session for a prompt; the pasted one for a link (NS-62: no ID is generated).
+        let session_id = match opening {
+            Opening::Prompt { .. } => match self.db.random_session_id() {
+                Ok(id) => id,
+                Err(err) => {
+                    self.status = Some(projects::db_error_message(&err));
+                    return;
+                }
+            },
+            Opening::Linked { session, .. } => session.to_string(),
         };
         let Some(agents_dir) = self.agents_dir.as_deref() else {
             self.status = Some("Não consegui abrir o agente: sem a pasta das travas.".into());
             return;
         };
-        let record = match agents::open(
-            &self.db,
-            agents_dir,
-            holder.owner,
-            stage,
-            &session_id,
-            &name,
-            &holder.key,
-        ) {
+        let opened = match opening {
+            Opening::Prompt { .. } => agents::open(
+                &self.db,
+                agents_dir,
+                holder.owner,
+                stage,
+                &session_id,
+                &name,
+                &holder.key,
+            ),
+            Opening::Linked { latest, .. } => agents::link(
+                &self.db,
+                agents_dir,
+                holder.owner,
+                stage,
+                &session_id,
+                latest,
+                &name,
+                &holder.key,
+            ),
+        };
+        let record = match opened {
             Ok(record) => record,
             Err(message) => {
                 self.status = Some(message);
@@ -2994,9 +3322,20 @@ impl App {
             }
         };
         let id = record.agent.id;
-        let launch = Launch::New {
-            kind,
-            prompt_file: log,
+        // The session the PTY runs: the new one, or the effective one of the linked row (the last
+        // of its chain, NS-50).
+        let session_id = record.agent.effective_session().to_string();
+        let launch = match opening {
+            Opening::Prompt { kind, log } => Launch::New {
+                kind,
+                prompt_file: log,
+            },
+            Opening::Linked { .. } => Launch::Resume {
+                stage,
+                opened_key: Some(&holder.key),
+                holder_key: holder_key(holder),
+                jail_off: false,
+            },
         };
         if let Err(err) = launcher.spawn(&self.launcher, project, id, &session_id, &name, launch) {
             let mut message = format!("Não consegui abrir o agente: {err}.");
@@ -3015,10 +3354,34 @@ impl App {
             }
             Owner::Epic(_) => Ok(None),
         };
-        self.start_running(record, name, holder, check, false);
-        self.status = match advance {
+        self.start_running(record, name.clone(), holder, check, false);
+        let advance = match advance {
             Ok(message) => message,
             Err(message) => Some(message),
+        };
+        self.status = match opening {
+            Opening::Prompt { .. } => advance,
+            // NS-62, D11: the link, then the advance (NS-45) and the chain (the mold of NS-50).
+            Opening::Linked {
+                session, latest, ..
+            } => {
+                let mut message = format!(
+                    "O agente {name} foi aberto na sessão vinculada {}.",
+                    printable(session)
+                );
+                if let Some(advance) = advance {
+                    message.push(' ');
+                    message.push_str(&advance);
+                }
+                if latest != session {
+                    message.push_str(&format!(
+                        " A conversa tinha continuado em outra sessão do claude ({}), e o nick \
+                         passou a usá-la.",
+                        printable(latest)
+                    ));
+                }
+                Some(message)
+            }
         };
     }
 
@@ -3686,6 +4049,15 @@ impl App {
             focus,
             note: Some(note),
         });
+    }
+}
+
+/// The key of the ticket or of the epic an agent is launched for (`Launch::Resume`, NS-40): used
+/// by the resume and by the link of an outside session (NS-62).
+fn holder_key(holder: &Holder) -> HolderKey<'_> {
+    match holder.owner {
+        Owner::Ticket(_) => HolderKey::Ticket(&holder.key),
+        Owner::Epic(_) => HolderKey::Epic(&holder.key),
     }
 }
 
@@ -4860,7 +5232,7 @@ pub(crate) mod tests {
     use crate::agents::{self, Stage};
     use crate::deps::{Deps, NO_CLAUDE_MESSAGE};
     use crate::editor::{EditorOutcome, EditorRunner};
-    use crate::launch::{AgentLauncher, Precheck, RenderRequest, Rendered};
+    use crate::launch::{AgentLauncher, LinkCheck, Precheck, RenderRequest, Rendered};
     use crate::stages::StageType;
 
     /// A fake launcher: records the calls and returns the scripted results. `ids` are the
@@ -4885,6 +5257,10 @@ pub(crate) mod tests {
         conversation: Result<bool, String>,
         /// The session the conversation went on in (NS-50), when found; None: the session asked.
         latest: Option<String>,
+        /// The sessions whose link was checked (NS-62: `--link-check`).
+        link_checks: Vec<String>,
+        /// The answer of `link_check` (NS-62).
+        link: Result<LinkCheck, String>,
         spawn: Result<(), String>,
     }
 
@@ -4923,6 +5299,8 @@ pub(crate) mod tests {
                 render: Ok(rendered(3)),
                 conversation: Ok(true),
                 latest: None,
+                link_checks: Vec::new(),
+                link: Ok(LinkCheck::Missing),
                 spawn: Ok(()),
             }
         }
@@ -4962,6 +5340,16 @@ pub(crate) mod tests {
                     .clone()
                     .unwrap_or_else(|| session_id.to_string())
             }))
+        }
+
+        fn link_check(
+            &mut self,
+            _: &Path,
+            _: &Path,
+            session_id: &str,
+        ) -> Result<LinkCheck, String> {
+            self.link_checks.push(session_id.to_string());
+            self.link.clone()
         }
 
         fn spawn(
@@ -5118,13 +5506,19 @@ pub(crate) mod tests {
             }
         }
 
-        /// From the menu, ↓ until `kind` and Enter: its form.
+        /// From the menu, ↓ until `kind` and Enter, then Enter on `Sessão nova` (NS-62: one Enter
+        /// more, the choice of the session): its form.
         fn pick(&mut self, kind: StageType) {
             let (types, _) = self.menu();
             let at = types.iter().position(|t| *t == kind).expect("in the menu");
             for _ in 0..at {
                 self.key(KeyCode::Down);
             }
+            assert_eq!(self.key(KeyCode::Enter), Action::None);
+            assert!(matches!(
+                self.app.dialog,
+                Some(Dialog::ChooseSession { index: 0, .. })
+            ));
             assert_eq!(self.key(KeyCode::Enter), Action::None);
             assert_eq!(self.form().0, kind);
         }
@@ -5180,8 +5574,13 @@ pub(crate) mod tests {
             else {
                 panic!("no OpenAgent: {:?}", self.app.dialog);
             };
-            self.app
-                .open_agent(&project, &ticket, kind, &log, precheck, launcher);
+            self.app.open_agent(
+                &project,
+                &ticket,
+                Opening::Prompt { kind, log: &log },
+                precheck,
+                launcher,
+            );
         }
 
         fn alert(&self) -> String {
@@ -5585,8 +5984,13 @@ pub(crate) mod tests {
             (project.clone(), kind, log.clone()),
             (p, StageType::Development, PathBuf::from(LOG))
         );
-        f.app
-            .open_agent(&project, &ticket, kind, &log, precheck, &mut launcher);
+        f.app.open_agent(
+            &project,
+            &ticket,
+            Opening::Prompt { kind, log: &log },
+            precheck,
+            &mut launcher,
+        );
         assert_eq!(launcher.checks.len(), 1, "no second check");
         assert_eq!(
             launcher.kinds,
@@ -5620,8 +6024,13 @@ pub(crate) mod tests {
         else {
             panic!("no OpenAgent");
         };
-        f.app
-            .open_agent(&project, &ticket, kind, &log, precheck, &mut launcher);
+        f.app.open_agent(
+            &project,
+            &ticket,
+            Opening::Prompt { kind, log: &log },
+            precheck,
+            &mut launcher,
+        );
         assert_eq!(f.agent_rows()[0].2, "proj · Review · NS-1");
     }
 
@@ -9069,8 +9478,13 @@ pub(crate) mod tests {
             panic!("no OpenAgent");
         };
         assert_eq!(ticket.key, "NS-2");
-        f.app
-            .open_agent(&project, &ticket, kind, &log, precheck, &mut launcher);
+        f.app.open_agent(
+            &project,
+            &ticket,
+            Opening::Prompt { kind, log: &log },
+            precheck,
+            &mut launcher,
+        );
         assert_eq!(launcher.checks.len(), 2, "no other check");
         assert_eq!(f.app.agents().len(), 1);
         assert_ne!(f.app.agents()[0].id, id, "a new agent");
@@ -9868,8 +10282,13 @@ pub(crate) mod tests {
         };
         assert_eq!(project, p);
         assert_eq!(holder, Holder::from(&epic));
-        f.app
-            .open_agent(&project, &holder, kind, &log, precheck, &mut launcher);
+        f.app.open_agent(
+            &project,
+            &holder,
+            Opening::Prompt { kind, log: &log },
+            precheck,
+            &mut launcher,
+        );
         let id = launcher.ids[0];
         let row = f.app.db.get_agent(id).unwrap().unwrap();
         assert_eq!(row.owner, Owner::Epic(epic.id));
@@ -10242,6 +10661,29 @@ pub(crate) mod tests {
                 types: vec![kind],
                 index: 0,
             },
+            Dialog::ChooseSession {
+                project: path.clone(),
+                holder: holder.clone(),
+                precheck: precheck.clone(),
+                kind,
+                index: 0,
+            },
+            Dialog::LinkSession {
+                project: path.clone(),
+                holder: holder.clone(),
+                precheck: precheck.clone(),
+                kind,
+                input: String::new(),
+            },
+            Dialog::ConfirmLinkInUse {
+                project: path.clone(),
+                holder: holder.clone(),
+                precheck: precheck.clone(),
+                kind,
+                session: LINK_ID.into(),
+                latest: LINK_ID.into(),
+                age: 30,
+            },
             Dialog::StageForm {
                 project: path.clone(),
                 holder: holder.clone(),
@@ -10316,7 +10758,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_eight_dialogs_with_a_text_field_take_text() {
+    fn only_the_nine_dialogs_with_a_text_field_take_text() {
         let dialogs = one_of_each_dialog();
         let text: Vec<String> = dialogs
             .iter()
@@ -10331,17 +10773,18 @@ pub(crate) mod tests {
                 "EditTitle",
                 "EditEpicTitle",
                 "EditEpicId",
+                "LinkSession",
                 "StageForm",
                 "RejectReason",
                 "EditId"
             ]
         );
-        // Every variant is in the list (the 26 of the enum, NS-57; 25 since the NS-61), each once.
+        // Every variant is in the list (the 29 of the enum, NS-62; 26 since the NS-57), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 26);
-        assert_eq!(dialogs.len(), 26);
+        assert_eq!(names.len(), 29);
+        assert_eq!(dialogs.len(), 29);
     }
 
     #[test]
@@ -10353,12 +10796,12 @@ pub(crate) mod tests {
             .map(variant)
             .collect();
         assert_eq!(irreversible, ["ConfirmRemove"]);
-        // Every variant is in the list (the 26 of the enum, NS-57; 25 since the NS-61), each once.
+        // Every variant is in the list (the 29 of the enum, NS-62; 26 since the NS-57), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 26);
-        assert_eq!(dialogs.len(), 26);
+        assert_eq!(names.len(), 29);
+        assert_eq!(dialogs.len(), 29);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -10458,7 +10901,8 @@ pub(crate) mod tests {
                     | Dialog::EditEpicTitle { input, .. }
                     | Dialog::EditEpicId { input, .. }
                     | Dialog::EditId { input, .. }
-                    | Dialog::RejectReason { input, .. },
+                    | Dialog::RejectReason { input, .. }
+                    | Dialog::LinkSession { input, .. },
                 ) => input.clone(),
                 Some(Dialog::NewTicket {
                     title,
@@ -10764,6 +11208,12 @@ pub(crate) mod tests {
             f.choose_ticket_stage(TicketStage::Rejected);
             f
         };
+        // NS-62: the id of the session to link.
+        let link: fn() -> Fixture = || {
+            let (mut f, _) = with_agents();
+            f.open_link_field(StageType::Development, &mut FakeLauncher::new(false));
+            f
+        };
         let typings: [fn(&mut Fixture, &str); 2] = [Fixture::type_text, Fixture::type_shifted];
         for (setup, dialog) in [
             (add_path, "AddPath"),
@@ -10775,6 +11225,7 @@ pub(crate) mod tests {
             (edit_id, "EditId"),
             (form_line, "StageForm"),
             (reason, "RejectReason"),
+            (link, "LinkSession"),
         ] {
             for typing in typings {
                 let mut f = setup();
@@ -11706,8 +12157,13 @@ pub(crate) mod tests {
         };
         // Another nick rejects it between the preview and the launch.
         f.reject_in_db("NS-1");
-        f.app
-            .open_agent(&project, &holder, kind, &log, precheck, &mut launcher);
+        f.app.open_agent(
+            &project,
+            &holder,
+            Opening::Prompt { kind, log: &log },
+            precheck,
+            &mut launcher,
+        );
         assert_eq!(f.status(), Some(tickets::REJECTED_AGENT_MESSAGE));
         assert_eq!(f.agent_rows(), [], "no row");
         assert_eq!(launcher.spawns, [], "no spawn");
@@ -12050,5 +12506,633 @@ pub(crate) mod tests {
         assert_eq!(f.ch('s'), Action::None);
         assert_eq!(f.stage_of("NS-2"), "done");
         assert!(f.app.agent(first).is_some());
+    }
+
+    // ---- NS-62: link a session of claude opened out of the nick ----
+
+    /// A session pasted by the operator, and the last session of its chain when it moved.
+    const LINK_ID: &str = "1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
+    const LINK_LATEST: &str = "1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5f";
+
+    /// A ready answer of `--link-check`, of `latest` changed `age` seconds ago.
+    fn ready(latest: &str, age: u64) -> Result<LinkCheck, String> {
+        Ok(LinkCheck::Ready {
+            latest: latest.to_string(),
+            age,
+        })
+    }
+
+    impl Fixture {
+        /// The type and the selected line of the choice of the session.
+        fn session_choice(&self) -> (StageType, usize) {
+            match &self.app.dialog {
+                Some(Dialog::ChooseSession { kind, index, .. }) => (*kind, *index),
+                other => panic!("not in the choice of the session: {other:?}"),
+            }
+        }
+
+        /// The text of the field of the session to link.
+        fn link_input(&self) -> String {
+            match &self.app.dialog {
+                Some(Dialog::LinkSession { input, .. }) => input.clone(),
+                other => panic!("not in the field of the link: {other:?}"),
+            }
+        }
+
+        /// From the menu, ↓ until `kind` and Enter: the choice of the session, `Sessão nova`
+        /// selected.
+        fn open_session_choice(&mut self, kind: StageType) {
+            let (types, _) = self.menu();
+            let at = types.iter().position(|t| *t == kind).expect("in the menu");
+            for _ in 0..at {
+                self.key(KeyCode::Down);
+            }
+            assert_eq!(self.key(KeyCode::Enter), Action::None);
+            assert_eq!(self.session_choice(), (kind, 0));
+        }
+
+        /// `g`, the type `kind`, `Vincular sessão existente`: the empty field.
+        fn open_link_field(&mut self, kind: StageType, launcher: &mut FakeLauncher) {
+            self.g(launcher);
+            self.open_session_choice(kind);
+            self.key(KeyCode::Down);
+            assert_eq!(self.key(KeyCode::Enter), Action::None);
+            assert_eq!(self.link_input(), "");
+        }
+
+        /// Types `pasted` in the field (each character as a key, as a paste outside the
+        /// terminal arrives) and Enter: the action.
+        fn paste_link(&mut self, pasted: &str) -> Action {
+            for c in pasted.chars() {
+                assert_eq!(self.ch(c), Action::None);
+            }
+            self.key(KeyCode::Enter)
+        }
+
+        /// `Action::CheckLink` carried out with `launcher`, as the loop does.
+        fn run_link(&mut self, action: Action, launcher: &mut FakeLauncher) {
+            let Action::CheckLink {
+                project,
+                holder,
+                kind,
+                session,
+                precheck,
+            } = action
+            else {
+                panic!("no CheckLink: {action:?} {:?}", self.app.dialog);
+            };
+            self.app
+                .check_link(&project, &holder, kind, &session, precheck, launcher);
+        }
+
+        /// The whole link of `session` with the type `kind`, up to the check of the launcher.
+        fn link(&mut self, kind: StageType, session: &str, launcher: &mut FakeLauncher) {
+            self.open_link_field(kind, launcher);
+            let action = self.paste_link(session);
+            self.run_link(action, launcher);
+        }
+
+        /// `Action::OpenLinked` carried out with `launcher`, as the loop does.
+        fn run_linked(&mut self, action: Action, launcher: &mut FakeLauncher) {
+            let Action::OpenLinked {
+                project,
+                holder,
+                kind,
+                session,
+                latest,
+                precheck,
+            } = action
+            else {
+                panic!("no OpenLinked: {action:?}");
+            };
+            let opening = Opening::Linked {
+                stage: kind.stage(),
+                session: &session,
+                latest: &latest,
+            };
+            self.app
+                .open_agent(&project, &holder, opening, precheck, launcher);
+        }
+    }
+
+    #[test]
+    fn enter_on_a_type_opens_the_choice_of_the_session_with_a_new_one_selected() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.key(KeyCode::Down);
+        let kind = f.menu().0[1];
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.session_choice(), (kind, 0), "Sessão nova selected");
+        for (code, expected) in [
+            (KeyCode::Down, 1),
+            (KeyCode::Down, 1),
+            (KeyCode::Up, 0),
+            (KeyCode::Up, 0),
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Char('k'), 0),
+        ] {
+            f.key(code);
+            assert_eq!(f.session_choice(), (kind, expected), "{code:?}");
+        }
+        // q does not quit it, and Esc closes it writing nothing.
+        assert_eq!(f.ch('q'), Action::None);
+        assert_eq!(f.session_choice(), (kind, 0));
+        assert_eq!(f.key(KeyCode::Esc), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(f.agent_rows(), [], "nothing stored");
+        assert!(launcher.renders.is_empty() && launcher.link_checks.is_empty());
+    }
+
+    /// `Sessão nova` opens the form exactly as the Enter on the type opened it before the NS-62:
+    /// the same values (the link of the check of this `g`), the same `plan_missing`.
+    #[test]
+    fn a_new_session_opens_the_form_of_before() {
+        for kind in [StageType::PoJira, StageType::Development, StageType::Review] {
+            let (mut f, p) = with_agents();
+            let mut launcher = FakeLauncher::new(false);
+            launcher.check = Ok(Precheck {
+                jail: false,
+                jira: true,
+                sentry: false,
+                jira_url: Some("https://x.atlassian.net".into()),
+                warning: None,
+            });
+            f.g(&mut launcher);
+            let precheck = launcher.check.clone().unwrap();
+            let ticket = f.visible_tickets()[0].clone();
+            let holder: Holder = (&ticket).into();
+            f.open_session_choice(kind);
+            assert_eq!(f.key(KeyCode::Enter), Action::None);
+            let link = tickets::jira_link(precheck.jira_url.as_deref(), &holder.key, false);
+            let values = kind.initial_values(&holder.key, link.as_deref());
+            assert_eq!(
+                f.app.dialog,
+                Some(Dialog::StageForm {
+                    plan_missing: plan_missing(&p, kind, &values),
+                    values,
+                    project: p.clone(),
+                    holder,
+                    precheck,
+                    kind,
+                    focus: 0,
+                }),
+                "{kind:?}"
+            );
+        }
+        // And the rest of the flow of before: a new agent opened by the prompt.
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.open_kind(StageType::PoDiscussion, &mut launcher);
+        assert_eq!(launcher.kinds.len(), 1, "a new agent, by its prompt");
+        assert!(launcher.resumes.is_empty() && launcher.link_checks.is_empty());
+    }
+
+    /// The epic and the `n` of a lost conversation (NS-39) open the same menu, so they go
+    /// through the choice of the session too.
+    #[test]
+    fn the_menu_of_an_epic_and_of_a_lost_conversation_go_through_the_choice() {
+        let (mut f, _) = with_epic();
+        let mut launcher = FakeLauncher::new(false);
+        match f.ch('g') {
+            Action::CheckAgent { project, holder } => {
+                f.app.check_agent(&project, &holder, &mut launcher)
+            }
+            other => panic!("no CheckAgent: {other:?}"),
+        }
+        f.open_session_choice(StageType::TechLeader);
+        f.key(KeyCode::Down);
+        f.key(KeyCode::Enter);
+        assert_eq!(f.link_input(), "");
+        let (mut f, mut launcher, _) = stopped_agent();
+        launcher.conversation = Ok(false);
+        f.r(&mut launcher);
+        assert_eq!(f.ch('n'), Action::None);
+        f.open_session_choice(StageType::TechLeader);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.form().0, StageType::TechLeader, "Sessão nova: the form");
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_lowercase_uuid_is_refused_with_the_field_open() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.open_link_field(StageType::Development, &mut launcher);
+        let upper = LINK_ID.to_uppercase();
+        let spaced = format!("{} {}", &LINK_ID[..8], &LINK_ID[9..]);
+        for pasted in ["", "   ", &upper, &LINK_ID[..35], &spaced, "../x", "x"] {
+            assert_eq!(f.paste_link(pasted), Action::None, "{pasted:?}");
+            assert_eq!(
+                f.status(),
+                Some(
+                    "O ID da sessão não é um UUID válido (ex: 1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e)."
+                ),
+                "{pasted:?}"
+            );
+            assert_eq!(f.link_input(), pasted, "the text is kept");
+            for _ in 0..pasted.chars().count() {
+                f.key(KeyCode::Backspace);
+            }
+        }
+        assert!(
+            launcher.link_checks.is_empty(),
+            "the launcher is never asked"
+        );
+        // Spaces, a tab and a line break at the ends are trimmed, as a paste brings them.
+        let action = f.paste_link(&format!(" \t{LINK_ID} \n"));
+        assert!(
+            matches!(&action, Action::CheckLink { session, kind, .. }
+                if session == LINK_ID && *kind == StageType::Development),
+            "{action:?}"
+        );
+        assert_eq!(f.app.dialog, None);
+        // Esc closes the field writing nothing.
+        f.open_link_field(StageType::Development, &mut launcher);
+        f.type_text("abc");
+        assert_eq!(f.key(KeyCode::Esc), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(f.status(), None);
+        assert_eq!(f.agent_rows(), []);
+    }
+
+    /// D4: an id that is the `session_id` or the `resume_session_id` of any agent, of this or
+    /// of another project, in any state, is refused on the Enter with the name of its owner;
+    /// nothing is asked of the launcher nor written.
+    #[test]
+    fn an_id_that_belongs_to_an_agent_is_refused_with_its_name() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        // An agent of this nick, running (opened by the prompt).
+        f.open_kind(StageType::PoDiscussion, &mut launcher);
+        let own = crate::db::test_support::all_agents(&f.app.db)[0].clone();
+        f.shortcut();
+        // Agents of another project: one archived, and one whose resume went on in a session.
+        let other = f
+            .app
+            .db
+            .insert_project("auto_scrum", "outro", "/outro")
+            .unwrap();
+        let t = f
+            .app
+            .db
+            .insert_ticket(other.id, "O-1", false, "t", None)
+            .unwrap();
+        let archived = f
+            .app
+            .db
+            .insert_agent(
+                Owner::Ticket(t.id),
+                "po",
+                LINK_LATEST,
+                "outro · PO · O-1",
+                "O-1",
+            )
+            .unwrap();
+        f.app.db.stop_agent(archived.id).unwrap();
+        f.app.db.archive_agent(archived.id).unwrap();
+        let swapped_session = "2b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
+        let swapped = f
+            .app
+            .db
+            .insert_agent(
+                Owner::Ticket(t.id),
+                "review",
+                "s-x",
+                "outro · Review · O-1",
+                "O-1",
+            )
+            .unwrap();
+        f.app.db.resume_agent(swapped.id, swapped_session).unwrap();
+        f.app.db.stop_agent(swapped.id).unwrap();
+        let before = crate::db::test_support::all_agents(&f.app.db);
+        for (session, name) in [
+            (own.session_id.as_str(), own.name.as_str()),
+            (LINK_LATEST, "outro · PO · O-1"),
+            (swapped_session, "outro · Review · O-1"),
+        ] {
+            f.select(f.tnode("NS-2"));
+            f.open_link_field(StageType::Development, &mut launcher);
+            assert_eq!(f.paste_link(session), Action::None, "{session}");
+            assert_eq!(
+                f.status().map(str::to_string),
+                Some(format!(
+                    "A sessão {session} já pertence ao agente {name}. O vínculo nunca troca a \
+                     sessão de um agente."
+                ))
+            );
+            assert_eq!(
+                f.link_input(),
+                session,
+                "the field stays open with the text"
+            );
+            f.key(KeyCode::Esc);
+        }
+        assert!(
+            launcher.link_checks.is_empty(),
+            "the launcher is never asked"
+        );
+        assert_eq!(
+            crate::db::test_support::all_agents(&f.app.db),
+            before,
+            "no agent changed"
+        );
+    }
+
+    #[test]
+    fn a_conversation_missing_or_of_another_folder_is_refused_and_the_field_reopens() {
+        let (mut f, p) = with_agents();
+        let shown = p.display().to_string();
+        let cases = [
+            (
+                Ok(LinkCheck::Missing),
+                format!(
+                    "Não achei a conversa {LINK_ID} na pasta do claude deste projeto. Confira o \
+                     ID e se a conversa foi aberta em {shown}."
+                ),
+            ),
+            (
+                Ok(LinkCheck::UnknownCwd),
+                format!(
+                    "Não consegui ler a pasta (cwd) gravada na conversa {LINK_ID}: o formato do \
+                     arquivo do claude pode ter mudado. Nada foi vinculado."
+                ),
+            ),
+            (
+                Ok(LinkCheck::OtherCwd("/x/meu_app\x1b[2J".into())),
+                format!(
+                    "A conversa {LINK_ID} foi aberta em /x/meu_app?[2J, e não em {shown}. O nick \
+                     só vincula conversas do próprio projeto."
+                ),
+            ),
+        ];
+        for (answer, message) in cases {
+            let mut launcher = FakeLauncher::new(false);
+            launcher.link = answer;
+            f.link(StageType::Development, LINK_ID, &mut launcher);
+            assert_eq!(launcher.link_checks, [LINK_ID]);
+            assert_eq!(f.status().map(str::to_string), Some(message));
+            assert_eq!(f.link_input(), LINK_ID, "the field reopens with the id");
+            assert!(launcher.spawns.is_empty(), "no PTY");
+            assert_eq!(f.agent_rows(), [], "nothing stored");
+            assert_eq!(f.lock_files(), 0);
+            f.key(KeyCode::Esc);
+        }
+    }
+
+    #[test]
+    fn a_failing_link_check_is_the_alert_of_an_agent_not_opened() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.link = Err("Erro: x".into());
+        f.link(StageType::Development, LINK_ID, &mut launcher);
+        assert_eq!(f.alert(), "Nada foi aberto.\n\nErro: x");
+        assert!(launcher.spawns.is_empty());
+        assert_eq!(f.agent_rows(), []);
+        // Without claude in the PATH, the refusal before any call.
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.open_link_field(StageType::Development, &mut launcher);
+        let action = f.paste_link(LINK_ID);
+        f.app.deps = no_claude();
+        f.run_link(action, &mut launcher);
+        assert_eq!(f.status(), Some(NO_CLAUDE_MESSAGE));
+        assert!(launcher.link_checks.is_empty());
+    }
+
+    /// D8: a file changed less than 120 s ago asks first (119 asks, 120 does not); only s/S open,
+    /// and any other key cancels writing nothing.
+    #[test]
+    fn a_conversation_changed_less_than_two_minutes_ago_asks_first() {
+        for key in [
+            KeyCode::Char('n'),
+            KeyCode::Esc,
+            KeyCode::Char('x'),
+            KeyCode::Enter,
+        ] {
+            let (mut f, _) = with_agents();
+            let mut launcher = FakeLauncher::new(false);
+            launcher.link = ready(LINK_ID, 119);
+            f.link(StageType::Development, LINK_ID, &mut launcher);
+            assert!(
+                matches!(&f.app.dialog, Some(Dialog::ConfirmLinkInUse { session, latest, age, .. })
+                    if session == LINK_ID && latest == LINK_ID && *age == 119),
+                "{:?}",
+                f.app.dialog
+            );
+            assert_eq!(f.key(key), Action::None, "{key:?}");
+            assert_eq!(
+                f.status(),
+                Some("Cancelado. Nada foi vinculado."),
+                "{key:?}"
+            );
+            assert_eq!(f.app.dialog, None);
+            assert_eq!(f.agent_rows(), [], "{key:?}: nothing stored");
+            assert!(launcher.spawns.is_empty());
+        }
+        for yes in ['s', 'S'] {
+            let (mut f, _) = with_agents();
+            let mut launcher = FakeLauncher::new(false);
+            launcher.link = ready(LINK_ID, 119);
+            f.link(StageType::Development, LINK_ID, &mut launcher);
+            let action = f.ch(yes);
+            assert!(
+                matches!(&action, Action::OpenLinked { session, latest, .. }
+                if session == LINK_ID && latest == LINK_ID),
+                "{action:?}"
+            );
+            f.run_linked(action, &mut launcher);
+            assert_eq!(launcher.spawns.len(), 1, "{yes}: opened");
+            assert_eq!(f.agent_rows()[0].0, LINK_ID);
+        }
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.link = ready(LINK_ID, 120);
+        f.link(StageType::Development, LINK_ID, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 1, "120 s: opened without asking");
+        assert_eq!(LINK_RECENT_SECS, 120);
+    }
+
+    /// The link accepted: a new agent, `active`, with the pasted session (the key of the lock)
+    /// and the key of the ticket, opened by the resume (`Launch::Resume`, the same key: no notice
+    /// of a new ID) on the effective session; the stage advances as in the NS-45.
+    #[test]
+    fn an_accepted_link_creates_a_new_agent_and_resumes_its_session() {
+        let (mut f, p) = with_agents();
+        let mut launcher = FakeLauncher::new(true);
+        launcher.link = ready(LINK_ID, 600);
+        assert_eq!(f.stage_of("NS-1"), "open");
+        f.link(StageType::Development, LINK_ID, &mut launcher);
+        let rows = crate::db::test_support::all_agents(&f.app.db);
+        assert_eq!(rows.len(), 1);
+        let agent = &rows[0];
+        assert_eq!(agent.session_id, LINK_ID);
+        assert_eq!(agent.resume_session_id, None);
+        assert_eq!(agent.state, "active");
+        assert_eq!(agent.stage, "development");
+        assert_eq!(agent.name, "proj · Dev · NS-1");
+        assert_eq!(agent.opened_key.as_deref(), Some("NS-1"));
+        assert_eq!(
+            launcher.spawns,
+            [(
+                f.root.join("bin/nick-agent"),
+                p.clone(),
+                LINK_ID.to_string(),
+                "proj · Dev · NS-1".to_string()
+            )]
+        );
+        assert_eq!(
+            launcher.resumes,
+            [(Stage::Development, Some("NS-1".into()), "NS-1".into())]
+        );
+        assert_eq!(launcher.resume_epics, [false]);
+        assert_eq!(launcher.jail_offs, [false]);
+        assert!(launcher.kinds.is_empty(), "not a new launch");
+        assert!(launcher.conversations.is_empty(), "no --has-conversation");
+        assert_eq!(launcher.checks.len(), 1, "the check of the g only");
+        assert!(launcher.renders.is_empty(), "no prompt");
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Dev · NS-1 foi aberto na sessão vinculada \
+                 1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e. Etapa do ticket NS-1: Aberto → Dev \
+                 (abertura de agente)."
+            )
+        );
+        assert_eq!(f.stage_of("NS-1"), "development");
+        assert_eq!(f.app.focus, Focus::Terminal, "shown, as an opened one");
+        assert_eq!(f.app.shown(), Some(agent.id));
+        assert!(f.app.agent(agent.id).unwrap().jail, "the jail of the check");
+        assert!(
+            agents::lock_path(&f.agents_dir(), LINK_ID).exists(),
+            "the lock"
+        );
+        // The same stage does not change it again.
+        let first = crate::db::test_support::all_agents(&f.app.db);
+        f.shortcut();
+        let mut launcher = FakeLauncher::new(true);
+        launcher.link = ready(LINK_LATEST, 600);
+        f.select(f.tnode("NS-1"));
+        let other = "3b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
+        f.link(StageType::Development, other, &mut launcher);
+        assert_eq!(
+            f.status().map(str::to_string),
+            Some(format!(
+                "O agente proj · Dev · NS-1 foi aberto na sessão vinculada {other}. A conversa \
+                 tinha continuado em outra sessão do claude ({LINK_LATEST}), e o nick passou a \
+                 usá-la."
+            ))
+        );
+        // The chain: the session of the resume is the last one, and the PTY resumes it.
+        let rows = crate::db::test_support::all_agents(&f.app.db);
+        assert_eq!(rows[1].session_id, other);
+        assert_eq!(rows[1].resume_session_id.as_deref(), Some(LINK_LATEST));
+        assert_eq!(launcher.spawns[0].2, LINK_LATEST);
+        assert!(
+            agents::lock_path(&f.agents_dir(), other).exists(),
+            "the lock of the id"
+        );
+        assert_eq!(rows[0], first[0], "the first agent did not change");
+    }
+
+    #[test]
+    fn a_link_of_an_epic_does_not_advance_and_names_the_epic() {
+        let (mut f, _) = with_epic();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.link = ready(LINK_ID, 600);
+        match f.ch('g') {
+            Action::CheckAgent { project, holder } => {
+                f.app.check_agent(&project, &holder, &mut launcher)
+            }
+            other => panic!("no CheckAgent: {other:?}"),
+        }
+        f.open_session_choice(StageType::TechLeader);
+        f.key(KeyCode::Down);
+        f.key(KeyCode::Enter);
+        let action = f.paste_link(LINK_ID);
+        f.run_link(action, &mut launcher);
+        assert_eq!(launcher.resume_epics, [true]);
+        assert_eq!(
+            launcher.resumes,
+            [(Stage::TechLeader, Some("EPIC-1".into()), "EPIC-1".into())]
+        );
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Tech Leader · EPIC-1 foi aberto na sessão vinculada \
+                 1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e."
+            )
+        );
+        assert_eq!(f.stage_of("NS-1"), "open");
+        assert_eq!(f.stage_of("NS-2"), "open");
+    }
+
+    #[test]
+    fn a_link_of_a_ticket_rejected_meanwhile_is_refused_and_stores_nothing() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.link = ready(LINK_ID, 600);
+        f.open_link_field(StageType::Development, &mut launcher);
+        let action = f.paste_link(LINK_ID);
+        f.reject_in_db("NS-1");
+        f.run_link(action, &mut launcher);
+        assert_eq!(f.status(), Some(tickets::REJECTED_AGENT_MESSAGE));
+        assert_eq!(f.agent_rows(), []);
+        assert!(launcher.spawns.is_empty());
+        assert_eq!(f.lock_files(), 0);
+    }
+
+    /// D4 (b): another nick links the same session between the Enter of the field and the
+    /// opening: the INSERT refuses it, with the name, and no PTY opens; no agent changes.
+    #[test]
+    fn a_session_linked_by_another_nick_meanwhile_is_refused_at_the_insert() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.link = ready(LINK_LATEST, 600);
+        f.open_link_field(StageType::Development, &mut launcher);
+        let action = f.paste_link(LINK_ID);
+        let ticket = f.ticket_of("NS-2").id;
+        f.app
+            .db
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                LINK_LATEST,
+                "proj · PO · NS-2",
+                "NS-2",
+            )
+            .unwrap();
+        let before = crate::db::test_support::all_agents(&f.app.db);
+        f.run_link(action, &mut launcher);
+        assert_eq!(
+            f.status().map(str::to_string),
+            Some(format!(
+                "A sessão {LINK_LATEST} já pertence ao agente proj · PO · NS-2. O vínculo nunca \
+                 troca a sessão de um agente."
+            ))
+        );
+        assert!(launcher.spawns.is_empty(), "no PTY");
+        assert_eq!(
+            crate::db::test_support::all_agents(&f.app.db),
+            before,
+            "no agent changed, none added"
+        );
+        assert_eq!(f.lock_files(), 0, "the lock was let go");
+    }
+
+    #[test]
+    fn a_failing_spawn_of_a_link_stops_the_new_agent_and_releases_its_lock() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.link = ready(LINK_ID, 600);
+        launcher.spawn = Err("sem pty".into());
+        f.link(StageType::Development, LINK_ID, &mut launcher);
+        assert_eq!(f.status(), Some("Não consegui abrir o agente: sem pty."));
+        let rows = crate::db::test_support::all_agents(&f.app.db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "stopped", "resumable with r");
+        assert_eq!(rows[0].session_id, LINK_ID);
+        assert_eq!(f.lock_files(), 0, "the lock was released");
+        assert!(f.app.agents().is_empty());
+        assert_eq!(f.stage_of("NS-1"), "open", "no advance");
     }
 }

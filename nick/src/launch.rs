@@ -39,6 +39,11 @@ pub const UNEXPECTED_RENDER_MESSAGE: &str =
 pub const UNEXPECTED_CONVERSATION_MESSAGE: &str =
     "O bin/nick-agent respondeu algo inesperado na verificação da conversa.";
 
+/// When `--link-check` exits with 0 but its stdout is not exactly one of its four answers
+/// (NS-62): a link is never presumed.
+pub const UNEXPECTED_LINK_MESSAGE: &str =
+    "O bin/nick-agent respondeu algo inesperado na verificação do vínculo.";
+
 /// How the PTY of an agent starts (NS-39): a new agent, with the prompt `--render` built, or the
 /// resume of a stopped one in its own conversation, with no prompt. The launcher decides the
 /// rest of the argv of claude (the auto mode by the type or the stage, the notices).
@@ -241,7 +246,8 @@ pub fn run_check(launcher: &Path, project: &Path) -> Result<Precheck, String> {
 }
 
 /// Whether `value` is a session id as claude writes it: a lowercase UUID (8-4-4-4-12 hex digits).
-fn is_session_id(value: &[u8]) -> bool {
+/// Also the check of the session id the operator pastes to link (NS-62), before any launcher.
+pub(crate) fn is_session_id(value: &[u8]) -> bool {
     value.len() == 36
         && value.iter().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => *b == b'-',
@@ -315,6 +321,101 @@ pub(crate) fn run_has_conversation_with_env(
         .output()
         .map_err(|err| format!("Não consegui rodar o bin/nick-agent: {err}."))?;
     parse_has_conversation(output.status.code(), &output.stdout, &output.stderr)
+}
+
+/// What `--link-check <session>` said of the conversation of a claude opened out of the nick
+/// (NS-62), in the claude folder of the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkCheck {
+    /// `link=missing`: no file of the session in the claude folder of the project.
+    Missing,
+    /// `link=unknown-cwd`: the cwd written in the conversation can't be read without decoding.
+    UnknownCwd,
+    /// `link=other-cwd` + `cwd=<cwd>`: the conversation was opened in another folder (two projects
+    /// may share a claude folder: `/x/meu_app` and `/x/meu-app`).
+    OtherCwd(String),
+    /// `link=ok` + `session=<latest>` + `age=<seconds>`: the conversation is of this project;
+    /// `latest` is the last session of its chain (NS-50) and `age` how long ago its file changed.
+    Ready { latest: String, age: u64 },
+}
+
+/// Reads the result of `--link-check` (NS-62), like `parse_has_conversation`. Exit 0 with exactly
+/// one of the four answers, in their order (with or without the final line break, whatever the
+/// stderr), is that answer: `link=missing`, `link=unknown-cwd`, `link=other-cwd` + `cwd=<not
+/// empty>`, or `link=ok` + `session=<lowercase UUID>` + `age=<digits>`. Anything else on stdout
+/// (a line more, the order swapped, a session or an age out of the format) is an error; a failure
+/// is the stderr of the launcher, or a message with the code.
+pub fn parse_link_check(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<LinkCheck, String> {
+    let stderr = String::from_utf8_lossy(stderr).trim_end().to_string();
+    if code != Some(0) {
+        return Err(launcher_failure(code, stderr, "verificação do vínculo"));
+    }
+    let stdout = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    let lines: Vec<&[u8]> = stdout.split(|b| *b == b'\n').collect();
+    let answer = match lines.as_slice() {
+        [b"link=missing"] => Some(LinkCheck::Missing),
+        [b"link=unknown-cwd"] => Some(LinkCheck::UnknownCwd),
+        [b"link=other-cwd", cwd] => cwd
+            .strip_prefix(b"cwd=")
+            .filter(|cwd| !cwd.is_empty())
+            .map(|cwd| LinkCheck::OtherCwd(String::from_utf8_lossy(cwd).into_owned())),
+        [b"link=ok", session, age] => {
+            let latest = session
+                .strip_prefix(b"session=")
+                .filter(|session| is_session_id(session));
+            let age = age
+                .strip_prefix(b"age=")
+                .filter(|age| !age.is_empty() && age.iter().all(u8::is_ascii_digit))
+                .and_then(|age| std::str::from_utf8(age).ok()?.parse::<u64>().ok());
+            match (latest, age) {
+                (Some(latest), Some(age)) => Some(LinkCheck::Ready {
+                    latest: String::from_utf8_lossy(latest).into_owned(),
+                    age,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    answer.ok_or_else(|| UNEXPECTED_LINK_MESSAGE.to_string())
+}
+
+/// Runs `bash <launcher> --link-check <session_id>` with the cwd at `project`, the stdin closed
+/// and the output captured (outside the PTY), and reads it with `parse_link_check` (NS-62).
+pub fn run_link_check(
+    launcher: &Path,
+    project: &Path,
+    session_id: &str,
+) -> Result<LinkCheck, String> {
+    run_link_check_with_env(launcher, project, session_id, &[])
+}
+
+/// `run_link_check` with `env` added to the environment of the launcher (the tests point
+/// CLAUDE_CONFIG_DIR at a temporary dir), in the mold of `run_has_conversation_with_env`.
+pub(crate) fn run_link_check_with_env(
+    launcher: &Path,
+    project: &Path,
+    session_id: &str,
+    env: &[(&str, &str)],
+) -> Result<LinkCheck, String> {
+    let mut command = Command::new("bash");
+    command
+        .arg(launcher)
+        .arg("--link-check")
+        .arg(session_id)
+        .current_dir(project)
+        .stdin(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("Não consegui rodar o bin/nick-agent: {err}."))?;
+    parse_link_check(output.status.code(), &output.stdout, &output.stderr)
 }
 
 /// The answers of a form, for `--render`.
@@ -455,6 +556,14 @@ pub trait AgentLauncher {
         project: &Path,
         session_id: &str,
     ) -> Result<Option<String>, String>;
+    /// `bash <launcher> --link-check <session_id>` with the cwd at `project` (NS-62): whether the
+    /// conversation of a claude opened out of the nick can be linked to an agent of the project.
+    fn link_check(
+        &mut self,
+        launcher: &Path,
+        project: &Path,
+        session_id: &str,
+    ) -> Result<LinkCheck, String>;
     /// Starts `bash <launcher> <arguments of launch>` in a PTY with the cwd at `project`, for
     /// the agent whose row has the id `agent_id` (its events carry it): a new one (`--session-id
     /// <session_id> --name <name> --type <kind> --prompt-file <prompt_file>`) or a resume
@@ -514,6 +623,15 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
         session_id: &str,
     ) -> Result<Option<String>, String> {
         run_has_conversation(launcher, project, session_id)
+    }
+
+    fn link_check(
+        &mut self,
+        launcher: &Path,
+        project: &Path,
+        session_id: &str,
+    ) -> Result<LinkCheck, String> {
+        run_link_check(launcher, project, session_id)
     }
 
     fn spawn(
@@ -1283,5 +1401,166 @@ mod tests {
             args(true).iter().filter(|arg| *arg == "--no-jail").count(),
             1
         );
+    }
+
+    // ---- NS-62: the check of a session linked from out of the nick ----
+
+    const LINKED: &str = "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60";
+
+    #[test]
+    fn the_link_check_reads_each_answer() {
+        assert_eq!(
+            parse_link_check(Some(0), b"link=missing\n", b""),
+            Ok(LinkCheck::Missing)
+        );
+        assert_eq!(
+            parse_link_check(Some(0), b"link=unknown-cwd", b""),
+            Ok(LinkCheck::UnknownCwd)
+        );
+        assert_eq!(
+            parse_link_check(
+                Some(0),
+                "link=other-cwd\ncwd=/x/meu app é\n".as_bytes(),
+                b""
+            ),
+            Ok(LinkCheck::OtherCwd("/x/meu app é".to_string()))
+        );
+        let ok = format!("link=ok\nsession={LINKED}\nage=119\n");
+        let ready = Ok(LinkCheck::Ready {
+            latest: LINKED.to_string(),
+            age: 119,
+        });
+        assert_eq!(parse_link_check(Some(0), ok.as_bytes(), b""), ready);
+        // Without the final line break, and with a warning on stderr (the locale, say).
+        assert_eq!(
+            parse_link_check(Some(0), ok.trim_end().as_bytes(), b"aviso"),
+            ready
+        );
+        let zero = format!("link=ok\nsession={LINKED}\nage=0\n");
+        assert_eq!(
+            parse_link_check(Some(0), zero.as_bytes(), b""),
+            Ok(LinkCheck::Ready {
+                latest: LINKED.to_string(),
+                age: 0
+            })
+        );
+    }
+
+    #[test]
+    fn the_link_check_refuses_anything_else() {
+        let upper = LINKED.to_uppercase();
+        let refused = [
+            String::new(),
+            "\n".to_string(),
+            "link=missing\n\n".to_string(),
+            "link=missing\nlink=missing\n".to_string(),
+            "link=MISSING\n".to_string(),
+            " link=missing\n".to_string(),
+            "link=other-cwd\n".to_string(),
+            "link=other-cwd\ncwd=\n".to_string(),
+            "link=other-cwd\nsession=/x\n".to_string(),
+            "cwd=/x\nlink=other-cwd\n".to_string(),
+            "link=other-cwd\ncwd=/x\nmais\n".to_string(),
+            "link=unknown-cwd\ncwd=/x\n".to_string(),
+            "link=ok\n".to_string(),
+            format!("link=ok\nsession={LINKED}\n"),
+            format!("link=ok\nage=1\nsession={LINKED}\n"),
+            format!("session={LINKED}\nlink=ok\nage=1\n"),
+            format!("link=ok\nsession={upper}\nage=1\n"),
+            format!("link=ok\nsession={}\nage=1\n", &LINKED[..35]),
+            format!("link=ok\nsession=../{}\nage=1\n", &LINKED[3..]),
+            "link=ok\nsession=\nage=1\n".to_string(),
+            format!("link=ok\nsession={LINKED}\nage=\n"),
+            format!("link=ok\nsession={LINKED}\nage=-1\n"),
+            format!("link=ok\nsession={LINKED}\nage=+1\n"),
+            format!("link=ok\nsession={LINKED}\nage= 1\n"),
+            format!("link=ok\nsession={LINKED}\nage=1x\n"),
+            format!("link=ok\nsession={LINKED}\nage=1.5\n"),
+            format!("link=ok\nsession={LINKED}\nage=99999999999999999999999\n"),
+            format!("link=ok\nsession={LINKED}\nage=1\nmais\n"),
+            "conversation=true\n".to_string(),
+        ];
+        for stdout in refused {
+            assert_eq!(
+                parse_link_check(Some(0), stdout.as_bytes(), b""),
+                Err(UNEXPECTED_LINK_MESSAGE.to_string()),
+                "{stdout:?}"
+            );
+        }
+        assert_eq!(
+            UNEXPECTED_LINK_MESSAGE,
+            "O bin/nick-agent respondeu algo inesperado na verificação do vínculo."
+        );
+    }
+
+    #[test]
+    fn a_failing_link_check_is_the_stderr_or_the_code() {
+        assert_eq!(
+            parse_link_check(Some(1), b"", b"Erro: x\nUso: y\n"),
+            Err("Erro: x\nUso: y".to_string())
+        );
+        assert_eq!(
+            parse_link_check(Some(2), b"link=missing\n", b""),
+            Err("O bin/nick-agent falhou na verificação do vínculo (código 2).".to_string())
+        );
+        assert_eq!(
+            parse_link_check(None, b"", b""),
+            Err("O bin/nick-agent foi interrompido na verificação do vínculo.".to_string())
+        );
+    }
+
+    /// The real launcher, with a temporary CLAUDE_CONFIG_DIR and the conversation in the real
+    /// format (D5): ok, missing and the other cwd of a folder shared by `meu_app` and `meu-app`.
+    #[test]
+    fn run_link_check_runs_the_real_launcher_in_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let proj = root.join("meu-app");
+        let other = root.join("meu_app");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let config = root.join("cfg");
+        let config_env = config.display().to_string();
+        let env = [("CLAUDE_CONFIG_DIR", config_env.as_str())];
+        let run = |dir: &Path| run_link_check_with_env(&launcher_path(), dir, LINKED, &env);
+        assert_eq!(run(&proj), Ok(LinkCheck::Missing), "no config is needed");
+        let folder = |dir: &Path| {
+            config.join("projects").join(
+                dir.display()
+                    .to_string()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>(),
+            )
+        };
+        assert_eq!(folder(&proj), folder(&other), "the same folder of claude");
+        fs::create_dir_all(folder(&proj)).unwrap();
+        let record = |cwd: &Path| {
+            format!(
+                "{{\"type\":\"mode\",\"mode\":\"normal\",\"sessionId\":\"{LINKED}\"}}\n\
+                 {{\"parentUuid\":null,\"type\":\"user\",\"message\":{{\"role\":\"user\",\
+                 \"content\":\"oi\"}},\"cwd\":\"{}\",\"sessionId\":\"{LINKED}\"}}\n",
+                cwd.display()
+            )
+        };
+        let file = folder(&proj).join(format!("{LINKED}.jsonl"));
+        fs::write(&file, record(&other)).unwrap();
+        assert_eq!(
+            run(&proj),
+            Ok(LinkCheck::OtherCwd(other.display().to_string()))
+        );
+        fs::write(&file, record(&proj)).unwrap();
+        let Ok(LinkCheck::Ready { latest, age }) = run(&proj) else {
+            panic!("{:?}", run(&proj));
+        };
+        assert_eq!(latest, LINKED);
+        assert!(age < 60, "{age}");
+        assert_eq!(
+            fs::read_dir(&proj).unwrap().count(),
+            0,
+            "nothing written in the project"
+        );
+        let err = run_link_check_with_env(&launcher_path(), &proj, "X", &env).unwrap_err();
+        assert!(err.starts_with("Erro: "), "{err}");
     }
 }

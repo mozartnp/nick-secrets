@@ -66,7 +66,22 @@
 #       with the conversation in another session, and claude_conversation_latest follows the
 #       continued-in records; <uuid> itself when there is no chain or the file is unreadable). It
 #       needs no config, launches nothing and writes nothing.
-# The UUID format is not checked here (claude checks it; the nick always generates a valid one).
+#   nick-agent --link-check <uuid>
+#       (NS-62) whether the conversation <uuid> of a claude opened out of the nick can be linked to
+#       an agent of this project, always with exit 0 and one of these answers: link=missing (no
+#       file of <uuid> in the claude folder of this project, claude_conversation_file);
+#       link=unknown-cwd (the cwd claude wrote in it can't be read without decoding JSON,
+#       claude_conversation_cwd); link=other-cwd and then cwd=<the cwd written, as it is> (the
+#       conversation was opened in another folder: two projects may share a claude folder, as
+#       /x/meu_app and /x/meu-app do, so finding the file proves nothing); or link=ok, then
+#       session=<the last session of the chain, claude_conversation_latest, NS-50> and age=<seconds
+#       since the file of that session changed, 0 when it is in the future>. The cwd is compared
+#       byte by byte with pwd -P, and checked in the file of <uuid>. <uuid> must be a lowercase
+#       UUID (it becomes a file name); anything else is a usage error. A date of the file that can't
+#       be read is an error (stderr, exit 1). It needs no config, launches nothing and writes
+#       nothing.
+# The UUID format is not checked here, except by --link-check (claude checks it; the nick always
+# generates a valid one).
 # There is no variable that swaps this script nor any part of the launch: the shell finds it by a
 # path fixed at build time, and this is the path that guarantees the jail and the rules.
 set -euo pipefail
@@ -121,7 +136,7 @@ AGENT_STAGES=(po tech_leader development review)
 # usage_error <message>: the error and the usage on stderr, exit 1 (the pattern of bin/nick-init).
 usage_error() {
   echo "Erro: $1" >&2
-  echo "Uso: nick-agent --check | --jira-url | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid>" >&2
+  echo "Uso: nick-agent --check | --jira-url | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid> | --link-check <uuid>" >&2
   exit 1
 }
 
@@ -419,6 +434,55 @@ has_conversation_mode() {
   echo "session=$latest"
 }
 
+# link_check_mode <uuid>: the --link-check mode (see the header), in the mold of
+# has_conversation_mode: the locale is UTF-8 (the folder of claude, claude_conversation_file), no
+# load_and_check (no config) and nothing written. The UUID is checked as claude_conversation_latest
+# checks the next hop (lowercase 8-4-4-4-12 hex, grep -Eqx under LC_ALL=C), and its length too, so a
+# value with a line break never passes by one of its lines.
+link_check_mode() {
+  local LC_ALL=C.UTF-8 file="" config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" dir="" cwd="" latest="" latest_file=""
+  local now="" mtime="" age=0
+  if [ "$#" -ne 1 ] || [ "${#1}" -ne 36 ] ||
+    ! printf '%s\n' "$1" | LC_ALL=C grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'; then
+    usage_error "informe o --link-check <uuid> (um UUID minúsculo), sem outros argumentos."
+  fi
+  dir="$(pwd -P)"
+  claude_conversation_file "$config_dir" "$dir" "$1" file
+  if [ ! -f "$file" ]; then
+    echo "link=missing"
+    return 0
+  fi
+  claude_conversation_cwd "$file" cwd
+  if [ -z "$cwd" ]; then
+    echo "link=unknown-cwd"
+    return 0
+  fi
+  if [ "$cwd" != "$dir" ]; then
+    echo "link=other-cwd"
+    printf 'cwd=%s\n' "$cwd"
+    return 0
+  fi
+  # NS-50: the session the conversation went on in, which is the one to be resumed, so its file
+  # gives the age.
+  claude_conversation_latest "$config_dir" "$dir" "$1" latest
+  claude_conversation_file "$config_dir" "$dir" "$latest" latest_file
+  now="$(date +%s)"
+  mtime="$(stat -c %Y -- "$latest_file" 2> /dev/null)" || mtime=""
+  case "$mtime" in
+    "" | *[!0-9]*)
+      echo "Erro: não consegui ler a data da conversa $latest_file." >&2
+      exit 1
+      ;;
+  esac
+  age=$((now - mtime))
+  if [ "$age" -lt 0 ]; then
+    age=0
+  fi
+  echo "link=ok"
+  printf 'session=%s\n' "$latest"
+  printf 'age=%s\n' "$age"
+}
+
 # launch_kind <args...>: "resume" when --resume is one of the options (the values of the options
 # that take one are skipped, so a name "--resume" is a value), "launch" otherwise. --no-jail
 # (NS-57) takes no value, so it is not skipped with one.
@@ -435,7 +499,7 @@ launch_kind() {
 
 main() {
   if [ "$#" -eq 0 ]; then
-    usage_error "informe --check, --render <tipo>, --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo>, --resume <uuid> --name <nome> --stage <etapa> --ticket-id <id> (ou --epic-id <id>) ou --has-conversation <uuid>."
+    usage_error "informe --check, --render <tipo>, --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo>, --resume <uuid> --name <nome> --stage <etapa> --ticket-id <id> (ou --epic-id <id>), --has-conversation <uuid> ou --link-check <uuid>."
   fi
   case "$1" in
     --check)
@@ -462,6 +526,10 @@ main() {
     --has-conversation)
       shift
       has_conversation_mode "$@"
+      ;;
+    --link-check)
+      shift
+      link_check_mode "$@"
       ;;
     *)
       if [ "$(launch_kind "$@")" = "resume" ]; then

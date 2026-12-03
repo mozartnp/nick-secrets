@@ -3169,6 +3169,13 @@ para o analista executar fora dela.
 
 ## Rust no projeto: etapas do auto_scrum na casca `nick` (NS-35)
 
+> **Mudou no NS-62** (seção "Rust no projeto: vincular sessão existente (NS-62)"): o `Enter` no
+> tipo do menu "Abrir agente" não abre mais o formulário direto. Ele abre a escolha da sessão
+> (`Dialog::ChooseSession`): `Sessão nova` (o padrão) leva ao formulário exatamente como antes, e
+> `Vincular sessão existente` leva ao campo do ID de uma conversa do `claude` aberta fora do nick.
+> O `App::open_agent` recebe um `Opening` (`Prompt { kind, log }`, o fluxo desta seção, ou
+> `Linked`) no lugar do `kind` e do `log`.
+
 > **Mudou no NS-53** (seção "Rust no projeto: link do Jira montado pelo ID (NS-53)"): o `--check`
 > imprime **quatro** linhas, com `jira_url=<valor>` por último, e o `parse_check` recusa as três
 > de antes com `UNEXPECTED_CHECK_MESSAGE`. Entrou o modo leve `--jira-url`, só com a configuração
@@ -4001,6 +4008,12 @@ atalho com um ticket selecionado indo ao último agente e voltando (com a borda 
 estão em `.nick/docs/NS-38/telas/`.
 
 ## Rust no projeto: retomar e arquivar agentes (NS-39)
+
+> **Mudou no NS-62** (seção "Rust no projeto: vincular sessão existente (NS-62)"): o
+> `bin/nick-agent` ganhou o modo `--link-check <uuid>`, no molde do `--has-conversation` (sem
+> configuração, sem gravar nada), e a `lib/claude/claude.sh` ganhou a `claude_conversation_cwd`. O
+> `--resume` não mudou: um agente vinculado abre por ele. O `App::open_agent` recebe um `Opening`,
+> e o `n` da conversa perdida passa pela escolha da sessão, como o `g`.
 
 > **Mudou no NS-57** (seção "Rust no projeto: liberar e prender a jail de um agente (NS-57)"): o
 > `--resume` do `bin/nick-agent` aceita o `--no-jail` (flag sem valor, só nesse modo), e o
@@ -6642,3 +6655,257 @@ Sabotagens numa cópia fora do repositório em `.nick/docs/NS-56/sabotagens.md`;
 
 **Fora de escopo:** mudar a captura do mouse, uma seleção ou um menu do próprio nick, ler a área de
 transferência, e a ajuda da árvore, das Configurações e dos diálogos.
+
+## Rust no projeto: vincular sessão existente (NS-62)
+
+História filha do épico NS-28. Até aqui todo agente nascia numa sessão nova do `claude`, criada
+pelo nick. Agora o operador também pode **vincular** a um ticket ou a um épico uma conversa do
+`claude` que ele abriu à mão, fora do nick, no mesmo projeto. O nick valida a conversa, cria um
+**agente novo** com o ID dela e o abre pela **retomada** (`claude --resume`), pelo launcher e com a
+jail do projeto. O plano está em `.nick/docs/NS-62/plan.md`. Fora do escopo: trocar a sessão de um
+agente que já existe, ler ou mostrar o conteúdo da conversa, e achar a conversa sem o ID.
+
+**O fluxo:**
+1. `g` (com as recusas de sempre) → `--check` → o menu dos tipos (NS-35; do épico, só PO e Tech
+   Leader). O `n` da conversa perdida (NS-39) abre o mesmo menu e segue o mesmo fluxo;
+2. `Enter` no tipo → `Dialog::ChooseSession`, com `Sessão nova` (índice 0, selecionada) e
+   `Vincular sessão existente`. `Sessão nova` abre o formulário **exatamente** como o `Enter` no
+   tipo abria antes (os mesmos valores, o mesmo `plan_missing`, o link do Jira do `--check` deste
+   `g`). `Esc` fecha sem gravar nada;
+3. `Vincular sessão existente` → `Dialog::LinkSession`, um campo de uma linha (`ID da sessão do
+   claude:`, com a ajuda `O ID aparece no /status do claude.`). No `Enter`, o texto é aparado nas
+   pontas e validado no Rust (UUID e "já pertence"). Depois disso vem o `Action::CheckLink`;
+4. o laço chama o `App::check_link` (molde do `check_resume`): o `claude` e o launcher precisam
+   estar presentes, e roda o `bin/nick-agent --link-check <id>` fora do PTY. Conversa ausente, de
+   outra pasta ou com o `cwd` ilegível é recusada na barra, e o campo reabre com o ID;
+5. conversa pronta e mudada há menos de 2 minutos → `Dialog::ConfirmLinkInUse` `(s/N)`: só `s`/`S`
+   viram `Action::OpenLinked`, e qualquer outra tecla cancela (`Cancelado. Nada foi vinculado.`);
+6. senão (ou no `s`) → `App::open_agent(..., Opening::Linked { stage, session, latest }, ...)`.
+
+**As regras do vínculo** (as decisões do plano):
+- **D3, o ID colado:** é aparado nas pontas com o `stages::trim_read` (espaço, tab e `\n`), porque
+  uma colagem costuma trazer espaço ou quebra de linha. Nada mais é normalizado: maiúscula é "UUID
+  inválido" (`launch::is_session_id`, que passou de privado a `pub(crate)`). Num terminal em raw
+  mode, o `\n` de uma colagem chega como `Ctrl+J`, que o campo ignora, e o `\r` chega como
+  `Enter`;
+- **D4, "já pertence a algum agente":** é qualquer linha de `agents`, de qualquer projeto e de
+  qualquer estado (arquivado inclusive), cujo `session_id` **ou** `resume_session_id` seja o ID
+  colado ou a sessão final da cadeia. O `UNIQUE` de `session_id` e o índice único de
+  `resume_session_id` (NS-50) não se cruzam, por isso a checagem é explícita, e roda duas vezes:
+  (a) no `Enter` do campo (`Db::agent_with_session`), para a recusa imediata com o nome do dono;
+  (b) **dentro do mesmo `INSERT`** (`Db::insert_linked_agent`: `INSERT ... SELECT ... WHERE NOT
+  EXISTS (...) RETURNING`, uma instrução só, atômica no SQLite), que fecha a janela entre a
+  checagem e a gravação (outro nick vinculando a mesma sessão). O `INSERT` nunca faz `UPDATE`:
+  **nenhum agente existente tem a sessão trocada**. O `insert_agent` não mudou;
+- **D5, qual `cwd` vale:** o do **primeiro** registro da conversa que tem `"cwd":"…"`. O `claude`
+  grava o `cwd` em cada mensagem, e o primeiro é a pasta em que a sessão nasceu, que é a que decide
+  a pasta de projeto dele. As primeiras linhas de um arquivo real (`custom-title`, `agent-name`,
+  `mode`) não têm `cwd`. Formato conferido na execução, num arquivo real desta máquina: o `cwd` vem
+  **depois** do `message` no registro, então o texto da mensagem fica antes dele na linha. A
+  comparação é **byte a byte** com o `pwd -P` do launcher. Um valor com `\` (escape JSON: `\"`,
+  `\\`, `\u…`) não é decodificado: conta como "não consegui ler o `cwd`" e é recusado. Uma linha
+  com **dois** `"cwd":"` sem escape (um objeto JSON aninhado, como um `toolUseResult` ou o `input`
+  de uma ferramenta, antes ou depois do campo) também é recusada: sem decodificar o JSON não há como
+  saber qual é o do registro (review do NS-62, P4). Conferido nas 258 conversas desta máquina:
+  nenhuma tem dois `cwd` na primeira linha com `cwd`;
+- **D7, a cadeia (NS-50):** o `--link-check` roda o `claude_conversation_latest` a partir do ID
+  colado. O `cwd` é conferido no arquivo do ID colado, e a cadeia só anda na mesma pasta. O agente
+  nasce com `session_id = <ID colado>` (fixo, a chave da trava) e, só quando a sessão final difere,
+  `resume_session_id = <sessão final>`. O PTY abre com `--resume <sessão efetiva>`;
+- **D8, a idade do arquivo:** o bash dá a idade em segundos (`age=`, `date +%s` menos o `stat -c
+  %Y` do arquivo da **sessão final**, que é a que vai ser retomada; um valor negativo vira `0`). O
+  Rust decide o limite: `app::LINK_RECENT_SECS = 120`, e `age < 120` pede confirmação (119 pergunta,
+  120 não). O limite fica no Rust para ser testável sem relógio;
+- **D11, as mensagens:** cada caso tem a sua, e todo valor que vem de fora passa por
+  `paths::printable`:
+  - UUID inválido: `O ID da sessão não é um UUID válido (ex: 1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e).`;
+  - já pertence: `A sessão <id> já pertence ao agente <nome>. O vínculo nunca troca a sessão de um
+    agente.` (sem o nome, `... a um agente.`, quando a releitura do dono falha:
+    `agents::owned_message`);
+  - ausente: `Não achei a conversa <id> na pasta do claude deste projeto. Confira o ID e se a
+    conversa foi aberta em <caminho do projeto>.`;
+  - outro `cwd`: `A conversa <id> foi aberta em <cwd>, e não em <caminho do projeto>. O nick só
+    vincula conversas do próprio projeto.`;
+  - `cwd` ilegível: `Não consegui ler a pasta (cwd) gravada na conversa <id>: o formato do arquivo
+    do claude pode ter mudado. Nada foi vinculado.`;
+  - confirmação: `A conversa <id> mudou há <n> s. Ela pode estar aberta num claude fora do nick, e
+    dois claude na mesma sessão podem estragar a conversa. Abrir mesmo assim? (s/N)`;
+  - sucesso: `O agente <nome> foi aberto na sessão vinculada <id>.`, seguido, quando houver, da
+    mensagem do avanço da etapa (NS-45) e da troca pela cadeia (o texto do NS-50).
+
+  As recusas do UUID e do "já pertence" ficam na barra com o campo aberto e o texto mantido (molde
+  do `EditId`), e as do `--link-check` (ausente, outro `cwd`, ilegível) reabrem o campo com o ID.
+  Uma falha do launcher (código ≠ 0 ou saída inesperada) é o alerta "Agente não aberto", pelo
+  `agent_failed`.
+
+**Por que conferir o `cwd` além da pasta (D6).** A pasta de projeto do `claude` é o caminho com
+todo caractere fora de `A-Za-z0-9` trocado por `-` (NS-39). Dois projetos diferentes podem cair na
+mesma pasta: `/x/meu_app` e `/x/meu-app` viram os dois `-x-meu-app`. Achar o arquivo na pasta não
+prova que a conversa é deste projeto, e o `cwd` gravado prova. Um projeto com o mesmo nome de pasta
+e outro pai (`/a/proj` e `/b/proj`) tem outra pasta no `claude`, e a conversa dele dá "ausente".
+
+**Uma função de abertura só (D9).** O estrutural
+`the_stage_is_only_written_by_the_operator_or_by_opening_a_new_agent` exige **uma** chamada de
+`advance_on_agent_opening(` no `app.rs`, dentro de `fn open_agent` e depois de `launcher.spawn(`.
+Por isso o vínculo não ganhou uma função paralela: o `App::open_agent` troca o `kind` e o `log` por
+`opening: Opening`. Com `Opening::Prompt`, o corpo faz o de antes (sessão do `random_session_id`,
+`agents::open`, `Launch::New`). Com `Opening::Linked`, não há `random_session_id`, o
+`agents::link` toma o lugar do `agents::open` e o PTY abre com `Launch::Resume { stage,
+opened_key: Some(<chave do dono>), holder_key, jail_off: false }`. Como a chave de abertura é a de
+agora, o launcher não põe o aviso de ID novo. A sessão do `spawn` é a efetiva da linha gravada. O
+resto é comum: a recusa do ticket rejeitado (`rejected_now`), o nome, o avanço da etapa (o épico
+não avança), o `start_running` e, se o `spawn` falhar, o `agents::end` (o agente fica `stopped`,
+retomável por `r`, como uma abertura que falha). O estrutural passou sem mudança.
+
+**`agents::link`** (molde do `open`/`open_with`): recusa, antes da trava, uma etapa fora de
+`EPIC_STAGES` num épico (`EPIC_STAGE_MESSAGE`); toma a trava do `session_id` (NS-50) **antes** do
+`INSERT`, e uma trava segurada por outro nick dá a mensagem do `open_with` (o texto saiu para o
+helper privado `held_message`, usado pelos dois, sem mudar nada); `None` do `insert_linked_agent`
+solta a trava, apaga o arquivo dela e devolve a mensagem "já pertence", relendo o dono pelo ID colado
+e, se não achar, pela sessão final; erro do banco solta a trava e dá o `db_error_message`. O
+`link_with` recebe o `INSERT` e a releitura por parâmetro, para os testes provarem a trava no
+momento do `INSERT` e a releitura que falha.
+
+**O `bin/nick-agent --link-check <uuid>`** (`link_check_mode`, no molde do `has_conversation_mode`:
+`local LC_ALL=C.UTF-8`, sem `load_and_check`, não depende da configuração e não grava nada). Recusa
+com `usage_error` (saída 1, nada no stdout) argumento ausente, vazio, a mais, ou que não seja UUID
+minúsculo: a mesma regex do `claude_conversation_latest`, em `LC_ALL=C`, e o tamanho de 36, para um
+valor com quebra de linha nunca passar por uma das linhas dele (o ID vira nome de arquivo). A saída
+é 0, com exatamente uma destas respostas:
+- `link=missing`;
+- `link=unknown-cwd`;
+- `link=other-cwd` e `cwd=<cwd gravado, cru>`;
+- `link=ok`, `session=<sessão final da cadeia>` e `age=<segundos>`.
+
+A ordem é: `claude_conversation_file` (ausente → `missing`), `claude_conversation_cwd` (vazio →
+`unknown-cwd`; diferente do `pwd -P` → `other-cwd`), `claude_conversation_latest` e a idade do
+arquivo da sessão final. Um `stat` que falha, ou que responde algo que não é número, dá uma
+mensagem no stderr e saída 1. O `Uso:` e a mensagem de "sem argumentos" citam o modo, e o despacho é
+pelo primeiro argumento (o `launch_kind` não mudou). No Rust, o `launch::parse_link_check` (molde do
+`parse_has_conversation`) devolve um `LinkCheck` (`Missing`, `UnknownCwd`, `OtherCwd(cwd)`, `Ready
+{ latest, age }`) e recusa qualquer outra saída com código 0 (linha a mais, ordem trocada, `session=`
+fora do formato, `age=` que não é inteiro sem sinal, `cwd=` ausente ou vazio) com
+`UNEXPECTED_LINK_MESSAGE`. O `AgentLauncher` ganhou o `link_check`, com o `run_link_check` no
+`TerminalAgentLauncher`.
+
+**A `claude_conversation_cwd <arquivo> <variável>`** (`lib/claude/claude.sh`): lê só a primeira
+linha com `"cwd":"` (`grep -m1 -F`, sem carregar a conversa). Essa linha precisa ter **um só**
+`"cwd":"` (um `"cwd"` no texto de uma mensagem vem escapado, `\"cwd\"`, e nunca casa; um objeto
+aninhado com `cwd` casa, e então o `cwd` fica desconhecido). O valor é extraído com `sed` só quando
+não tem `\` e termina num `"`. Senão,
+e com o arquivo ausente ou ilegível, a variável fica vazia e nada vai para o stderr: a função nunca
+falha. Ela segue as regras da lib (`local __claude_*`, `printf -v`, sem global do chamador, sem
+`CLAUDE_*`, com e sem `set -euo pipefail`).
+
+**Impactos conhecidos** (do ticket e do plano):
+- **mudança de jail:** a conversa aberta à mão rodou com a jail (ou sem ela) que o operador escolheu
+  lá fora. Vinculada, ela passa a rodar com a jail do projeto, e o histórico dela pode citar
+  caminhos ou comandos que a jail não permite;
+- **heurística dos 2 minutos:** o nick não sabe se um `claude` de fora ainda está aberto na
+  conversa. Ele só olha a data do arquivo, e um `claude` aberto e parado há mais de 2 minutos passa
+  sem a confirmação. Dois `claude` na mesma sessão podem estragar a conversa;
+- **formato da conversa:** o nick passa a depender também do campo `cwd` do arquivo do `claude`. Se
+  uma versão nova mudar o formato, o vínculo é recusado (`cwd` ilegível), nunca aceito sem validar;
+- **D5:** um projeto cujo caminho tem `"` ou `\` não consegue vincular (o `cwd` gravado vem
+  escapado, e o nick não decodifica);
+- as limitações da pasta do `claude` do NS-39 (caminho muito longo, caractere fora do BMP) também
+  valem aqui: a conversa dá "ausente".
+
+**Nenhuma dependência nova e nenhuma migração:** `date`, `stat`, `grep` e `sed` já eram usados, e
+as colunas `session_id` e `resume_session_id` já existiam.
+
+**Testes adaptados, com o motivo** (nenhum apagado):
+- `nick/src/app.rs`: o helper `pick` ganhou um `Enter` a mais (`Sessão nova`), e todo teste que
+  abre agente pelo fluxo passou sem mudar asserção; o catálogo `one_of_each_dialog` ganhou as três
+  variantes novas, e os totais de `only_the_nine_dialogs_with_a_text_field_take_text` (era `eight`,
+  com o `LinkSession` na lista) e de `only_the_removal_of_a_project_is_irreversible` passaram de 26
+  para 29; o `capital_letters_are_typed_as_they_are_in_the_text_fields` (e o helper `field`)
+  ganhou o campo do vínculo; o `FakeLauncher` ganhou o `link_check` configurável, que registra as
+  chamadas; as chamadas de `open_agent` passaram a `Opening::Prompt { kind, log: &log }` (só
+  sintaxe);
+- `nick/src/ui.rs`: o falso `NoSpawn` ganhou o `link_check` (nunca chamado), e as três chamadas de
+  `open_agent` passaram a `Opening::Prompt` (só sintaxe);
+- `nick/tests/common/menu.rs`: o `choose_type` (usado por `tests/agent.rs` e `tests/install.rs`)
+  passou a dar o `Enter` a mais em `Sessão nova` e a esperar o formulário sem a escolha (as duas
+  telas mostram `Tipo: <rótulo>`). Ele virou `choose_session` + `Enter`. Todos os testes de PTY de
+  antes passaram sem mudar asserção;
+- `bin/tests/test_nick_agent.sh`: o `USAGE` ganhou ` | --link-check <uuid>`;
+- `lib/tests/test_claude.sh`: o `clean_func` ganhou a `claude_conversation_cwd`.
+
+Os testes do `--resume`, do `--has-conversation`, do lançamento e o estrutural do avanço passaram
+sem mudança.
+
+**Testes novos:**
+- `lib/tests/test_claude.sh` (`claude_conversation_cwd`): o formato real com linhas sem `cwd`
+  antes, com e sem `set -euo pipefail`; vários `cwd` (vale o primeiro); sem `cwd`; `\"`, `\\`,
+  `\u00e9` e `\\` sozinho → vazio; o primeiro registro com escape e o segundo bom → vazio; `cwd`
+  vazio; espaço e acento crus em três locales; o `\"cwd\":\"/outro\"` escapado no conteúdo;
+  um objeto aninhado com `cwd` depois e antes do campo → vazio (review, P4); arquivo ausente e ilegível; só a variável de destino muda; a leitura por `grep -m1 -F`;
+- `bin/tests/test_nick_agent.sh` (`--link-check`): `ok` via `CLAUDE_CONFIG_DIR` e via
+  `$HOME/.claude`, sem `.nick/nick.conf`, com os retratos recursivos do projeto e da pasta do
+  `claude`; a idade de um arquivo de 10 minutos e a de um do futuro (`0`); `missing` (outra sessão,
+  outro `CLAUDE_CONFIG_DIR`); a colisão `meu_app`/`meu-app` → `other-cwd` (e o controle no próprio
+  `meu_app`); `/a/proj` × `/b/proj` → `missing`; `unknown-cwd` sem `cwd` e com escape; o link
+  simbólico; acento e espaço em `C`, `POSIX` e `C.UTF-8`; a cadeia de dois saltos com o `age` do
+  arquivo de C (e o controle invertido); o `cwd` conferido no arquivo do ID colado; o `stat` falso
+  que falha e o que não responde número; as recusas de argumento (ausente, vazio, dois, com
+  `--check`, maiúsculo, `../x`, curto, longo, com quebra de linha);
+- `nick/src/launch.rs`: cada forma aceita do `parse_link_check`, 29 saídas recusadas, as falhas
+  (stderr, código, sinal) e o launcher real (`missing`, `other-cwd` de `meu_app`/`meu-app` e
+  `ok`, sem gravar nada no projeto);
+- `nick/src/db/mod.rs`: `agent_with_session` (pelo `session_id` e pelo `resume_session_id`, outro
+  projeto, parado, arquivado, ausente); `insert_linked_agent` (`active`, `opened_key`,
+  `resume_session_id` nulo ou preenchido), as cinco colisões com o retrato das linhas, e o épico de
+  Dev recusado pelo `CHECK`;
+- `nick/src/agents.rs`: a trava pega durante o `INSERT`; com e sem `resume_session_id` (a trava é a
+  do ID colado); a colisão pelo ID e pela sessão final, sem linha nem trava; a releitura que falha
+  (mensagem sem nome); o `INSERT` que falha; a trava de outro nick (`test_support::hold_lock`); o
+  épico de Dev recusado antes da trava;
+- `nick/src/app.rs`: a escolha da sessão (seleção, `j`/`k`, `q`, `Esc`); `Sessão nova` igual ao
+  formulário de antes (PO Jira com link, Dev e Review); o épico e o `n` da conversa perdida passando
+  pela escolha; o UUID inválido (vazio, só espaços, maiúsculo, curto, espaço no meio, `../x`) sem
+  chamar o launcher, e o aparo das pontas; o "já pertence" (agente vivo deste nick, arquivado de
+  outro projeto, pelo `resume_session_id`) com o retrato das linhas; `Missing`, `UnknownCwd` e
+  `OtherCwd` (com `printable`); a falha do launcher; o `claude` ausente; 119 s com `n`, `Esc`, `x`
+  e `Enter` cancelando e `s`/`S` abrindo, e 120 s abrindo direto; o vínculo aceito (linha nova,
+  `Launch::Resume`, a barra com o avanço, o foco, a trava) e a cadeia (`resume_session_id`, o
+  `spawn` com a sessão final, a primeira linha intacta); o épico sem avanço; o ticket rejeitado no
+  meio; a colisão na hora do `INSERT`; e o `spawn` que falha;
+- `nick/src/ui.rs`: a escolha da sessão (as duas seleções em `REVERSED`), o campo (rótulo, ajuda,
+  cursor, `printable` e o texto longo com `…`), a confirmação, e os três diálogos comuns (ciano, sem
+  `irreversible` nem `touches_jail`) num terminal de 40 colunas, com rodapés que não passam do
+  maior rodapé de antes;
+- PTY (`nick/tests/agent.rs`): `an_outside_session_is_linked_to_a_new_agent_resumed_in_the_jail` (a
+  colagem com espaços e `\n`, o argv do `claude` e do `ai-jail` falsos, o modo `auto` do Dev, a
+  barra, a etapa, o banco, a trava e, depois de `x`, o `r` retomando a mesma sessão);
+  `a_recent_outside_session_asks_first_and_only_s_opens_it`; e
+  `the_link_is_refused_for_another_folder_and_for_the_session_of_an_agent` (a colisão
+  `meu_app`/`meu-app` e o ID de um agente, sem PTY, com a árvore respondendo depois).
+
+As sabotagens ficam em `.nick/docs/NS-62/sabotagens.md` (feitas numa cópia fora do repositório),
+as telas em `.nick/docs/NS-62/telas.txt`, e a verificação com o `claude` e o ai-jail reais, que não
+rodam dentro da jail do nick, em `.nick/docs/NS-62/verificacao_manual.md`.
+
+**Ajustes do review do NS-62** (`.nick/docs/NS-62/review.md`; sem mudar asserção de teste
+existente, salvo os nomes dos helpers):
+- **`ui::choice_line(label, selected)`** (P1): a linha de uma lista de escolha (`> ` e o rótulo em
+  `REVERSED` na selecionada, dois espaços nas outras) existia em quatro cópias (`MoveTicket`,
+  `ChooseType`, `ChooseTicketStage` e a `ChooseSession` nova). As quatro usam o helper, e o texto e
+  o estilo gerados são os mesmos (os testes de desenho de antes passam sem mudança);
+- **`app::holder_key(holder)`** (P2): o `Owner` → `HolderKey` do `Launch::Resume` existia na
+  retomada e no vínculo, e virou uma função livre do `app.rs`. Não virou método de `Holder`
+  (`agents.rs`) para não criar dependência do `agents` no `launch`;
+- **`db::test_support::all_agents(db)`** (P3): o retrato de todas as linhas de `agents` numa
+  consulta só, usado pelos testes do `db` e do `app` (o `all_agent_rows` do `app`, com N+1
+  consultas, saiu). Ele é um módulo `#[cfg(test)] pub(crate) mod test_support` **antes** do `mod
+  tests`, como o `agents::test_support`, e não um método `#[cfg(test)]` dentro do `impl Db`: o
+  `production_sources()` dos testes estruturais corta o arquivo no **primeiro** `#[cfg(test)]`, e
+  um no meio do `impl` esconderia do detector todo o código de produção depois dele (foi o que
+  aconteceu na primeira tentativa: o `only_the_three_writers_of_the_db_write_a_ticket_and_they_
+  reopen_the_epic` deixou de achar o `change_ticket_stage`). **Regra:** código só de teste num
+  arquivo de `src/` fica depois de toda a produção;
+- **um só `"cwd":"` na linha** (P4): a regra da `claude_conversation_cwd` ficou mais estrita (ver
+  D5 acima): dois `"cwd":"` não escapados na primeira linha com `cwd` dão `cwd` desconhecido, e o
+  vínculo é recusado. Antes valia o último, e um objeto aninhado depois do campo seria escolhido;
+- o cabeçalho do `bin/nick-agent` sobre o formato do UUID ficou numa frase só, quebrada em 100
+  colunas (P5).

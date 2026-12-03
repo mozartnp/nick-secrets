@@ -4266,3 +4266,209 @@ fn a_stopped_agent_of_a_project_in_the_jail_is_resumed_out_of_it_by_l() {
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }
+
+// ---- linking a session of claude opened out of the nick (NS-62) ----
+
+use common::menu::{LINK_CHOICE, choose_session};
+
+/// The session of a claude opened by hand, out of the nick, and another one.
+const OUTSIDE: &str = "1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
+const OUTSIDE_TOO: &str = "2b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
+
+/// Writes, as claude would, the conversation `session` of a claude opened at `cwd`, into the claude
+/// folder of `folder_of` (under the HOME of the world), in the real format (D5 of the plan: the
+/// first lines without cwd, the cwd after the message), changed `minutes` ago.
+fn outside_conversation(world: &World, folder_of: &Path, cwd: &Path, session: &str, minutes: u64) {
+    let file = conversation_file(world, folder_of, session);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let cwd = fs::canonicalize(cwd).unwrap().display().to_string();
+    fs::write(
+        &file,
+        format!(
+            "{{\"type\":\"custom-title\",\"customTitle\":\"à mão\",\"sessionId\":\"{session}\"}}\n\
+             {{\"type\":\"mode\",\"mode\":\"normal\",\"sessionId\":\"{session}\"}}\n\
+             {{\"parentUuid\":null,\"isSidechain\":false,\"type\":\"user\",\"message\":{{\"role\":\
+             \"user\",\"content\":\"oi\"}},\"userType\":\"external\",\"cwd\":\"{cwd}\",\
+             \"sessionId\":\"{session}\",\"version\":\"2.1.328\"}}\n"
+        ),
+    )
+    .unwrap();
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+/// `g`, the type `label`, `Vincular sessão existente`, and `pasted` typed in the field (as a
+/// paste out of the terminal arrives), then Enter.
+fn link_session(nick: &mut Nick, label: &str, pasted: &str) {
+    assert!(open_menu(nick), "the menu opened");
+    choose_session(nick, label);
+    nick.send(DOWN);
+    nick.wait_for(&format!("> {LINK_CHOICE}"));
+    nick.send(ENTER);
+    nick.wait_for("ID da sessão do claude:");
+    nick.keep_screen("NS-62: o campo do ID da sessão a vincular");
+    nick.send(pasted);
+    nick.send(ENTER);
+}
+
+/// NS-62, end to end: a conversation of this project changed 10 minutes ago, its id pasted with
+/// spaces and a line break around it, opens without asking a new agent of Dev on that session,
+/// by the resume (`--resume <id>`, the name, the auto mode of Dev), through the launcher and the
+/// jail of the project; the ticket goes to Dev, the database has the new row and the lock of the
+/// id is held. Then `x` and `r` resume it as any other agent.
+#[test]
+fn an_outside_session_is_linked_to_a_new_agent_resumed_in_the_jail() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"true\""]);
+    outside_conversation(&world, &proj, &proj, OUTSIDE, 10);
+    let mut nick = spawn(&world, "sleep", &[]);
+    open_tickets(&mut nick, "proj");
+    assert!(open_menu(&mut nick));
+    choose_session(&mut nick, "Desenvolvimento");
+    nick.keep_screen("NS-62: a escolha da sessão, Sessão nova selecionada");
+    nick.send(ESC);
+    nick.wait_for_flat("g abrir agente");
+    link_session(&mut nick, "Desenvolvimento", &format!("  {OUTSIDE} \n"));
+    nick.wait_for("proj · Dev · NS-1 · na jail");
+    nick.wait_for("READY");
+    nick.wait_for_flat(&format!(
+        "O agente proj · Dev · NS-1 foi aberto na sessão vinculada {OUTSIDE}. Etapa do ticket \
+         NS-1: Aberto → Dev (abertura de agente)."
+    ));
+    nick.keep_screen("NS-62: o agente vinculado aberto, com a barra");
+    let argv = read(&logs(&world).claude);
+    assert!(
+        argv.ends_with(&format!("--resume\n{OUTSIDE}\n--name\nproj · Dev · NS-1\n")),
+        "{argv}"
+    );
+    assert!(argv.contains("\nauto\n"), "the auto mode of Dev: {argv}");
+    assert!(!argv.contains("--session-id"), "{argv}");
+    let jail = read(&logs(&world).jail);
+    let lines: Vec<&str> = jail.lines().collect();
+    let dash = lines.iter().position(|l| *l == "--").expect("a --");
+    assert!(lines[..dash].contains(&"--no-inherit-env"), "{jail}");
+    assert_eq!(&lines[dash + 1..dash + 3], ["claude", "--settings"]);
+    assert_eq!(stage_of(&world, "NS-1"), "development");
+    assert_eq!(
+        world.agents(),
+        [(
+            OUTSIDE.to_string(),
+            "development".to_string(),
+            "proj · Dev · NS-1".to_string(),
+            "active".to_string()
+        )]
+    );
+    assert!(lock_of(&world, OUTSIDE).is_file(), "the lock of the id");
+    // `x` and `r`: resumed as any agent (the --has-conversation finds the file).
+    nick.send(SHORTCUT);
+    nick.wait_for_flat("Enter ir ao terminal");
+    nick.select("Dev  ● vivo");
+    nick.send("x");
+    nick.wait_for("Encerrar o agente proj · Dev · NS-1? (s/N)");
+    nick.send("s");
+    nick.wait_for("O agente proj · Dev · NS-1 foi encerrado.");
+    assert_eq!(world.agents()[0].3, "stopped");
+    fs::remove_file(logs(&world).claude).unwrap();
+    nick.send("r");
+    nick.wait_for("READY");
+    nick.wait_for_flat("O agente proj · Dev · NS-1 foi retomado.");
+    assert_resumed(&world, OUTSIDE, "proj · Dev · NS-1");
+    assert_eq!(world.agents().len(), 1, "the same agent");
+    for pid in pids(&world) {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    nick.wait_for("O agente proj · Dev · NS-1 terminou com o código");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// NS-62, D8: a conversation changed just now may be open out of the nick: the confirmation shows,
+/// `n` opens nothing, and `s` (on the link again) opens it.
+#[test]
+fn a_recent_outside_session_asks_first_and_only_s_opens_it() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    outside_conversation(&world, &proj, &proj, OUTSIDE, 0);
+    let mut nick = spawn(&world, "sleep", &[]);
+    open_tickets(&mut nick, "proj");
+    link_session(&mut nick, "Review", OUTSIDE);
+    nick.wait_for_flat(&format!("A conversa {OUTSIDE} mudou há"));
+    nick.wait_for_flat("Abrir mesmo assim? (s/N)");
+    nick.keep_screen("NS-62: a confirmação da conversa recente");
+    nick.send("n");
+    nick.wait_for_flat("Cancelado. Nada foi vinculado.");
+    assert_eq!(world.agents(), [], "nothing stored");
+    assert!(!logs(&world).claude.exists(), "no claude");
+    link_session(&mut nick, "Review", OUTSIDE);
+    nick.wait_for_flat("Abrir mesmo assim? (s/N)");
+    nick.send("s");
+    nick.wait_for("READY");
+    nick.wait_for_flat(&format!(
+        "O agente proj · Review · NS-1 foi aberto na sessão vinculada {OUTSIDE}."
+    ));
+    assert_resumed(&world, OUTSIDE, "proj · Review · NS-1");
+    assert!(
+        !read(&logs(&world).claude).contains("\nauto\n"),
+        "no auto out of Dev"
+    );
+    assert_eq!(world.agents()[0].3, "active");
+    for pid in pids(&world) {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    nick.wait_for("O agente proj · Review · NS-1 terminou com o código");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// NS-62, D6 and D4 in the PTY: a conversation of `meu_app`, found in the claude folder of
+/// `meu-app` (the same one), is refused by its cwd; the id of an agent is refused by its name. No
+/// PTY opens, the field reopens with the id, and the tree answers after it.
+#[test]
+fn the_link_is_refused_for_another_folder_and_for_the_session_of_an_agent() {
+    let world = World::new();
+    let proj = world.project("x/meu-app", &["JAIL_ENABLED=\"false\""]);
+    let other = world.dir("x/meu_app", false);
+    world.register(&proj);
+    world.ticket(&proj, "NS-1", "Primeiro");
+    outside_conversation(&world, &proj, &other, OUTSIDE, 10);
+    assert_eq!(
+        conversation_file(&world, &proj, OUTSIDE),
+        conversation_file(&world, &other, OUTSIDE),
+        "the same file for both"
+    );
+    world.active_agent(&proj, "NS-1", OUTSIDE_TOO);
+    let mut nick = spawn(&world, "sleep", &[]);
+    open_tickets(&mut nick, "meu-app");
+    link_session(&mut nick, "Desenvolvimento", OUTSIDE);
+    let shown = |dir: &Path| fs::canonicalize(dir).unwrap().display().to_string();
+    nick.wait_for_flat(&format!(
+        "A conversa {OUTSIDE} foi aberta em {}, e não em {}. O nick só vincula conversas do \
+         próprio projeto.",
+        shown(&other),
+        shown(&proj)
+    ));
+    nick.wait_for("ID da sessão do claude:");
+    nick.keep_screen("NS-62: a recusa da pasta de outro projeto (meu_app × meu-app)");
+    nick.send(ESC);
+    nick.wait_for_flat("g abrir agente");
+    link_session(&mut nick, "Desenvolvimento", OUTSIDE_TOO);
+    nick.wait_for_flat(&format!(
+        "A sessão {OUTSIDE_TOO} já pertence ao agente x. O vínculo nunca troca a sessão de um \
+         agente."
+    ));
+    nick.keep_screen("NS-62: a recusa da sessão de um agente");
+    nick.send(ESC);
+    nick.wait_for_flat("g abrir agente");
+    assert!(!logs(&world).claude.exists(), "no claude");
+    assert_eq!(world.agents().len(), 1, "only the agent of before");
+    assert_eq!(world.agents()[0].0, OUTSIDE_TOO);
+    // The tree answers: the menu opens again.
+    assert!(open_menu(&mut nick));
+    nick.send(ESC);
+    nick.wait_for_flat("g abrir agente");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}

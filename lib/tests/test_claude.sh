@@ -461,6 +461,122 @@ assert_contains "$chain_body" "grep -F" "a função filtra as linhas do registro
 assert_eq "" "$(grep -nE '\$\(cat|mapfile|readarray|while[^#]*read' <<< "$chain_body" || true)" "a função não carrega o arquivo inteiro (sem cat, mapfile nem laço de read)"
 
 echo
+echo "== claude_conversation_cwd: o cwd do primeiro registro que tem cwd (NS-62) =="
+# meta_lines <sessão>: as primeiras linhas de uma conversa real, sem cwd (custom-title, agent-name
+# e mode: formato conferido no plano do NS-62, D5).
+meta_lines() {
+  printf '{"type":"custom-title","customTitle":"proj · Dev · NS-1","sessionId":"%s"}\n' "$1"
+  printf '{"type":"agent-name","agentName":"proj · Dev · NS-1","sessionId":"%s"}\n' "$1"
+  printf '{"type":"mode","mode":"normal","sessionId":"%s"}\n' "$1"
+}
+# cwd_line <cwd, já no texto do JSON> [conteúdo, já no texto do JSON]: um registro de mensagem no
+# formato real, com o conteúdo antes do cwd (é a ordem que o claude grava).
+cwd_line() {
+  printf '{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"%s"},"uuid":"u-1","userType":"external","entrypoint":"cli","cwd":"%s","sessionId":"%s","version":"2.1.328","gitBranch":"main"}\n' "${2:-oi}" "$1" "$CHAIN_A"
+}
+# cwd_of <case_dir> <arquivo> [errexit]: roda a função e grava a resposta em out (rc e err como no
+# run_claude).
+cwd_of() {
+  run_claude "$1" "cwd=intacto; claude_conversation_cwd '$2' cwd; printf '%s' \"\$cwd\"" ":" "${3:-on}"
+}
+# cwd_check <case_dir> <esperado> <descrição>: a resposta, o código 0 e o stderr vazio.
+cwd_check() {
+  assert_eq "0|$2" "$(file_of "$1/rc")|$(file_of "$1/out")" "$3"
+  assert_eq "" "$(file_of "$1/err")" "$3: nada no stderr"
+}
+
+cwd_dir="$(new_case cwd)"
+cwd_file="$cwd_dir/conversa.jsonl"
+{ meta_lines "$CHAIN_A"; cwd_line /home/u/proj; } > "$cwd_file"
+for cwd_mode in on off; do
+  cwd_of "$cwd_dir" "$cwd_file" "$cwd_mode"
+  cwd_check "$cwd_dir" "/home/u/proj" "linhas sem cwd antes (o formato real): o cwd do registro (set -euo pipefail $cwd_mode)"
+done
+
+{ meta_lines "$CHAIN_A"; cwd_line /home/u/proj; cwd_line /home/u/proj/sub; cwd_line /outro; } > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "/home/u/proj" "vários registros com cwd: vale o primeiro (a pasta em que a sessão nasceu)"
+
+{ meta_lines "$CHAIN_A"; talk_line "$CHAIN_A" "sem cwd"; } > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "" "nenhum registro com cwd: vazio"
+
+# Um valor com escape do JSON não é decodificado: vazio (o nick recusa, D5).
+# O \u do JSON é montado com a barra numa variável, para o texto do teste ser o escape cru.
+cwd_bs="\\"
+cwd_unicode="/home/u/caf${cwd_bs}u00e9"
+cwd_backslashes="$cwd_bs$cwd_bs"
+for cwd_escaped in '/home/u/a\"b' '/home/u/a\\b' "$cwd_unicode" "$cwd_backslashes"; do
+  { meta_lines "$CHAIN_A"; cwd_line "$cwd_escaped"; } > "$cwd_file"
+  cwd_of "$cwd_dir" "$cwd_file"
+  cwd_check "$cwd_dir" "" "cwd com escape ($cwd_escaped): vazio, sem decodificar"
+done
+# O escape no primeiro registro decide, mesmo com um registro bom depois.
+{ meta_lines "$CHAIN_A"; cwd_line '/home/u/a\\b'; cwd_line /home/u/proj; } > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "" "o primeiro registro tem escape e o segundo não: vazio (vale o primeiro)"
+{ meta_lines "$CHAIN_A"; cwd_line ''; } > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "" "cwd vazio: vazio"
+
+# Espaço e acento crus (sem escape: o JSON do claude grava assim) são aceitos como estão.
+for cwd_locale in C POSIX C.UTF-8; do
+  { meta_lines "$CHAIN_A"; cwd_line '/home/u/meu projeto/ação'; } > "$cwd_file"
+  run_claude "$cwd_dir" "cwd=intacto; claude_conversation_cwd '$cwd_file' cwd; printf '%s' \"\$cwd\"" "export LC_ALL=$cwd_locale"
+  cwd_check "$cwd_dir" "/home/u/meu projeto/ação" "espaço e acento crus, LC_ALL=$cwd_locale: aceitos como estão"
+done
+
+# O texto "cwd" escapado dentro do conteúdo de uma mensagem não é o campo: nem num registro sem
+# cwd antes, nem dentro do próprio registro (o conteúdo vem antes do campo).
+{
+  meta_lines "$CHAIN_A"
+  talk_line "$CHAIN_A" 'veja {\"cwd\":\"/outro\"}'
+  cwd_line /home/u/proj 'o {\"cwd\":\"/outro\"} do arquivo'
+} > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "/home/u/proj" "o \\\"cwd\\\":\\\"/outro\\\" escapado no conteúdo não é confundido com o campo"
+
+# Um objeto JSON aninhado (não escapado) com "cwd" na mesma linha do campo, depois dele (ex: um
+# toolUseResult) ou antes (ex: o input de uma ferramenta no conteúdo): a linha tem dois "cwd":" e
+# não há como saber, sem decodificar o JSON, qual é o do registro. Vazio (cwd desconhecido, o
+# vínculo é recusado), nunca um dos dois escolhido sem validar (review do NS-62, P4).
+{
+  meta_lines "$CHAIN_A"
+  printf '{"type":"user","message":{"role":"user","content":"oi"},"cwd":"/home/u/proj","sessionId":"%s","toolUseResult":{"cwd":"/outro"}}\n' "$CHAIN_A"
+} > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "" "objeto aninhado com cwd depois do campo: vazio (dois cwd na linha)"
+{
+  meta_lines "$CHAIN_A"
+  printf '{"type":"user","message":{"role":"assistant","content":[{"type":"tool_use","input":{"cwd":"/outro"}}]},"cwd":"/home/u/proj","sessionId":"%s"}\n' "$CHAIN_A"
+} > "$cwd_file"
+cwd_of "$cwd_dir" "$cwd_file"
+cwd_check "$cwd_dir" "" "objeto aninhado com cwd antes do campo: vazio (dois cwd na linha)"
+
+cwd_of "$cwd_dir" "$cwd_dir/nao existe.jsonl"
+cwd_check "$cwd_dir" "" "arquivo ausente: vazio"
+cwd_of "$cwd_dir" "$cwd_dir/nao existe.jsonl" off
+cwd_check "$cwd_dir" "" "arquivo ausente, sem set -e: vazio"
+if [ "$(id -u)" -eq 0 ]; then
+  echo "  PULADO: arquivo ilegível (rodando como root, que lê mesmo com chmod 000)"
+else
+  { meta_lines "$CHAIN_A"; cwd_line /home/u/proj; } > "$cwd_dir/ilegivel.jsonl"
+  chmod 000 "$cwd_dir/ilegivel.jsonl"
+  for cwd_mode in on off; do
+    cwd_of "$cwd_dir" "$cwd_dir/ilegivel.jsonl" "$cwd_mode"
+    cwd_check "$cwd_dir" "" "arquivo ilegível: vazio (set -e $cwd_mode)"
+  done
+fi
+
+{ meta_lines "$CHAIN_A"; cwd_line /home/u/proj; } > "$cwd_file"
+run_claude "$cwd_dir" "file=intacto; other=x; compgen -v | grep -vxE '$clean_bash_vars' | sort > '$cwd_dir/before'; claude_conversation_cwd '$cwd_file' file; compgen -v | grep -vxE '$clean_bash_vars' | sort > '$cwd_dir/after'; printf '%s|%s' \"\$file\" \"\$other\""
+assert_eq "/home/u/proj|x" "$(file_of "$cwd_dir/out")" "grava só na variável pedida (printf -v)"
+assert_eq "" "$(comm -3 "$cwd_dir/before" "$cwd_dir/after" 2> /dev/null || echo 'sem retrato')" "nenhuma variável nova nem apagada no chamador"
+cwd_body="$(sed -n '/^claude_conversation_cwd()/,/^}/p' "$CLAUDE_SH" 2> /dev/null || true)"
+assert_contains "$cwd_body" "grep -m1 -F" "a função lê só a primeira linha com cwd (grep -m1 -F)"
+assert_eq "" "$(grep -nE '\$\(cat|mapfile|readarray|while[^#]*read' <<< "$cwd_body" || true)" "a função não carrega o arquivo inteiro (sem cat, mapfile nem laço de read)"
+
+echo
 echo "== claude_permission_notice: a instrução de não contornar uma recusa (NS-41) =="
 notice_dir="$(new_case notice)"
 for notice_mode in on off; do
@@ -542,7 +658,7 @@ else
 fi
 assert_eq "NICK_CLAUDE_PERMISSIONS_FILE" "$clean_new_vars" "a única variável nova é NICK_CLAUDE_PERMISSIONS_FILE"
 assert_eq "" "$(grep -vE '^claude_' <<< "$clean_new_funcs" | grep . || true)" "toda função nova começa com claude_"
-for clean_func in claude_settings_load claude_print_settings_error claude_conversation_file claude_conversation_latest claude_permission_notice; do
+for clean_func in claude_settings_load claude_print_settings_error claude_conversation_file claude_conversation_latest claude_conversation_cwd claude_permission_notice; do
   assert_contains "$clean_new_funcs" "$clean_func" "source lib/claude/claude.sh define $clean_func"
 done
 

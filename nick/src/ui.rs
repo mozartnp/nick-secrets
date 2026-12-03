@@ -528,6 +528,9 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::ConfirmEditEpicId { .. } => "s trocar · qualquer outra tecla cancela",
         Dialog::MoveTicket { .. } => "↑/↓ escolher · Enter mover · Esc cancelar",
         Dialog::ChooseType { .. } => "↑/↓ escolher · Enter abrir · Esc cancelar",
+        Dialog::ChooseSession { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
+        Dialog::LinkSession { .. } => "Enter vincular · Esc cancelar",
+        Dialog::ConfirmLinkInUse { .. } => "s abrir · qualquer outra tecla cancela",
         Dialog::StageForm { .. } => {
             "Tab/↑/↓ trocar de campo · Enter confirmar (no campo do editor: abrir o editor) · \
              Esc cancelar"
@@ -1556,6 +1559,33 @@ fn holder_line(holder: &Holder) -> String {
     )
 }
 
+/// The two lines of the choice of the session (NS-62, D1), in the order of their index.
+pub const SESSION_CHOICES: [&str; 2] = ["Sessão nova", "Vincular sessão existente"];
+
+/// The question of the link of a conversation changed `age` seconds ago (NS-62, D11).
+fn link_in_use_question(session: &str, age: u64) -> String {
+    format!(
+        "A conversa {} mudou há {age} s. Ela pode estar aberta num claude fora do nick, e dois \
+         claude na mesma sessão podem estragar a conversa. Abrir mesmo assim? (s/N)",
+        printable(session)
+    )
+}
+
+/// One line of a list to choose from (`MoveTicket`, `ChooseType`, `ChooseSession`,
+/// `ChooseTicketStage`): `> ` and the label in reverse video when it is the selected one, two
+/// spaces and the label otherwise.
+fn choice_line(label: impl Into<String>, selected: bool) -> Line<'static> {
+    let label = label.into();
+    if selected {
+        Line::from(vec![
+            Span::raw("> "),
+            Span::styled(label, Style::new().add_modifier(Modifier::REVERSED)),
+        ])
+    } else {
+        Line::from(format!("  {label}"))
+    }
+}
+
 /// The lines of a dialog with a one-line text field: the `header`, a blank line, the `label` and
 /// `typed` (the field already cut to the box), with the cursor after it.
 fn text_field_lines(
@@ -1778,14 +1808,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                         printable(&epic.title)
                     ),
                 };
-                lines.push(if i == *index {
-                    Line::from(vec![
-                        Span::raw("> "),
-                        Span::styled(label, Style::new().add_modifier(Modifier::REVERSED)),
-                    ])
-                } else {
-                    Line::from(format!("  {label}"))
-                });
+                lines.push(choice_line(label, i == *index));
             }
             (" Mover ticket ", lines, None)
         }
@@ -1827,17 +1850,50 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 Line::from("Qual tipo de conversa você quer iniciar?"),
             ];
             for (i, kind) in types.iter().enumerate() {
-                lines.push(if i == *index {
-                    Line::from(vec![
-                        Span::raw("> "),
-                        Span::styled(kind.label(), Style::new().add_modifier(Modifier::REVERSED)),
-                    ])
-                } else {
-                    Line::from(format!("  {}", kind.label()))
-                });
+                lines.push(choice_line(kind.label(), i == *index));
             }
             (" Abrir agente ", lines, None)
         }
+        Dialog::ChooseSession {
+            holder,
+            kind,
+            index,
+            ..
+        } => {
+            let mut lines = vec![
+                Line::from(holder_line(holder)),
+                Line::from(format!("Tipo: {}", kind.label())),
+                Line::from(""),
+            ];
+            for (i, choice) in SESSION_CHOICES.iter().enumerate() {
+                lines.push(choice_line(*choice, i == *index));
+            }
+            (" Abrir agente ", lines, None)
+        }
+        Dialog::LinkSession { holder, input, .. } => {
+            let (mut lines, cursor) = text_field_lines(
+                holder_line(holder),
+                "ID da sessão do claude:".into(),
+                field(input),
+            );
+            lines.push(Line::from(""));
+            lines.push(Line::from("O ID aparece no /status do claude."));
+            (" Abrir agente ", lines, cursor)
+        }
+        Dialog::ConfirmLinkInUse {
+            holder,
+            session,
+            age,
+            ..
+        } => (
+            " Abrir agente ",
+            vec![
+                Line::from(holder_line(holder)),
+                Line::from(""),
+                Line::from(link_in_use_question(session, *age)),
+            ],
+            None,
+        ),
         Dialog::StageForm {
             holder,
             kind,
@@ -1980,14 +2036,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                     ""
                 };
                 let label = format!("{}{current}", stage.label());
-                lines.push(if i == *index {
-                    Line::from(vec![
-                        Span::raw("> "),
-                        Span::styled(label, Style::new().add_modifier(Modifier::REVERSED)),
-                    ])
-                } else {
-                    Line::from(format!("  {label}"))
-                });
+                lines.push(choice_line(label, i == *index));
             }
             (" Mudar etapa ", lines, None)
         }
@@ -2902,6 +2951,169 @@ mod tests {
         );
     }
 
+    // ---- NS-62: link a session of claude opened out of the nick ----
+
+    const LINKED: &str = "1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
+
+    /// The three dialogs of the link, of the ticket NS-1 and the type Dev.
+    fn link_dialogs(index: usize, input: &str, session: &str, age: u64) -> [Dialog; 3] {
+        let t = ticket(1, "NS-1", "Corrigir o login", false, false);
+        let holder: Holder = (&t).into();
+        let project = PathBuf::from("/x/meu-proj");
+        let kind = StageType::Development;
+        [
+            Dialog::ChooseSession {
+                project: project.clone(),
+                holder: holder.clone(),
+                precheck: precheck(false),
+                kind,
+                index,
+            },
+            Dialog::LinkSession {
+                project: project.clone(),
+                holder: holder.clone(),
+                precheck: precheck(false),
+                kind,
+                input: input.into(),
+            },
+            Dialog::ConfirmLinkInUse {
+                project,
+                holder,
+                precheck: precheck(false),
+                kind,
+                session: session.into(),
+                latest: session.into(),
+                age,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_choice_of_the_session_shows_the_type_and_the_selection() {
+        for (index, selected, other) in [
+            (0, "> Sessão nova", "  Vincular sessão existente"),
+            (1, "> Vincular sessão existente", "  Sessão nova"),
+        ] {
+            let mut f = fixture();
+            let [choose, _, _] = link_dialogs(index, "", LINKED, 0);
+            f.app.dialog = Some(choose);
+            let buffer = render(&f.app);
+            assert_has(&buffer, " Abrir agente ");
+            assert_has(&buffer, "Ticket NS-1 — Corrigir o login");
+            assert_has(&buffer, "Tipo: Desenvolvimento");
+            let (y, x) = find(&buffer, selected).unwrap();
+            assert!(buffer[(x + 2, y)].modifier.contains(Modifier::REVERSED));
+            let (oy, ox) = find(&buffer, other).unwrap();
+            assert!(!buffer[(ox + 2, oy)].modifier.contains(Modifier::REVERSED));
+            let (new, _) = find(&buffer, "Sessão nova").unwrap();
+            let (link, _) = find(&buffer, "Vincular sessão existente").unwrap();
+            assert_eq!(link, new + 1, "the new one first, one row each");
+            assert_eq!(
+                last_line(&buffer).trim(),
+                "↑/↓ escolher · Enter confirmar · Esc cancelar"
+            );
+        }
+    }
+
+    #[test]
+    fn the_field_of_the_link_shows_the_label_the_help_and_the_cursor() {
+        let mut f = fixture();
+        let [_, field, _] = link_dialogs(0, "1b4e\x1b[2J", LINKED, 0);
+        f.app.dialog = Some(field);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &f.app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert_has(&buffer, " Abrir agente ");
+        assert_has(&buffer, "Ticket NS-1 — Corrigir o login");
+        let (label, _) = find(&buffer, "ID da sessão do claude:").unwrap();
+        let (y, x) = find(&buffer, "1b4e?[2J").expect("the text by printable");
+        assert_eq!(y, label + 1);
+        terminal.backend_mut().assert_cursor_position((x + 8, y));
+        let (help, _) = find(&buffer, "O ID aparece no /status do claude.").unwrap();
+        assert!(help > y, "the help below the field");
+        assert_eq!(last_line(&buffer).trim(), "Enter vincular · Esc cancelar");
+        // A long text keeps its end and the cursor in the box (the one-line field of before).
+        let long = format!("{}fim", "x".repeat(200));
+        let [_, field, _] = link_dialogs(0, &long, LINKED, 0);
+        f.app.dialog = Some(field);
+        terminal.draw(|frame| draw(frame, &f.app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let (label_y, label_x) = find(&buffer, "ID da sessão do claude:").unwrap();
+        let line = text(&buffer)
+            .lines()
+            .nth(usize::from(label_y) + 1)
+            .unwrap()
+            .to_string();
+        let inside: String = line.chars().skip(usize::from(label_x)).collect();
+        let inside = inside.split('┃').next().unwrap().trim_end().to_string();
+        assert!(
+            inside.starts_with('…') && inside.ends_with("fim"),
+            "{inside:?}"
+        );
+        let width = u16::try_from(inside.chars().count()).unwrap();
+        terminal
+            .backend_mut()
+            .assert_cursor_position((label_x + width, label_y + 1));
+    }
+
+    #[test]
+    fn the_warning_of_a_recent_conversation_says_what_may_happen() {
+        let mut f = fixture();
+        let [_, _, confirm] = link_dialogs(0, "", "1b4e\x1b[2J", 37);
+        f.app.dialog = Some(confirm);
+        let buffer = render(&f.app);
+        assert_has(&buffer, " Abrir agente ");
+        assert_has(&buffer, "Ticket NS-1 — Corrigir o login");
+        assert!(
+            flat(&buffer).contains(
+                "A conversa 1b4e?[2J mudou há 37 s. Ela pode estar aberta num claude fora do \
+                 nick, e dois claude na mesma sessão podem estragar a conversa. Abrir mesmo \
+                 assim? (s/N)"
+            ),
+            "{}",
+            flat(&buffer)
+        );
+        assert_eq!(
+            last_line(&buffer).trim(),
+            "s abrir · qualquer outra tecla cancela"
+        );
+    }
+
+    /// The three dialogs are common ones (cyan): none is irreversible nor touches the jail, and
+    /// they fit a narrow terminal, with their keys on the help.
+    #[test]
+    fn the_dialogs_of_the_link_are_common_and_fit_a_narrow_terminal() {
+        for dialog in link_dialogs(1, LINKED, LINKED, 5) {
+            let name = variant(&dialog);
+            assert!(!dialog.irreversible(), "{name}");
+            assert!(!dialog.touches_jail(), "{name}");
+            assert_eq!(dialog.takes_text(), name == "LinkSession", "{name}");
+            let keys = dialog_keys(&dialog);
+            let longest = one_of_each_dialog()
+                .iter()
+                .filter(|d| {
+                    !matches!(
+                        variant(d).as_str(),
+                        "ChooseSession" | "LinkSession" | "ConfirmLinkInUse"
+                    )
+                })
+                .map(|d| dialog_keys(d).chars().count())
+                .max()
+                .unwrap();
+            assert!(
+                keys.chars().count() <= longest,
+                "{name}: no longer than the keys of the dialogs of before"
+            );
+            let mut f = fixture();
+            f.app.dialog = Some(dialog);
+            let buffer = render_at(&f.app, 40, 20, None);
+            assert_has(&buffer, "Abrir agente");
+            let (y, x) = find(&buffer, "┏").expect(&name);
+            assert_border_color(&buffer, (x, y), "┏", Some(FOCUS_COLOR));
+            assert!(flat(&buffer).contains(keys), "{name}: {}", flat(&buffer));
+        }
+    }
+
     /// The form of `kind` with `values`, `focus` on the field.
     fn form(kind: StageType, values: &[&str], focus: usize) -> Fixture {
         let mut f = fixture();
@@ -3161,6 +3373,15 @@ mod tests {
             unreachable!("open_agent does not check the conversation")
         }
 
+        fn link_check(
+            &mut self,
+            _: &Path,
+            _: &Path,
+            _: &str,
+        ) -> Result<crate::launch::LinkCheck, String> {
+            unreachable!("open_agent does not check a link")
+        }
+
         fn spawn(
             &mut self,
             _: &Path,
@@ -3204,8 +3425,10 @@ mod tests {
             f.app.open_agent(
                 &dir,
                 &(&t).into(),
-                StageType::Development,
-                Path::new("/log.md"),
+                crate::app::Opening::Prompt {
+                    kind: StageType::Development,
+                    log: Path::new("/log.md"),
+                },
                 precheck(!name.starts_with("fora")),
                 &mut NoSpawn,
             );
@@ -3612,8 +3835,10 @@ mod tests {
             f.app.open_agent(
                 &dir,
                 &(&t).into(),
-                StageType::Development,
-                Path::new("/log.md"),
+                crate::app::Opening::Prompt {
+                    kind: StageType::Development,
+                    log: Path::new("/log.md"),
+                },
                 precheck(jail),
                 &mut NoSpawn,
             );
@@ -4774,8 +4999,10 @@ mod tests {
             f.app.open_agent(
                 &dir,
                 &(&t).into(),
-                StageType::Development,
-                Path::new("/log.md"),
+                crate::app::Opening::Prompt {
+                    kind: StageType::Development,
+                    log: Path::new("/log.md"),
+                },
                 precheck(true),
                 &mut NoSpawn,
             );

@@ -252,12 +252,7 @@ pub fn open_with(
     let (lock, lock_path) = match take_lock(agents_dir, session_id) {
         Ok(taken) => taken,
         // Another nick runs an agent with this session id: not ours to remove.
-        Err(LockError::Held) => {
-            return Err(format!(
-                "A trava {} já está em uso por outro nick.",
-                lock_path(agents_dir, session_id).display()
-            ));
-        }
+        Err(LockError::Held) => return Err(held_message(agents_dir, session_id)),
         Err(LockError::Failed(message)) => return Err(message),
     };
     match insert() {
@@ -271,6 +266,108 @@ pub fn open_with(
             Err(db_error_message(&err))
         }
     }
+}
+
+/// The refusal of opening (or linking, NS-62) an agent whose lock another nick holds.
+fn held_message(agents_dir: &Path, session_id: &str) -> String {
+    format!(
+        "A trava {} já está em uso por outro nick.",
+        lock_path(agents_dir, session_id).display()
+    )
+}
+
+/// The refusal of linking a session that already belongs to an agent (NS-62), named when its
+/// row could be read (`Agent::name` already has the project: `<project> · <Stage> · <ID>`).
+pub fn owned_message(session: &str, owner: Option<&Agent>) -> String {
+    let whose = match owner {
+        Some(agent) => format!("ao agente {}", agent.name),
+        None => "a um agente".to_string(),
+    };
+    format!("A sessão {session} já pertence {whose}. O vínculo nunca troca a sessão de um agente.")
+}
+
+/// Opens the record of an agent of `owner` linked to the session `session` of a claude opened
+/// out of the nick (NS-62), in the mold of `open`: an epic only has agents of
+/// `stages::EPIC_STAGES` (refused before the lock); the lock is the one of `session` (the
+/// `session_id`, fixed: NS-50) and is taken before the insert; the row is inserted only when no
+/// agent, of any project and state, has `session` or `latest` (the last session of its chain), as
+/// a `session_id` or a `resume_session_id` (`Db::insert_linked_agent`, one statement), and
+/// `latest` is stored as the session of the resume only when it differs. A collision lets go of
+/// the lock and its file and says which agent has the session; nothing is ever written over an
+/// agent.
+#[allow(clippy::too_many_arguments)]
+pub fn link(
+    db: &Db,
+    agents_dir: &Path,
+    owner: Owner,
+    stage: Stage,
+    session: &str,
+    latest: &str,
+    name: &str,
+    opened_key: &str,
+) -> Result<OpenAgent, String> {
+    let resume = (latest != session).then_some(latest);
+    link_with(
+        agents_dir,
+        owner,
+        stage,
+        session,
+        latest,
+        &mut || db.insert_linked_agent(owner, stage.key(), session, resume, name, opened_key),
+        &mut |session| db.agent_with_session(session),
+    )
+}
+
+/// `link` with the insert and the reading of the owner of a session received by parameter (the
+/// tests check the lock at the insert and a reading that fails).
+pub fn link_with(
+    agents_dir: &Path,
+    owner: Owner,
+    stage: Stage,
+    session: &str,
+    latest: &str,
+    insert: &mut dyn FnMut() -> rusqlite::Result<Option<Agent>>,
+    owner_of: &mut dyn FnMut(&str) -> rusqlite::Result<Option<Agent>>,
+) -> Result<OpenAgent, String> {
+    if matches!(owner, Owner::Epic(_)) && !EPIC_STAGES.contains(&stage) {
+        return Err(EPIC_STAGE_MESSAGE.into());
+    }
+    let (lock, lock_path) = match take_lock(agents_dir, session) {
+        Ok(taken) => taken,
+        Err(LockError::Held) => return Err(held_message(agents_dir, session)),
+        Err(LockError::Failed(message)) => return Err(message),
+    };
+    let refusal = match insert() {
+        Ok(Some(agent)) => {
+            return Ok(OpenAgent {
+                agent,
+                lock,
+                lock_path,
+            });
+        }
+        // Some agent has the pasted session or the last one of the chain: the message names it
+        // (by the pasted one first), or says it without the name when it can't be read.
+        Ok(None) => {
+            let mut found = None;
+            for candidate in [session, latest] {
+                match owner_of(candidate) {
+                    Ok(Some(agent)) => {
+                        found = Some((candidate, agent));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+            match found {
+                Some((candidate, agent)) => owned_message(candidate, Some(&agent)),
+                None => owned_message(session, None),
+            }
+        }
+        Err(err) => db_error_message(&err),
+    };
+    release(lock, &lock_path);
+    Err(refusal)
 }
 
 /// Resumes the record of a stopped agent (NS-39), the mold of `open`: takes its lock first (held
@@ -686,6 +783,181 @@ mod tests {
         .unwrap_err();
         assert!(!err.is_empty());
         assert_eq!(states(&f.db), Vec::<(String, String)>::new(), "no row");
+    }
+
+    // ---- NS-62: the link of a session opened out of the nick ----
+
+    /// `link` of the fixture's ticket, stage Dev, named `proj · Dev · NS-1`.
+    fn link_dev(f: &Fixture, session: &str, latest: &str) -> Result<OpenAgent, String> {
+        link(
+            &f.db,
+            &f.dir,
+            Owner::Ticket(f.ticket),
+            Stage::Development,
+            session,
+            latest,
+            "proj · Dev · NS-1",
+            "NS-1",
+        )
+    }
+
+    #[test]
+    fn linking_takes_the_lock_of_the_session_before_the_insert() {
+        let f = fixture();
+        let lock = lock_path(&f.dir, "l-1");
+        let mut held_at_insert = None;
+        let open = link_with(
+            &f.dir,
+            Owner::Ticket(f.ticket),
+            Stage::Po,
+            "l-1",
+            "l-1",
+            &mut || {
+                held_at_insert = Some(!lock_is_free(&lock));
+                f.db.insert_linked_agent(Owner::Ticket(f.ticket), "po", "l-1", None, "n", "NS-1")
+            },
+            &mut |_| unreachable!("no collision"),
+        )
+        .unwrap();
+        assert_eq!(held_at_insert, Some(true), "the lock is held at the insert");
+        assert_eq!(open.agent.state, "active");
+        assert!(!lock_is_free(&lock), "still held after linking");
+    }
+
+    #[test]
+    fn a_link_stores_the_session_of_the_resume_only_when_the_chain_moved() {
+        let f = fixture();
+        let same = link_dev(&f, "l-1", "l-1").unwrap();
+        assert_eq!(same.agent.session_id, "l-1");
+        assert_eq!(same.agent.resume_session_id, None);
+        assert_eq!(same.agent.stage, "development");
+        assert_eq!(same.agent.name, "proj · Dev · NS-1");
+        assert_eq!(same.agent.opened_key.as_deref(), Some("NS-1"));
+        let chained = link_dev(&f, "l-2", "l-3").unwrap();
+        assert_eq!(chained.agent.session_id, "l-2");
+        assert_eq!(chained.agent.resume_session_id.as_deref(), Some("l-3"));
+        // The lock is always the one of the session_id (NS-50), never of the last session.
+        assert!(!lock_is_free(&lock_path(&f.dir, "l-2")));
+        assert!(!lock_path(&f.dir, "l-3").exists());
+        assert_eq!(
+            states(&f.db),
+            pairs(&[("l-1", "active"), ("l-2", "active")])
+        );
+    }
+
+    #[test]
+    fn a_collision_leaves_no_row_nor_lock_and_names_the_owner() {
+        let f = fixture();
+        let owner =
+            f.db.insert_agent(
+                Owner::Ticket(f.ticket),
+                "po",
+                "s-1",
+                "proj · PO · NS-1",
+                "NS-1",
+            )
+            .unwrap();
+        f.db.stop_agent(owner.id).unwrap();
+        let before = states(&f.db);
+        let err = link_dev(&f, "s-1", "s-1").unwrap_err();
+        assert_eq!(
+            err,
+            "A sessão s-1 já pertence ao agente proj · PO · NS-1. O vínculo nunca troca a sessão \
+             de um agente."
+        );
+        assert!(!lock_path(&f.dir, "s-1").exists(), "no lock file left");
+        // The last session of the chain is the session of another agent: named by it.
+        let err = link_dev(&f, "l-9", "s-1").unwrap_err();
+        assert_eq!(err, owned_message("s-1", Some(&owner)));
+        assert!(!lock_path(&f.dir, "l-9").exists(), "no lock file left");
+        assert_eq!(states(&f.db), before, "nothing written");
+    }
+
+    #[test]
+    fn a_collision_whose_owner_cant_be_read_is_refused_without_the_name() {
+        let f = fixture();
+        let err = link_with(
+            &f.dir,
+            Owner::Ticket(f.ticket),
+            Stage::Po,
+            "l-1",
+            "l-1",
+            &mut || Ok(None),
+            &mut |_| Err(rusqlite::Error::InvalidQuery),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "A sessão l-1 já pertence a um agente. O vínculo nunca troca a sessão de um agente."
+        );
+        assert_eq!(err, owned_message("l-1", None));
+        assert!(!lock_path(&f.dir, "l-1").exists(), "no lock file left");
+    }
+
+    #[test]
+    fn a_failing_insert_of_a_link_releases_the_lock() {
+        let f = fixture();
+        let err = link_with(
+            &f.dir,
+            Owner::Ticket(f.ticket),
+            Stage::Po,
+            "l-1",
+            "l-1",
+            &mut || Err(rusqlite::Error::InvalidQuery),
+            &mut |_| unreachable!("no collision"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Erro no banco do nick: "), "{err}");
+        assert!(!lock_path(&f.dir, "l-1").exists(), "no lock file left");
+        assert_eq!(states(&f.db), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn a_lock_held_by_another_nick_refuses_the_link_and_writes_nothing() {
+        let f = fixture();
+        let lock = lock_path(&f.dir, "l-1");
+        let mut child = test_support::hold_lock(&lock);
+        let err = link_dev(&f, "l-1", "l-1").unwrap_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            err,
+            format!("A trava {} já está em uso por outro nick.", lock.display())
+        );
+        assert_eq!(states(&f.db), Vec::<(String, String)>::new(), "no row");
+    }
+
+    #[test]
+    fn an_epic_refuses_a_link_of_dev_before_the_lock() {
+        let f = fixture();
+        let project = f.db.get_ticket(f.ticket).unwrap().unwrap().project_id;
+        let epic = f.db.insert_epic(project, "E-1", false, "Um").unwrap();
+        let err = link(
+            &f.db,
+            &f.dir,
+            Owner::Epic(epic.id),
+            Stage::Development,
+            "l-1",
+            "l-1",
+            "proj · Dev · E-1",
+            "E-1",
+        )
+        .unwrap_err();
+        assert_eq!(err, EPIC_STAGE_MESSAGE);
+        assert!(!f.dir.exists(), "no lock taken");
+        assert_eq!(states(&f.db), Vec::<(String, String)>::new());
+        let open = link(
+            &f.db,
+            &f.dir,
+            Owner::Epic(epic.id),
+            Stage::TechLeader,
+            "l-1",
+            "l-1",
+            "proj · Tech Leader · E-1",
+            "E-1",
+        )
+        .unwrap();
+        assert_eq!(open.agent.owner, Owner::Epic(epic.id), "control");
     }
 
     #[test]

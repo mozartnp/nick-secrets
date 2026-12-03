@@ -39,7 +39,7 @@ BASH_BIN="$(command -v bash)"
 # Um UUID e um nome de exemplo, como a casca passa.
 SESSION_ID="0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60"
 AGENT_NAME="proj · Dev · NS-1"
-USAGE="Uso: nick-agent --check | --jira-url | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid>"
+USAGE="Uso: nick-agent --check | --jira-url | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid> | --link-check <uuid>"
 # Os 8 tipos do choose_type do auto_scrum.sh, na ordem do menu com tudo ligado.
 ALL_TYPES=(po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review)
 # O texto que o EDITOR falso grava (po e tech_leader) e a DESCRIPTION que sai dele ($(cat), sem
@@ -974,6 +974,195 @@ for args in "--has-conversation" "--has-conversation $SESSION_ID x" "--has-conve
 done
 run_agent "$case_dir" "$case_dir/proj" -- --has-conversation ""
 assert_eq "1" "$(file_of "$case_dir/rc")" "--has-conversation com UUID vazio: sai com 1"
+
+echo
+echo "== --link-check: a conversa colada é deste projeto? (NS-62), sem configuração e sem gravar nada =="
+# link_record <cwd>: um registro de mensagem no formato real (D5 do plano do NS-62), com o conteúdo
+# antes do cwd; <cwd> vai como está no texto do JSON.
+link_record() {
+  printf '{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"oi"},"uuid":"u-1","userType":"external","cwd":"%s","sessionId":"%s","version":"2.1.328"}\n' "$1" "$SESSION_ID"
+}
+# link_conversation <config_dir> <pasta do projeto> <cwd gravado> [sessão]: grava a conversa
+# [sessão] (padrão: SESSION_ID) na pasta do claude de <pasta do projeto>, com as linhas sem cwd do
+# começo de um arquivo real e o registro com <cwd gravado>; imprime o caminho do arquivo.
+link_conversation() {
+  local file session="${4:-$SESSION_ID}"
+  file="$(dirname "$(conv_file "$1" "$2")")/$session.jsonl"
+  mkdir -p "$(dirname "$file")"
+  { printf '{"type":"custom-title","customTitle":"x","sessionId":"%s"}\n' "$session"
+    printf '{"type":"mode","mode":"normal","sessionId":"%s"}\n' "$session"
+    link_record "$3"; } > "$file"
+  printf '%s' "$file"
+}
+# link_check <case_dir> <cwd> [VAR=valor...]: run_agent com --link-check SESSION_ID.
+link_check() {
+  local case_dir="$1" cwd="$2"
+  shift 2
+  run_agent "$case_dir" "$cwd" "$@" -- --link-check "$SESSION_ID"
+}
+# link_age_of <case_dir>: o número da linha age= da resposta (vazio sem ela).
+link_age_of() {
+  sed -n 's/^age=\([0-9][0-9]*\)$/\1/p' "$1/out"
+}
+# link_ok <case_dir> <sessão> <descrição>: saída 0, as três linhas do ok (com a sessão e um age
+# numérico), nada no stderr e nada lançado.
+link_ok() {
+  assert_eq "0|link=ok"$'\n'"session=$2"$'\n'"age=$(link_age_of "$1")" "$(file_of "$1/rc")|$(file_of "$1/out")" "$3: link=ok, session=<$2> e age=<segundos>"
+  [ -n "$(link_age_of "$1")" ] || { echo "  FAIL: $3: sem age numérico"; failures=$((failures + 1)); }
+  assert_eq "" "$(file_of "$1/err")" "$3: nada no stderr"
+  assert_eq "" "$(file_of "$1/order")" "$3: nem o ai-jail nem o claude"
+}
+# Um projeto sem .nick/nick.conf: o modo não depende da configuração.
+case_dir="$TEST_TMP/link_cfg"
+proj="$case_dir/proj"
+mkdir -p "$proj"
+link_file="$(link_conversation "$case_dir/cfg" "$proj" "$proj")"
+before="$(tree_snapshot "$proj")"
+cfg_before="$(tree_snapshot "$case_dir/cfg")"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+link_ok "$case_dir" "$SESSION_ID" "a conversa do projeto via CLAUDE_CONFIG_DIR, sem .nick/nick.conf"
+if [ -n "$(link_age_of "$case_dir")" ] && [ "$(link_age_of "$case_dir")" -lt 60 ]; then
+  echo "  OK: arquivo recém-gravado: age pequeno ($(link_age_of "$case_dir") s)"
+else
+  echo "  FAIL: arquivo recém-gravado: age pequeno (obtido: '$(link_age_of "$case_dir")')"
+  failures=$((failures + 1))
+fi
+assert_eq "$before" "$(tree_snapshot "$proj")" "--link-check: nada muda no projeto (retrato recursivo)"
+assert_eq "$cfg_before" "$(tree_snapshot "$case_dir/cfg")" "--link-check: nada muda na pasta do claude (retrato recursivo)"
+assert_not_exists "$proj/.nick" "--link-check: sem .nick/ criado"
+# A idade antiga: 10 minutos.
+touch -d '10 minutes ago' "$link_file"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+link_ok "$case_dir" "$SESSION_ID" "arquivo de 10 minutos atrás"
+if [ -n "$(link_age_of "$case_dir")" ] && [ "$(link_age_of "$case_dir")" -ge 600 ] && [ "$(link_age_of "$case_dir")" -lt 700 ]; then
+  echo "  OK: arquivo de 10 minutos atrás: age >= 600 ($(link_age_of "$case_dir") s)"
+else
+  echo "  FAIL: arquivo de 10 minutos atrás: age >= 600 (obtido: '$(link_age_of "$case_dir")')"
+  failures=$((failures + 1))
+fi
+# Um arquivo do futuro (relógio adiantado): age 0, nunca negativo.
+touch -d '10 minutes' "$link_file"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+assert_eq "0|age=0" "$(file_of "$case_dir/rc")|$(sed -n 3p "$case_dir/out")" "arquivo com mtime no futuro: age=0 (negativo vira 0)"
+# Outra sessão do mesmo projeto não conta.
+run_agent "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg" -- --link-check "1a2b3c4d-0000-4000-8000-000000000000"
+assert_eq "0|link=missing" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "o arquivo de outra sessão não conta: link=missing"
+# Sem CLAUDE_CONFIG_DIR: o ~/.claude do HOME.
+case_dir="$TEST_TMP/link_home"
+proj="$case_dir/proj"
+mkdir -p "$proj"
+link_conversation "$case_dir/home/.claude" "$proj" "$proj" > /dev/null
+link_check "$case_dir" "$proj"
+link_ok "$case_dir" "$SESSION_ID" "sem CLAUDE_CONFIG_DIR: o \$HOME/.claude/projects/"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/outro"
+assert_eq "0|link=missing" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "controle: com CLAUDE_CONFIG_DIR, o \$HOME/.claude não é olhado (link=missing)"
+assert_eq "" "$(file_of "$case_dir/err")" "link=missing: nada no stderr"
+# A colisão de pasta (D6): /x/meu_app e /x/meu-app caem na mesma pasta do claude (-x-meu-app).
+case_dir="$TEST_TMP/link_collision"
+mkdir -p "$case_dir/x/meu-app" "$case_dir/x/meu_app"
+assert_eq "$(dirname "$(conv_file /c "$case_dir/x/meu-app")")" "$(dirname "$(conv_file /c "$case_dir/x/meu_app")")" "guarda: meu-app e meu_app têm a mesma pasta no claude"
+link_conversation "$case_dir/cfg" "$case_dir/x/meu_app" "$case_dir/x/meu_app" > /dev/null
+link_check "$case_dir" "$case_dir/x/meu-app" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+assert_eq "0|link=other-cwd"$'\n'"cwd=$case_dir/x/meu_app" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "a conversa de meu_app, achada na pasta de meu-app: link=other-cwd com o cwd de lá"
+assert_eq "" "$(file_of "$case_dir/err")" "link=other-cwd: nada no stderr"
+link_check "$case_dir" "$case_dir/x/meu_app" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+link_ok "$case_dir" "$SESSION_ID" "controle: no próprio meu_app, a mesma conversa"
+# O mesmo nome de pasta, com outro pai: /a/proj e /b/proj têm pastas diferentes no claude.
+case_dir="$TEST_TMP/link_parent"
+mkdir -p "$case_dir/a/proj" "$case_dir/b/proj"
+link_conversation "$case_dir/cfg" "$case_dir/b/proj" "$case_dir/b/proj" > /dev/null
+link_check "$case_dir" "$case_dir/a/proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+assert_eq "0|link=missing" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "a conversa de /b/proj, colada em /a/proj: link=missing"
+# Sem cwd, ou com escape no cwd: unknown-cwd.
+case_dir="$TEST_TMP/link_unknown"
+proj="$case_dir/proj"
+mkdir -p "$proj"
+link_file="$(link_conversation "$case_dir/cfg" "$proj" "$proj")"
+printf '{"type":"custom-title","customTitle":"x","sessionId":"%s"}\n' "$SESSION_ID" > "$link_file"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+assert_eq "0|link=unknown-cwd" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "conversa sem cwd: link=unknown-cwd"
+link_record "${proj}\\u00e9" > "$link_file"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+assert_eq "0|link=unknown-cwd" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "cwd com escape do JSON: link=unknown-cwd (não é decodificado)"
+assert_eq "" "$(file_of "$case_dir/err")" "link=unknown-cwd: nada no stderr"
+# O projeto por um link simbólico: o claude grava o caminho físico, e o pwd -P também é físico.
+case_dir="$TEST_TMP/link_symlink"
+mkdir -p "$case_dir/real/proj"
+ln -s "$case_dir/real" "$case_dir/link"
+link_conversation "$case_dir/cfg" "$case_dir/real/proj" "$case_dir/real/proj" > /dev/null
+link_check "$case_dir" "$case_dir/link/proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+link_ok "$case_dir" "$SESSION_ID" "cwd por um link (lógico ≠ físico), cwd gravado físico"
+# Acento e espaço no caminho, nos três locales (o launcher força UTF-8).
+case_dir="$TEST_TMP/link_chars"
+proj="$case_dir/meu proj ação"
+mkdir -p "$proj"
+link_conversation "$case_dir/cfg" "$proj" "$proj" > /dev/null
+for locale_value in C POSIX C.UTF-8; do
+  link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg" LC_ALL="$locale_value" LANG="$locale_value"
+  link_ok "$case_dir" "$SESSION_ID" "acento e espaço no caminho, LC_ALL=$locale_value"
+done
+# A cadeia (NS-50, D7): session=<C>, e o age é o do arquivo de C, a sessão que vai ser retomada.
+case_dir="$TEST_TMP/link_chain"
+proj="$case_dir/proj"
+mkdir -p "$proj"
+chain_files "$case_dir/cfg" "$proj"
+link_folder="$(dirname "$(conv_file "$case_dir/cfg" "$proj")")"
+link_record "$proj" >> "$link_folder/$SESSION_ID.jsonl"
+touch -d '1 hour ago' "$link_folder/$SESSION_ID.jsonl" "$link_folder/$CHAIN_B.jsonl"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+link_ok "$case_dir" "$CHAIN_C" "cadeia de dois saltos: session=<C>"
+if [ -n "$(link_age_of "$case_dir")" ] && [ "$(link_age_of "$case_dir")" -lt 60 ]; then
+  echo "  OK: cadeia: o age é o do arquivo de C, recente ($(link_age_of "$case_dir") s), e não o de A (1 hora)"
+else
+  echo "  FAIL: cadeia: o age é o do arquivo de C (obtido: '$(link_age_of "$case_dir")')"
+  failures=$((failures + 1))
+fi
+touch -d '10 minutes ago' "$link_folder/$CHAIN_C.jsonl"
+touch "$link_folder/$SESSION_ID.jsonl"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+if [ -n "$(link_age_of "$case_dir")" ] && [ "$(link_age_of "$case_dir")" -ge 600 ]; then
+  echo "  OK: controle: C de 10 minutos e A de agora dão o age de C ($(link_age_of "$case_dir") s)"
+else
+  echo "  FAIL: controle: C de 10 minutos e A de agora dão o age de C (obtido: '$(link_age_of "$case_dir")')"
+  failures=$((failures + 1))
+fi
+# O cwd é conferido no arquivo do ID colado: com o cwd de outro projeto em A, a cadeia não salva.
+link_record "/outro" > "$link_folder/$SESSION_ID.jsonl"
+continued_record "$SESSION_ID" "$CHAIN_B" >> "$link_folder/$SESSION_ID.jsonl"
+link_record "$proj" >> "$link_folder/$CHAIN_C.jsonl"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg"
+assert_eq "0|link=other-cwd"$'\n'"cwd=/outro" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "o cwd vale o do arquivo do ID colado, não o da sessão final"
+# A data do arquivo que não dá para ler: mensagem no stderr e saída 1 (um stat falso que falha).
+case_dir="$TEST_TMP/link_stat"
+proj="$case_dir/proj"
+mkdir -p "$proj" "$case_dir/fakebin"
+link_conversation "$case_dir/cfg" "$proj" "$proj" > /dev/null
+printf '#!/usr/bin/env bash\nexit 1\n' > "$case_dir/fakebin/stat"
+chmod +x "$case_dir/fakebin/stat"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg" PATH="$case_dir/fakebin:$FIXTURES_BIN:$PATH"
+assert_eq "1|" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "stat que falha: saída 1 e nada no stdout"
+assert_contains "$(file_of "$case_dir/err")" "Erro: não consegui ler a data da conversa" "stat que falha: a mensagem no stderr"
+printf '#!/usr/bin/env bash\necho abc\n' > "$case_dir/fakebin/stat"
+link_check "$case_dir" "$proj" CLAUDE_CONFIG_DIR="$case_dir/cfg" PATH="$case_dir/fakebin:$FIXTURES_BIN:$PATH"
+assert_eq "1|" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "stat que responde algo que não é número: saída 1 e nada no stdout"
+# Argumentos: ausente, vazio, a mais, maiúsculo, ../x, curto e com quebra de linha.
+case_dir="$TEST_TMP/link_args"
+mkdir -p "$case_dir/proj"
+link_upper="$(printf '%s' "$SESSION_ID" | tr 'a-f' 'A-F')"
+for args in "--link-check" "--link-check $SESSION_ID x" "--link-check $SESSION_ID --check" "--link-check $link_upper" \
+  "--link-check ../x" "--link-check ${SESSION_ID%?}" "--link-check ${SESSION_ID}0"; do
+  # Lista de propósito: cada palavra é um argumento.
+  # shellcheck disable=SC2086
+  run_agent "$case_dir" "$case_dir/proj" -- $args
+  assert_eq "1" "$(file_of "$case_dir/rc")" "argumentos '$args': sai com 1"
+  assert_contains "$(file_of "$case_dir/err")" "$USAGE" "argumentos '$args': o uso no stderr"
+  assert_eq "" "$(file_of "$case_dir/out")" "argumentos '$args': nada no stdout"
+done
+for link_bad in "" "$SESSION_ID"$'\n'"$SESSION_ID" "x"$'\n'"$SESSION_ID"; do
+  run_agent "$case_dir" "$case_dir/proj" -- --link-check "$link_bad"
+  assert_eq "1|" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "--link-check com '${link_bad//$'\n'/\\n}': sai com 1 e nada no stdout"
+done
+assert_contains "$USAGE" "| --link-check <uuid>" "guarda: o uso desta suíte cita o --link-check"
 
 echo
 echo "== --resume: reabre a conversa pelo mesmo caminho do lançamento, sem prompt (NS-39) =="

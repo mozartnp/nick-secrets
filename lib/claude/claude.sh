@@ -118,6 +118,32 @@ claude_conversation_latest() {
   printf -v "$4" '%s' "$__claude_current"
 }
 
+# claude_conversation_cwd <file> <variable>: stores in <variable>, with printf -v, the cwd claude
+# wrote in the conversation <file> (NS-62, the link of a session opened out of the nick): the
+# "cwd":"..." of the first record that has one. claude writes the cwd in every message, and the
+# first is the folder the session was born in, the one that decides its project folder; the first
+# lines of a file (custom-title, agent-name, mode) have none. Only the first line with "cwd":"
+# is read, with grep -m1 -F (never the whole conversation). That line must have a single "cwd":"
+# (a "cwd" inside the text of a message is escaped, \"cwd\", so it never matches; a nested JSON
+# object with a "cwd", before or after the field of the record, does match, and then there is no
+# way to tell which one is the record's without decoding: the cwd is unknown, review of the NS-62).
+# Its value is taken only when it has no \ (a JSON escape: \", \\, \u...) and ends at a ":
+# nothing is decoded, decoding JSON in bash is the source of error the NS-62 points out.
+# Otherwise, and with a missing or unreadable file, <variable> is empty, and nothing goes to
+# stderr: it never fails. Like claude_conversation_file, this is the format of a claude internal
+# detail (accepted in the NS-62): a new claude may change it, and then the cwd is unknown and the
+# link is refused, never taken without the check (ABOUT.md, "Rust no projeto: vincular sessão
+# existente (NS-62)").
+claude_conversation_cwd() {
+  local __claude_line="" __claude_cwd=""
+  # grep exits with 1 with no line and with 2 on a missing or unreadable file: both give empty.
+  __claude_line="$(grep -m1 -F '"cwd":"' -- "$1" 2> /dev/null)" || __claude_line=""
+  if [ -n "$__claude_line" ]; then
+    __claude_cwd="$(printf '%s\n' "$__claude_line" | sed -n '/"cwd":".*"cwd":"/d; s/.*"cwd":"//; s/^\([^"\\]*\)".*/\1/p')"
+  fi
+  printf -v "$2" '%s' "$__claude_cwd"
+}
+
 # claude_permission_notice: prints (stdout) the fixed instruction, in PT-BR, that every session
 # opened by a nick tool gets by --append-system-prompt, before any other notice (NS-41): a refusal
 # by one of the deny/ask rules above (or a confirmation the user denied) is the user's decision,

@@ -34,9 +34,12 @@ pub fn selected_type(nick: &Nick) -> Option<&'static str> {
         .find(|label| screen.contains(&format!("> {label}")))
 }
 
+/// The line of the choice of the session (NS-62) that opens the field of a session to link.
+pub const LINK_CHOICE: &str = "Vincular sessão existente";
+
 /// On the menu, ↓ until `label` is selected (each ↓ waits for the selection to move), and
-/// Enter: its form.
-pub fn choose_type(nick: &mut Nick, label: &str) {
+/// Enter: the choice of the session (NS-62), with `Sessão nova` selected.
+pub fn choose_session(nick: &mut Nick, label: &str) {
     nick.wait_until("a type selected", || selected_type(nick).is_some());
     while selected_type(nick) != Some(label) {
         let before = selected_type(nick);
@@ -46,5 +49,16 @@ pub fn choose_type(nick: &mut Nick, label: &str) {
         });
     }
     nick.send(ENTER);
-    nick.wait_for(&format!("Tipo: {label}"));
+    nick.wait_for("> Sessão nova");
+}
+
+/// `choose_session` and Enter on `Sessão nova` (NS-62: one Enter more than before): the form of
+/// `label`. The choice shows `Tipo: <label>` too, so the wait is for the form without it.
+pub fn choose_type(nick: &mut Nick, label: &str) {
+    choose_session(nick, label);
+    nick.send(ENTER);
+    nick.wait_until(&format!("the form of {label}"), || {
+        let screen = nick.screen();
+        screen.contains(&format!("Tipo: {label}")) && !screen.contains(LINK_CHOICE)
+    });
 }

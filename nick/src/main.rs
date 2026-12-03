@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event};
 use nick::agent_session::{self, AgentEvent, AgentSession, SessionEvent};
 use nick::agents;
-use nick::app::{Action, AgentTerm, App, Focus};
+use nick::app::{Action, AgentTerm, App, Focus, Opening};
 use nick::db::Db;
 use nick::deps::Deps;
 use nick::editor::TerminalEditorRunner;
@@ -574,8 +574,13 @@ impl Shell {
                 precheck,
             } => {
                 let mut launcher = self.pty_launcher(guard)?;
-                self.app
-                    .open_agent(&project, &holder, kind, &log, precheck, &mut launcher);
+                self.app.open_agent(
+                    &project,
+                    &holder,
+                    Opening::Prompt { kind, log: &log },
+                    precheck,
+                    &mut launcher,
+                );
                 self.adopt_session(&mut launcher);
             }
             Action::CheckResume {
@@ -583,6 +588,39 @@ impl Shell {
                 agent,
                 jail,
             } => self.check_resume(guard, &project, &agent, jail)?,
+            // NS-62: the check of the link out of the PTY, then (a conversation not recent) the
+            // PTY of the linked agent, as `CheckResume`.
+            Action::CheckLink {
+                project,
+                holder,
+                kind,
+                session,
+                precheck,
+            } => {
+                let mut launcher = self.pty_launcher(guard)?;
+                self.app
+                    .check_link(&project, &holder, kind, &session, precheck, &mut launcher);
+                self.adopt_session(&mut launcher);
+            }
+            // NS-62: confirmed on the warning of a recent conversation.
+            Action::OpenLinked {
+                project,
+                holder,
+                kind,
+                session,
+                latest,
+                precheck,
+            } => {
+                let mut launcher = self.pty_launcher(guard)?;
+                let opening = Opening::Linked {
+                    stage: kind.stage(),
+                    session: &session,
+                    latest: &latest,
+                };
+                self.app
+                    .open_agent(&project, &holder, opening, precheck, &mut launcher);
+                self.adopt_session(&mut launcher);
+            }
             Action::Send(bytes) => {
                 if let Some(session) = self.shown_session() {
                     // Any key sent goes back to the live screen.

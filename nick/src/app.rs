@@ -302,6 +302,61 @@ impl Dialog {
         }
     }
 
+    /// The one-line text field in focus, the one a paste goes into (NS-67, D2): the field of
+    /// the dialogs of one field, the focused one of the new ticket (as `key_new_ticket`) and of
+    /// the form, only when it is a line (`Input::Line`: an editor field is not typed into).
+    /// `None` for every other dialog. No `_`: a new dialog must decide.
+    pub fn text_field_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Dialog::AddPath { input }
+            | Dialog::EditTitle { input, .. }
+            | Dialog::EditEpicTitle { input, .. }
+            | Dialog::EditEpicId { input, .. }
+            | Dialog::EditId { input, .. }
+            | Dialog::RejectReason { input, .. }
+            | Dialog::LinkSession { input, .. } => Some(input),
+            Dialog::NewTicket {
+                title,
+                jira_id,
+                focus,
+                ..
+            } => Some(match focus {
+                TicketField::Title => title,
+                TicketField::JiraId => jira_id,
+            }),
+            Dialog::StageForm {
+                kind,
+                values,
+                focus,
+                ..
+            } => kind
+                .fields()
+                .get(*focus)
+                .filter(|field| field.input == Input::Line)
+                .and_then(|_| values.get_mut(*focus)),
+            Dialog::NeedsConfig { .. }
+            | Dialog::ConfirmRemove { .. }
+            | Dialog::ConfirmHide { .. }
+            | Dialog::ConfirmHideEpic { .. }
+            | Dialog::ConfirmEditEpicId { .. }
+            | Dialog::MoveTicket { .. }
+            | Dialog::ChooseType { .. }
+            | Dialog::ChooseSession { .. }
+            | Dialog::ConfirmLinkInUse { .. }
+            | Dialog::ConfirmPrompt { .. }
+            | Dialog::AgentError { .. }
+            | Dialog::ConfirmEndAgent { .. }
+            | Dialog::ConfirmJailToggle { .. }
+            | Dialog::ConversationLost { .. }
+            | Dialog::ConfirmArchive { .. }
+            | Dialog::ConfirmQuit
+            | Dialog::CaptureShortcut { .. }
+            | Dialog::ChooseTicketStage { .. }
+            | Dialog::ConfirmStageChange { .. }
+            | Dialog::ConfirmEditId { .. } => None,
+        }
+    }
+
     /// Whether the action the dialog confirms has no way back (NS-46): its border is red
     /// (`ui::IRREVERSIBLE_COLOR`). Exhaustive, without `_`: a new dialog must decide.
     pub fn irreversible(&self) -> bool {
@@ -3092,16 +3147,7 @@ impl App {
             KeyCode::Enter if fields[focus].input == Input::Editor => {
                 action = Action::EditDescription;
             }
-            KeyCode::Enter => match stages::render_args(kind, &values) {
-                Ok(_) => {
-                    self.status = None;
-                    action = Action::RenderPrompt;
-                }
-                Err(refusal) => {
-                    self.status = Some(refusal.message);
-                    focus = refusal.field;
-                }
-            },
+            KeyCode::Enter => action = submit_form(kind, &values, &mut focus, &mut self.status),
             // An editor field is not typed into: Enter opens the editor.
             _ if fields[focus].input == Input::Line => {
                 edit_text(&mut values[focus], key);
@@ -3122,10 +3168,13 @@ impl App {
 
     /// `Action::EditDescription`: the editor on the focused field of the form, with its current
     /// text (plan D8 of NS-35). A text fills the field and the focus goes to the next one; an
-    /// empty file (or one with only line breaks) leaves it empty, with the message of
-    /// `read_via_editor`, and the operator decides (Enter opens it again, Esc gives up: unlike the
-    /// script, no loop); an editor that does not open says why.
-    pub fn edit_description(&mut self, runner: &mut dyn EditorRunner) {
+    /// empty file (or one with only line breaks) leaves it empty: on a required field with the
+    /// message of `read_via_editor`, and the operator decides (Enter opens it again, Esc gives
+    /// up: unlike the script, no loop); on an optional one (NS-67, D6) with no message, the focus
+    /// going on as with a text. An editor that does not open says why. A form with no line field
+    /// (the PO discussion, NS-67, D7) has no Enter to send it: a text saved goes on to the send
+    /// (`submit_form`, the action of the Enter on a line field), which the loop carries out.
+    pub fn edit_description(&mut self, runner: &mut dyn EditorRunner) -> Action {
         let Some(Dialog::StageForm {
             kind,
             values,
@@ -3133,16 +3182,25 @@ impl App {
             ..
         }) = self.dialog.as_mut()
         else {
-            return;
+            return Action::None;
         };
+        let kind = *kind;
         let fields = kind.fields();
         let Some(field) = fields.get(*focus).filter(|f| f.input == Input::Editor) else {
-            return;
+            return Action::None;
         };
         let label = stages::field_label(field, "");
         match runner.edit(&label, &values[*focus]) {
             EditorOutcome::Text(text) if !text.is_empty() => {
                 values[*focus] = text;
+                self.status = None;
+                if fields.iter().all(|f| f.input != Input::Line) {
+                    return submit_form(kind, values, focus, &mut self.status);
+                }
+                *focus = (*focus + 1) % fields.len();
+            }
+            EditorOutcome::Text(_) | EditorOutcome::Empty if field.rule == Rule::Optional => {
+                values[*focus].clear();
                 *focus = (*focus + 1) % fields.len();
                 self.status = None;
             }
@@ -3154,6 +3212,7 @@ impl App {
                 self.status = Some(format!("Não consegui abrir o editor {editor}: {error}."));
             }
         }
+        Action::None
     }
 
     /// `Action::RenderPrompt`: `bin/nick-agent --render` with the answers of the form (the
@@ -3570,13 +3629,34 @@ impl App {
         self.focus == Focus::Terminal && self.shown.is_some()
     }
 
-    /// A paste: with the focus on the terminal it goes to the program (bracketed and cleaned
-    /// when the program asked for it); on the list nothing (bracketed paste is only on there).
+    /// A paste (the bracketed paste of the outer terminal is on the whole time the TUI is,
+    /// NS-67): with the focus on the terminal it goes to the program (bracketed and cleaned when
+    /// the program asked for it); in the one-line field in focus of a dialog
+    /// (`Dialog::text_field_mut`) it is typed as one line (`paste_line`), with what the typing
+    /// recomputes after it; anywhere else (the tree, a confirmation, a choice, an editor field)
+    /// it is dropped with no message, on purpose: a paste is never taken as keys.
     pub fn handle_paste(&mut self, text: &str) -> Action {
-        if !self.on_terminal() {
-            return Action::None;
+        if self.on_terminal() {
+            return Action::Send(keys::encode_paste(text, self.agent_term.bracketed_paste));
         }
-        Action::Send(keys::encode_paste(text, self.agent_term.bracketed_paste))
+        let Some(dialog) = self.dialog.as_mut() else {
+            return Action::None;
+        };
+        let Some(field) = dialog.text_field_mut() else {
+            return Action::None;
+        };
+        paste_line(field, text);
+        if let Dialog::StageForm {
+            project,
+            kind,
+            values,
+            plan_missing: missing,
+            ..
+        } = dialog
+        {
+            *missing = plan_missing(project, *kind, values);
+        }
+        Action::None
     }
 
     /// A mouse event over `area` (the agent's terminal on the screen), with the focus on the
@@ -4092,6 +4172,29 @@ fn plan_missing(project: &Path, kind: StageType, values: &[String]) -> bool {
     plan.is_empty() && tickets::jira_id_valid(id) && !docs::artifacts(project, id).plan
 }
 
+/// The send of the form of `kind` (the Enter on a line field and, NS-67, the text saved in the
+/// editor of a form with no line field): the answers pass (`stages::render_args`) →
+/// `Action::RenderPrompt`, with the bar cleared; a refusal → its message on the bar and the focus
+/// on its field, and nothing to do.
+fn submit_form(
+    kind: StageType,
+    values: &[String],
+    focus: &mut usize,
+    status: &mut Option<String>,
+) -> Action {
+    match stages::render_args(kind, values) {
+        Ok(_) => {
+            *status = None;
+            Action::RenderPrompt
+        }
+        Err(refusal) => {
+            *status = Some(refusal.message);
+            *focus = refusal.field;
+            Action::None
+        }
+    }
+}
+
 /// The typing of a one-line text field: Backspace erases the last character, and a character
 /// without Ctrl/Alt is appended. Returns true when the key changed the text.
 fn edit_text(text: &mut String, key: KeyEvent) -> bool {
@@ -4106,6 +4209,26 @@ fn edit_text(text: &mut String, key: KeyEvent) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// A paste into a one-line text field (NS-67, D3), the sibling of `edit_text`: each line break
+/// (`\n`, `\r`, and `\r\n` counted as one) and each tab becomes one space, any other control
+/// character (`char::is_control`: C0, DEL, C1, the ESC included, as `keys::encode_paste` drops
+/// inside the brackets) is dropped, and the result is appended at the end of `text`, where the
+/// cursor of the fields always is. Nothing is trimmed: the send trims, as for typed text.
+fn paste_line(text: &mut String, pasted: &str) {
+    let mut chars = pasted.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                text.push(' ');
+            }
+            '\n' | '\t' => text.push(' '),
+            c if c.is_control() => {}
+            c => text.push(c),
+        }
     }
 }
 
@@ -5536,9 +5659,12 @@ pub(crate) mod tests {
         }
 
         /// Fills the empty required fields of the form (a line: `Resposta`; the editor:
-        /// `Descrição longa`), going back to the first field, and Enter there: the action.
+        /// `Descrição longa`), going back to the first field, and Enter there: the action. A form
+        /// with no line field (the PO discussion, NS-67) has no Enter that sends: the action is
+        /// the one of its last editor (the send of the text saved).
         fn fill_and_enter(&mut self) -> Action {
             let (kind, values, _) = self.form();
+            let mut saved = Action::None;
             for (i, field) in kind.fields().iter().enumerate() {
                 while self.form().2 != i {
                     self.key(KeyCode::Tab);
@@ -5553,9 +5679,12 @@ pub(crate) mod tests {
                         assert_eq!(self.key(KeyCode::Enter), Action::EditDescription);
                         let mut editor =
                             FakeEditor::new(vec![EditorOutcome::Text("Descrição longa".into())]);
-                        self.app.edit_description(&mut editor);
+                        saved = self.app.edit_description(&mut editor);
                     }
                 }
+            }
+            if kind.fields().iter().all(|field| field.input != Input::Line) {
+                return saved;
             }
             while self.form().2 != 0 {
                 self.key(KeyCode::Tab);
@@ -11256,8 +11385,9 @@ pub(crate) mod tests {
         let form_line: fn() -> Fixture = || {
             let (mut f, _) = with_agents();
             f.g(&mut FakeLauncher::new(false));
-            f.pick(StageType::PoDiscussion);
-            let line = StageType::PoDiscussion
+            // NS-67: the PO discussion has no line field any more; the PO has its title.
+            f.pick(StageType::Po);
+            let line = StageType::Po
                 .fields()
                 .iter()
                 .position(|field| field.input == Input::Line)
@@ -12625,12 +12755,10 @@ pub(crate) mod tests {
             assert_eq!(self.link_input(), "");
         }
 
-        /// Types `pasted` in the field (each character as a key, as a paste outside the
-        /// terminal arrives) and Enter: the action.
+        /// Pastes `pasted` in the field (since the NS-67 a paste arrives whole, `handle_paste`:
+        /// one line, each line break and tab a space) and Enter: the action.
         fn paste_link(&mut self, pasted: &str) -> Action {
-            for c in pasted.chars() {
-                assert_eq!(self.ch(c), Action::None);
-            }
+            assert_eq!(self.app.handle_paste(pasted), Action::None);
             self.key(KeyCode::Enter)
         }
 
@@ -13263,5 +13391,599 @@ pub(crate) mod tests {
         assert_eq!(f.app.selected, node, "the same node");
         assert_eq!(f.epic_node("EPIC-9"), node);
         assert!(f.row_of(node) < f.row_of(top), "EPIC-9 on top");
+    }
+
+    // ---- NS-67: a paste in a one-line field ----
+
+    /// D3: each line break (`\r\n` counted as one) and each tab becomes one space, the other
+    /// control characters are dropped, and the result is appended, with nothing trimmed.
+    #[test]
+    fn a_paste_becomes_one_line_appended_to_the_field() {
+        let pasted = |field: &str, text: &str| {
+            let mut field = field.to_string();
+            paste_line(&mut field, text);
+            field
+        };
+        assert_eq!(pasted("", "a\nb"), "a b");
+        assert_eq!(pasted("", "a\r\nb"), "a b", "one space for \\r\\n");
+        assert_eq!(pasted("", "a\rb"), "a b");
+        assert_eq!(pasted("", "a\tb"), "a b");
+        assert_eq!(pasted("", "a\n\nb"), "a  b", "one space per break");
+        assert_eq!(pasted("", "a\r\n\r\nb"), "a  b");
+        assert_eq!(pasted("", "a\x1b[201~b"), "a[201~b", "the ESC is dropped");
+        assert_eq!(
+            pasted("", "a\x7f\u{9b}\x00b"),
+            "ab",
+            "DEL, C1 and NUL dropped"
+        );
+        assert_eq!(pasted("", "ação"), "ação");
+        assert_eq!(pasted("ab", "cd"), "abcd", "appended at the end");
+        assert_eq!(pasted("ab", ""), "ab", "an empty paste changes nothing");
+        assert_eq!(pasted("", " a \n"), " a  ", "no trim");
+    }
+
+    /// Every row of every table of the database, to see that a paste changed nothing.
+    fn db_dump(f: &Fixture) -> Vec<String> {
+        let conn = f.app.db.connection();
+        let mut tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        tables.retain(|t| !t.starts_with("sqlite_"));
+        let mut dump = Vec::new();
+        for table in tables {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                .unwrap();
+            let columns = stmt.column_count();
+            let rows: Vec<String> = stmt
+                .query_map([], |row| {
+                    Ok((0..columns)
+                        .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            dump.extend(rows.into_iter().map(|row| format!("{table}: {row}")));
+        }
+        dump
+    }
+
+    /// The precheck of the dialogs built by hand.
+    fn some_precheck() -> Precheck {
+        Precheck {
+            jail: true,
+            jira: true,
+            sentry: true,
+            jira_url: None,
+            warning: None,
+        }
+    }
+
+    /// A project `proj` with the ticket NS-1, the epic EPIC-1 and a stopped agent of NS-1 (a
+    /// row of another nick), on the tree: every kind of node.
+    fn with_every_node() -> (Fixture, PathBuf, i64) {
+        let (mut f, p) = with_agents();
+        f.new_epic("Épico", "EPIC-1");
+        let agent = f.foreign_agent("NS-1", "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b");
+        (f, p, agent)
+    }
+
+    /// Each dialog with a one-line field, with `text` in it, the focus on it (the form of the
+    /// Tech Leader on its title; the new ticket on each field).
+    fn one_line_dialogs(f: &Fixture, p: &Path, text: &str) -> Vec<Dialog> {
+        let ticket = f.ticket_of("NS-1");
+        let epic = f.epic_of("EPIC-1");
+        let t = text.to_string();
+        vec![
+            Dialog::AddPath { input: t.clone() },
+            Dialog::NewTicket {
+                project_id: ticket.project_id,
+                item: NewItem::Ticket { epic_id: None },
+                title: t.clone(),
+                jira_id: "NS-7".into(),
+                focus: TicketField::Title,
+            },
+            Dialog::NewTicket {
+                project_id: ticket.project_id,
+                item: NewItem::Epic,
+                title: "Título".into(),
+                jira_id: t.clone(),
+                focus: TicketField::JiraId,
+            },
+            Dialog::EditTitle {
+                ticket: ticket.clone(),
+                input: t.clone(),
+            },
+            Dialog::EditEpicTitle {
+                epic: epic.clone(),
+                input: t.clone(),
+            },
+            Dialog::EditEpicId {
+                epic: epic.clone(),
+                input: t.clone(),
+            },
+            Dialog::EditId {
+                ticket: ticket.clone(),
+                input: t.clone(),
+            },
+            Dialog::RejectReason {
+                ticket: ticket.clone(),
+                input: t.clone(),
+            },
+            Dialog::LinkSession {
+                project: p.to_path_buf(),
+                holder: (&ticket).into(),
+                precheck: some_precheck(),
+                kind: StageType::Review,
+                input: t.clone(),
+            },
+            Dialog::StageForm {
+                project: p.to_path_buf(),
+                holder: (&ticket).into(),
+                precheck: some_precheck(),
+                kind: StageType::TechLeader,
+                values: vec!["NS-1".into(), t.clone(), "descrição".into()],
+                focus: 1,
+                plan_missing: false,
+            },
+        ]
+    }
+
+    /// Every dialog with no text field in focus: the confirmations, the choices, the alerts,
+    /// the capture of the shortcut, and the forms with the focus on an editor field.
+    fn dialogs_without_a_line(f: &Fixture, p: &Path, agent: i64) -> Vec<Dialog> {
+        let ticket = f.ticket_of("NS-1");
+        let epic = f.epic_of("EPIC-1");
+        let project = f.app.selected_project().unwrap().clone();
+        let stored = f.app.db.get_agent(agent).unwrap().unwrap();
+        let holder: Holder = (&ticket).into();
+        let form = |kind: StageType, values: Vec<&str>, focus: usize| Dialog::StageForm {
+            project: p.to_path_buf(),
+            holder: holder.clone(),
+            precheck: some_precheck(),
+            kind,
+            values: values.into_iter().map(str::to_string).collect(),
+            focus,
+            plan_missing: false,
+        };
+        vec![
+            Dialog::NeedsConfig {
+                dir: p.to_path_buf(),
+                focus: Button::Cancel,
+                note: None,
+            },
+            Dialog::ConfirmRemove {
+                project,
+                tickets: 1,
+                agents: 1,
+                live: 0,
+                epics: 1,
+            },
+            Dialog::ConfirmHide {
+                ticket: ticket.clone(),
+            },
+            Dialog::ConfirmHideEpic {
+                epic: epic.clone(),
+                tickets: 0,
+            },
+            Dialog::ConfirmEditEpicId {
+                epic: epic.clone(),
+                new: "EPIC-2".into(),
+                moves: false,
+            },
+            Dialog::MoveTicket {
+                ticket: ticket.clone(),
+                choices: vec![None, Some(epic.clone())],
+                index: 0,
+            },
+            Dialog::ChooseType {
+                project: p.to_path_buf(),
+                holder: holder.clone(),
+                precheck: some_precheck(),
+                types: StageType::menu(true, true),
+                index: 0,
+            },
+            Dialog::ChooseSession {
+                project: p.to_path_buf(),
+                holder: holder.clone(),
+                precheck: some_precheck(),
+                kind: StageType::Review,
+                index: 0,
+            },
+            Dialog::ConfirmLinkInUse {
+                project: p.to_path_buf(),
+                holder: holder.clone(),
+                precheck: some_precheck(),
+                kind: StageType::Review,
+                session: LINK_ID.into(),
+                latest: LINK_ID.into(),
+                age: 1,
+            },
+            form(StageType::Po, vec!["Título", ""], 1),
+            form(StageType::PoDiscussion, vec![""], 0),
+            form(StageType::PoJira, vec!["https://j/1", ""], 1),
+            form(StageType::PoSentry, vec!["https://s/1", ""], 1),
+            form(StageType::TechLeader, vec!["NS-1", "Título", ""], 2),
+            form(StageType::TechLeaderJira, vec!["https://j/1", ""], 1),
+            Dialog::ConfirmPrompt {
+                project: p.to_path_buf(),
+                holder: holder.clone(),
+                precheck: some_precheck(),
+                kind: StageType::Review,
+                rendered: rendered(3),
+                scroll: 0,
+            },
+            Dialog::AgentError {
+                message: "falhou".into(),
+            },
+            Dialog::ConfirmEndAgent {
+                id: agent,
+                name: stored.name.clone(),
+            },
+            Dialog::ConfirmJailToggle {
+                id: agent,
+                name: stored.name.clone(),
+                release: true,
+            },
+            Dialog::ConversationLost {
+                project: p.to_path_buf(),
+                agent: stored.clone(),
+                holder: holder.clone(),
+                precheck: some_precheck(),
+            },
+            Dialog::ConfirmArchive {
+                agent: stored.clone(),
+            },
+            Dialog::ConfirmQuit,
+            Dialog::CaptureShortcut { first: None },
+            Dialog::ChooseTicketStage {
+                ticket: ticket.clone(),
+                index: 0,
+            },
+            Dialog::ConfirmStageChange {
+                ticket: ticket.clone(),
+                to: TicketStage::Rejected,
+                reason: Some("motivo".into()),
+                live: Vec::new(),
+            },
+            Dialog::ConfirmEditId {
+                ticket,
+                new: "NS-9".into(),
+                moves: false,
+            },
+        ]
+    }
+
+    /// A paste with the shortcuts of the tree and of the confirmations, and line breaks.
+    const SHORTCUT_PASTE: &str = "x\no\nr\nm\ns\nq\n\r\n";
+
+    /// D2: in each dialog with a one-line field in focus, the paste goes into that field, as one
+    /// line, appended; the dialog stays open, no action, nothing in the database changes.
+    #[test]
+    fn a_paste_goes_into_the_one_line_field_in_focus() {
+        let (mut f, p, _) = with_every_node();
+        let before = one_line_dialogs(&f, &p, "ab");
+        let after = one_line_dialogs(&f, &p, "abx r m s");
+        assert_eq!(before.len(), after.len());
+        for (dialog, expected) in before.into_iter().zip(after) {
+            let db = db_dump(&f);
+            f.app.status = None;
+            f.app.dialog = Some(dialog.clone());
+            assert_eq!(f.app.handle_paste("x\nr m\ns"), Action::None, "{dialog:?}");
+            assert_eq!(f.app.dialog, Some(expected), "{dialog:?}");
+            assert_eq!(db_dump(&f), db, "{dialog:?}: the database is the same");
+            assert_eq!(f.status(), None, "{dialog:?}: no message");
+        }
+    }
+
+    /// D2: the paste after typing, in the real form of the Tech Leader (its title): joined to
+    /// the typed text, as one line.
+    #[test]
+    fn a_paste_after_typing_joins_the_text_in_the_form() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.pick(StageType::TechLeader);
+        f.key(KeyCode::Tab);
+        f.type_text("Tí");
+        assert_eq!(f.app.handle_paste("tulo\r\ncolado\n"), Action::None);
+        assert_eq!(
+            f.form(),
+            (
+                StageType::TechLeader,
+                vec!["NS-1".into(), "Título colado ".into(), String::new()],
+                1
+            )
+        );
+    }
+
+    /// D2: a paste in the ID of the form of Dev and Review updates the warning of the missing
+    /// plan, as the typing does.
+    #[test]
+    fn a_paste_in_the_id_updates_the_warning_of_the_plan() {
+        for kind in [StageType::Development, StageType::Review] {
+            let (mut f, p) = with_agents();
+            let docs = p.join(".nick/docs/NS-1");
+            fs::create_dir_all(&docs).unwrap();
+            fs::write(docs.join("plan.md"), "# plano\n").unwrap();
+            f.g(&mut FakeLauncher::new(true));
+            f.pick(kind);
+            assert!(!f.plan_missing(), "with the plan");
+            f.key(KeyCode::Backspace);
+            assert!(f.plan_missing(), "NS- has no plan");
+            assert_eq!(f.app.handle_paste("1"), Action::None);
+            assert_eq!(f.form().1[0], "NS-1");
+            assert!(!f.plan_missing(), "{kind:?}: the paste completed the ID");
+            assert_eq!(f.app.handle_paste("0"), Action::None);
+            assert!(f.plan_missing(), "{kind:?}: NS-10 has no plan");
+        }
+    }
+
+    /// D2: with the focus on an editor field (or on no text field), the paste is ignored with
+    /// no message: the dialog, the focus, the selection and the database stay.
+    #[test]
+    fn a_paste_without_a_one_line_field_changes_nothing() {
+        let (mut f, p, agent) = with_every_node();
+        for dialog in dialogs_without_a_line(&f, &p, agent) {
+            let db = db_dump(&f);
+            let (focus, selected) = (f.app.focus, f.app.selected);
+            f.app.status = None;
+            f.app.dialog = Some(dialog.clone());
+            assert_eq!(
+                f.app.handle_paste(SHORTCUT_PASTE),
+                Action::None,
+                "{dialog:?}"
+            );
+            assert_eq!(f.app.dialog, Some(dialog.clone()), "{dialog:?}");
+            assert_eq!(
+                (f.app.focus, f.app.selected),
+                (focus, selected),
+                "{dialog:?}"
+            );
+            assert_eq!(db_dump(&f), db, "{dialog:?}: the database is the same");
+            assert_eq!(f.status(), None, "{dialog:?}: no message");
+        }
+    }
+
+    /// Step 3 of the plan: on the tree with no dialog, on each kind of node, a paste with the
+    /// shortcuts is never taken as keys.
+    #[test]
+    fn a_paste_on_the_tree_is_never_a_shortcut() {
+        let (mut f, _, agent) = with_every_node();
+        let ticket = f.tnode("NS-1");
+        let epic = f.epic_node("EPIC-1");
+        let project = NodeId::Project(f.app.selected_project().unwrap().id);
+        let nodes = [
+            NodeId::Module(ModuleKind::AutoScrum),
+            project,
+            epic,
+            ticket,
+            Fixture::anode(agent),
+        ];
+        for node in nodes {
+            f.app.dialog = None;
+            f.select(node);
+            assert_eq!(f.app.selected, node);
+            let db = db_dump(&f);
+            let (focus, screen, status) = (f.app.focus, f.app.screen, f.app.status.clone());
+            assert_eq!(f.app.handle_paste(SHORTCUT_PASTE), Action::None, "{node:?}");
+            assert_eq!(f.app.dialog, None, "{node:?}: no dialog opened");
+            assert_eq!(
+                (
+                    f.app.focus,
+                    f.app.selected,
+                    f.app.screen,
+                    f.app.status.clone()
+                ),
+                (focus, node, screen, status),
+                "{node:?}"
+            );
+            assert_eq!(db_dump(&f), db, "{node:?}: the database is the same");
+        }
+        // Positive control: a key of the paste typed does act (`m` on the ticket opens "Mudar
+        // etapa").
+        f.select(ticket);
+        assert_eq!(f.ch('m'), Action::None);
+        assert!(
+            matches!(f.app.dialog, Some(Dialog::ChooseTicketStage { .. })),
+            "the typed `m` opens a dialog: {:?}",
+            f.app.dialog
+        );
+    }
+
+    /// D2: every dialog that takes text has a field for the paste (but the form with the focus
+    /// on an editor field), and every one that does not has none.
+    #[test]
+    fn the_field_of_the_paste_follows_takes_text() {
+        let (f, p, agent) = with_every_node();
+        for mut dialog in one_line_dialogs(&f, &p, "ab") {
+            assert!(dialog.takes_text(), "{dialog:?}");
+            assert_eq!(
+                dialog.text_field_mut().map(|s| s.clone()),
+                Some("ab".to_string())
+            );
+        }
+        for mut dialog in dialogs_without_a_line(&f, &p, agent) {
+            let editor_form = matches!(dialog, Dialog::StageForm { .. });
+            assert_eq!(dialog.takes_text(), editor_form, "{dialog:?}");
+            let name = format!("{dialog:?}");
+            assert_eq!(dialog.text_field_mut(), None, "{name}");
+        }
+    }
+
+    // ---- NS-67: the long fields in the editor ----
+
+    /// D6: an optional editor field (PO Jira, PO Sentry, Tech Leader Jira) left empty in the
+    /// editor is empty with no message, and the focus goes on as with a text; a text is kept.
+    #[test]
+    fn an_empty_editor_on_an_optional_field_sends_nothing_and_says_nothing() {
+        let flags = Precheck {
+            jail: false,
+            jira: true,
+            sentry: true,
+            jira_url: None,
+            warning: None,
+        };
+        for kind in [
+            StageType::PoJira,
+            StageType::PoSentry,
+            StageType::TechLeaderJira,
+        ] {
+            for outcome in [EditorOutcome::Empty, EditorOutcome::Text(String::new())] {
+                let (mut f, _) = with_agents();
+                let mut launcher = FakeLauncher::new(false);
+                launcher.check = Ok(flags.clone());
+                f.g(&mut launcher);
+                f.pick(kind);
+                f.type_text("https://j/1");
+                f.key(KeyCode::Tab);
+                assert_eq!(f.key(KeyCode::Enter), Action::EditDescription, "{kind:?}");
+                let mut editor =
+                    FakeEditor::new(vec![EditorOutcome::Text("velho".into()), outcome]);
+                // A text first, then the empty editor clears it.
+                assert_eq!(f.app.edit_description(&mut editor), Action::None);
+                assert_eq!(f.form().1[1], "velho");
+                assert_eq!(f.form().2, 0, "{kind:?}: the focus goes on");
+                f.key(KeyCode::Tab);
+                assert_eq!(f.app.edit_description(&mut editor), Action::None);
+                let label = kind.fields()[1].label;
+                assert!(label.ends_with("(opcional: editor vazio não envia nada)"));
+                assert_eq!(
+                    editor.calls,
+                    [
+                        (label.to_string(), String::new()),
+                        (label.to_string(), "velho".to_string())
+                    ]
+                );
+                assert_eq!(
+                    f.form(),
+                    (kind, vec!["https://j/1".into(), String::new()], 0),
+                    "{kind:?}: empty, and the focus goes on"
+                );
+                assert_eq!(f.status(), None, "{kind:?}: no message");
+                // Enter on the link sends without the optional field.
+                assert_eq!(f.key(KeyCode::Enter), Action::RenderPrompt, "{kind:?}");
+            }
+        }
+    }
+
+    /// D7: the form of the PO discussion has only its subject, in the editor: a text saved goes
+    /// on to the send, as the Enter on a line field does.
+    #[test]
+    fn the_subject_saved_in_the_editor_goes_on_to_the_send() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.pick(StageType::PoDiscussion);
+        assert_eq!(f.form(), (StageType::PoDiscussion, vec![String::new()], 0));
+        f.ch('x');
+        assert_eq!(f.form().1, [""], "the subject is not typed into");
+        assert_eq!(f.key(KeyCode::Enter), Action::EditDescription);
+        let mut editor = FakeEditor::new(vec![EditorOutcome::Text("a\nb".into())]);
+        assert_eq!(f.app.edit_description(&mut editor), Action::RenderPrompt);
+        assert_eq!(
+            editor.calls,
+            [("Assunto para discutir".to_string(), String::new())]
+        );
+        assert_eq!(f.form(), (StageType::PoDiscussion, vec!["a\nb".into()], 0));
+        assert_eq!(f.status(), None);
+        // The loop carries the action out: the preview, with the subject as it is.
+        f.app.render_prompt(&mut launcher);
+        assert!(matches!(f.app.dialog, Some(Dialog::ConfirmPrompt { .. })));
+        assert_eq!(
+            launcher.renders[0].2.answers,
+            [("--title", "a\nb".to_string())]
+        );
+    }
+
+    /// D7 with what the send refuses: an empty editor, a subject of only blanks and an editor
+    /// that does not open stay in the form, with the message, and send nothing.
+    #[test]
+    fn an_empty_or_blank_subject_is_refused_and_not_sent() {
+        let cases = [
+            (
+                EditorOutcome::Empty,
+                "Esse campo é obrigatório, tente de novo.",
+                "",
+            ),
+            (
+                EditorOutcome::Text(String::new()),
+                "Esse campo é obrigatório, tente de novo.",
+                "",
+            ),
+            (
+                EditorOutcome::Text("  \n\t".into()),
+                "Esse campo é obrigatório: Assunto para discutir.",
+                "  \n\t",
+            ),
+            (
+                EditorOutcome::Failed {
+                    editor: "vim".into(),
+                    error: "comando não encontrado".into(),
+                },
+                "Não consegui abrir o editor vim: comando não encontrado.",
+                "",
+            ),
+        ];
+        for (outcome, message, kept) in cases {
+            let (mut f, _) = with_agents();
+            let mut launcher = FakeLauncher::new(false);
+            f.g(&mut launcher);
+            f.pick(StageType::PoDiscussion);
+            assert_eq!(f.key(KeyCode::Enter), Action::EditDescription);
+            let mut editor = FakeEditor::new(vec![outcome.clone()]);
+            assert_eq!(
+                f.app.edit_description(&mut editor),
+                Action::None,
+                "{outcome:?}"
+            );
+            assert_eq!(f.status(), Some(message), "{outcome:?}");
+            assert_eq!(
+                f.form(),
+                (StageType::PoDiscussion, vec![kept.to_string()], 0),
+                "{outcome:?}"
+            );
+            assert!(launcher.renders.is_empty(), "{outcome:?}: nothing rendered");
+        }
+    }
+
+    /// D7 only for a form with no line field: in the other forms the text of the editor still
+    /// only moves the focus, and the Enter on a line field sends.
+    #[test]
+    fn a_text_of_the_editor_does_not_send_a_form_with_a_line() {
+        for (kind, at) in [
+            (StageType::Po, 1),
+            (StageType::TechLeader, 2),
+            (StageType::PoJira, 1),
+        ] {
+            let flags = Precheck {
+                jail: false,
+                jira: true,
+                sentry: true,
+                jira_url: None,
+                warning: None,
+            };
+            let (mut f, _) = with_agents();
+            let mut launcher = FakeLauncher::new(false);
+            launcher.check = Ok(flags);
+            f.g(&mut launcher);
+            f.pick(kind);
+            while f.form().2 != at {
+                f.key(KeyCode::Tab);
+            }
+            let mut editor = FakeEditor::new(vec![EditorOutcome::Text("texto".into())]);
+            assert_eq!(
+                f.app.edit_description(&mut editor),
+                Action::None,
+                "{kind:?}"
+            );
+            assert_eq!(f.form().2, 0, "{kind:?}: the next field");
+        }
     }
 }

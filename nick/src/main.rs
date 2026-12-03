@@ -233,7 +233,7 @@ fn run(app: App, editor: Option<OsString>) -> io::Result<Option<i32>> {
         sizes: HashMap::new(),
         tx,
         shown: None,
-        agent_modes: false,
+        mouse_mode: false,
         exit_error: None,
         editor,
     };
@@ -258,8 +258,9 @@ struct Shell {
     tx: Sender<LoopEvent>,
     /// The shown agent the loop knows of (to see when it changes).
     shown: Option<i64>,
-    /// Whether the mouse capture and the bracketed paste are on (with the focus on a terminal).
-    agent_modes: bool,
+    /// Whether the mouse capture is on (with the focus on a terminal). The bracketed paste is
+    /// not here: it is on the whole time the TUI is (NS-67, `TerminalGuard`).
+    mouse_mode: bool,
     /// The error of the database when every agent was ended on the way out (`end_all`).
     exit_error: Option<String>,
     /// The value of EDITOR (the editor of the long texts of the stage forms).
@@ -431,9 +432,10 @@ impl Shell {
 
     /// After anything that may have changed the state of the app: when the shown agent
     /// changed, the text of the one that stopped being shown is kept (the rule of the mark);
-    /// the modes of the outer terminal follow the focus; and every session whose area changed
-    /// (a resize, the status or the help taking another number of rows, the list getting
-    /// split) gets its new size, from the same `layout` the drawing uses.
+    /// the mouse capture of the outer terminal follows the focus (the bracketed paste is on the
+    /// whole time, NS-67); and every session whose area changed (a resize, the status or the
+    /// help taking another number of rows, the list getting split) gets its new size, from the
+    /// same `layout` the drawing uses.
     fn after_change(&mut self, guard: &mut TerminalGuard) -> io::Result<()> {
         let shown = self.app.shown();
         if shown != self.shown {
@@ -445,14 +447,14 @@ impl Shell {
             }
             self.shown = shown;
         }
-        let modes = self.app.focus() == Focus::Terminal && shown.is_some();
-        if modes != self.agent_modes {
-            if modes {
-                terminal::enter_agent_modes()?;
+        let mouse = self.app.focus() == Focus::Terminal && shown.is_some();
+        if mouse != self.mouse_mode {
+            if mouse {
+                terminal::enter_mouse_mode()?;
             } else {
-                terminal::leave_agent_modes()?;
+                terminal::leave_mouse_mode()?;
             }
-            self.agent_modes = modes;
+            self.mouse_mode = mouse;
         }
         let frame = self.frame_area(guard)?;
         for (id, session) in &mut self.sessions {
@@ -555,12 +557,15 @@ impl Shell {
                 let mut launcher = self.offline_launcher();
                 self.app.check_agent(&project, &holder, &mut launcher);
             }
+            // NS-67, D7: a form with no line field goes on to the send when the text is saved
+            // (`Action::RenderPrompt`, by the same path).
             Action::EditDescription => {
                 let mut runner = TerminalEditorRunner::new(guard, gate, self.editor.as_deref());
-                self.app.edit_description(&mut runner);
+                let next = self.app.edit_description(&mut runner);
                 if let Some(err) = runner.error {
                     return Err(err);
                 }
+                return self.carry_out(next, guard, gate);
             }
             Action::RenderPrompt => {
                 let mut launcher = self.offline_launcher();

@@ -35,33 +35,63 @@ fn repo(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
 }
 
+/// The fields the nick takes in the editor but the script still reads with `read` (NS-67: the
+/// subject of the PO discussion and the optional extras, until the cleanup of the script), by
+/// type and flag. Their sample is one line with no spaces at the ends, the only value `read` and
+/// the editor give alike: a text of several lines has no parity with the script.
+const READ_BY_THE_SCRIPT: [(StageType, &str, &str); 4] = [
+    (StageType::PoDiscussion, "--title", "Assunto de paridade"),
+    (StageType::PoJira, "--description", "extra do jira"),
+    (StageType::PoSentry, "--description", "extra do sentry"),
+    (
+        StageType::TechLeaderJira,
+        "--description",
+        "contexto do jira",
+    ),
+];
+
+/// The sample of a field of `kind` that the script reads with `read` and the nick in the editor.
+fn read_by_the_script(kind: StageType, flag: &str) -> Option<&'static str> {
+    READ_BY_THE_SCRIPT
+        .iter()
+        .find(|(k, f, _)| *k == kind && *f == flag)
+        .map(|(_, _, value)| *value)
+}
+
+/// Whether the script reads the field with `read` (a line on its stdin): the line fields of the
+/// nick and the ones of `READ_BY_THE_SCRIPT`.
+fn script_reads(kind: StageType, field: &stages::Field) -> bool {
+    field.input == Input::Line || read_by_the_script(kind, field.flag).is_some()
+}
+
 /// The raw answers of `kind`, as typed (spaces and tabs around them, which the read of the script
 /// and the trim of the App take away, and a no-break space, which both keep), one per field; the
-/// editor ones as the editor gives them.
+/// editor ones as the editor gives them (`READ_BY_THE_SCRIPT`: one line, read alike by both).
 fn raw_values(kind: StageType) -> Vec<String> {
     kind.fields()
         .iter()
         .map(|field| match (field.input, field.rule) {
-            (Input::Editor, _) => EDITOR_VALUE.to_string(),
+            (Input::Editor, _) => read_by_the_script(kind, field.flag)
+                .unwrap_or(EDITOR_VALUE)
+                .to_string(),
             (_, Rule::JiraId) => " NS-1\t".to_string(),
             (_, Rule::Plan) => match kind {
                 StageType::Review => "  outro/plano.md ".to_string(),
                 _ => String::new(),
             },
-            (_, Rule::Optional) => match kind {
-                StageType::PoJira => "\t extra do jira ".to_string(),
-                _ => "   ".to_string(),
-            },
+            // No line field is optional since the NS-67 (the extras went to the editor): blank,
+            // skipped by both, if one comes back.
+            (_, Rule::Optional) => "   ".to_string(),
             // A no-break space at the start: read keeps it (it is not in the IFS), and so does
             // the trim of the App; str::trim would take it.
-            (_, Rule::Required) => format!(" \u{a0}resposta de {} \t", field.flag),
+            (_, Rule::Required | Rule::Text) => format!(" \u{a0}resposta de {} \t", field.flag),
         })
         .collect()
 }
 
 /// Runs `main()` of auto_scrum.sh in `project` with `kind` chosen on its menu (Jira and Sentry
-/// on), the line answers of `values` on the stdin, the fake editor, and `s`; its log in
-/// `logs` and the argv of claude in `argv`.
+/// on), the answers of `values` it reads with `read` on the stdin (`script_reads`), the fake
+/// editor, and `s`; its log in `logs` and the argv of claude in `argv`.
 fn run_script(
     project: &Path,
     kind: StageType,
@@ -84,7 +114,7 @@ fn run_script(
         + 1;
     let mut stdin = format!("{number}\n");
     for (field, value) in kind.fields().iter().zip(values) {
-        if field.input == Input::Line {
+        if script_reads(kind, field) {
             stdin.push_str(value);
             stdin.push('\n');
         }
@@ -195,14 +225,22 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             kind.key()
         );
         // A guard of the sample: the answers reached the prompt, trimmed (and the editor text
-        // as it is).
+        // as it is; NS-67: the extra of the PO Jira and the subject of the discussion too).
         if kind == StageType::PoJira {
             assert!(
-                rendered.prompt.contains("extra do jira"),
+                rendered
+                    .prompt
+                    .contains("(opcional, complementa o ticket buscado): extra do jira\n"),
                 "{}",
                 rendered.prompt
             );
-            assert!(!rendered.prompt.contains("\t extra do jira"));
+        }
+        if kind == StageType::PoDiscussion {
+            assert!(
+                rendered.prompt.contains("\nAssunto de paridade\n"),
+                "{}",
+                rendered.prompt
+            );
         }
         if kind == StageType::Po {
             assert!(

@@ -2402,6 +2402,11 @@ pela verificação manual do `nick` no NS-31).
 
 ## Rust no projeto: a casca `nick` (NS-31)
 
+> **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
+> (NS-67)"): o bracketed paste fica ligado o tempo todo na TUI, e a colagem num campo de texto não é
+> mais digitação: chega inteira (`Event::Paste`), vira uma linha só no campo em foco e é descartada
+> fora de um campo de texto.
+
 > **Mudou no NS-52** (seção "Rust no projeto: instalador local (NS-52)"): o caminho do
 > `bin/nick-init` não é mais fixado só na compilação. A raiz dos arquivos sai da localização do
 > binário (o prefixo de uma instalação do `make install`, ou o checkout), e o operador instala com
@@ -2746,6 +2751,12 @@ a estimativa do `wrapped_rows` dos diálogos, para não sobrar linha vazia. O
 
 ## Rust no projeto: agentes na casca `nick` (NS-33)
 
+> **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
+> (NS-67)"): só a captura do mouse liga e desliga com a tela do agente
+> (`terminal::enter_mouse_mode`/`leave_mouse_mode`). O bracketed paste fica ligado o tempo todo na
+> TUI (`TerminalGuard::enter` e a volta do `suspend`); o `terminal::restore` continua desligando os
+> dois.
+
 > **Mudou no NS-52** (seção "Rust no projeto: instalador local (NS-52)"): o launcher não é mais
 > fixado na compilação. Ele fica sob a raiz dos arquivos do nick, achada pela localização do
 > binário (`resources.rs`). A regra de segurança continua: nenhuma variável de ambiente troca o
@@ -2930,6 +2941,11 @@ nick: o roteiro fica em `.nick/docs/NS-33/verificacao_manual.md`, para o analist
 dela.
 
 ## Rust no projeto: vários agentes na casca `nick` (NS-34)
+
+> **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
+> (NS-67)"): com o foco na lista, só o mouse fica desligado; o bracketed paste fica ligado. Uma
+> colagem fora do terminal vai para o campo de uma linha em foco de um diálogo, ou é descartada sem
+> mensagem, e nunca vira tecla.
 
 > **Mudou no NS-57** (seção "Rust no projeto: liberar e prender a jail de um agente (NS-57)"): a
 > altura do cabeçalho **não depende mais da jail** (decisão do usuário). Ela é o máximo entre as
@@ -3168,6 +3184,14 @@ Code, não roda dentro da jail do nick. O roteiro fica em `.nick/docs/NS-34/veri
 para o analista executar fora dela.
 
 ## Rust no projeto: etapas do auto_scrum na casca `nick` (NS-35)
+
+> **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
+> (NS-67)"): o "Assunto para discutir" (PO Conversar), a "Descrição extra" (PO Jira e PO Sentry) e o
+> "Contexto extra" (Tech Leader Jira) deixaram de ser campos de uma linha e abrem o `$EDITOR`. Os
+> opcionais têm o rótulo `(opcional: editor vazio não envia nada)`. Entrou a regra `Rule::Text` (a
+> do `read_via_editor`, das duas descrições obrigatórias), e o formulário só de editor (o PO
+> Conversar) segue para a prévia ao salvar. O `auto_scrum.sh` continua lendo esses campos com
+> `read`.
 
 > **Mudou no NS-62** (seção "Rust no projeto: vincular sessão existente (NS-62)"): o `Enter` no
 > tipo do menu "Abrir agente" não abre mais o formulário direto. Ele abre a escolha da sessão
@@ -4621,6 +4645,11 @@ inclusive o `Ctrl+Z → \x1a` do `encode_key`.
 **Fora de escopo:** retomar um agente que já está travado, e as outras teclas de sinal.
 
 ## Rust no projeto: Shift+Enter no terminal do agente (NS-49)
+
+> **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
+> (NS-67)"): os "modos da tela do agente" ficaram só com o mouse
+> (`enter_mouse_mode`/`leave_mouse_mode`); o bracketed paste, como o modo de teclado, fica ligado o
+> tempo todo na TUI.
 
 Um bug filho do épico NS-28. No Konsole, o Shift+Enter quebra a linha no `claude` aberto direto,
 mas dentro do nick enviava a mensagem incompleta. Só o Alt+Enter quebrava a linha. Eram duas
@@ -6672,6 +6701,11 @@ transferência, e a ajuda da árvore, das Configurações e dos diálogos.
 
 ## Rust no projeto: vincular sessão existente (NS-62)
 
+> **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
+> (NS-67)"): a colagem do ID chega inteira (`Event::Paste`), com o bracketed paste ligado fora do
+> agente: cada quebra de linha vira um espaço no campo, que o `trim_read` tira nas pontas. O `\n`
+> não chega mais como `Ctrl+J` nem o `\r` como `Enter`.
+
 História filha do épico NS-28. Até aqui todo agente nascia numa sessão nova do `claude`, criada
 pelo nick. Agora o operador também pode **vincular** a um ticket ou a um épico uma conversa do
 `claude` que ele abriu à mão, fora do nick, no mesmo projeto. O nick valida a conversa, cria um
@@ -7078,3 +7112,120 @@ mudaram.
   fixtures `with_agents` e `running` de `app.rs` passaram a selecionar pelo nó
   (`f.select(f.tnode(..))`) em vez de `Up`/`Down`, e um teste de `tree.rs` foi renomeado
   (`the_epics_come_before_the_tickets_and_the_tickets_of_an_epic_before_its_agents`).
+
+## Rust no projeto: colagem nos formulários e campos longos no editor (NS-67)
+
+Bug filho do épico NS-28. O bracketed paste do terminal de fora só ligava com o foco no terminal
+de um agente. Fora dele (árvore, formulários e diálogos), o terminal entregava uma colagem como
+**teclas digitadas**. A primeira quebra de linha era um `Enter`, que confirmava o formulário só
+com a primeira linha, e o resto caía na árvore como atalho (`x` encerrar, `o` arquivar/ocultar,
+`r` remover, `m` mudar a etapa, `s` confirmar um diálogo…). **Fora do escopo:** uma caixa de
+várias linhas dentro do formulário, movimento de cursor nos campos e os mesmos campos no
+`auto_scrum.sh` legado, que continua com `read`.
+
+**A regra da colagem:**
+- **D1, o bracketed paste fica ligado durante toda a vida da TUI.** O `TerminalGuard::enter` liga o
+  modo logo depois de entrar na tela alternativa, e o `TerminalGuard::suspend` liga de novo na
+  volta (o `restore()` do início do `suspend` desliga tudo: o init e o editor rodam no terminal
+  normal, sem o modo). Só o mouse continua ligado apenas com o foco no terminal do agente
+  (`terminal::enter_mouse_mode`/`leave_mouse_mode`, antes `enter_agent_modes`/`leave_agent_modes`;
+  `Shell::mouse_mode`, antes `agent_modes`). O `restore()` não mudou: desliga os dois (desligar o
+  que já está desligado é inofensivo). Assim o `crossterm` entrega `Event::Paste(texto)` em
+  qualquer foco, e o `App` decide o destino.
+- **D2, o destino** (`App::handle_paste`): com o foco no terminal do agente, nada mudou
+  (`keys::encode_paste`). Senão, o texto vai para o **campo de uma linha em foco** do diálogo
+  aberto (`Dialog::text_field_mut`, `match` exaustivo e sem `_`, no molde do `takes_text`: os
+  diálogos de um campo, o campo em foco do novo ticket e o do formulário, só quando é
+  `Input::Line`). Depois de colar, o `plan_missing` do formulário é recalculado, como na
+  digitação; os outros handlers de tecla não recalculam nada. **Fora de um campo de texto** (a
+  árvore, uma confirmação, uma lista de escolha, a captura do atalho, a prévia do prompt, um
+  campo de editor), **a colagem é descartada em silêncio, de propósito**: ela nunca é tratada
+  como tecla, e uma mensagem a cada colagem perdida seria ruído. Um teste amarra os dois métodos:
+  todo diálogo com `takes_text()` tem campo em `text_field_mut` (menos o formulário com o foco num
+  campo de editor), e nenhum outro tem.
+- **D3, a limpeza** (`app::paste_line`, a função irmã de `edit_text`): cada quebra de linha vira
+  **um** espaço (`\n`, `\r` e o `\r\n`, contado como uma só), o tab vira espaço, e qualquer outro
+  caractere de controle (`char::is_control`: C0, DEL e C1, o ESC inclusive, como o
+  `encode_paste` faz dentro dos colchetes) é descartado. O resultado é acrescentado no fim do
+  campo, onde o cursor dos campos do nick sempre está, sem aparar nada: o `trim_read` do envio
+  cuida das pontas, como no texto digitado. A colagem não simula `KeyEvent`s: isso traria o bug
+  de volta (`Enter` confirma).
+
+**Os campos que usam o editor** (`Input::Editor` em `nick/src/stages.rs`):
+
+| Tipo | Campo | Regra |
+|---|---|---|
+| PO | "Descrição do pedido" | `Text` |
+| PO Conversar | "Assunto para discutir" | `Required` (NS-67) |
+| PO Jira e PO Sentry | "Descrição extra (opcional: editor vazio não envia nada)" | `Optional` (NS-67) |
+| Tech Leader | "Descrição / contexto" | `Text` |
+| Tech Leader Jira | "Contexto extra (opcional: editor vazio não envia nada)" | `Optional` (NS-67) |
+
+- **D4, `Rule::Text` × `Rule::Required`.** As regras do Rust ficaram 1:1 com o `type_answers` do
+  `bin/nick-agent`: `Required` (`required`) recusa o "vazio do `read`" (só espaço, tab e `\n`),
+  `Optional` (`optional`) não envia esse vazio, e `Text` (`text`, o `read_via_editor`) recusa só o
+  vazio de verdade. Antes, `Required` + `Editor` significava `text`. Com o "Assunto" no editor e
+  ainda `--title:required` no `nick-agent`, um assunto só de espaços passaria pelo Rust e seria
+  recusado pelo bash como erro de uso. As duas descrições obrigatórias viraram `Text`, sem mudar o
+  comportamento: um texto só de espaços continua aceito. O valor enviado de um campo de editor
+  continua **sem trim** (como o editor deixou, sem as quebras do fim).
+- **D5, os rótulos dos opcionais** dizem "editor vazio não envia nada" no lugar de "Enter para
+  pular". O rótulo também é o título que o `run_editor` imprime antes de abrir o editor. Um campo
+  vazio continua mostrando `(vazio — Enter abre o editor)`.
+- **D6, editor vazio num opcional:** o valor fica vazio, sem mensagem, e o foco avança como num
+  texto preenchido. Um texto só de espaços é guardado como veio, e o `render_args` o descarta no
+  envio. Nos obrigatórios nada mudou (`Esse campo é obrigatório, tente de novo.`).
+- **D7, o envio ao salvar** (decisão do usuário no planejamento). O PO Conversar ficou só com um
+  campo, de editor, e o `Enter` nele sempre abre o editor: o formulário não teria como ser
+  enviado. Quando **nenhum campo do formulário é `Input::Line`** e o texto salvo não é vazio, o
+  `App::edit_description` (que passou a devolver `Action`) segue para o envio exatamente como o
+  `Enter` num campo de linha (`app::submit_form`, usada pelos dois caminhos: `render_args` →
+  `Action::RenderPrompt` → a prévia; uma recusa vai para a barra com o foco no campo). O
+  `Shell::carry_out` executa a ação devolvida pelo braço do `Action::EditDescription`. Os outros
+  formulários não mudaram: todos têm um campo de linha, e o `Enter` nele envia.
+
+**Impactos aceitos pelo ticket:** um assunto curto também passa a exigir o editor; os campos do
+nick ficam diferentes dos do `auto_scrum.sh` até a limpeza dele; uma colagem fora de um campo de
+texto é descartada em silêncio.
+
+**A divergência com o `auto_scrum.sh` legado** (D8). O script continua lendo os três campos com
+`read`, e os rótulos novos dos opcionais não existem nele. O teste de paridade
+(`nick/tests/stages.rs`) ganhou a lista `READ_BY_THE_SCRIPT` (tipo, flag e amostra) dos campos que
+o nick lê no editor e o script com `read`. O stdin do script é montado por ela, e não pelo `Input`
+do nick, e a amostra desses campos é uma linha sem espaços nas pontas, o único valor que o `read`
+e o editor dão igual: o log continua comparado **byte a byte** nos 8 tipos. Texto de várias linhas
+não tem paridade possível com o legado. O teste de que todo rótulo do nick existe no script
+(`stages::tests::every_field_label_is_in_the_script`) compara, para os opcionais de editor, só o
+nome do campo antes de ` (opcional` (decisão do usuário na execução), como já fazia com o começo
+do rótulo do plano.
+
+**Testes:**
+- `nick/src/app.rs`: a limpeza (`a_paste_becomes_one_line_appended_to_the_field`); a colagem no
+  campo em foco de cada diálogo, com o diálogo aberto, sem ação, sem mensagem e com o banco igual
+  (`a_paste_goes_into_the_one_line_field_in_focus`), junto do texto digitado
+  (`a_paste_after_typing_joins_the_text_in_the_form`) e no ID do Dev e do Review com o aviso do
+  plano (`a_paste_in_the_id_updates_the_warning_of_the_plan`); a colagem que nunca vira ação, em
+  cada diálogo sem campo de linha (`a_paste_without_a_one_line_field_changes_nothing`) e em cada
+  tipo de nó da árvore, com o controle positivo do `m` digitado
+  (`a_paste_on_the_tree_is_never_a_shortcut`); a amarração `takes_text` × `text_field_mut`; e o
+  editor nos opcionais, no PO Conversar (o envio ao salvar; vazio, só espaços e falha recusados) e
+  nos formulários com linha (o texto do editor só avança o foco);
+- `nick/src/stages.rs`: o resumo dos campos com a tabela da D4 e o `render_args` dos campos de
+  editor pelas regras do `nick-agent`;
+- PTY: `nick/tests/tui.rs` (o `ESC[?2004h` ao abrir, antes de qualquer agente e sem o mouse;
+  desligado durante o init e ligado de novo depois; desligado ao sair, agora conferido também
+  pelo `assert_restored_at_the_end`; a colagem com os atalhos na árvore sem efeito e a de duas
+  linhas no campo do caminho) e `nick/tests/agent.rs` (o PO Conversar pelo editor falso direto
+  para a prévia, com as duas linhas no prompt e o modo ligado de novo depois do editor; a
+  "Descrição extra" do PO Jira pulada, vazia no editor e com texto);
+- ajustados ao contrato novo (só a entrada mudou, as asserções continuam): o `fill_and_enter` dos
+  testes de unidade (o formulário só de editor devolve a ação do editor); o
+  `capital_letters_are_typed_as_they_are_in_the_text_fields`, que usava o PO Conversar como
+  formulário com campo de linha, usa o PO; os testes de PTY que digitavam o assunto (`open_agent`,
+  os dois do agente de épico, o sem jail, o do instalador, este com o `EDITOR` falso) e o que
+  procurava `Assunto de teste` no log. O helper `paste_link` dos testes do NS-62 passou a colar de
+  verdade (`App::handle_paste`) em vez de mandar o ID tecla a tecla (review do NS-67, item 4): os
+  IDs dos testes chegam iguais, e o de espaço, tab e `\n` nas pontas continua aparado.
+
+As sabotagens (feitas numa cópia fora do repositório) ficam em `.nick/docs/NS-67/sabotagens.md`, e
+as telas em `.nick/docs/NS-67/telas.txt` (com cores em `.nick/docs/NS-67/telas_ansi/`).

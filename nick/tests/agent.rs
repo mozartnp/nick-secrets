@@ -122,7 +122,8 @@ fn open_tickets(nick: &mut Nick, name: &str) {
 }
 
 /// The type each stage of the NS-33/NS-34 tests (`downs` in PO, Tech Leader, Dev, Review)
-/// opens with since the NS-35: the PO by its discussion (one line), the others by their own type.
+/// opens with since the NS-35: the PO by its discussion (since the NS-67 its subject comes from
+/// the fake EDITOR), the others by their own type.
 const TYPE_OF_STAGE: [&str; 4] = [
     "PO - Conversar para definir ticket",
     "Tech Leader - Criar plano",
@@ -139,7 +140,9 @@ fn open_agent(nick: &mut Nick, downs: usize) {
     }
     choose_type(nick, TYPE_OF_STAGE[downs]);
     match downs {
-        0 => nick.send("Assunto de teste"),
+        // NS-67: the subject of the PO discussion is in the editor; the Enter below opens it,
+        // and the text saved goes on to the preview.
+        0 => nick.wait_for("(vazio — Enter abre o editor)"),
         1 => {
             nick.send(TAB);
             nick.send("Título de teste");
@@ -494,10 +497,13 @@ fn a_po_discussion_goes_through_the_form_and_the_preview_with_the_prompt_last() 
     assert!(open_menu(&mut nick));
     choose_type(&mut nick, "PO - Conversar para definir ticket");
     nick.wait_for("Assunto para discutir:");
-    // Spaces around it: trimmed as the read of the script does.
-    nick.send("  Assunto do teste PTY  ");
+    // NS-67: the subject is in the editor, and the text saved goes on to the preview with no
+    // other Enter.
+    nick.wait_for("(vazio — Enter abre o editor)");
+    nick.keep_screen("NS-67: o formulário do PO Conversar, com o assunto no editor");
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o claude? (s/N)");
+    nick.keep_screen("NS-67: o assunto salvo no editor leva direto à prévia");
     assert_eq!(
         common::snapshot(&proj),
         before,
@@ -505,10 +511,33 @@ fn a_po_discussion_goes_through_the_form_and_the_preview_with_the_prompt_last() 
     );
     let log = only_log(&world);
     let prompt = read(&log);
-    assert!(prompt.contains("Assunto do teste PTY"), "{prompt}");
+    // The two lines of the editor, whole, after the heading of the subject.
     assert!(
-        !prompt.contains("  Assunto do teste PTY"),
-        "trimmed: {prompt}"
+        prompt.contains(
+            "ASSUNTO PARA DISCUTIR (ponto de partida, não é o pedido final)\n\
+             Descrição do editor falso\ncom duas linhas.\n"
+        ),
+        "{prompt}"
+    );
+    // The bracketed paste: off while the editor ran on the normal terminal, on again after.
+    let raw = nick.raw();
+    let back = assert_in_order(
+        &raw,
+        0,
+        &[
+            PASTE_ON,
+            PASTE_OFF,
+            "Assunto para discutir — abrindo",
+            PASTE_ON,
+        ],
+    );
+    assert!(
+        raw.rfind(PASTE_OFF).is_none_or(|off| off < back),
+        "on after the editor: {raw:?}"
+    );
+    assert!(
+        !raw.contains(MOUSE_ON),
+        "no mouse outside the agent: {raw:?}"
     );
     let flat = nick.flat_screen();
     assert!(flat.contains(OFF_JAIL), "{flat}");
@@ -537,6 +566,70 @@ fn a_po_discussion_goes_through_the_form_and_the_preview_with_the_prompt_last() 
     assert_eq!(world.agents()[0].1, "po");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// NS-67: the PO from Jira with the link typed and its "Descrição extra" left as `extra` says
+/// (None: the editor never opened; Some(mode): opened with that FAKE_EDITOR_MODE), the Enter on
+/// the link, and the prompt of the preview.
+fn po_jira_prompt(extra: Option<&str>) -> String {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\"", "JIRA_ENABLED=\"true\""]);
+    let mode = extra.unwrap_or("");
+    let mut nick = spawn(&world, "", &[("FAKE_EDITOR_MODE", mode)]);
+    open_tickets(&mut nick, "proj");
+    assert!(open_menu(&mut nick));
+    choose_type(&mut nick, "PO - Criar ticket a partir do Jira");
+    nick.wait_for("Link do ticket no Jira:");
+    nick.wait_for("Descrição extra (opcional: editor vazio não envia nada):");
+    nick.send("https://j/browse/NS-1");
+    nick.wait_for("https://j/browse/NS-1");
+    if extra.is_none() {
+        nick.keep_screen("NS-67: o PO Jira com a Descrição extra no editor (opcional)");
+    }
+    if extra.is_some() {
+        nick.send(TAB);
+        nick.send(ENTER);
+        nick.wait_for_raw("Descrição extra (opcional: editor vazio não envia nada) — abrindo");
+        // Back in the form (the focus on the link again: the Enter below sends).
+        nick.wait_for("Link do ticket no Jira:");
+        if mode == "empty" {
+            nick.wait_for("(vazio — Enter abre o editor)");
+            nick.keep_screen("NS-67: o editor vazio no opcional: sem mensagem, foco no link");
+        } else {
+            nick.wait_for("Descrição do editor falso (2 linhas; Enter edita)");
+            nick.keep_screen("NS-67: o texto do editor na Descrição extra");
+        }
+    }
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    let flat = nick.flat_screen();
+    assert!(!flat.contains("obrigatório"), "no message: {flat}");
+    let prompt = read(&only_log(&world));
+    nick.send("n");
+    nick.wait_for_flat("g abrir agente");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+    prompt
+}
+
+/// NS-67: the optional "Descrição extra" in the editor: skipped (the editor never opened) or
+/// left empty in the editor, nothing is sent and the prompt has it empty, as the script with the
+/// optional skipped; a text of the editor reaches the prompt whole.
+#[test]
+fn the_extra_description_of_po_jira_is_in_the_editor_and_optional() {
+    let empty = "Descrição extra (opcional, complementa o ticket buscado): \n";
+    let skipped = po_jira_prompt(None);
+    assert!(skipped.contains(empty), "{skipped}");
+    assert!(skipped.contains("https://j/browse/NS-1"), "{skipped}");
+    let blank = po_jira_prompt(Some("empty"));
+    assert_eq!(blank, skipped, "the editor left empty: the same prompt");
+    let written = po_jira_prompt(Some("text"));
+    assert!(
+        written.contains(
+            "Descrição extra (opcional, complementa o ticket buscado): \
+             Descrição do editor falso\ncom duas linhas.\n"
+        ),
+        "{written}"
+    );
 }
 
 #[test]
@@ -2303,7 +2396,8 @@ fn the_agent_of_an_epic_has_the_title_of_the_epic_in_its_header() {
     nick.select("EPIC-1");
     assert!(open_menu(&mut nick));
     choose_type(&mut nick, "PO - Conversar para definir ticket");
-    nick.send("Assunto do épico");
+    // NS-67: the subject comes from the fake EDITOR; saved, it goes on to the preview.
+    nick.wait_for("(vazio — Enter abre o editor)");
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o claude? (s/N)");
     nick.send("s");
@@ -2993,7 +3087,8 @@ fn an_epic_from_its_creation_to_the_resume_of_its_agent() {
         "{screen}"
     );
     choose_type(&mut nick, "PO - Conversar para definir ticket");
-    nick.send("Assunto do épico");
+    // NS-67: the subject comes from the fake EDITOR; saved, it goes on to the preview.
+    nick.wait_for("(vazio — Enter abre o editor)");
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o claude? (s/N)");
     nick.send("s");
@@ -3896,7 +3991,8 @@ fn the_log_of_the_prompt_goes_to_the_state_dir_of_the_project() {
         "{}",
         log.display()
     );
-    assert!(read(&log).contains("Assunto de teste"));
+    // NS-67: the subject of `open_agent` comes from the fake EDITOR.
+    assert!(read(&log).contains("Descrição do editor falso\ncom duas linhas."));
     assert!(
         !inherited_prompt_logs(&world).exists(),
         "the NICK_PROMPT_LOGS_DIR of the environment is not used"
@@ -3990,7 +4086,8 @@ fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
     open_tickets(&mut nick, "proj");
     assert!(open_menu(&mut nick), "{}", nick.screen());
     choose_type(&mut nick, TYPE_OF_STAGE[0]);
-    nick.send("Assunto de teste");
+    // NS-67: the subject from the fake EDITOR; saved, it goes on to the preview.
+    nick.wait_for("(vazio — Enter abre o editor)");
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o claude? (s/N)");
     nick.wait_for_flat("Jail (ai-jail): desligada");

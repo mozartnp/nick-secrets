@@ -3782,6 +3782,12 @@ do helper ele cai, conforme a sabotagem registrada em `.nick/docs/NS-37/review_s
 
 ## Rust no projeto: navegação em árvore (NS-38)
 
+> **Mudou no NS-64** (seção "Rust no projeto: ordem da árvore (NS-64)"): a ordem dos filhos
+> deixou de ser a de criação (tickets) e a de abertura (agentes). Os épicos e os tickets vão pela
+> chave (Jira por prefixo e número decrescente, depois as provisórias, da mais nova para a mais
+> antiga), e os agentes vão do mais novo para o mais antigo. A consulta continua por `id`: a ordem
+> é de `tree.rs`. O `reselect` não mudou, mas o "irmão seguinte" passou a ser o da ordem nova.
+
 > **Mudou no NS-55** (seção "Rust no projeto: letreiro do nó selecionado na árvore (NS-55)"): uma
 > linha longa deixou de ser só cortada pela borda. A não selecionada termina em `…` na última coluna
 > antes da borda, e a selecionada rola como um letreiro. As linhas que cabem ficaram iguais. A
@@ -4251,6 +4257,12 @@ em outro nick, o ID trocado e os dois estruturais. As sabotagens ficam em
 `claude` real (que não roda dentro da jail do nick) em `.nick/docs/NS-39/verificacao_manual.md`.
 
 ## Rust no projeto: épicos opcionais (NS-40)
+
+> **Mudou no NS-64** (seção "Rust no projeto: ordem da árvore (NS-64)"): a ordem "épicos por
+> criação, depois tickets sem épico por criação; no épico, os agentes antes dos tickets" descrita
+> em "A árvore" abaixo foi substituída. No projeto, continuam os épicos e depois os tickets sem
+> épico, mas cada grupo vai pela chave. No épico, os **tickets vêm antes dos agentes**, e os
+> agentes vão do mais novo para o mais antigo.
 
 > **Mudou no NS-54** (seção "Rust no projeto: concluir épicos e filtro de concluídos (NS-54)"): o
 > épico ganhou os estados aberto e concluído (migração 10, `epics.done_at`), o `c` no nó do épico
@@ -6985,3 +6997,84 @@ cabeçalho de antes); na jail, pode ocupar as linhas de sobra do cabeçalho.
 
 As sabotagens (feitas em cópias fora do repositório) ficam em `.nick/docs/NS-63/sabotagens.md`, e
 as telas em `.nick/docs/NS-63/telas.txt` (com cores em `.nick/docs/NS-63/telas_ansi/`).
+
+## Rust no projeto: ordem da árvore (NS-64)
+
+História filha do épico NS-28. Os filhos de cada nó da árvore, abaixo do projeto, deixaram de
+aparecer na ordem em que o banco os entrega (`ORDER BY id`: criação dos tickets e épicos, abertura
+dos agentes) e passaram a seguir uma regra fixa. Um `NS-9` criado depois do `NS-10` fica abaixo
+dele. **Fora do escopo:** escolher a ordem pela TUI e ordenar os projetos e os módulos, que não
+mudaram.
+
+**A regra** (`tree.rs`: `key_order`, `split_key`, `sorted_by_key` com `epic_order` e
+`ticket_order`, e `agents_of`):
+- **Tipos por nível** (D5): no projeto, os épicos e depois os tickets sem épico (como antes); no
+  épico, os **tickets e depois os agentes** do épico (antes, os agentes vinham primeiro); no ticket,
+  só os agentes. Os tickets de um épico que o `TreeData` não conhece continuam caindo no projeto e
+  entram na ordenação dos tickets sem épico.
+- **Épicos e tickets** (D2), pelo `enum KeyOrder` com `derive(Ord)`, comparado nesta sequência:
+  1. as chaves do Jira antes das provisórias. Quem decide é o `is_provisional` do banco, **nunca**
+     o formato da chave (nada de regex de UUID);
+  2. Jira: o **prefixo em ordem alfabética, sem diferenciar maiúscula e minúscula** (ASCII:
+     `ns-3` e `NS-4` são um grupo só), depois o **número em ordem decrescente** e numérica (`NS-10`,
+     `NS-9`, `NS-5`). Uma chave sem número vem depois das numeradas do mesmo prefixo (`NS-10`,
+     `NS-1`, `NS`). No empate de número, vem o prefixo como foi escrito, para a ordem ser total;
+  3. provisórias: do `id` maior para o menor (da mais nova para a mais antiga);
+  4. desempate final: `id` decrescente (ex.: `NS-010` e `NS-10` têm o mesmo número).
+- **Prefixo e número** (D3, `split_key`): a chave é dividida no **último** `-`. Se o sufixo não está
+  vazio, só tem dígitos ASCII e cabe em `u64`, a chave vira `(prefixo, número)`. Fora disso (sem
+  `-`, sufixo não numérico, sufixo vazio, `+5`, dígitos não ASCII ou número que estoura o `u64`), a
+  chave inteira vira o prefixo, sem número. O ID do Jira é texto livre no nick
+  (`tickets::jira_id_valid` só recusa `/`, `..`, espaço e caractere de controle), então a regra é
+  total e nunca dá `panic`. Exemplos: `NS-10` → (`NS`, 10); `ABC-DEF-7` → (`ABC-DEF`, 7); `NS-` →
+  (`NS-`, sem número); `PROJETO` → (`PROJETO`, sem número); `NS-99999999999999999999999` → a chave
+  inteira, sem número.
+- **Agentes** (D4): do `id` maior para o menor, em todo dono (ticket ou épico), em qualquer estado
+  e com qualquer filtro. Com o `f`, o arquivado entra na posição do seu `id`; com o `v`, a mesma
+  regra vale entre os que aparecem.
+- "Mais novo" é sempre o maior `id` (autoincremento). `created_at`/`opened_at` não servem: são texto
+  com resolução de segundos e empatam.
+
+**Decisões, cada uma com o porquê:**
+- **A ordenação fica só em `tree.rs`, na hora de achatar a árvore** (D1), e não no SQL nem nos
+  `HashMap` do `App`. `list_epics`, `list_tickets` e `list_project_agents` continuam com
+  `ORDER BY id`, porque outros consumidores leem esses vetores (o seletor de épico ao mover ticket,
+  o `agent_record`, os detalhes do épico, a retomada etc.) e não fazem parte deste ticket. A regra
+  fica numa função pura, testável sem banco. O custo é ordenar a cada `relayout`, com poucas
+  dezenas de itens por nível, o que é desprezível.
+- **Uma só chave de ordenação para épico e ticket** (D2), sem trait nova: a semelhança é de três
+  campos, e as chamadas passam `(key, is_provisional, id)` direto (`epic_order`/`ticket_order`).
+  Uma só função genérica, `sorted_by_key`, ordena os dois com `sort_by_cached_key`: o
+  `key_order` aloca (o prefixo em minúsculas), e o `sort_by_key` recalcularia a chave a cada
+  comparação, em todo `relayout`, ou seja, a cada tecla (review do NS-64, N1).
+- **No empate do grupo sem diferença de maiúscula, o número decide antes do prefixo como foi
+  escrito** (decisão da execução, confirmada pelo usuário). O plano pedia o prefixo comparado sem diferença de maiúscula e,
+  no empate, pelo texto original, para a ordem ser total. O critério 3 do plano ("`ns-3` e `NS-4`
+  ficam no mesmo grupo") só vale se o número decidir dentro do grupo. Por isso, o texto original
+  ficou como desempate depois do número: `ns-5` vem antes de `NS-4` (há teste).
+- **A seleção segue o nó** (D6): o mecanismo é o de antes (`NodeId` + `Tree::reselect`, NS-38). O
+  `id` do banco não muda quando a chave muda (`Db::update_ticket_key` e o `UPDATE epics SET key`
+  mantêm o `id`), então, ao trocar a chave de um ticket ou épico (`i`), a seleção continua nele, na
+  posição nova, sem código novo. **Efeito esperado em `reselect`:** o "irmão seguinte/anterior" de
+  um nó que some segue a ordem nova. Ao ocultar um ticket, por exemplo, a seleção vai para o irmão
+  de baixo **na ordem nova** (ao ocultar o épico de cima, a seleção vai para o primeiro ticket sem
+  épico pela chave).
+
+**Testes:**
+- `nick/src/tree.rs`: a função pura (número decrescente e numérico com 1 e 2 dígitos; prefixos em
+  ordem alfabética; maiúscula e minúscula no mesmo grupo; Jira antes de provisória, e o
+  `is_provisional` decide, não o formato; os casos de D3 sem `panic`, inclusive o maior `u64`;
+  desempate por `id`), e `Tree::visible` com o fixture `keyed` (chaves reais criadas fora de
+  ordem): o projeto (épicos e depois tickets, dois prefixos, chaves de 1 e 2 dígitos,
+  provisórias no fim), o épico aberto (tickets e depois agentes, profundidades 3 e 4), o ticket
+  aberto, o `f` com arquivados e o `v`;
+- `nick/src/app.rs`: a seleção segue o ticket que troca de chave pelo fluxo real do `i` (Jira →
+  Jira, `NS-1` → `NS-10`, do fim para o topo; provisória → Jira, para o meio do bloco Jira, com
+  `is_provisional == false`) e segue o épico que troca de chave e vai para o topo. Esses testes
+  nasceram verdes (D6); a sabotagem que re-seleciona pela posição, numa cópia, deixou os três
+  vermelhos (`.nick/docs/NS-64/sabotagens.md`);
+- os testes antigos que afirmavam a ordem antiga ou navegavam por posição foram ajustados sem
+  enfraquecer asserção, cada um classificado em `.nick/docs/NS-64/testes_ajustados.md`. Os
+  fixtures `with_agents` e `running` de `app.rs` passaram a selecionar pelo nó
+  (`f.select(f.tnode(..))`) em vez de `Up`/`Down`, e um teste de `tree.rs` foi renomeado
+  (`the_epics_come_before_the_tickets_and_the_tickets_of_an_epic_before_its_agents`).

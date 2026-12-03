@@ -1490,11 +1490,11 @@ fn with_long_titles() -> World {
     world
 }
 
-/// The tree: the module (0), proj (1), NS-1 (2) and NS-2 (3), as `common::tree_rows_of` reads
-/// it. The text of a ticket row comes after the highlight symbol (or its blanks) and the 6
-/// columns of its prefix.
-const NS1: usize = 2;
-const NS2: usize = 3;
+/// The tree: the module (0), proj (1), NS-2 (2) and NS-1 (3) (by key, decreasing: NS-64), as
+/// `common::tree_rows_of` reads it. The text of a ticket row comes after the highlight symbol (or
+/// its blanks) and the 6 columns of its prefix.
+const NS1: usize = 3;
+const NS2: usize = 2;
 fn ticket_text(screen: &vt100::Screen, index: usize) -> String {
     common::tree_rows_of(screen)
         .get(index)
@@ -1523,7 +1523,7 @@ fn the_selected_long_row_scrolls_and_the_others_end_in_an_ellipsis() {
     let world = with_long_titles();
     let mut nick = world.spawn(&world.root, &[("NICK_TEST_MARQUEE", "fast")]);
     nick.open_project("proj");
-    nick.send(DOWN);
+    nick.select("NS-1");
     let start = "NS-1  [Aberto]  Título com aç";
     let text = |screen: &vt100::Screen| ticket_text(screen, NS1);
     nick.keep_when("NS-55 letreiro no começo", "the start of NS-1", |screen| {
@@ -1550,15 +1550,15 @@ fn the_selected_long_row_scrolls_and_the_others_end_in_an_ellipsis() {
     // still, then 20 ms a column) is left once it has moved at least 10 columns, and back on it
     // its first screen must start before where it was. Without the start again, it would go on
     // from there (or later); with it, it would take 260 ms of delay to reach the 10 columns, so
-    // a slow test thread does not fail it (review NS-55, P2).
-    nick.send(DOWN);
+    // a slow test thread does not fail it (review NS-55, P2). NS-2 is above NS-1 (NS-64).
+    nick.send(UP);
     let moved = nick.wait_screen("NS-2 moved 10 columns", |screen| {
         on(screen, NS2) && ns2_offset(screen).is_some_and(|at| (10..30).contains(&at))
     });
     let before = ns2_offset(&moved).unwrap();
-    nick.send(UP);
-    nick.wait_screen("NS-1 selected", |screen| on(screen, NS1));
     nick.send(DOWN);
+    nick.wait_screen("NS-1 selected", |screen| on(screen, NS1));
+    nick.send(UP);
     let back = nick.wait_screen("NS-2 selected again", |screen| on(screen, NS2));
     let after = ns2_offset(&back).expect("a window of NS-2");
     assert!(

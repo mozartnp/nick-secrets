@@ -4826,10 +4826,11 @@ mod tests {
             [
                 "> ▾ auto_scrum",
                 "    ▾ alfa",
-                "      ▾ NS-1  [Tech Leader]  Um",
-                "          Dev  parado  2026-11-19 21:46",
-                "          PO  ativo em outro nick  2026-11-20 00:00",
+                // By key, decreasing, the provisional last; the newest agent first (NS-64).
                 "        NS-2  [✓ Concluído]  Dois",
+                "      ▾ NS-1  [Tech Leader]  Um",
+                "          PO  ativo em outro nick  2026-11-20 00:00",
+                "          Dev  parado  2026-11-19 21:46",
                 "        abcd1234  [Aberto]  Quatro  [provisório]",
                 "      beta  [indisponível: pasta não encontrada]",
                 "",

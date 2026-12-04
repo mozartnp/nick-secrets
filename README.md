@@ -556,3 +556,21 @@ pode rodar sozinha, da raiz, com `bash <caminho da suíte>`.
 O `make test` também roda a suíte Rust do programa `nick` (`nick/tests/test_cargo.sh`:
 `cargo fmt --check`, `cargo clippy` e `cargo test`), então ele exige o `cargo` no PATH. Sem o
 `cargo`, essa suíte falha com uma mensagem que diz o que instalar.
+
+O `make test` também confere as licenças das dependências do `nick`
+(`nick/tests/test_licenses.sh`, com o `cargo-deny` e a lista de licenças aceitas em
+`nick/deny.toml`), então ele exige o `cargo-deny` na versão fixada pelo projeto. Sem ele, ou
+numa versão diferente, essa suíte falha pedindo o `make dev-deps`, que instala as ferramentas
+de desenvolvimento (ver a seção "Para desenvolver" do [`INSTALL.md`](INSTALL.md)).
+
+## Licença
+
+O nick é software livre, distribuído sob a GNU General Public License versão 3, e só essa
+versão (`GPL-3.0-only`). O texto integral está no [`LICENSE`](LICENSE).
+
+```
+Copyright (C) 2026 Mozart Pinho
+```
+
+As dependências do `nick` só podem ter licenças compatíveis com a GPL-3.0: a lista das aceitas
+fica em `nick/deny.toml`, e o `make test` confere.

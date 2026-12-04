@@ -1032,6 +1032,12 @@ impl Db {
         if changed > 0 {
             return Ok(AgentChange::Done);
         }
+        self.agent_change_now(id)
+    }
+
+    /// Why nothing was written on the agent `id`: its state read again (`Gone` when the row is
+    /// no longer there or its state is one this nick does not know).
+    fn agent_change_now(&self, id: i64) -> rusqlite::Result<AgentChange> {
         let state: Option<String> = self
             .conn
             .query_row(
@@ -1092,6 +1098,27 @@ impl Db {
     /// Takes the archived agent `id` back to `stopped`.
     pub fn unarchive_agent(&self, id: i64) -> rusqlite::Result<AgentChange> {
         self.change_agent_state(id, &[AgentState::Archived], AgentState::Stopped)
+    }
+
+    /// Deletes the row of the agent `id` (NS-68), only in a state this nick knows: `stopped`,
+    /// `archived` or `active` (an active one only reaches here with its lock taken by this nick:
+    /// its nick died). One statement: no other table refers to `agents`, so nothing else goes,
+    /// and the stage of its ticket and the history are not touched. With no row deleted, the
+    /// state read again says why (`Gone` for a missing row or an unknown state).
+    pub fn delete_agent(&self, id: i64) -> rusqlite::Result<AgentChange> {
+        let deleted = self.conn.execute(
+            "DELETE FROM agents WHERE id = ?1 AND state IN (?2, ?3, ?4)",
+            params![
+                id,
+                AgentState::Stopped.key(),
+                AgentState::Archived.key(),
+                AgentState::Active.key()
+            ],
+        )?;
+        if deleted > 0 {
+            return Ok(AgentChange::Done);
+        }
+        self.agent_change_now(id)
     }
 
     /// The value of the setting `key`, or `None` when it has no row (the default).
@@ -3367,6 +3394,147 @@ ALTER TABLE epics ADD COLUMN done_at TEXT;  -- RFC 3339, in UTC; NULL while open
         assert_eq!(db.archive_agent(a.id).unwrap(), AgentChange::Gone);
         assert_eq!(db.unarchive_agent(a.id).unwrap(), AgentChange::Gone);
         assert_eq!(state_of(&db, a.id), "future");
+    }
+
+    // ---- delete_agent (NS-68) ----
+
+    /// Two projects, each with two tickets and an epic, an agent on each of them, and some
+    /// history: everything a delete must leave as it was.
+    struct Neighbours {
+        db: Db,
+        ticket: i64,
+        epic: i64,
+    }
+
+    fn neighbours(tmp: &tempfile::TempDir) -> Neighbours {
+        let (db, project, ticket) = with_ticket(tmp);
+        let other_ticket = db.insert_ticket(project, "NS-2", false, "t", None).unwrap();
+        let epic = db.insert_epic(project, "E-1", false, "e").unwrap();
+        let other_project = db.insert_project("auto_scrum", "q", "/q").unwrap();
+        let far_ticket = db
+            .insert_ticket(other_project.id, "NS-9", false, "t", None)
+            .unwrap();
+        db.change_ticket_stage(ticket, "open", "po", "operator", None)
+            .unwrap();
+        db.change_ticket_stage(ticket, "po", "tech_leader", "agent_opening", None)
+            .unwrap();
+        db.change_ticket_stage(other_ticket.id, "open", "review", "operator", None)
+            .unwrap();
+        for (owner, session) in [
+            (Owner::Ticket(ticket), "s-1"),
+            (Owner::Ticket(ticket), "s-2"),
+            (Owner::Ticket(other_ticket.id), "s-3"),
+            (Owner::Epic(epic.id), "s-4"),
+            (Owner::Epic(epic.id), "s-5"),
+            (Owner::Ticket(far_ticket.id), "s-6"),
+        ] {
+            db.insert_agent(owner, "po", session, "n", "NS-1").unwrap();
+        }
+        Neighbours {
+            db,
+            ticket,
+            epic: epic.id,
+        }
+    }
+
+    /// The tickets, the epics and the history of every project, and every agent.
+    type World = (Vec<Ticket>, Vec<Epic>, Vec<StageChangeRow>, Vec<Agent>);
+
+    fn world(db: &Db) -> World {
+        let mut tickets = Vec::new();
+        let mut epics = Vec::new();
+        let mut history = Vec::new();
+        for project in db.list_projects("auto_scrum").unwrap() {
+            for ticket in db.list_tickets(project.id, true).unwrap() {
+                history.extend(db.list_stage_changes(ticket.id).unwrap());
+                tickets.push(ticket);
+            }
+            epics.extend(db.list_epics(project.id, true).unwrap());
+        }
+        (tickets, epics, history, test_support::all_agents(db))
+    }
+
+    /// The agent of `session`.
+    fn agent_of(db: &Db, session: &str) -> Agent {
+        test_support::all_agents(db)
+            .into_iter()
+            .find(|agent| agent.session_id == session)
+            .unwrap()
+    }
+
+    #[test]
+    fn delete_agent_deletes_a_stopped_an_archived_or_an_active_one_and_only_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let n = neighbours(&tmp);
+        let db = &n.db;
+        let stopped = agent_of(db, "s-1");
+        db.stop_agent(stopped.id).unwrap();
+        let archived = agent_of(db, "s-4");
+        db.stop_agent(archived.id).unwrap();
+        db.archive_agent(archived.id).unwrap();
+        // An active one: only deleted with its lock taken (agents.rs), as when its nick died.
+        let active = agent_of(db, "s-2");
+        for agent in [stopped, archived, active] {
+            let (tickets, epics, history, mut agents) = world(db);
+            assert_eq!(db.delete_agent(agent.id).unwrap(), AgentChange::Done);
+            assert_eq!(db.get_agent(agent.id).unwrap(), None, "{}", agent.state);
+            agents.retain(|other| other.id != agent.id);
+            assert_eq!(
+                world(db),
+                (tickets, epics, history, agents),
+                "only the row of the {} agent",
+                agent.state
+            );
+        }
+        assert_eq!(test_support::all_agents(db).len(), 3);
+        assert!(db.get_ticket(n.ticket).unwrap().is_some());
+        assert!(db.get_epic(n.epic).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_agent_of_a_missing_or_unknown_one_is_gone_and_deletes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let n = neighbours(&tmp);
+        let db = &n.db;
+        let before = world(db);
+        assert_eq!(db.delete_agent(999).unwrap(), AgentChange::Gone);
+        assert_eq!(world(db), before, "nothing deleted");
+        let future = agent_of(db, "s-3");
+        db.connection()
+            .execute(
+                "UPDATE agents SET state = 'future' WHERE id = ?1",
+                [future.id],
+            )
+            .unwrap();
+        let before = world(db);
+        assert_eq!(db.delete_agent(future.id).unwrap(), AgentChange::Gone);
+        assert_eq!(state_of(db, future.id), "future", "the row stays");
+        assert_eq!(world(db), before);
+    }
+
+    #[test]
+    fn delete_agent_keeps_the_stage_and_the_history_of_its_ticket_and_its_epic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let n = neighbours(&tmp);
+        let db = &n.db;
+        let ticket = db.get_ticket(n.ticket).unwrap().unwrap();
+        let history = db.list_stage_changes(n.ticket).unwrap();
+        assert_eq!(ticket.stage, "tech_leader");
+        assert_eq!(history.len(), 2);
+        let epic = db.get_epic(n.epic).unwrap().unwrap();
+        for session in ["s-1", "s-2", "s-4"] {
+            let agent = agent_of(db, session);
+            db.stop_agent(agent.id).unwrap();
+            assert_eq!(db.delete_agent(agent.id).unwrap(), AgentChange::Done);
+        }
+        assert_eq!(db.get_ticket(n.ticket).unwrap(), Some(ticket));
+        assert_eq!(db.list_stage_changes(n.ticket).unwrap(), history);
+        assert_eq!(db.get_epic(n.epic).unwrap(), Some(epic));
+        assert_eq!(
+            agent_of(db, "s-5").owner,
+            Owner::Epic(n.epic),
+            "the other agent of the epic stays"
+        );
     }
 
     // ---- migration 7: the epics, the owner of an agent and the triggers (NS-40) ----

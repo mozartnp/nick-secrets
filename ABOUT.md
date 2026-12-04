@@ -4039,6 +4039,12 @@ estão em `.nick/docs/NS-38/telas/`.
 
 ## Rust no projeto: retomar e arquivar agentes (NS-39)
 
+> **Mudou no NS-68** (seção "Rust no projeto: apagar um agente (NS-68)"): o "apagar agentes de
+> vez", fora do escopo aqui, passou a existir. A tecla `Delete` apaga um agente vivo, parado ou
+> arquivado **só do nick** (a linha de `agents`; a conversa do `claude` fica), com duas
+> confirmações vermelhas. As ajudas dos nós de agente vivo, parado e arquivado ganharam
+> `Delete apagar` (a do ativo em outro nick não). Os estados, a trava, o `r` e o `o` não mudaram.
+
 > **Mudou no NS-62** (seção "Rust no projeto: vincular sessão existente (NS-62)"): o
 > `bin/nick-agent` ganhou o modo `--link-check <uuid>`, no molde do `--has-conversation` (sem
 > configuração, sem gravar nada), e a `lib/claude/claude.sh` ganhou a `claude_conversation_cwd`. O
@@ -5346,6 +5352,13 @@ roxo, o Aberto branco, o avanço para PO azul e para Dev laranja com a mensagem 
 PO de novo sem mudança). As sabotagens e as telas ficam em `.nick/docs/NS-45/`.
 
 ## Rust no projeto: borda de foco nos diálogos (NS-46)
+
+> **Mudou no NS-68** (seção "Rust no projeto: apagar um agente (NS-68)"): **agora três diálogos
+> são `irreversible`**: o `ConfirmRemove` e as duas confirmações de apagar um agente
+> (`ConfirmDeleteAgent` e `ConfirmDeleteAgentAgain`), que tiram a linha do agente do banco. O
+> teste `only_the_removal_of_a_project_is_irreversible` virou
+> `only_the_removal_of_a_project_and_the_deletion_of_an_agent_are_irreversible`. São 31 variantes
+> de `Dialog` desde então.
 
 > **Mudou no NS-57** (seção "Rust no projeto: liberar e prender a jail de um agente (NS-57)"):
 > **agora são duas regras que dão a borda vermelha.** Além do `Dialog::irreversible` (só o
@@ -7229,3 +7242,176 @@ do rótulo do plano.
 
 As sabotagens (feitas numa cópia fora do repositório) ficam em `.nick/docs/NS-67/sabotagens.md`, e
 as telas em `.nick/docs/NS-67/telas.txt` (com cores em `.nick/docs/NS-67/telas_ansi/`).
+
+## Rust no projeto: apagar um agente (NS-68)
+
+História filha do épico NS-28. Um agente podia ser encerrado (`x`), retomado (`r`) e arquivado
+(`o`), mas não apagado: o NS-39 deixou "apagar agentes de vez" fora do escopo, e um agente que
+começou errado ficava para sempre no ticket ou no épico. Agora, com um agente selecionado na árvore
+(foco na lista), a tecla `Delete` apaga o agente **só do nick**: a linha de `agents` sai do banco e
+o nó sai da árvore. **A conversa do `claude` (`CLAUDE_CONFIG_DIR`/`~/.claude`) não é tocada.** Vale
+para um agente vivo, parado ou arquivado, sempre com **duas** confirmações `(s/N)` de borda
+vermelha. Para recomeçar, o operador apaga o agente e abre outro com o `g`. O plano está em
+`.nick/docs/NS-68/plan.md`. **Fora do escopo** (do ticket): apagar a conversa do `claude`, apagar
+em lote, desfazer e um atalho "recomeçar" num passo só.
+
+**As decisões:**
+- **D1, estados e recusas** (o "ativo em outro nick" foi decisão do usuário no plano):
+
+  | Estado do nó | `Delete` |
+  |---|---|
+  | `● vivo` (neste nick) | abre o 1º diálogo, com o aviso de que será encerrado |
+  | `parado` | abre o 1º diálogo |
+  | `[arquivado]` (com o filtro `f`) | abre o 1º diálogo |
+  | `ativo` com a trava livre (o nick dono morreu) | como um parado (mesmo critério do `r`) |
+  | `ativo em outro nick` (trava presa) | recusa na barra, sem diálogo |
+  | estado desconhecido | recusa com o `unknown_state_message` (regra do NS-39) |
+
+- **D2, a tecla:** `KeyCode::Delete` **sem modificadores**, no `App::key_node`, só num nó de
+  agente. Em outro nó, ou com Shift, Ctrl ou Alt, não faz nada (nem mensagem). Com o foco no
+  terminal do agente, o `Delete` continua indo para o `claude` (`\x1b[3~`), e com um diálogo
+  aberto quem recebe a tecla é o diálogo. O atalho reservado continua testado antes
+  (`App::handle_key`).
+- **D3, dois diálogos, duas variantes de `Dialog`:** `ConfirmDeleteAgent { agent, live }` (título
+  ` Apagar agente `, texto `Apagar o agente <nome>? Ele sai do nick e não pode ser retomado por
+  aqui. A conversa do claude continua em ~/.claude.`, mais ` Ele está rodando e será encerrado.`
+  quando `live`; rodapé `s continuar · qualquer outra tecla cancela`) e
+  `ConfirmDeleteAgentAgain { agent, live }` (mesmo título, `Tem certeza? Isso não tem volta.
+  (s/N)`, rodapé `s apagar · qualquer outra tecla cancela`). Os dois são `irreversible() == true`
+  (borda vermelha, NS-46), `touches_jail() == false`, `takes_text() == false` e
+  `text_field_mut() == None` (NS-67). O nome passa por `printable` no desenho. O `~/.claude` é
+  texto literal: o caminho real pode ser o `CLAUDE_CONFIG_DIR`, mas o diálogo não o resolve. Em
+  qualquer dos dois, uma tecla diferente de `s`/`S` fecha o diálogo sem gravar nada e põe na barra
+  `Cancelado. Nada foi apagado.` (o molde do `Cancelado. Nada foi vinculado.` do NS-62).
+- **D4, a confirmação final relê o estado de agora** (o molde do review do NS-57, P1, e do NS-39,
+  ponto 2). No `s` do 2º diálogo (`App::confirm_delete`): se o agente está nos vivos deste nick
+  **agora**, sai `Action::DeleteAgent(id)`, e o laço faz `terminate_session(id)` e chama
+  `App::delete_agent_after_end(id)` (o molde do `Action::EndAgent` + `agent_ended_by_operator`):
+  `end_running` (→ `stopped`, trava solta) e então o apagar do D5. Senão o `App` apaga direto. O
+  `live` guardado no diálogo serve **só** para o texto do aviso: se o agente terminou sozinho com o
+  diálogo aberto, ele é apagado do mesmo jeito (o operador já confirmou duas vezes). Antes do
+  `DELETE`, a linha é relida (`Db::get_agent`): sumiu → `O agente <nome> não existe mais no
+  banco.`; estado desconhecido agora → `unknown_state_message`; outro nick com a trava → a recusa
+  do D6.
+- **D5, o apagar no banco:** `agents::delete(db, agents_dir, agent)` (molde do `resume`, com o
+  `delete_with`, que recebe o `DELETE` por parâmetro para o teste provar a trava nesse momento)
+  toma a trava do `session_id` **antes** do `DELETE`: trava presa = ativo em outro nick → recusa,
+  sem chamar o `DELETE`; `Failed` → a mensagem. Depois do `DELETE`, a trava é solta e o arquivo
+  dela sai, **sempre**, inclusive em erro. `Db::delete_agent(id)` é `DELETE FROM agents WHERE id =
+  ?1 AND state IN (?2, ?3, ?4)` com `Stopped`, `Archived` e `Active` pelo `key()` (o estrutural
+  `no_state_literal_outside_the_enum` cobra). O `Active` só chega ali com a trava tomada por este
+  nick (o nick dono morreu, ou o agente acabou de ser encerrado e já é `stopped`). Com 0 linhas, o
+  estado é relido como no `change_agent_state_with` (`Gone` para linha ausente ou estado
+  desconhecido): essa releitura foi extraída para o helper privado `Db::agent_change_now`, usado
+  pelos dois, sem mudar o comportamento (os testes do NS-39 passaram sem mudança). **Uma instrução
+  só:** nenhuma outra tabela referencia `agents` (conferido nas migrações), e `tickets.stage` e
+  `ticket_stage_changes` não são tocados. Sem a pasta das travas (`App::agents_dir == None`, só em
+  testes), a recusa é a mesma da retomada (`Não consegui abrir o agente: sem a pasta das
+  travas.`).
+- **D6, as mensagens da barra** (todo valor de fora passa pelo `printable` do desenho da barra):
+  - sucesso: `O agente <nome> foi apagado do nick. A conversa do claude continua em ~/.claude.`;
+    de um vivo: `O agente <nome> foi encerrado e apagado do nick. A conversa do claude continua
+    em ~/.claude.`;
+  - ativo em outro nick (no `Delete` e no `s` final): `O agente <nome> está ativo em outro nick e
+    não pode ser apagado aqui.` (`agents::delete_elsewhere_message`);
+  - linha que sumiu: `O agente <nome> não existe mais no banco.`; estado desconhecido: o
+    `unknown_state_message`; erro de banco: o `db_error_message`. Num vivo, se o `agents::end`
+    falhar, a barra diz `O agente <nome> foi encerrado. <erro>` e nada é apagado (ele fica
+    `stopped`, retomável).
+- **D7, a seleção vai para o dono** (critério do ticket; **diferente** do arquivar, que segue a
+  decisão 9 do NS-38): depois do apagar, `select` do ticket ou do épico do `agent.owner`, e então
+  o `refresh_tree`. **Comportamento observado com o dono escondido pelos filtros** (teste
+  `a_hidden_owner_follows_the_rule_of_a_node_that_left_the_tree`): um ticket oculto que só estava
+  na árvore por causa do agente vivo (decisão 7 do NS-38) some com o apagar, e a seleção vai para
+  o **irmão seguinte** dele, pela regra de sempre do `reselect` (decisão 9). Nenhuma regra nova.
+- **D8, a conversa do `claude` não é tocada:** o apagar não chama o `bin/nick-agent` nem lê ou
+  grava nada em `CLAUDE_CONFIG_DIR`/`~/.claude`. O único arquivo removido é o da trava em
+  `agents_dir`. Os testes de PTY conferem com um retrato recursivo da pasta do `claude` do teste
+  (`CLAUDE_CONFIG_DIR`, com a conversa do agente) antes e depois.
+- **D9, a ajuda do nó:** ` · Delete apagar` logo depois da última ação do nó, em `LiveAgent`,
+  `LiveAgentInJail`, `LiveAgentReleased` (antes do `{atalho} alternar`), `StoppedAgent`,
+  `StoppedAgentInJail` e `ArchivedAgent` (antes do `← subir`). **Não** no `ElsewhereAgent` (D1). O
+  painel do nó não mudou. A ajuda mais longa continua a do épico: o
+  `the_longest_help_is_still_the_one_of_before` e o
+  `moving_on_the_tree_and_the_filters_resize_no_terminal` passaram sem mudança, sem precisar
+  encurtar o rótulo.
+- **D10:** nenhuma migração, nenhuma dependência nova, e nada mudou no bash (`bin/nick-agent`,
+  `lib/`).
+
+**Impactos aceitos no ticket:** não há volta pelo nick (o vínculo do NS-62 permite ligar a
+conversa de novo a um agente novo, colando o ID); apagar um agente vivo perde o turno em
+andamento; a etapa do ticket e o histórico de etapas **não** mudam (o avanço do NS-45 não roda).
+
+**Testes novos:**
+- `nick/src/db/mod.rs`: `delete_agent` de um parado, um arquivado e um ativo, com o retrato de
+  todos os tickets, épicos, histórico e agentes (só aquela linha sai: outros do mesmo ticket, de
+  outro ticket, do épico e de outro projeto ficam); id inexistente e estado desconhecido → `Gone`
+  com nada apagado; a etapa e o histórico do ticket e o épico dono iguais;
+- `nick/src/agents.rs`: a trava tomada **durante** o `DELETE` e solta depois (arquivo ausente); o
+  parado, o arquivado e o ativo do nick morto; a trava de outro processo (`hold_lock`) recusa sem
+  chamar o `DELETE`; o `DELETE` que falha e o `Gone` soltam a trava;
+- `nick/src/app.rs`: o 1º diálogo no parado, no arquivado e no vivo (`live` certo); a recusa do
+  ativo em outro nick e do estado desconhecido, sem diálogo; o ativo com a trava livre aceito; o
+  `Delete` com Shift/Ctrl/Alt e em módulo, projeto, ticket e épico sem efeito; o `Delete` no
+  terminal indo para o `claude`; `s`/`S` → 2º diálogo, e `n`, `Esc`, `Enter`, `x` e `Delete`
+  cancelando em cada um (retrato do banco, nenhuma trava, seleção no nó); `s`, `s` apagando o
+  parado (seleção no ticket), o arquivado e o de um épico (seleção no épico); o vivo pelo
+  `Action::DeleteAgent` e o `delete_agent_after_end` (fora dos vivos, `shown` e foco de volta à
+  lista, trava ausente, etapa e histórico iguais); a releitura do D4 (terminou sozinho → apaga
+  direto; outro nick com a trava → recusa; sumiu → `não existe mais no banco`; estado
+  desconhecido); sem a pasta das travas; o dono oculto (D7);
+- `nick/src/ui.rs`: os dois diálogos vermelhos, sem célula ciano, com título, texto (o aviso só no
+  vivo), o `printable` no nome e os rodapés; a quebra por palavra em 40 colunas sem cortar o
+  aviso; `Delete apagar` em cada `Place` de agente do D9, e não no `ElsewhereAgent`;
+- PTY (`nick/tests/agent.rs`): `a_stopped_agent_is_deleted_after_two_confirmations` (as duas
+  bordas `┏` vermelhas, o nó que some, a seleção no ticket, o banco sem a linha, a trava ausente, a
+  etapa e o histórico iguais, e o retrato da pasta do `claude` igual);
+  `a_live_agent_is_ended_then_deleted` (o aviso de "rodando", o processo do `claude` falso e o
+  `sleep` do grupo dele mortos, a linha e a trava fora, a etapa igual, o `q` saindo direto); e
+  `deleting_an_agent_is_cancelled_by_any_other_key` (`n` no 1º e `Esc` no 2º, banco e árvore
+  iguais).
+
+**Testes adaptados, com o motivo** (nenhum apagado; os outros passaram sem mudar asserção):
+- `app.rs`: o catálogo `one_of_each_dialog` ganhou as duas variantes novas (e o `ConfirmArchive`
+  passou a receber `agent.clone()`, só sintaxe); os totais de
+  `only_the_nine_dialogs_with_a_text_field_take_text` foram de 29 para 31; o
+  `only_the_removal_of_a_project_is_irreversible` virou
+  `only_the_removal_of_a_project_and_the_deletion_of_an_agent_are_irreversible`, com os três
+  irreversíveis e o total de 31;
+- o texto das ajudas dos nós de agente (só o ` · Delete apagar` acrescentado): no `ui.rs`, o
+  `the_panel_of_a_project_and_of_an_agent_not_live`, o
+  `the_help_of_each_node_with_the_filters_and_the_count`, o `the_help_has_l_only_where_it_works` e
+  o `an_archived_agent_is_dimmed_marked_and_only_with_the_filter`; no PTY, o
+  `an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends`, o
+  `each_kind_of_node_has_its_panel_and_its_help`, o
+  `l_releases_a_live_agent_and_jails_it_again_in_the_same_conversation` e o
+  `a_stopped_agent_of_a_project_in_the_jail_is_resumed_out_of_it_by_l`.
+
+Passaram sem mudança o `every_dialog_has_the_focus_border_and_only_it` e o
+`the_removal_dialog_is_red_and_the_others_cyan` (o primeiro já tira a cor do `irreversible`, e o
+segundo só confere a remoção e o ocultar), os testes do `x`, do `r`, do `o`, do `l` e dos outros
+diálogos. As sabotagens (feitas numa cópia fora do repositório) ficam em
+`.nick/docs/NS-68/sabotagens.md`, as telas em `.nick/docs/NS-68/telas.txt`, e a saída do
+`make test` em `.nick/docs/NS-68/make_test.txt`.
+
+**Review do NS-68** (`.nick/docs/NS-68/review.md`), o que foi aplicado:
+
+- **P1 — um texto só para o agente sumido.** O `agents::gone_message` virou `pub` e passou a
+  receber o **nome** (`&str`) em vez do `&Agent`, porque o apagar de um vivo só tem o nome que o
+  `end_running` devolve. Os cinco usos de dentro do `agents.rs` passam `&agent.name`; o `app.rs`
+  não escreve mais `"O agente … não existe mais no banco."` em lugar nenhum (o apagar, o
+  `ask_resume_with` e o `holder_of_agent` usam o `gone_message`). O texto não mudou.
+- **N2 — o `delete_now` decide só pelo banco.** Recebe `id` e nome, não um `Agent`; o
+  `delete_agent_after_end` não consulta mais o cache da árvore (`agent_record`): o `get_agent` do
+  `delete_now` é a única fonte de "sumiu".
+- **N4 — `NO_LOCKS_DIR_MESSAGE`** (`app.rs`): a constante de
+  `"Não consegui abrir o agente: sem a pasta das travas."`, usada pelos três lugares que a
+  repetiam (abrir, retomar e apagar). O texto não mudou.
+- **P2 — a conversa do teste de PTY fica onde o `claude` a guardaria.** O `keep_conversation_in`
+  deriva a pasta do `conversation_file` (como o fecho `file` do
+  `a_resume_follows_the_chain_of_sessions_and_the_next_one_starts_from_its_end`) e devolve o
+  arquivo e o conteúdo; os dois testes de apagar conferem, além do retrato da pasta, que **aquele
+  arquivo** continua lá com o mesmo conteúdo.
+- **N3** — o comentário do `stage_and_history` diz que o histórico é o de todos os tickets.
+- **N1 não foi aplicado**: o `delete_elsewhere_message` e o `elsewhere_message` ficam separados
+  (são claros, e parametrizar o verbo não ganharia nada).

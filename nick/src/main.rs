@@ -655,6 +655,11 @@ impl Shell {
                 self.terminate_session(id);
                 self.app.agent_ended_by_operator(id);
             }
+            // NS-68: the end of the `x`, then the delete.
+            Action::DeleteAgent(id) => {
+                self.terminate_session(id);
+                self.app.delete_agent_after_end(id);
+            }
             Action::ToggleJail { id, release } => {
                 // NS-57: the end of the `x`, then the resume in the same conversation, out of
                 // the jail or back in it. The Exited of the old session, already in the channel,

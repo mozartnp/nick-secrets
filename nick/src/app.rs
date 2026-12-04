@@ -234,6 +234,11 @@ pub enum Dialog {
     },
     /// The `(s/N)` confirmation of archiving a stopped agent (`o` on its node, NS-39).
     ConfirmArchive { agent: Agent },
+    /// The first `(s/N)` of deleting `agent` from the nick (`Delete` on its node, NS-68); `live`
+    /// when it runs in this nick (only for the warning that it is ended first).
+    ConfirmDeleteAgent { agent: Agent, live: bool },
+    /// The second `(s/N)` of deleting `agent` (NS-68): its `s` deletes it, by the state of now.
+    ConfirmDeleteAgentAgain { agent: Agent, live: bool },
     /// The `(s/N)` confirmation of quitting with agents running (they are all ended).
     ConfirmQuit,
     /// The capture of a new reserved shortcut: `first` is the key pressed once, which must be
@@ -293,6 +298,8 @@ impl Dialog {
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::ConfirmDeleteAgent { .. }
+            | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
             | Dialog::ChooseTicketStage { .. }
             | Dialog::ConfirmStageChange { .. }
@@ -349,6 +356,8 @@ impl Dialog {
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::ConfirmDeleteAgent { .. }
+            | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
             | Dialog::CaptureShortcut { .. }
             | Dialog::ChooseTicketStage { .. }
@@ -363,6 +372,9 @@ impl Dialog {
         match self {
             // Deletes the project from the database with its tickets, epics, agents and history.
             Dialog::ConfirmRemove { .. } => true,
+            // Deletes the row of the agent from the database (NS-68): it can't be resumed by the
+            // nick any more (its conversation stays in claude).
+            Dialog::ConfirmDeleteAgent { .. } | Dialog::ConfirmDeleteAgentAgain { .. } => true,
             // Hiding, archiving, editing an ID, ending an agent (resumable, NS-39), rejecting a
             // ticket (it leaves Rejeitado by `m`, and its ended agents resume then: NS-61),
             // releasing or jailing an agent (NS-57: red by `touches_jail`), linking a session
@@ -427,6 +439,8 @@ impl Dialog {
             | Dialog::ConfirmEndAgent { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::ConfirmDeleteAgent { .. }
+            | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
             | Dialog::CaptureShortcut { .. }
             | Dialog::ChooseTicketStage { .. }
@@ -531,6 +545,9 @@ pub enum Action {
     /// End the agent with this id (confirmed on its node): the loop terminates its
     /// session and calls `agent_ended_by_operator`.
     EndAgent(i64),
+    /// Delete the live agent with this id (confirmed twice on its node, NS-68): the loop
+    /// terminates its session as for `EndAgent` and calls `delete_agent_after_end`.
+    DeleteAgent(i64),
     /// Release the live agent `id` from the jail (`release`) or jail it again (confirmed on its
     /// node, NS-57): the loop terminates its session as for `EndAgent`, calls
     /// `agent_stopped_for_jail` and carries out the `CheckResume` it gives.
@@ -1064,6 +1081,7 @@ impl App {
             | Action::ScrollLines(_)
             | Action::ToggleJail { .. }
             | Action::EndAgent(_)
+            | Action::DeleteAgent(_)
             | Action::RemoveProject { .. }
             | Action::CheckResume { .. }
             | Action::EndRejectedAgents { .. } => false,
@@ -1240,6 +1258,23 @@ impl App {
                     });
                 }
                 Action::None
+            }
+            Some(Dialog::ConfirmDeleteAgent { agent, live }) => {
+                // Only s/S go on to the second question; any other key cancels.
+                if is_yes(key) {
+                    self.dialog = Some(Dialog::ConfirmDeleteAgentAgain { agent, live });
+                } else {
+                    self.status = Some(DELETE_CANCELLED.into());
+                }
+                Action::None
+            }
+            Some(Dialog::ConfirmDeleteAgentAgain { agent, .. }) => {
+                if is_yes(key) {
+                    self.confirm_delete(&agent)
+                } else {
+                    self.status = Some(DELETE_CANCELLED.into());
+                    Action::None
+                }
             }
             Some(Dialog::ConfirmQuit) => confirmed(key, Action::QuitEndingAgents),
             // Taken before the dialogs (above).
@@ -1838,6 +1873,7 @@ impl App {
             }
             (NodeId::Agent(id), KeyCode::Char('o')) => self.archive_key(id),
             (NodeId::Agent(id), KeyCode::Char('l')) => self.jail_key(id),
+            (NodeId::Agent(id), KeyCode::Delete) if key.modifiers.is_empty() => self.delete_key(id),
             _ => {}
         }
         Action::None
@@ -1865,10 +1901,7 @@ impl App {
         let agent = match self.db.get_agent(id) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
-                self.status = Some(format!(
-                    "O agente {} não existe mais no banco.",
-                    cached.name
-                ));
+                self.status = Some(agents::gone_message(&cached.name));
                 return Action::None;
             }
             Err(err) => {
@@ -1976,6 +2009,107 @@ impl App {
             None => self.status = Some(unknown_state_message(&agent)),
             Some(_) => self.status = Some("Um agente ativo não pode ser arquivado.".into()),
         }
+    }
+
+    /// `Delete` on the node of an agent (NS-68, D1): a live, stopped or archived one asks the
+    /// first of the two red `(s/N)`; an active one whose lock another live nick holds, or one in
+    /// a state this nick does not know, is refused without a dialog. An active one whose lock is
+    /// free (its nick died) is as a stopped one (the criterion of the `r`).
+    fn delete_key(&mut self, id: i64) {
+        let Some(agent) = self.agent_record(id).cloned() else {
+            return;
+        };
+        let live = self.agent(id).is_some();
+        if !live {
+            match AgentState::from_key(&agent.state) {
+                None => {
+                    self.status = Some(unknown_state_message(&agent));
+                    return;
+                }
+                Some(AgentState::Active)
+                    if self
+                        .agents_dir
+                        .as_deref()
+                        .is_some_and(|dir| agents::held_elsewhere(dir, &agent.session_id)) =>
+                {
+                    self.status = Some(agents::delete_elsewhere_message(&agent));
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        self.status = None;
+        self.dialog = Some(Dialog::ConfirmDeleteAgent { agent, live });
+    }
+
+    /// The `s` of the second question of deleting `agent` (NS-68, D4): by the state of now, not
+    /// the one of the dialog. The row is read again: gone, or in a state this nick does not
+    /// know, nothing is deleted; live in this nick now, the loop ends it first
+    /// (`Action::DeleteAgent`); otherwise it is deleted at once (another nick holding its lock
+    /// is refused by `agents::delete`).
+    fn confirm_delete(&mut self, agent: &Agent) -> Action {
+        if self.agent(agent.id).is_some() {
+            return Action::DeleteAgent(agent.id);
+        }
+        self.delete_now(agent.id, &agent.name, false);
+        Action::None
+    }
+
+    /// The live agent `id` was ended to be deleted (`Action::DeleteAgent`, NS-68, its session
+    /// already terminated by the loop): its record ends as by `agent_ended_by_operator`
+    /// (`stopped`, the lock released) and then it is deleted. When the end fails, the agent is
+    /// stopped, resumable, and nothing is deleted.
+    pub fn delete_agent_after_end(&mut self, id: i64) {
+        let Some((name, _, ended)) = self.end_running(id) else {
+            return;
+        };
+        if let Err(err) = ended {
+            self.status = Some(format!("O agente {name} foi encerrado. {err}"));
+            self.refresh_tree();
+            return;
+        }
+        self.delete_now(id, &name, true);
+        self.refresh_tree();
+    }
+
+    /// Deletes the agent `id` from the nick (NS-68, D5): its row read again, and only that row
+    /// decides (review of the NS-68, N2), the lock taken before the DELETE (`agents::delete`), the
+    /// selection on its ticket or epic (D7). `name` is for the message when it is gone; `ended`
+    /// when it was ended for it, for the message. The tree is read again by the caller.
+    fn delete_now(&mut self, id: i64, name: &str, ended: bool) {
+        let now = match self.db.get_agent(id) {
+            Ok(Some(now)) => now,
+            Ok(None) => {
+                self.status = Some(agents::gone_message(name));
+                return;
+            }
+            Err(err) => {
+                self.status = Some(projects::db_error_message(&err));
+                return;
+            }
+        };
+        if AgentState::from_key(&now.state).is_none() {
+            self.status = Some(unknown_state_message(&now));
+            return;
+        }
+        let Some(agents_dir) = self.agents_dir.as_deref() else {
+            self.status = Some(NO_LOCKS_DIR_MESSAGE.into());
+            return;
+        };
+        if let Err(message) = agents::delete(&self.db, agents_dir, &now) {
+            self.status = Some(message);
+            return;
+        }
+        let what = if ended {
+            "foi encerrado e apagado"
+        } else {
+            "foi apagado"
+        };
+        self.status = Some(format!(
+            "O agente {} {what} do nick. A conversa do claude continua em ~/.claude.",
+            now.name
+        ));
+        self.select(now.owner.into());
     }
 
     /// The keys of a ticket node: `e` the title, `o` hide (asking) or restore, `g` an agent,
@@ -2707,7 +2841,7 @@ impl App {
         match read {
             Ok(Some(holder)) => Some(holder),
             Ok(None) => {
-                self.status = Some(format!("O agente {} não existe mais no banco.", agent.name));
+                self.status = Some(agents::gone_message(&agent.name));
                 None
             }
             Err(err) => {
@@ -2755,7 +2889,7 @@ impl App {
             return;
         }
         let Some(agents_dir) = self.agents_dir.as_deref() else {
-            self.status = Some("Não consegui abrir o agente: sem a pasta das travas.".into());
+            self.status = Some(NO_LOCKS_DIR_MESSAGE.into());
             return;
         };
         let (record, swap) = match agents::resume(&self.db, agents_dir, agent, latest) {
@@ -3361,7 +3495,7 @@ impl App {
             Opening::Linked { session, .. } => session.to_string(),
         };
         let Some(agents_dir) = self.agents_dir.as_deref() else {
-            self.status = Some("Não consegui abrir o agente: sem a pasta das travas.".into());
+            self.status = Some(NO_LOCKS_DIR_MESSAGE.into());
             return;
         };
         let opened = match opening {
@@ -4241,6 +4375,13 @@ fn unknown_state_message(agent: &Agent) -> String {
         printable(&agent.state)
     )
 }
+
+/// Any key but `s` on either question of deleting an agent (NS-68, D3).
+const DELETE_CANCELLED: &str = "Cancelado. Nada foi apagado.";
+
+/// Without the directory of the locks no agent is opened, resumed or deleted (the one text of it:
+/// review of the NS-68, N4).
+const NO_LOCKS_DIR_MESSAGE: &str = "Não consegui abrir o agente: sem a pasta das travas.";
 
 /// `s`: the "sim" of the `(s/N)` confirmations (of auto_scrum too); any other key is no. The key
 /// comes through `keys::shortcut_key`, so `S` (Caps Lock or Shift) is `s` (NS-43).
@@ -10908,7 +11049,14 @@ pub(crate) mod tests {
                 holder,
                 precheck,
             },
-            Dialog::ConfirmArchive { agent },
+            Dialog::ConfirmArchive {
+                agent: agent.clone(),
+            },
+            Dialog::ConfirmDeleteAgent {
+                agent: agent.clone(),
+                live: true,
+            },
+            Dialog::ConfirmDeleteAgentAgain { agent, live: false },
             Dialog::ConfirmQuit,
             Dialog::CaptureShortcut { first: None },
             Dialog::ChooseTicketStage {
@@ -10968,29 +11116,37 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Every variant is in the list (the 29 of the enum, NS-62; 26 since the NS-57), each once.
+        // Every variant is in the list (the 31 of the enum, NS-68; 29 since the NS-62), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 29);
-        assert_eq!(dialogs.len(), 29);
+        assert_eq!(names.len(), 31);
+        assert_eq!(dialogs.len(), 31);
     }
 
+    /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
     #[test]
-    fn only_the_removal_of_a_project_is_irreversible() {
+    fn only_the_removal_of_a_project_and_the_deletion_of_an_agent_are_irreversible() {
         let dialogs = one_of_each_dialog();
         let irreversible: Vec<String> = dialogs
             .iter()
             .filter(|dialog| dialog.irreversible())
             .map(variant)
             .collect();
-        assert_eq!(irreversible, ["ConfirmRemove"]);
-        // Every variant is in the list (the 29 of the enum, NS-62; 26 since the NS-57), each once.
+        assert_eq!(
+            irreversible,
+            [
+                "ConfirmRemove",
+                "ConfirmDeleteAgent",
+                "ConfirmDeleteAgentAgain"
+            ]
+        );
+        // Every variant is in the list (the 31 of the enum, NS-68; 29 since the NS-62), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 29);
-        assert_eq!(dialogs.len(), 29);
+        assert_eq!(names.len(), 31);
+        assert_eq!(dialogs.len(), 31);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -13985,5 +14141,387 @@ pub(crate) mod tests {
             );
             assert_eq!(f.form().2, 0, "{kind:?}: the next field");
         }
+    }
+
+    // ---- NS-68: deleting an agent ----
+
+    const DELETED: &str = "O agente proj · Tech Leader · NS-2 foi apagado do nick. A conversa do \
+                           claude continua em ~/.claude.";
+    const CANCELLED: &str = "Cancelado. Nada foi apagado.";
+
+    impl Fixture {
+        fn del(&mut self) -> Action {
+            self.key(KeyCode::Delete)
+        }
+
+        /// Every agent row, the ticket NS-2 and its history: what a cancel leaves as it was.
+        fn snapshot(&self) -> (Vec<Agent>, Ticket, Vec<crate::db::StageChangeRow>) {
+            let ticket = self.ticket_of("NS-2");
+            (
+                crate::db::test_support::all_agents(&self.app.db),
+                self.app.db.get_ticket(ticket.id).unwrap().unwrap(),
+                self.app.db.list_stage_changes(ticket.id).unwrap(),
+            )
+        }
+
+        fn lock_of(&self, id: i64) -> PathBuf {
+            self.agents_dir()
+                .join(format!("{}.lock", self.session_of(id)))
+        }
+    }
+
+    /// `Delete` on the selected agent: the first dialog, with `live`.
+    fn first_dialog(f: &mut Fixture, id: i64, live: bool) {
+        assert_eq!(f.del(), Action::None);
+        assert_eq!(
+            f.app.dialog,
+            Some(Dialog::ConfirmDeleteAgent {
+                agent: f.app.agent_record(id).unwrap().clone(),
+                live
+            })
+        );
+    }
+
+    #[test]
+    fn delete_on_a_stopped_an_archived_or_a_live_agent_opens_the_first_dialog() {
+        let (mut f, _, id) = stopped_agent();
+        f.app.status = Some("antes".into());
+        first_dialog(&mut f, id, false);
+        assert_eq!(f.status(), None);
+        f.app.dialog = None;
+        f.app.db.archive_agent(id).unwrap();
+        f.ch('f');
+        f.select(Fixture::anode(id));
+        first_dialog(&mut f, id, false);
+        let mut f = live_agent();
+        let id = f.app.agents[0].id;
+        first_dialog(&mut f, id, true);
+    }
+
+    #[test]
+    fn delete_on_an_agent_active_in_another_nick_or_unknown_is_refused_without_a_dialog() {
+        let (mut f, _) = with_agents();
+        let id = f.foreign_agent("NS-1", "outro-1");
+        let mut child = agents::test_support::hold_lock(&f.agents_dir().join("outro-1.lock"));
+        assert_eq!(f.del(), Action::None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Review · NS-1 está ativo em outro nick e não pode ser apagado \
+                 aqui."
+            )
+        );
+        assert_eq!(f.state_of(id), "active");
+        // Its lock free now (its nick died): as a stopped one (the criterion of the `r`).
+        first_dialog(&mut f, id, false);
+        f.app.dialog = None;
+        f.app
+            .db
+            .connection()
+            .execute("UPDATE agents SET state = 'future' WHERE id = ?1", [id])
+            .unwrap();
+        f.app.refresh_tree();
+        assert_eq!(f.del(), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Review · NS-1 está num estado que este nick não conhece (future)."
+            )
+        );
+        assert_eq!(f.state_of(id), "future");
+    }
+
+    #[test]
+    fn delete_with_a_modifier_or_on_another_node_does_nothing() {
+        let (mut f, _, id) = stopped_agent();
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ] {
+            f.app.status = Some("antes".into());
+            assert_eq!(f.mods(KeyCode::Delete, modifiers), Action::None);
+            assert_eq!(f.app.dialog, None, "{modifiers:?}");
+            assert_eq!(f.status(), Some("antes"), "{modifiers:?}");
+        }
+        assert_eq!(f.state_of(id), "stopped");
+        let (mut f, _) = with_epic();
+        let project = NodeId::Project(f.app.rows[0].project.id);
+        let nodes = [MODULE, project, f.tnode("NS-1"), f.epic_node("EPIC-1")];
+        for node in nodes {
+            f.select(node);
+            f.app.status = Some("antes".into());
+            let before = f.snapshot();
+            assert_eq!(f.del(), Action::None);
+            assert_eq!(f.app.dialog, None, "{node:?}");
+            assert_eq!(f.status(), Some("antes"), "{node:?}");
+            assert_eq!(f.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn delete_on_the_terminal_of_a_live_agent_goes_to_claude() {
+        let (mut f, _) = running();
+        assert_eq!(f.app.focus, Focus::Terminal);
+        assert_eq!(f.del(), Action::Send(b"\x1b[3~".to_vec()));
+        assert_eq!(f.app.dialog, None);
+    }
+
+    #[test]
+    fn s_on_the_first_dialog_opens_the_second_and_any_other_key_cancels() {
+        for yes in ['s', 'S'] {
+            let (mut f, _, id) = stopped_agent();
+            first_dialog(&mut f, id, false);
+            assert_eq!(f.ch(yes), Action::None);
+            assert_eq!(
+                f.app.dialog,
+                Some(Dialog::ConfirmDeleteAgentAgain {
+                    agent: f.app.agent_record(id).unwrap().clone(),
+                    live: false
+                }),
+                "{yes}"
+            );
+        }
+        for code in [
+            KeyCode::Char('n'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+            KeyCode::Char('x'),
+            KeyCode::Delete,
+        ] {
+            let (mut f, _, id) = stopped_agent();
+            let before = f.snapshot();
+            first_dialog(&mut f, id, false);
+            assert_eq!(f.key(code), Action::None);
+            assert_eq!(f.app.dialog, None, "{code:?}");
+            assert_eq!(f.status(), Some(CANCELLED), "{code:?}");
+            assert_eq!(f.snapshot(), before, "{code:?}");
+            assert_eq!(f.app.selected, Fixture::anode(id), "{code:?}");
+            // And on the second one.
+            first_dialog(&mut f, id, false);
+            f.ch('s');
+            assert_eq!(f.key(code), Action::None);
+            assert_eq!(f.app.dialog, None, "{code:?}");
+            assert_eq!(f.status(), Some(CANCELLED), "{code:?}");
+            assert_eq!(f.snapshot(), before, "{code:?}");
+            assert!(!f.lock_of(id).exists(), "{code:?}: no lock left");
+            assert_eq!(f.app.selected, Fixture::anode(id), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn s_s_deletes_a_stopped_agent_and_selects_its_ticket() {
+        for yes in ['s', 'S'] {
+            let (mut f, _, id) = stopped_agent();
+            let (agents, ticket, history) = f.snapshot();
+            let lock = f.lock_of(id);
+            first_dialog(&mut f, id, false);
+            f.ch(yes);
+            assert_eq!(f.ch(yes), Action::None, "deleted at once, not by the loop");
+            assert_eq!(f.app.dialog, None);
+            assert_eq!(f.app.db.get_agent(id).unwrap(), None);
+            let others: Vec<Agent> = agents.into_iter().filter(|a| a.id != id).collect();
+            assert_eq!(f.snapshot(), (others, ticket.clone(), history.clone()));
+            assert!(!lock.exists(), "no lock left");
+            assert_eq!(f.status(), Some(DELETED));
+            assert_eq!(f.app.selected, NodeId::Ticket(ticket.id), "its ticket");
+            assert!(
+                !f.rows().contains(&Fixture::anode(id)),
+                "gone from the tree"
+            );
+        }
+    }
+
+    #[test]
+    fn s_s_deletes_an_archived_agent_and_one_of_an_epic_selects_the_epic() {
+        let (mut f, _, id) = stopped_agent();
+        f.app.db.archive_agent(id).unwrap();
+        f.ch('f');
+        f.select(Fixture::anode(id));
+        first_dialog(&mut f, id, false);
+        f.ch('s');
+        f.ch('s');
+        assert_eq!(f.app.db.get_agent(id).unwrap(), None);
+        assert_eq!(f.status(), Some(DELETED));
+        assert_eq!(f.app.selected, f.tnode("NS-2"));
+        // An agent of an epic.
+        let (mut f, _) = with_epic();
+        let epic = f.epic_of("EPIC-1");
+        let agent = f
+            .app
+            .db
+            .insert_agent(
+                Owner::Epic(epic.id),
+                "po",
+                "e-1",
+                "proj · PO · EPIC-1",
+                "EPIC-1",
+            )
+            .unwrap();
+        f.app.db.stop_agent(agent.id).unwrap();
+        f.app.refresh_tree();
+        f.select(Fixture::anode(agent.id));
+        first_dialog(&mut f, agent.id, false);
+        f.ch('s');
+        f.ch('s');
+        assert_eq!(f.app.db.get_agent(agent.id).unwrap(), None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · PO · EPIC-1 foi apagado do nick. A conversa do claude continua \
+                 em ~/.claude."
+            )
+        );
+        assert_eq!(f.app.selected, NodeId::Epic(epic.id), "its epic");
+        assert_eq!(f.app.db.get_epic(epic.id).unwrap(), Some(epic));
+    }
+
+    #[test]
+    fn s_s_on_a_live_agent_ends_it_by_the_loop_then_deletes_it() {
+        let mut f = live_agent();
+        let id = f.app.agents[0].id;
+        assert_eq!(f.app.shown(), Some(id));
+        let (agents, ticket, history) = f.snapshot();
+        let lock = f.lock_of(id);
+        assert!(lock.exists());
+        first_dialog(&mut f, id, true);
+        f.ch('s');
+        assert_eq!(
+            f.app.dialog,
+            Some(Dialog::ConfirmDeleteAgentAgain {
+                agent: f.app.agent_record(id).unwrap().clone(),
+                live: true
+            })
+        );
+        assert_eq!(f.ch('s'), Action::DeleteAgent(id));
+        assert_eq!(
+            f.state_of(id),
+            "active",
+            "nothing deleted before the loop ends it"
+        );
+        // As the loop does, after terminating its session.
+        f.app.delete_agent_after_end(id);
+        assert!(f.app.agents.is_empty(), "no longer running");
+        assert_eq!(f.app.shown(), None);
+        assert_eq!(f.app.focus, Focus::List);
+        assert_eq!(f.app.db.get_agent(id).unwrap(), None);
+        let others: Vec<Agent> = agents.into_iter().filter(|a| a.id != id).collect();
+        assert_eq!(f.snapshot(), (others, ticket.clone(), history));
+        assert!(!lock.exists(), "no lock left");
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Tech Leader · NS-2 foi encerrado e apagado do nick. A conversa \
+                 do claude continua em ~/.claude."
+            )
+        );
+        assert_eq!(f.app.selected, NodeId::Ticket(ticket.id));
+    }
+
+    /// D4: the last `s` reads the state of now, not the one of the dialog.
+    #[test]
+    fn the_last_s_acts_by_the_state_of_now() {
+        // It ended alone with the box open: deleted at once, without the loop.
+        let mut f = live_agent();
+        let id = f.app.agents[0].id;
+        first_dialog(&mut f, id, true);
+        f.ch('s');
+        f.app.agent_ended(id, 0);
+        assert_eq!(f.ch('s'), Action::None);
+        assert_eq!(f.app.db.get_agent(id).unwrap(), None);
+        assert_eq!(f.status(), Some(DELETED));
+        // Another nick took it with the box open: refused.
+        let (mut f, _, id) = stopped_agent();
+        first_dialog(&mut f, id, false);
+        f.ch('s');
+        let before = f.snapshot();
+        let mut child = agents::test_support::hold_lock(&f.lock_of(id));
+        assert_eq!(f.ch('s'), Action::None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Tech Leader · NS-2 está ativo em outro nick e não pode ser \
+                 apagado aqui."
+            )
+        );
+        assert_eq!(f.snapshot(), before);
+        // Gone with the box open.
+        let (mut f, _, id) = stopped_agent();
+        first_dialog(&mut f, id, false);
+        f.ch('s');
+        f.app
+            .db
+            .connection()
+            .execute("DELETE FROM agents WHERE id = ?1", [id])
+            .unwrap();
+        assert_eq!(f.ch('s'), Action::None);
+        assert_eq!(
+            f.status(),
+            Some("O agente proj · Tech Leader · NS-2 não existe mais no banco.")
+        );
+        // A state of now this nick does not know.
+        let (mut f, _, id) = stopped_agent();
+        first_dialog(&mut f, id, false);
+        f.ch('s');
+        f.app
+            .db
+            .connection()
+            .execute("UPDATE agents SET state = 'future' WHERE id = ?1", [id])
+            .unwrap();
+        assert_eq!(f.ch('s'), Action::None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Tech Leader · NS-2 está num estado que este nick não conhece \
+                 (future)."
+            )
+        );
+        assert_eq!(f.state_of(id), "future");
+    }
+
+    /// D5: a nick without the directory of the locks (only in tests) deletes nothing.
+    #[test]
+    fn without_the_directory_of_the_locks_nothing_is_deleted() {
+        let (mut f, _, id) = stopped_agent();
+        first_dialog(&mut f, id, false);
+        f.ch('s');
+        f.app.agents_dir = None;
+        let before = f.snapshot();
+        assert_eq!(f.ch('s'), Action::None);
+        assert_eq!(
+            f.status(),
+            Some("Não consegui abrir o agente: sem a pasta das travas.")
+        );
+        assert_eq!(f.snapshot(), before);
+    }
+
+    /// D7: the owner hidden by the filters after the delete (a hidden ticket that only stayed on
+    /// the tree for its live agent, decision 7 of NS-38): the rule of `select`/`refresh` for a
+    /// node that left the tree (decision 9 of NS-38).
+    #[test]
+    fn a_hidden_owner_follows_the_rule_of_a_node_that_left_the_tree() {
+        let mut f = live_agent();
+        let id = f.app.agents[0].id;
+        let ticket = f.ticket_of("NS-2");
+        tickets::hide(&f.app.db, &ticket).unwrap();
+        f.app.refresh_tree();
+        assert!(
+            f.rows().contains(&NodeId::Ticket(ticket.id)),
+            "kept by its live agent"
+        );
+        first_dialog(&mut f, id, true);
+        f.ch('s');
+        assert_eq!(f.ch('s'), Action::DeleteAgent(id));
+        f.app.delete_agent_after_end(id);
+        assert_eq!(f.app.db.get_agent(id).unwrap(), None);
+        assert!(!f.rows().contains(&NodeId::Ticket(ticket.id)), "hidden now");
+        assert_eq!(f.app.selected, f.tnode("NS-1"), "the next sibling");
     }
 }

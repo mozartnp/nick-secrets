@@ -37,6 +37,13 @@ pub const LIST_WIDTH: u16 = 40;
 /// row is selected (always, on the tree), so it is out of the room of each row (NS-55, D2).
 pub const HIGHLIGHT_SYMBOL: &str = "> ";
 
+/// The icon of the module on the tree (NS-73): one column, in any font; no color (color is
+/// state on the nick).
+pub const MODULE_ICON: &str = "◆";
+
+/// The icon of a project on the tree (NS-73): one column, in any font; no color.
+pub const PROJECT_ICON: &str = "■";
+
 /// The color of the border of the focused panel beside an agent (NS-37).
 pub const FOCUS_COLOR: Color = Color::Cyan;
 
@@ -948,10 +955,14 @@ fn short_date(date: &str) -> String {
     }
 }
 
-/// The label of a project on the tree: its name and, unavailable, the mark (the path goes to
-/// the panel, to fit in 40 columns); dimmed when unavailable.
+/// The label of a project on the tree: its name in bold (NS-73) and, unavailable, the mark, not
+/// bold (the path goes to the panel, to fit in 40 columns); dimmed when unavailable (the name
+/// bold and dimmed).
 fn project_spans(row: &Row) -> (Vec<Span<'static>>, Style) {
-    let mut spans = vec![Span::raw(printable(&row.project.name))];
+    let mut spans = vec![Span::styled(
+        printable(&row.project.name),
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
     let mut style = Style::new();
     if let Some(mark) = projects::unavailable_text(row.availability) {
         spans.push(Span::raw("  "));
@@ -1070,9 +1081,10 @@ fn agent_spans(app: &App, agent: &Agent) -> (Vec<Span<'static>>, Style) {
     (spans, style)
 }
 
-/// The tree (NS-38): two spaces a level, `▾` open, `▸` closed, two spaces on a leaf, and the
-/// label of the node; `● saída nova` at the end of a closed node with a marked agent below.
-/// The title says the filters on (` (com ocultos) (só ativos)`: both fit in the 40 columns).
+/// The tree (NS-38): two spaces a level, `▾` open, `▸` closed, two spaces on a leaf, then the
+/// icon of a module or a project (NS-73), and the label of the node; `● saída nova` at the end of
+/// a closed node with a marked agent below. The title says the filters on (` (com ocultos) (só
+/// ativos)`: both fit in the 40 columns).
 fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
     let (show_hidden, only_active) = app.filters();
     let mut title = " Navegação".to_string();
@@ -1144,10 +1156,11 @@ pub fn marquee_overflow(app: &App, area: Rect) -> usize {
         })
 }
 
-/// One row of the tree: its prefix (the indent of its depth and the arrow, `▾ `/`▸ `/`  `), its
-/// text (the label of the node and, on a closed node with a marked agent below it, the mark
-/// `  ● saída nova`) and the style of the whole row. The drawing and the count of what does not
-/// fit (NS-55) both take the row from here.
+/// One row of the tree: its prefix (the indent of its depth, the arrow, `▾ `/`▸ `/`  `, and the
+/// icon of a module or a project and a blank, NS-73: it stays as the arrow while the name
+/// scrolls), its text (the label of the node and, on a closed node with a marked agent below it,
+/// the mark `  ● saída nova`) and the style of the whole row. The drawing and the count of what
+/// does not fit (NS-55) both take the row from here.
 fn tree_row(app: &App, row: &Visible) -> (String, Vec<Span<'static>>, Style) {
     let (mut text, style) = node_spans(app, row);
     let arrow = match (row.expandable, row.open) {
@@ -1155,18 +1168,39 @@ fn tree_row(app: &App, row: &Visible) -> (String, Vec<Span<'static>>, Style) {
         (true, false) => "▸ ",
         (false, _) => "  ",
     };
-    let prefix = format!("{}{arrow}", "  ".repeat(usize::from(row.depth)));
+    let mut prefix = format!("{}{arrow}", "  ".repeat(usize::from(row.depth)));
+    if let Some(icon) = node_icon(row.id) {
+        prefix.push_str(icon);
+        prefix.push(' ');
+    }
     if row.unseen_below {
         text.push(Span::raw("  ● saída nova"));
     }
     (prefix, text, style)
 }
 
-/// The label of a visible row and its style.
+/// The icon of a node on the tree (NS-73, D2): by its kind, so the `?` of a project gone from the
+/// App keeps it; none on an epic, a ticket or an agent.
+fn node_icon(id: NodeId) -> Option<&'static str> {
+    match id {
+        NodeId::Module(_) => Some(MODULE_ICON),
+        NodeId::Project(_) => Some(PROJECT_ICON),
+        NodeId::Epic(_) | NodeId::Ticket(_) | NodeId::Agent(_) => None,
+    }
+}
+
+/// The label of a visible row and its style; the name of the module and of a project in bold
+/// (NS-73).
 fn node_spans(app: &App, row: &Visible) -> (Vec<Span<'static>>, Style) {
     let none = || (vec![Span::raw("?")], Style::new());
     match row.id {
-        NodeId::Module(module) => (vec![Span::raw(module.name())], Style::new()),
+        NodeId::Module(module) => (
+            vec![Span::styled(
+                module.name(),
+                Style::new().add_modifier(Modifier::BOLD),
+            )],
+            Style::new(),
+        ),
         NodeId::Project(id) => app.project_row(id).map_or_else(none, project_spans),
         NodeId::Epic(id) => app.epic(id).map_or_else(none, epic_spans),
         NodeId::Ticket(id) => app.ticket(id).map_or_else(none, ticket_spans),
@@ -4820,7 +4854,7 @@ mod tests {
         f.app.refresh_tree();
         let buffer = render(&f.app);
         assert_has(&buffer, " Navegação ");
-        assert_eq!(list_row(&buffer, 1), "> ▸ auto_scrum");
+        assert_eq!(list_row(&buffer, 1), "> ▸ ◆ auto_scrum");
         // The panel of the module on the right.
         assert_has(&buffer, " auto_scrum ");
         assert_has(&buffer, "Projetos: 2 (1 indisponíveis)");
@@ -4833,7 +4867,7 @@ mod tests {
         // Without a project: the text of before.
         let f = fixture();
         let buffer = render(&f.app);
-        assert_eq!(list_row(&buffer, 1), ">   auto_scrum", "a leaf");
+        assert_eq!(list_row(&buffer, 1), ">   ◆ auto_scrum", "a leaf");
         assert_has(
             &buffer,
             "Nenhum projeto cadastrado. Pressione a para adicionar.",
@@ -4848,15 +4882,15 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "> ▾ auto_scrum",
-                "    ▾ alfa",
+                "> ▾ ◆ auto_scrum",
+                "    ▾ ■ alfa",
                 // By key, decreasing, the provisional last; the newest agent first (NS-64).
                 "        NS-2  [✓ Concluído]  Dois",
                 "      ▾ NS-1  [Tech Leader]  Um",
                 "          PO  ativo em outro nick  2026-11-20 00:00",
                 "          Dev  parado  2026-11-19 21:46",
                 "        abcd1234  [Aberto]  Quatro  [provisório]",
-                "      beta  [indisponível: pasta não encontrada]",
+                "      ■ beta  [indisponível: pasta não encontrada]",
                 "",
             ]
             .map(|row| {
@@ -4900,6 +4934,81 @@ mod tests {
         assert_has(&buffer, "Nenhum agente ativo.");
         f.app.tree.show_hidden = false;
         assert_has(&render(&f.app), " Navegação (só ativos) ");
+    }
+
+    #[test]
+    fn the_icons_take_one_column() {
+        // NS-73, D4: "East Asian Ambiguous", as the `●` of `● saída nova`; a wide symbol would
+        // move the border and break the count of the room of the row.
+        assert_eq!(MODULE_ICON, "◆");
+        assert_eq!(PROJECT_ICON, "■");
+        assert_eq!(Span::raw(MODULE_ICON).width(), 1);
+        assert_eq!(Span::raw(PROJECT_ICON).width(), 1);
+    }
+
+    #[test]
+    fn module_and_project_rows_show_their_icon_and_a_bold_name() {
+        let (mut f, _) = with_tree();
+        // A ticket selected: the selected row is all bold (`selected_style`).
+        f.app.select(tnode(&f.app, "NS-2"));
+        let buffer = render_at(&f.app, 140, 30, None);
+        let module = screen_row(&f.app, MODULE);
+        let alfa = screen_row(&f.app, node_starting(&f.app, "alfa"));
+        let beta = screen_row(&f.app, node_starting(&f.app, "beta"));
+        assert_eq!(list_row(&buffer, module), "  ▾ ◆ auto_scrum");
+        assert_eq!(list_row(&buffer, alfa), "    ▾ ■ alfa");
+        let unavailable = "      ■ beta  [indisponível: pasta não encontrada]";
+        assert_eq!(
+            list_row(&buffer, beta),
+            format!("{}…", unavailable.chars().take(37).collect::<String>()),
+            "cut at the 38 columns inside the border"
+        );
+        // The column of the list (x) where `needle` starts on the row `y`: every char of these
+        // rows takes one column.
+        let column = |y: u16, needle: &str| -> u16 {
+            let row = list_row(&buffer, y);
+            let byte = row
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} in {row:?}"));
+            1 + u16::try_from(row[..byte].chars().count()).unwrap()
+        };
+        let cell = |x: u16, y: u16| &buffer[(x, y)];
+        let bold = |x: u16, y: u16| cell(x, y).modifier.contains(Modifier::BOLD);
+        let dim = |x: u16, y: u16| cell(x, y).modifier.contains(Modifier::DIM);
+        for (y, icon, name) in [
+            (module, MODULE_ICON, "auto_scrum"),
+            (alfa, PROJECT_ICON, "alfa"),
+            (beta, PROJECT_ICON, "beta"),
+        ] {
+            let x = column(y, icon);
+            assert_eq!(cell(x, y).symbol(), icon);
+            assert!(!bold(x, y), "{name}: the icon is not bold");
+            assert!(!bold(x + 1, y), "{name}: nor the blank after it");
+            assert_eq!(cell(x, y).fg, Color::Reset, "{name}: no new color");
+            assert!(!bold(x - 2, y), "{name}: nor the arrow");
+            let start = column(y, name);
+            assert_eq!(start, x + 2, "{name}: right after the icon and a blank");
+            for x in start..start + u16::try_from(name.len()).unwrap() {
+                assert!(bold(x, y), "{name}: bold at {x}");
+            }
+        }
+        // The unavailable project: its name bold and dimmed, the icon and the mark only dimmed.
+        let name = column(beta, "beta");
+        for x in name..name + 4 {
+            assert!(dim(x, beta), "beta: dimmed at {x}");
+        }
+        assert!(
+            dim(column(beta, PROJECT_ICON), beta),
+            "the icon of beta: dimmed"
+        );
+        let mark = column(beta, "[indisponível");
+        for x in mark..LIST_WIDTH - 1 {
+            assert!(!bold(x, beta), "the mark is not bold at {x}");
+            assert!(dim(x, beta), "the mark is dimmed at {x}");
+        }
+        // The available ones are not dimmed.
+        assert!(!dim(column(alfa, "alfa"), alfa));
+        assert!(!dim(column(module, "auto_scrum"), module));
     }
 
     #[test]
@@ -5118,10 +5227,10 @@ mod tests {
         let buffer = render_at(&f.app, 140, 30, None);
         let row = text(&buffer)
             .lines()
-            .find(|line| line.contains("▸ proj"))
+            .find(|line| line.contains("▸ ■ proj"))
             .unwrap()
             .to_string();
-        assert!(row.contains("▸ proj  ● saída nova"), "{row}");
+        assert!(row.contains("▸ ■ proj  ● saída nova"), "{row}");
         assert_eq!(
             help_text(&f.app).rsplit(" · ").nth(1).unwrap(),
             "v agentes ativos (2, 1 com saída nova)"
@@ -7191,7 +7300,7 @@ mod tests {
         let project = screen_row(&f.app, node_starting(&f.app, "alfa-projeto"));
         assert_eq!(
             list_row(&buffer, project),
-            "    ▾ alfa-projeto-com-um-nome-compri…"
+            "    ▾ ■ alfa-projeto-com-um-nome-comp…"
         );
     }
 
@@ -7270,7 +7379,7 @@ mod tests {
             "nothing to wake for"
         );
         // The module row, short too, as before.
-        assert_eq!(list_row(&render(&f.app), 1), "  ▾ auto_scrum");
+        assert_eq!(list_row(&render(&f.app), 1), "  ▾ ◆ auto_scrum");
     }
 
     #[test]
@@ -7309,48 +7418,140 @@ mod tests {
     #[test]
     fn marquee_overflow_is_what_the_drawing_cuts_at_every_width_with_and_without_the_cat() {
         use crate::marquee::FAST;
-        for (width, height) in [
-            (50, 30),
-            (60, 30),
-            (78, 30),
-            (100, 30),
-            (140, 30),
-            (100, 16),
-            (50, 16),
-        ] {
-            let mut f = with_long();
-            let node = node_starting(&f.app, "NS-11");
-            f.app.select(node);
-            let y = screen_row(&f.app, node);
-            let area = Rect::new(0, 0, width, height);
-            let list = layout(&f.app, area).list;
-            let inner = Block::bordered().inner(list);
-            assert_eq!(
-                mascot_area(inner).is_some(),
-                height == 30,
-                "{width}x{height}: the cat"
-            );
-            let overflow = marquee_overflow(&f.app, area);
-            assert!(overflow > 0, "{width}x{height}");
-            let last = inner.right() - 1;
-            let t0 = std::time::Instant::now();
-            let draw = |f: &mut Fixture, k: usize| {
-                let at = t0 + FAST.hold_start + FAST.step * u32::try_from(k).unwrap();
-                f.app.tick_marquee(at, overflow);
-                render_at(&f.app, width, height, None)
-            };
-            f.app.tick_marquee(t0, overflow);
-            // At the end (offset = overflow) the last letter is against the border; one
-            // column before, the one before it.
-            let buffer = draw(&mut f, overflow);
-            assert_eq!(buffer[(last, y)].symbol(), "s", "{width}x{height}");
-            let buffer = draw(&mut f, overflow - 1);
-            assert_eq!(buffer[(last, y)].symbol(), "a", "{width}x{height}");
-            // Not selected: the `…` in the last column inside.
-            f.app.select(MODULE);
-            let buffer = render_at(&f.app, width, height, None);
-            assert_eq!(buffer[(last, y)].symbol(), "…", "{width}x{height}");
+        // A ticket, and a project, whose prefix has its icon (NS-73: the count takes it).
+        for (start, before_last, icon_prefix) in
+            [("NS-11", "a", None), ("alfa-projeto", "i", Some("  ▾ ■ "))]
+        {
+            for (width, height) in [
+                (50, 30),
+                (60, 30),
+                (78, 30),
+                (100, 30),
+                (140, 30),
+                (100, 16),
+                (50, 16),
+            ] {
+                let at_size = format!("{start} at {width}x{height}");
+                let mut f = with_long();
+                let node = node_starting(&f.app, start);
+                f.app.select(node);
+                let y = screen_row(&f.app, node);
+                let area = Rect::new(0, 0, width, height);
+                let list = layout(&f.app, area).list;
+                let inner = Block::bordered().inner(list);
+                assert_eq!(
+                    mascot_area(inner).is_some(),
+                    height == 30,
+                    "{at_size}: the cat"
+                );
+                let overflow = marquee_overflow(&f.app, area);
+                assert!(overflow > 0, "{at_size}");
+                let last = inner.right() - 1;
+                // The highlight symbol (or its blanks) and the prefix, from the first column.
+                let row_start = |buffer: &Buffer, prefix: &str| -> String {
+                    let cells = HIGHLIGHT_SYMBOL.len() + prefix.chars().count();
+                    (inner.x..inner.x + u16::try_from(cells).unwrap())
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect()
+                };
+                let t0 = std::time::Instant::now();
+                let draw = |f: &mut Fixture, k: usize| {
+                    let at = t0 + FAST.hold_start + FAST.step * u32::try_from(k).unwrap();
+                    f.app.tick_marquee(at, overflow);
+                    render_at(&f.app, width, height, None)
+                };
+                f.app.tick_marquee(t0, overflow);
+                // At the end (offset = overflow) the last letter is against the border; one
+                // column before, the one before it.
+                let buffer = draw(&mut f, overflow);
+                assert_eq!(buffer[(last, y)].symbol(), "s", "{at_size}");
+                if let Some(prefix) = icon_prefix {
+                    assert_eq!(
+                        row_start(&buffer, prefix),
+                        format!("{HIGHLIGHT_SYMBOL}{prefix}"),
+                        "{at_size}: the icon in place"
+                    );
+                }
+                let buffer = draw(&mut f, overflow - 1);
+                assert_eq!(buffer[(last, y)].symbol(), before_last, "{at_size}");
+                // Not selected: the `…` in the last column inside.
+                f.app.select(MODULE);
+                let buffer = render_at(&f.app, width, height, None);
+                assert_eq!(buffer[(last, y)].symbol(), "…", "{at_size}");
+                if let Some(prefix) = icon_prefix {
+                    assert_eq!(
+                        row_start(&buffer, prefix),
+                        format!("  {prefix}"),
+                        "{at_size}: the icon in place"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn epic_ticket_and_agent_rows_have_no_icon_and_no_bold() {
+        let f = with_long();
+        let buffer = render(&f.app);
+        for start in ["E-1", "NS-10", "NS-11", "NS-12", "Tech Leader  parado"] {
+            let node = node_starting(&f.app, start);
+            let row = f.app.visible().iter().find(|row| row.id == node).unwrap();
+            let arrow = match (row.expandable, row.open) {
+                (true, true) => "▾ ",
+                (true, false) => "▸ ",
+                (false, _) => "  ",
+            };
+            // The prefix of before: the indent and the arrow, no icon.
+            assert_eq!(
+                tree_row(&f.app, row).0,
+                format!("{}{arrow}", "  ".repeat(usize::from(row.depth))),
+                "{start}"
+            );
+            let y = screen_row(&f.app, node);
+            let cells = list_row(&buffer, y);
+            assert!(
+                !cells.contains(MODULE_ICON) && !cells.contains(PROJECT_ICON),
+                "{start}: {cells:?}"
+            );
+            // Bold only on the `[épico]` of the epic, as before.
+            let bold: String = (1..LIST_WIDTH - 1)
+                .filter(|&x| buffer[(x, y)].modifier.contains(Modifier::BOLD))
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect();
+            let expected = if start == "E-1" { "[épico]" } else { "" };
+            assert_eq!(bold, expected, "{start}: the bold cells");
+        }
+        let y = screen_row(&f.app, node_starting(&f.app, "NS-11"));
+        assert_eq!(
+            list_row(&buffer, y),
+            "      ▾ NS-11  [Tech Leader]  Outro t…"
+        );
+    }
+
+    #[test]
+    fn the_icon_stays_while_a_long_project_name_scrolls() {
+        let mut f = with_long();
+        let area = Rect::new(0, 0, 100, 30);
+        let node = node_starting(&f.app, "alfa-projeto");
+        f.app.select(node);
+        let y = screen_row(&f.app, node);
+        let text = marquee_text(&f.app, &f.app.visible()[usize::from(y - 1)]);
+        assert_eq!(text, "alfa-projeto-com-um-nome-comprido-demais");
+        // The icon is in the prefix (D1): the room is 38 - `> ` - `  ▾ ■ ` = 30.
+        let prefix = "  ▾ ■ ";
+        let room = 30;
+        let overflow = text.chars().count() - room;
+        assert_eq!(marquee_overflow(&f.app, area), overflow);
+        let t0 = std::time::Instant::now();
+        let window = |k: usize| -> String { text.chars().skip(k).take(room).collect() };
+        for k in [0, 1, overflow / 2, overflow] {
+            let buffer = draw_at_column(&mut f, t0, k, area);
+            let cells = row_cells(&buffer, y, 38);
+            assert_eq!(cells, format!("> {prefix}{}", window(k)), "column {k}");
+            assert!(!cells.contains('…'), "column {k}");
+        }
+        // At the end: the last letter of the name against the border.
+        assert!(window(overflow).ends_with("demais"));
     }
 
     #[test]

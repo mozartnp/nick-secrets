@@ -84,8 +84,8 @@ fn it_shows_the_same_list_from_any_cwd() {
         assert_eq!(nick.wait_exit(), Some(0), "cwd {}", cwd.display());
     }
     // The tree shows the names (NS-38); the path is in the panel of the project.
-    assert!(screens[0].contains("▸ alfa"), "{}", screens[0]);
-    assert!(screens[0].contains("▸ beta"));
+    assert!(screens[0].contains("▸ ■ alfa"), "{}", screens[0]);
+    assert!(screens[0].contains("▸ ■ beta"));
     let _ = (&alfa, &beta);
     assert_eq!(screens[0], screens[1]);
     assert_eq!(screens[0], screens[2]);
@@ -697,8 +697,8 @@ fn a_project_whose_directory_is_gone_is_marked_unavailable() {
     open_projects(&mut nick);
     // On the tree, the end of the row is cut at 40 columns (NS-34), in `…` when not selected
     // (NS-55); the panel says it whole.
-    nick.wait_for("gone  [indisponível: pasta não …");
-    nick.wait_for("noconf  [indisponível: sem .nic…");
+    nick.wait_for("■ gone  [indisponível: pasta nã…");
+    nick.wait_for("■ noconf  [indisponível: sem .n…");
     nick.select("gone");
     nick.wait_for("Situação: [indisponível: pasta não encontrada]");
     nick.select("noconf");
@@ -884,7 +884,7 @@ fn an_unavailable_project_does_not_open_its_tickets() {
          pasta e o .nick/nick.conf no lugar.",
         "{screen}"
     );
-    assert!(nick.screen().contains("▸ noconf") || nick.screen().contains("  noconf"));
+    assert!(nick.screen().contains("▸ ■ noconf") || nick.screen().contains("  ■ noconf"));
     assert!(
         !nick.screen().contains("Escondido"),
         "closed: its tickets are not listed"

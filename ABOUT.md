@@ -3806,6 +3806,11 @@ do helper ele cai, conforme a sabotagem registrada em `.nick/docs/NS-37/review_s
 
 ## Rust no projeto: navegação em árvore (NS-38)
 
+> **Mudou no NS-73** (seção "Rust no projeto: ícones de módulo e projeto na árvore (NS-73)"): a
+> linha do módulo e a de um projeto ganharam um ícone depois da seta (`◆` no módulo, `■` no
+> projeto, mais um espaço) e o nome em negrito: `▾ ◆ auto_scrum`, `▸ ■ alfa`, `  ■ beta
+> [indisponível: …]`. As linhas de épico, ticket e agente não mudaram.
+
 > **Mudou no NS-64** (seção "Rust no projeto: ordem da árvore (NS-64)"): a ordem dos filhos
 > deixou de ser a de criação (tickets) e a de abertura (agentes). Os épicos e os tickets vão pela
 > chave (Jira por prefixo e número decrescente, depois as provisórias, da mais nova para a mais
@@ -6001,6 +6006,12 @@ texto e os índices dos spans, um a mais), `the_id_and_the_title_of_the_epic_are
 
 ## Rust no projeto: letreiro do nó selecionado na árvore (NS-55)
 
+> **Mudou no NS-73** (seção "Rust no projeto: ícones de módulo e projeto na árvore (NS-73)"): o D1
+> ganhou uma exceção. Numa linha de módulo ou de projeto, o ícone (`◆ `/`■ `) faz parte do prefixo
+> e fica parado com o recuo e a seta; o que rola é o que vem depois dele (o nome, a marca de
+> indisponível e o `  ● saída nova`). O `tree_available` já descontava o prefixo inteiro, então a
+> conta (D2) não mudou de código: o nome só tem 2 colunas a menos.
+
 História filha do épico NS-28. Antes, um nome que não cabia na coluna da árvore era cortado na
 borda pelo `List` do ratatui, sem nenhuma indicação. Agora:
 
@@ -7415,3 +7426,98 @@ diálogos. As sabotagens (feitas numa cópia fora do repositório) ficam em
 - **N3** — o comentário do `stage_and_history` diz que o histórico é o de todos os tickets.
 - **N1 não foi aplicado**: o `delete_elsewhere_message` e o `elsewhere_message` ficam separados
   (são claros, e parametrizar o verbo não ganharia nada).
+
+## Rust no projeto: ícones de módulo e projeto na árvore (NS-73)
+
+História filha do épico NS-28. Na árvore, os dois primeiros níveis se distinguiam só pelo recuo.
+Agora a linha do **módulo** mostra `◆ ` (U+25C6) e a de um **projeto** mostra `■ ` (U+25A0) depois
+da seta, com o **nome em negrito**:
+
+```
+> ▾ ◆ auto_scrum
+    ▾ ■ nick_secrets
+      ▸ NS-65  [épico]  [aberto]  Mul…
+    ▾ ■ siga-construcao
+      ■ beta  [indisponível: pasta não encontrada]
+```
+
+Continuam iguais: as setas, a seleção (`> ` + `selected_style`), o DIM e a marca do projeto
+indisponível, o `  ● saída nova` de nó fechado, o letreiro e o `…` (NS-55) e as linhas de épico,
+ticket e agente. O plano está em `.nick/docs/NS-73/plan.md`. **Fora do escopo:** ícones em
+épicos, tickets e agentes, cor nova, Nerd Font, o título dos painéis da direita e o título do
+bloco ` Navegação `.
+
+**As decisões:**
+- **D1, o ícone fica no prefixo**, não no texto que rola: o `ui::tree_row` monta
+  `recuo + seta + ícone + " "`. O ícone é marca do tipo do nó, parte da hierarquia como a seta, e
+  fica parado enquanto o nome rola no letreiro (exceção registrada no D1 do NS-55). O
+  `tree_available` já desconta a largura do prefixo inteiro com `Span::raw(prefix).width()`, e o
+  desenho (`draw_tree`) e a conta da sobra (`marquee_overflow`) leem o mesmo `tree_row`: nenhum
+  dos três mudou de código.
+- **D2, a escolha do ícone** é pelo **tipo** do nó (`fn node_icon(NodeId)`: `Module` →
+  `MODULE_ICON`, `Project` → `PROJECT_ICON`, os outros → nenhum). Até o rótulo `?` de um projeto
+  que sumiu do `App` mantém o `■`, sem caso especial.
+- **D3, negrito só no nome:** o span do nome no `node_spans` (módulo) e no `project_spans`
+  (projeto) é `Style::new().add_modifier(Modifier::BOLD)`, o mesmo jeito do `[épico]` do
+  `epic_spans`. O ícone, os espaços e a marca `[indisponível: …]` ficam sem negrito. O DIM do
+  indisponível continua no estilo da linha, então o nome fica negrito e esmaecido, e a marca só
+  esmaecida. A linha selecionada já é toda em negrito: ali a diferença é o ícone.
+- **D4, 1 coluna:** `◆` e `■` são "East Asian Ambiguous", a mesma classe do `●` de `● saída nova`
+  e `● vivo`; o `unicode-width` (do ratatui) e o `vt100` contam 1 coluna. O teste
+  `the_icons_take_one_column` fixa isso, para pegar uma troca futura por um símbolo largo, que
+  mudaria a borda e a conta da largura.
+- **D5, sem cor nova e sem Nerd Font.** **Sem cor** porque, no nick, cor indica **estado** (a
+  etapa do ticket, o vermelho do irreversível e do `[FORA DA JAIL]`, o roxo do épico); um ícone
+  colorido sugeriria um estado que não existe. **Sem Nerd Font** porque os glifos dela dependem
+  da fonte instalada no terminal do operador e viram quadrado ou `?` sem ela; `◆`/`■` são Unicode
+  comum, de uma coluna, que qualquer terminal e fonte mostram. As constantes `ui::MODULE_ICON` e
+  `ui::PROJECT_ICON` ficam no topo do `ui.rs`, junto do `HIGHLIGHT_SYMBOL`.
+
+**Impactos aceitos no ticket:** o nome do módulo e o de um projeto perdem 2 colunas na árvore
+(o `…` e o letreiro chegam 2 colunas antes); em alguns temas o negrito vira só uma cor mais clara,
+mas o ícone garante a diferença; na linha selecionada, toda em negrito, o nome não se destaca pelo
+negrito, só pelo ícone.
+
+**Reaproveitamento:** `tree_row`, `tree_available`, `marquee_overflow`, `draw_tree` e o
+`marquee.rs` sem mudança de lógica (só o prefixo do `tree_row` ganhou o ícone); os helpers de teste
+existentes (`list_row`, `render_at`, `node_starting`, `screen_row`, `row_cells`, `draw_at_column`,
+`marquee_text`). Nenhuma dependência nova, nenhuma migração, nada no bash, README sem mudança.
+
+**Testes novos** (`nick/src/ui.rs`): `the_icons_take_one_column`;
+`module_and_project_rows_show_their_icon_and_a_bold_name` (as linhas do módulo, de `alfa` e de
+`beta` indisponível; o nome em negrito, o ícone, o espaço depois dele e a seta sem negrito, o ícone
+sem cor; a marca sem negrito e esmaecida, o nome de `beta` negrito e esmaecido);
+`epic_ticket_and_agent_rows_have_no_icon_and_no_bold` (o prefixo de antes, sem ícone, e negrito só
+no `[épico]`); `the_icon_stays_while_a_long_project_name_scrolls` (o letreiro do projeto longo a
+100 colunas, com recuo, seta e ícone parados). O
+`marquee_overflow_is_what_the_drawing_cuts_at_every_width_with_and_without_the_cat` (NS-55) foi
+**estendido** com um laço sobre dois nós: o `NS-11` de antes, com as mesmas asserções, e o projeto
+longo (50, 60, 78, 100 e 140 colunas, com e sem a gata: a última letra do nome na borda no fim do
+letreiro, o `…` não selecionado e o prefixo com o ícone no lugar).
+
+**Testes adaptados** (só o texto esperado das linhas de módulo e projeto, nenhum apagado): no
+`ui.rs`, `the_tree_starts_closed_on_the_module_with_its_panel_and_help`,
+`the_rows_are_indented_with_the_arrows_and_the_label_of_each_node`,
+`the_live_agents_on_the_tree_and_the_mark_that_goes_up`,
+`a_long_row_not_selected_ends_in_an_ellipsis_before_the_border` (`…nome-comp…`) e
+`a_short_row_is_drawn_as_before`; no PTY, o `Nick::open_node` (`tests/common/mod.rs`) passou a usar
+o helper `arrow_then`, que aceita a seta seguida do rótulo direto (épico, ticket) **ou** de um dos
+ícones (lidos de `nick::ui`), sem mudar a abertura de épicos e tickets; em `tests/tui.rs`, as
+linhas de `alfa`, `beta` e `noconf` e o
+`a_project_whose_directory_is_gone_is_marked_unavailable` (fora da lista do plano: ele fixa o fim
+cortado de duas linhas de projeto indisponível, que perderam 2 colunas); em `tests/agent.rs`, as
+linhas de `alfa`, `proj` e `auto_scrum`. O `the_styles_of_the_nodes` passou sem mudança. As
+sabotagens (ícone fora do prefixo; nome do projeto sem negrito) estão em
+`.nick/docs/NS-73/sabotagens.md`, e as telas de 80 e 50 colunas em `.nick/docs/NS-73/telas.txt`
+(e `telas_ansi/`, com as cores e o negrito).
+
+**Review do NS-73** (`.nick/docs/NS-73/review.md`), os três pontos aplicados, sem mudar
+comportamento:
+- **P1:** o teste irmão `marquee_overflow_counts_the_icon_of_a_long_project_at_every_width` repetia
+  o laço de larguras do teste do NS-55. Saiu, e o teste do NS-55 ganhou o laço de nós descrito
+  acima (a mensagem dos `assert` diz o nó e o tamanho).
+- **P2:** os doc-comments do `draw_tree` e do `tree_row` foram reembrulhados em até 100 colunas.
+  O `cargo fmt` não quebra comentários: conferir com `awk 'length($0) > 100'` (em bytes: uma linha
+  com acento perto de 100 pode aparecer sem passar do limite).
+- **N1:** o `arrow_then` monta a lista dos três prefixos pronta (`String::new()` e os dois ícones
+  com o espaço).

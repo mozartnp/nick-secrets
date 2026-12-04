@@ -1106,11 +1106,11 @@ fn a_hidden_agent_whose_text_changed_is_marked_until_it_is_shown() {
     // it is seen, and it is hidden again once the selection leaves it).
     nick.select("alfa");
     nick.send(LEFT);
-    nick.wait_for("▸ alfa");
+    nick.wait_for("▸ ■ alfa");
     assert!(!nick.screen().contains("saída nova"), "{}", nick.screen());
     // New text marks it: on its closed project (NS-38: the mark goes up) and on the help.
     fs::write(world.root.join("trigger.2"), "").unwrap();
-    nick.wait_for("▸ alfa  ● saída nova");
+    nick.wait_for("▸ ■ alfa  ● saída nova");
     wait_flat(&nick, "v agentes ativos (2, 1 com saída nova)");
     // With the filter of the active agents, on its node, whole: in the place of `● vivo` (review
     // of the NS-38, P1).
@@ -2210,10 +2210,10 @@ fn from_the_module_to_the_terminal_of_a_live_agent_only_with_the_arrows_and_ente
     for row in [
         "▾ NS-1",
         "▸ NS-1",
-        "▾ proj",
-        "▸ proj",
-        "▾ auto_scrum",
-        "▸ auto_scrum",
+        "▾ ■ proj",
+        "▸ ■ proj",
+        "▾ ◆ auto_scrum",
+        "▸ ◆ auto_scrum",
     ] {
         nick.send(LEFT);
         nick.wait_until(&format!("{row} selected"), || {
@@ -2225,9 +2225,9 @@ fn from_the_module_to_the_terminal_of_a_live_agent_only_with_the_arrows_and_ente
     assert_eq!(nick.tree_rows()[1], "", "only the module on the tree");
     // → opens, ↓ goes down, → opens, ↓, →, ↓ and Enter: the terminal of the agent.
     let steps = [
-        (RIGHT, "▾ auto_scrum"),
-        (DOWN, "▸ proj"),
-        (RIGHT, "▾ proj"),
+        (RIGHT, "▾ ◆ auto_scrum"),
+        (DOWN, "▸ ■ proj"),
+        (RIGHT, "▾ ■ proj"),
         (DOWN, "▸ NS-1"),
         (RIGHT, "▾ NS-1"),
         (DOWN, "PO  ● vivo"),

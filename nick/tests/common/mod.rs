@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nick::mascot::MASCOT_COLS;
+use nick::ui::{MODULE_ICON, PROJECT_ICON};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 pub mod menu;
@@ -751,11 +752,11 @@ impl Nick {
     pub fn open_node(&mut self, label: &str) {
         self.select(label);
         let (_, row) = self.selected_row().expect("a selection");
-        if row.contains(&format!("▸ {label}")) {
+        if arrow_then(&row, "▸", label) {
             self.send(RIGHT);
             self.wait_until(&format!("{label} open"), || {
                 self.selected_row()
-                    .is_some_and(|(_, row)| row.contains(&format!("▾ {label}")))
+                    .is_some_and(|(_, row)| arrow_then(&row, "▾", label))
             });
         }
     }
@@ -804,6 +805,18 @@ pub fn selected_row_of(screen: &vt100::Screen) -> Option<(usize, String)> {
         .into_iter()
         .enumerate()
         .find(|(_, row)| row.starts_with("> "))
+}
+
+/// Whether `row` of the tree has `arrow` then `label`: right after it (an epic, a ticket) or
+/// after the icon of a module or a project (NS-73: `▸ ◆ auto_scrum`, `▸ ■ alfa`).
+fn arrow_then(row: &str, arrow: &str, label: &str) -> bool {
+    [
+        String::new(),
+        format!("{MODULE_ICON} "),
+        format!("{PROJECT_ICON} "),
+    ]
+    .iter()
+    .any(|icon| row.contains(&format!("{arrow} {icon}{label}")))
 }
 
 /// The rows of `screen` with a half block of the cat Nick in her columns (NS-51).

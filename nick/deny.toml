@@ -1,0 +1,46 @@
+# The license check of the dependencies of the nick (NS-74), run by nick/tests/test_licenses.sh
+# (make test) with `cargo deny --locked check licenses`. Only the [licenses] section: the other
+# checks of cargo-deny (advisories, bans, sources) are out of scope.
+#
+# The nick is GPL-3.0-only, so every dependency must have a license compatible with the
+# GPL-3.0. Criterion of the list: only licenses that the FSF lists as compatible with the
+# GPL-3.0 (https://www.gnu.org/licenses/license-list.html). A new license only enters after
+# being checked by hand on that list; never add one just to make the check pass. A crate
+# without a license is always refused.
+#
+# Left out on purpose: GPL-2.0-only and LGPL-2.1-only (incompatible with the GPL-3.0), AGPL-*,
+# SSPL, BUSL and proprietary licenses.
+
+[licenses]
+# The list may have compatible licenses that no dependency uses today, without a warning.
+unused-allowed-license = "allow"
+allow = [
+  # Permissive licenses: they let the code be combined with GPL-3.0 code and the whole be
+  # distributed under the GPL-3.0.
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unlicense",
+  "0BSD",
+  "CC0-1.0",
+  "BSL-1.0",
+  "WTFPL",
+  "Unicode-DFS-2016",
+  "Unicode-3.0",
+  # Weak copyleft compatible with the GPL-3.0: the MPL-2.0 (its section 3.3) and the LGPL
+  # versions that can be used under the GPL-3.0.
+  "MPL-2.0",
+  "LGPL-2.1-or-later",
+  "LGPL-3.0-only",
+  "LGPL-3.0-or-later",
+  # The GPL itself: the 3.0, and the 2.0 "or later" (usable under the 3.0). GPL-3.0-only also
+  # covers the nick crate itself.
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+  "GPL-2.0-or-later",
+]

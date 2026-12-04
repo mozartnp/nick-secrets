@@ -323,7 +323,7 @@ recipe_lines_by_target() {
        /^\t/ { count[target]++ }
        END { for (t in count) print t, count[t] }' | LC_ALL=C sort
 }
-assert_eq "$(printf 'install 1\ntest 1\nuninstall 1')" "$(recipe_lines_by_target <<< "$makefile_text")" "o Makefile tem uma linha de receita por alvo (a lógica fica nos scripts)"
+assert_eq "$(printf 'dev-deps 1\ninstall 1\ntest 1\nuninstall 1')" "$(recipe_lines_by_target <<< "$makefile_text")" "o Makefile tem uma linha de receita por alvo (a lógica fica nos scripts)"
 assert_eq "a 2" "$(printf 'a:\n\techo 1\n\techo 2\n' | recipe_lines_by_target)" "controle positivo: uma receita de duas linhas é contada"
 assert_eq "#!/usr/bin/env bash" "$(head -n 1 "$RUN_ALL_SH")" "tests/run_all.sh começa com o shebang #!/usr/bin/env bash"
 assert_eq "set -euo pipefail" "$(code_lines "$RUN_ALL_SH" | grep -m 1 -v '^$')" "a 1ª linha de código do tests/run_all.sh é set -euo pipefail"

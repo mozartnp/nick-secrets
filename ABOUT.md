@@ -64,7 +64,8 @@ regras. Regras a seguir em todo script novo ou alterado:
   raiz) `Makefile`, `tests/`, `install/` (o instalador e a suíte dele, desde o NS-52), `auto_scrum/auto_scrum.sh`, `auto_scrum/prompt.sh` (desde o
   NS-35), `auto_scrum/templates/`,
   `auto_scrum/tests/`, `bin/`, `lib/`, `README.md` (lido pelo teste README × helper de
-  `lib/tests/test_jail.sh`), `.gitignore` (lido pelos testes de `.gitignore` de
+  `lib/tests/test_jail.sh`), `LICENSE` (lido pelo estrutural do hash de
+  `tests/test_licenses_suite.sh`, desde o NS-74), `.gitignore` (lido pelos testes de `.gitignore` de
   `auto_scrum/tests/test_auto_scrum.sh`) e `nick/` sem `nick/target/` (a casca Rust, desde o
   NS-31), na mesma estrutura (sem copiar `auto_scrum/logs/`,
   que tem dados reais), com um `git init` na cópia e o cwd dentro dela ao rodar a suíte (ou o
@@ -159,7 +160,7 @@ e o `Makefile` só o chama. As regras:
   `\`), o `shellcheck` não enxerga o código e as regras de "Qualidade de código bash" não
   valem. Cada alvo tem uma linha de receita só, que chama o script (desde o NS-52, a suíte do
   runner confere isso por alvo, e não mais "uma linha no arquivo todo", decisão do usuário quando
-  entraram o `install` e o `uninstall`). No script elas valem sem exceção, ele tem a própria suíte e roda sem `make`. Fica em
+  entraram o `install` e o `uninstall`; o `dev-deps`, do NS-74, segue a mesma regra). No script elas valem sem exceção, ele tem a própria suíte e roda sem `make`. Fica em
   `tests/` da raiz, o lugar dos testes do repositório como um todo; `lib/` é só pra
   bibliotecas carregadas com `source`.
 - **`make` sem alvo roda o `test`** (`.DEFAULT_GOAL := test`): rodar os testes não grava nada no
@@ -175,6 +176,11 @@ e o `Makefile` só o chama. As regras:
   warnings` e `cargo test` da casca, com o cwd no crate. Sem `cargo` no PATH, ela falha com
   uma mensagem que diz o que instalar, em vez de passar sem testar a casca. Ver "Rust no
   projeto: a casca `nick` (NS-31)".
+- **O `make test` exige o `cargo-deny` desde o NS-74**, na versão fixada em
+  `install/dev_deps.txt` (impacto aceito no ticket): a suíte `nick/tests/test_licenses.sh` roda
+  `cargo deny --locked check licenses` com o cwd no crate. Sem o `cargo-deny` no PATH, ou numa
+  versão diferente da fixada, ela falha com uma mensagem que manda rodar o `make dev-deps`, em vez
+  de pular a checagem. Ver "Licença: GPL-3.0-only e checagem das dependências (NS-74)".
 - **A suíte do runner (`tests/test_run_all.sh`) nunca roda o `make test` real:** seria
   recursão, já que ela mesma é achada por ele. Cada caso monta, no `TEST_TMP`, um repositório
   de mentira com cópias do `Makefile` e do `tests/run_all.sh` reais e suítes falsas de poucas
@@ -7521,3 +7527,97 @@ comportamento:
   com acento perto de 100 pode aparecer sem passar do limite).
 - **N1:** o `arrow_then` monta a lista dos três prefixos pronta (`String::new()` e os dois ícones
   com o espaço).
+
+## Licença: GPL-3.0-only e checagem das dependências (NS-74)
+
+**A licença.** O nick é distribuído sob a GNU General Public License versão 3, e só essa versão
+(`GPL-3.0-only`): o `LICENSE` da raiz tem o texto integral da FSF, sem alterações (o teste
+confere o `sha256sum`), o `[package]` do `nick/Cargo.toml` tem `license = "GPL-3.0-only"`, e o
+`README.md` tem a seção "Licença" com o aviso `Copyright (C) 2026 Mozart Pinho`.
+
+- **Por que a GPL:** toda versão do nick fica aberta. Quem distribui o nick, original ou
+  modificado, entrega o código sob a mesma licença.
+- **Por que `-only`:** para não aceitar de antemão os termos de uma GPL futura, que ainda não
+  existem. Impacto aceito: se um dia sair uma GPL-4, código sob ela pode não ser combinável com o
+  nick sem uma troca de licença.
+- **Por que não a AGPL:** o nick é um programa local, não um serviço de rede. A cláusula de rede
+  da AGPL não teria o que proteger.
+
+**A checagem das licenças das dependências.** O `make test` roda a suíte
+`nick/tests/test_licenses.sh`, que dá `cd` no crate e roda `cargo deny --locked check licenses`
+(o `--locked` impede que um `Cargo.lock` desatualizado seja reescrito). O `cargo-deny` lê o
+`Cargo.lock`, entende expressões SPDX (`AND`, `OR`, `WITH`), cita o pacote e a licença no erro e
+trata pacote sem licença como erro. Só a subcheck `licenses`: `advisories`, `bans` e `sources`
+estão fora do escopo (e `advisories` baixaria o banco de vulnerabilidades da rede). A lista
+aceita fica em `nick/deny.toml`, só com a seção `[licenses]`:
+- **Critério:** só licenças que a FSF lista como compatíveis com a GPL-3.0, cada uma conferida à
+  mão nessa lista antes de entrar. Nunca acrescentar uma licença só para a checagem passar. O
+  `unused-allowed-license = "allow"` deixa a lista ter licenças compatíveis que nenhuma
+  dependência usa hoje, sem aviso.
+- **Ficam de fora, de propósito:** `GPL-2.0-only` e `LGPL-2.1-only` (incompatíveis com a
+  GPL-3.0), `AGPL-*`, `SSPL`, `BUSL`, proprietárias e pacote sem licença. O `GPL-2.0-or-later`
+  entra, porque o "or later" deixa usar sob a 3.0.
+- **Sem `version = 2` no `[licenses]`:** o `cargo-deny` 0.22.3 ignora o campo (aceita até um
+  valor inventado), então ele não entrou.
+- **Sem `[graph] targets`:** a checagem cobre as dependências de todos os alvos, porque o nick
+  pode ser empacotado em outros.
+- **O grafo checado é o das features ativas, não o `Cargo.lock` inteiro.** Conferido no NS-74:
+  o `Cargo.lock` (e o `cargo metadata`) tem pacotes de features que o nick não liga (`terminfo`,
+  `finl_unicode`, `wezterm-bidi`, `ar_archive_writer`), e o `cargo-deny` não os checa (o
+  `cargo deny list` mostra o que ele vê). O plano previa sabotar com o `WTFPL` do `terminfo`, e
+  ela não mordeu; a sabotagem válida foi com o `Zlib` do `foldhash`. As licenças desses pacotes
+  (`WTFPL`, `Unicode-DFS-2016`) continuam na lista, compatíveis, e a suíte-guarda as testa:
+  uma mudança de feature que os puxe não quebra o `make test`.
+- **Só o crate `nick/`:** o `prototype/panel/` é descartável, não é instalado nem distribuído.
+
+**Ferramenta ausente é falha, não pulo.** Sem `cargo` no PATH, a suíte dá a mesma mensagem do
+`nick/tests/test_cargo.sh`. Sem `cargo-deny`, ou numa versão diferente da fixada, ela falha
+dizendo para rodar o `make dev-deps`. Pular em silêncio deixaria o `make test` passar sem conferir
+as licenças. A versão é exigida porque a saída e o formato do `deny.toml` mudam entre versões:
+com a versão fixada, a checagem dá o mesmo resultado em toda máquina.
+
+**`make dev-deps`.** Instala as ferramentas de desenvolvimento da lista `install/dev_deps.txt`
+(`<crate> <versão>` por linha, `#` e linhas vazias ignorados), com
+`cargo install --locked <crate>@<versão>`. Hoje a lista só tem o `cargo-deny`.
+- **Por que existe:** o Cargo não tem como declarar ferramentas de linha de comando
+  (`[dev-dependencies]` é só para bibliotecas, e o `rust-toolchain.toml` só instala componentes
+  do Rust). Sem a lista, cada dev descobriria a ferramenta pela falha do `make test`.
+- **A lista é a fonte única da versão:** a suíte das licenças e a suíte-guarda leem a versão
+  dela, e um teste confere que a versão não aparece nos scripts. Os leitores com `awk` param na primeira
+  linha `cargo-deny` (`{ print $2; exit }`), e o `dev_deps.sh` recusa crate repetido: sem isso, uma
+  linha duplicada fazia o `make dev-deps` dizer "já está instalado" e o `make test` mandar rodá-lo
+  de novo, num laço sem saída (review do NS-74). Sem a lista, ou sem a linha do `cargo-deny`, a
+  suíte das licenças falha com mensagem em PT-BR, e não com o erro cru do `awk` (idem).
+- **O script** (`install/dev_deps.sh`) valida a lista inteira antes de instalar (linha
+  malformada ou crate repetido dá erro com o número da linha), não reinstala a ferramenta que já responde ao
+  `--version` com a versão fixada, tenta todas mesmo com falha e sai com 1 listando as que
+  falharam (o estilo de resumo do `tests/run_all.sh`). Não chama `sudo` e não grava no
+  repositório. O `NICK_DEV_DEPS_FILE` troca a lista, para a suíte não depender da real.
+- **Mora em `install/`** porque é o lugar de preparar a máquina (o instalador do NS-52). `lib/`
+  é só para bibliotecas carregadas com `source`.
+- **O `make test` não o chama sozinho:** ele grava fora do repositório (`~/.cargo/bin`) sem pedir.
+  Pelo mesmo motivo, o `make` sem alvo continua rodando só o `test`.
+- **Dentro da jail ele não roda:** o `~/.cargo/bin` é somente leitura. Quem roda é o analista,
+  fora da jail.
+
+**Testes.** A suíte-guarda `tests/test_licenses_suite.sh` tem duas partes. A Parte A roda a
+suíte com um `cargo` e um `cargo-deny` falsos num PATH mínimo: sem `cargo`, sem `cargo-deny`,
+outra versão, a chamada exata com o cwd no crate (de outro cwd) e o `cargo-deny` falhando (a
+saída dele não é engolida, e a última linha do stderr explica em PT-BR). A Parte B usa o
+`cargo-deny` real, com uma cópia do `nick/deny.toml`, contra crates de mentira no `TEST_TMP`
+(uma dependência por caminho, offline): `GPL-2.0-only` recusada citando o pacote e a licença,
+dependência sem licença recusada citando o pacote, controle positivo com `MIT`, e as expressões
+`Zlib`, `WTFPL`, `Apache-2.0 WITH LLVM-exception`, `(MIT OR Apache-2.0) AND Unicode-3.0` e
+`(MIT OR Apache-2.0) AND Unicode-DFS-2016` aceitas. Sem o `cargo-deny` na versão fixada, a
+Parte B falha (não pula). Ela também confere o hash do `LICENSE`, o campo do `Cargo.toml`, as
+seções do `README.md` e o `INSTALL.md`. O `make dev-deps` tem a suíte
+`install/tests/test_dev_deps.sh`, que nunca roda o `cargo install` real.
+
+**Impactos negativos conhecidos (aceitos no ticket):** a GPL pode afastar quem quer usar o nick
+dentro de software fechado; trocar a licença no futuro exige a concordância de todos os
+contribuidores; o `-only` pode ficar incompatível com uma GPL-4; e há uma ferramenta nova de
+desenvolvimento, com a lista de licenças mantida à mão.
+
+**Fora do escopo:** cabeçalho de licença em cada arquivo, o `PKGBUILD` (F6b), a lista das
+licenças de terceiros distribuída junto, e a seção de licença do `man nick` (fica para o NS-58,
+que ainda não entregou o `man/nick.1`).

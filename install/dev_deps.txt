@@ -1,0 +1,8 @@
+# The development tools of the nick, installed by `make dev-deps` (install/dev_deps.sh).
+#
+# Format: one tool per line, "<crate> <version>". Empty lines and lines starting with # are
+# ignored. Every tool is a crate installed with `cargo install --locked <crate>@<version>`,
+# whose binary has the name of the crate and answers `--version` with "<crate> <version>".
+# The version pinned here is the one the test suites require (this file is the single source
+# of it): change it here, run `make dev-deps` and `make test`.
+cargo-deny 0.22.3

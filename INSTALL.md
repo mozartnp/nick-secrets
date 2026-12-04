@@ -95,3 +95,18 @@ make uninstall
 - o banco e os logs (seção 5): apague `~/.local/state/nick/` à mão se não quiser mais;
 - qualquer arquivo que você mesmo tenha posto dentro de `~/.local/share/nick/` (o
   `make uninstall` avisa quais pastas manteve por isso).
+
+## Para desenvolver
+
+Só para quem vai mexer no código do nick e rodar os testes (`make test`), não para quem só
+instala. Uma vez por máquina, na pasta do repositório:
+
+```bash
+make dev-deps
+```
+
+Ele instala, com o `cargo install`, as ferramentas de desenvolvimento na versão fixada em
+`install/dev_deps.txt`: hoje o **cargo-deny**, que confere as licenças das dependências do
+nick. Uma ferramenta que já está na versão fixada não é reinstalada. O `make test` exige essa
+versão: sem ela, a suíte das licenças falha e pede o `make dev-deps` de novo (por exemplo,
+depois de um `git pull` que mudou a lista).

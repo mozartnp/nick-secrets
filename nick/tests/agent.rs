@@ -244,7 +244,7 @@ fn an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends() {
     nick.wait_for("O agente proj · Dev · NS-1 terminou.");
     // Decision 10 of NS-38: the selection stays on the node of the agent, now ended, with the
     // focus on the tree.
-    nick.wait_for_flat("↑/↓ mover · r retomar · o arquivar · ← subir");
+    nick.wait_for_flat("↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir");
     let (_, row) = nick.selected_row().expect("a selection");
     assert!(row.contains("Dev  parado"), "the same node selected: {row}");
     // The argv: the session id of the database and the name, then the prompt (NS-35); the Dev
@@ -2462,7 +2462,7 @@ fn each_kind_of_node_has_its_panel_and_its_help() {
         (
             "PO  parado",
             " Agente ",
-            "↑/↓ mover · r retomar · o arquivar · ← subir",
+            "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir",
             "agente parado",
         ),
         ("NS-1", " Ticket NS-1 ", "p épico", "ticket com agentes"),
@@ -4312,7 +4312,10 @@ fn l_releases_a_live_agent_and_jails_it_again_in_the_same_conversation() {
     nick.wait_for("(s/N)");
     nick.send("s");
     wait_flat(&nick, "O agente proj · PO · NS-1 foi encerrado.");
-    wait_flat(&nick, "r retomar · o arquivar · l liberar jail · ← subir");
+    wait_flat(
+        &nick,
+        "r retomar · o arquivar · l liberar jail · Delete apagar · ← subir",
+    );
     fs::remove_file(logs(&world).jail).unwrap();
     nick.send("r");
     wait_flat(&nick, "O agente proj · PO · NS-1 foi retomado.");
@@ -4433,7 +4436,10 @@ fn a_stopped_agent_of_a_project_in_the_jail_is_resumed_out_of_it_by_l() {
     let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "1")]);
     let session = open_and_stop(&mut nick, &world);
     // The g of the opening told the nick that the jail of the project is on.
-    wait_flat(&nick, "r retomar · o arquivar · l liberar jail · ← subir");
+    wait_flat(
+        &nick,
+        "r retomar · o arquivar · l liberar jail · Delete apagar · ← subir",
+    );
     nick.keep_screen("NS-57: agente parado, com o l na ajuda");
     keep_conversation(&world, &proj, &session);
     fs::remove_file(logs(&world).jail).unwrap();
@@ -4659,6 +4665,239 @@ fn the_link_is_refused_for_another_folder_and_for_the_session_of_an_agent() {
     assert!(open_menu(&mut nick));
     nick.send(ESC);
     nick.wait_for_flat("g abrir agente");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+// ---- deleting an agent (NS-68) ----
+
+const DELETE: &str = "\x1b[3~";
+
+/// The stage of NS-1 and every row of the history of the stages (of every ticket): what a delete
+/// never changes.
+fn stage_and_history(world: &World) -> (String, Vec<(String, String, String)>) {
+    let db = nick::db::Db::open(&world.db_path()).unwrap();
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT from_stage, to_stage, source FROM ticket_stage_changes ORDER BY id")
+        .unwrap();
+    let history = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (stage_of(world, "NS-1"), history)
+}
+
+/// The nick spawned with the fake claude in `mode` (one byte read in `echo`) and the claude
+/// folder at `CLAUDE_CONFIG_DIR` (the conversation of the agent is kept there by the test).
+fn spawn_with_claude_dir(world: &World, mode: &str) -> (Nick, PathBuf) {
+    let config = world.home().join("claude config");
+    fs::create_dir_all(config.join("projects")).unwrap();
+    let config_env = config.display().to_string();
+    let nick = spawn(
+        world,
+        mode,
+        &[
+            ("FAKE_CLAUDE_READ_BYTES", "1"),
+            ("CLAUDE_CONFIG_DIR", config_env.as_str()),
+        ],
+    );
+    (nick, config)
+}
+
+/// The conversation of the agent `session` of `proj`, written where claude keeps it under the
+/// claude folder `config` (the folder of `conversation_file`, as in
+/// `a_resume_follows_the_chain_of_sessions_and_the_next_one_starts_from_its_end`). Gives its
+/// file and its content.
+fn keep_conversation_in(
+    world: &World,
+    proj: &Path,
+    config: &Path,
+    session: &str,
+) -> (PathBuf, String) {
+    let home_file = conversation_file(world, proj, session);
+    let file = config
+        .join("projects")
+        .join(home_file.parent().unwrap().file_name().unwrap())
+        .join(format!("{session}.jsonl"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let content = "{\"type\":\"user\"}\n".to_string();
+    fs::write(&file, &content).unwrap();
+    (file, content)
+}
+
+/// The rows of the tree, without the status and the help below it.
+fn only_the_tree(nick: &Nick) -> Vec<String> {
+    nick.tree_rows()
+        .into_iter()
+        .take_while(|row| !row.starts_with('━'))
+        .collect()
+}
+
+/// `Delete` on the selected agent and the red first question, with `text`.
+fn first_delete_question(nick: &mut Nick, text: &str, screen: &str) {
+    nick.send(DELETE);
+    nick.wait_for(" Apagar agente ");
+    wait_flat(nick, text);
+    wait_flat(nick, "s continuar · qualquer outra tecla cancela");
+    let corners = nick.cells_of("┏");
+    assert_eq!(corners.len(), 1, "{}", nick.screen());
+    assert_eq!(corners[0].2, RED, "the red border: {}", nick.screen());
+    nick.keep_screen(screen);
+}
+
+/// `s` on the first question: the red second one.
+fn second_delete_question(nick: &mut Nick, screen: &str) {
+    nick.send("s");
+    wait_flat(nick, "Tem certeza? Isso não tem volta. (s/N)");
+    wait_flat(nick, "s apagar · qualquer outra tecla cancela");
+    let corners = nick.cells_of("┏");
+    assert_eq!(corners.len(), 1, "{}", nick.screen());
+    assert_eq!(corners[0].2, RED, "the red border: {}", nick.screen());
+    nick.keep_screen(screen);
+}
+
+const FIRST_QUESTION: &str = "Apagar o agente proj · PO · NS-1? Ele sai do nick e não pode ser \
+                              retomado por aqui. A conversa do claude continua em ~/.claude.";
+
+#[test]
+fn a_stopped_agent_is_deleted_after_two_confirmations() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let (mut nick, config) = spawn_with_claude_dir(&world, "echo");
+    let session = open_and_stop(&mut nick, &world);
+    let (conversation, content) = keep_conversation_in(&world, &proj, &config, &session);
+    let claude_before = common::snapshot::snapshot(&config);
+    let stage = stage_and_history(&world);
+    let lock = lock_of(&world, &session);
+    first_delete_question(
+        &mut nick,
+        FIRST_QUESTION,
+        "NS-68: 1º diálogo de um agente parado",
+    );
+    assert!(
+        !nick.flat_screen().contains("Ele está rodando"),
+        "no warning of a live one"
+    );
+    second_delete_question(&mut nick, "NS-68: 2º diálogo");
+    nick.send("s");
+    wait_flat(
+        &nick,
+        "O agente proj · PO · NS-1 foi apagado do nick. A conversa do claude continua em \
+         ~/.claude.",
+    );
+    nick.wait_until("the node to leave the tree", || {
+        !only_the_tree(&nick)
+            .iter()
+            .any(|row| row.contains("PO  parado"))
+    });
+    let (_, row) = nick.selected_row().expect("a selection");
+    assert!(row.contains("NS-1"), "its ticket selected: {row}");
+    nick.keep_screen("NS-68: árvore depois de apagar o agente parado");
+    assert!(world.agents().is_empty(), "{:?}", world.agents());
+    assert!(!lock.exists(), "no lock left");
+    assert_eq!(
+        stage_and_history(&world),
+        stage,
+        "the stage and its history"
+    );
+    assert_eq!(
+        common::snapshot::snapshot(&config),
+        claude_before,
+        "the folder of claude is not touched"
+    );
+    assert_eq!(
+        fs::read_to_string(&conversation).unwrap(),
+        content,
+        "the conversation of the agent is still there"
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+#[test]
+fn a_live_agent_is_ended_then_deleted() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let (mut nick, config) = spawn_with_claude_dir(&world, "sleep");
+    open_tickets(&mut nick, "proj");
+    open_agent(&mut nick, 0);
+    nick.wait_for("READY");
+    let session = world.agents()[0].0.clone();
+    let (conversation, content) = keep_conversation_in(&world, &proj, &config, &session);
+    let pid = pids(&world)[0];
+    // The sleep the fake claude leaves in its group: it ends with the agent.
+    let sleep = pids(&world)[1];
+    assert!(alive(pid));
+    nick.send(SHORTCUT);
+    wait_flat(&nick, "x encerrar · Delete apagar ·");
+    let claude_before = common::snapshot::snapshot(&config);
+    let stage = stage_and_history(&world);
+    first_delete_question(
+        &mut nick,
+        &format!("{FIRST_QUESTION} Ele está rodando e será encerrado."),
+        "NS-68: 1º diálogo de um agente vivo",
+    );
+    second_delete_question(&mut nick, "NS-68: 2º diálogo de um agente vivo");
+    nick.send("s");
+    wait_flat(
+        &nick,
+        "O agente proj · PO · NS-1 foi encerrado e apagado do nick. A conversa do claude \
+         continua em ~/.claude.",
+    );
+    wait_dead(&nick, pid);
+    wait_dead(&nick, sleep);
+    let (_, row) = nick.selected_row().expect("a selection");
+    assert!(row.contains("NS-1"), "its ticket selected: {row}");
+    assert!(
+        !only_the_tree(&nick).iter().any(|row| row.contains("PO  ")),
+        "the node of the agent left: {:?}",
+        only_the_tree(&nick)
+    );
+    nick.keep_screen("NS-68: árvore depois de apagar o agente vivo");
+    assert!(world.agents().is_empty(), "{:?}", world.agents());
+    assert!(!lock_of(&world, &session).exists(), "no lock left");
+    assert_eq!(
+        stage_and_history(&world),
+        stage,
+        "the stage and its history"
+    );
+    assert_eq!(common::snapshot::snapshot(&config), claude_before);
+    assert_eq!(
+        fs::read_to_string(&conversation).unwrap(),
+        content,
+        "the conversation of the agent is still there"
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0), "no agent left: q quits at once");
+}
+
+#[test]
+fn deleting_an_agent_is_cancelled_by_any_other_key() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let (mut nick, _) = spawn_with_claude_dir(&world, "echo");
+    let session = open_and_stop(&mut nick, &world);
+    let agents = world.agents();
+    let tree = only_the_tree(&nick);
+    // `n` on the first question.
+    first_delete_question(&mut nick, FIRST_QUESTION, "NS-68: 1º diálogo, antes do n");
+    nick.send("n");
+    wait_flat(&nick, "Cancelado. Nada foi apagado.");
+    wait_flat(&nick, "r retomar · o arquivar · Delete apagar · ← subir");
+    assert_eq!(world.agents(), agents);
+    assert_eq!(only_the_tree(&nick), tree);
+    assert!(!lock_of(&world, &session).exists());
+    // Esc on the second one.
+    first_delete_question(&mut nick, FIRST_QUESTION, "NS-68: 1º diálogo, de novo");
+    second_delete_question(&mut nick, "NS-68: 2º diálogo, antes do Esc");
+    nick.send(ESC);
+    nick.wait_until("the dialog to close", || {
+        !nick.screen().contains("Tem certeza?")
+    });
+    wait_flat(&nick, "Cancelado. Nada foi apagado.");
+    assert_eq!(world.agents(), agents);
+    assert_eq!(only_the_tree(&nick), tree);
+    assert!(!lock_of(&world, &session).exists());
+    nick.keep_screen("NS-68: árvore depois de cancelar");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }

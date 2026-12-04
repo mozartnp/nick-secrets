@@ -421,7 +421,7 @@ pub fn resume_with(
             // alive in another nick until the next opening (review of the NS-39, point 1).
             Ok(None) => {
                 let _ = db.stop_agent(agent.id);
-                gone_message(agent)
+                gone_message(&agent.name)
             }
             Err(err) => {
                 let _ = db.stop_agent(agent.id);
@@ -433,7 +433,7 @@ pub fn resume_with(
             agent.name
         ),
         // Gone (the update takes a stopped and an active one: nothing else is left).
-        Ok(_) => gone_message(agent),
+        Ok(_) => gone_message(&agent.name),
         Err(err) => db_error_message(&err),
     };
     release(lock, &lock_path);
@@ -448,9 +448,10 @@ pub fn elsewhere_message(agent: &Agent) -> String {
     )
 }
 
-/// The agent is no longer in the database.
-fn gone_message(agent: &Agent) -> String {
-    format!("O agente {} não existe mais no banco.", agent.name)
+/// The agent named `name` is no longer in the database (the one text of it: review of the
+/// NS-68, P1).
+pub fn gone_message(name: &str) -> String {
+    format!("O agente {name} não existe mais no banco.")
 }
 
 /// Whether another live nick holds the lock of `session_id` now: the lock is tried and released
@@ -475,7 +476,7 @@ pub fn archive(db: &Db, agent: &Agent) -> Result<String, String> {
         Ok(AgentChange::Done) => Ok(format!("O agente {} foi arquivado.", agent.name)),
         Ok(AgentChange::Active) => Err("Um agente ativo não pode ser arquivado.".into()),
         Ok(AgentChange::Archived) => Err(format!("O agente {} já está arquivado.", agent.name)),
-        Ok(AgentChange::Gone | AgentChange::Stopped) => Err(gone_message(agent)),
+        Ok(AgentChange::Gone | AgentChange::Stopped) => Err(gone_message(&agent.name)),
         Err(err) => Err(db_error_message(&err)),
     }
 }
@@ -486,9 +487,46 @@ pub fn unarchive(db: &Db, agent: &Agent) -> Result<String, String> {
         Ok(AgentChange::Done) => Ok(format!("O agente {} voltou para parado.", agent.name)),
         Ok(AgentChange::Active) => Err(format!("O agente {} já está ativo.", agent.name)),
         Ok(AgentChange::Stopped) => Err(format!("O agente {} já está parado.", agent.name)),
-        Ok(AgentChange::Gone | AgentChange::Archived) => Err(gone_message(agent)),
+        Ok(AgentChange::Gone | AgentChange::Archived) => Err(gone_message(&agent.name)),
         Err(err) => Err(db_error_message(&err)),
     }
+}
+
+/// The refusal of deleting an agent whose lock another live nick holds (NS-68, D1/D6).
+pub fn delete_elsewhere_message(agent: &Agent) -> String {
+    format!(
+        "O agente {} está ativo em outro nick e não pode ser apagado aqui.",
+        agent.name
+    )
+}
+
+/// Deletes the row of a stopped, archived or active agent from the nick (NS-68): the lock of its
+/// `session_id` is taken before the DELETE (the mold of `resume`), so an agent another nick runs
+/// (or resumes in the meantime) is refused, and is let go (its file removed) after it, whatever
+/// happened. Nothing of the claude is touched: the only file removed is the one of the lock.
+pub fn delete(db: &Db, agents_dir: &Path, agent: &Agent) -> Result<(), String> {
+    delete_with(agents_dir, agent, &mut || db.delete_agent(agent.id))
+}
+
+/// `delete` with the DELETE received by parameter (the tests check the lock at that moment).
+pub fn delete_with(
+    agents_dir: &Path,
+    agent: &Agent,
+    delete: &mut dyn FnMut() -> rusqlite::Result<AgentChange>,
+) -> Result<(), String> {
+    let (lock, lock_path) = match take_lock(agents_dir, &agent.session_id) {
+        Ok(taken) => taken,
+        Err(LockError::Held) => return Err(delete_elsewhere_message(agent)),
+        Err(LockError::Failed(message)) => return Err(message),
+    };
+    let deleted = match delete() {
+        Ok(AgentChange::Done) => Ok(()),
+        // Gone, or an unknown state (the DELETE takes every known state: nothing else is left).
+        Ok(_) => Err(gone_message(&agent.name)),
+        Err(err) => Err(db_error_message(&err)),
+    };
+    release(lock, &lock_path);
+    deleted
 }
 
 /// The ticket key the agent was opened with (decision 5 of NS-39): the `opened_key` column, or,
@@ -1245,6 +1283,92 @@ mod tests {
         f.db.connection().execute("DELETE FROM agents", []).unwrap();
         let err = resume(&f.db, &f.dir, &agent, "s-1").unwrap_err();
         assert_eq!(err, "O agente proj · PO · NS-1 não existe mais no banco.");
+        assert!(!lock_path(&f.dir, "s-1").exists(), "the lock went");
+    }
+
+    // ---- delete (NS-68) ----
+
+    #[test]
+    fn deleting_takes_the_lock_before_the_delete_and_lets_it_go_after() {
+        let f = fixture();
+        let agent = stopped(&f, "s-1");
+        let other = stopped(&f, "s-2");
+        let lock = lock_path(&f.dir, "s-1");
+        let mut held_at_delete = None;
+        delete_with(&f.dir, &agent, &mut || {
+            held_at_delete = Some(!lock_is_free(&lock));
+            f.db.delete_agent(agent.id)
+        })
+        .unwrap();
+        assert_eq!(held_at_delete, Some(true), "the lock is held at the delete");
+        assert_eq!(f.db.get_agent(agent.id).unwrap(), None);
+        assert!(!lock.exists(), "the lock and its file went");
+        assert!(!held_elsewhere(&f.dir, "s-1"));
+        assert_eq!(f.db.get_agent(other.id).unwrap(), Some(other));
+    }
+
+    #[test]
+    fn delete_deletes_a_stopped_an_archived_and_an_active_one_whose_nick_died() {
+        let f = fixture();
+        let a = stopped(&f, "s-1");
+        let b = stopped(&f, "s-2");
+        f.db.archive_agent(b.id).unwrap();
+        let c =
+            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-3", "n", "NS-1")
+                .unwrap();
+        for agent in [a, b, c] {
+            assert_eq!(delete(&f.db, &f.dir, &agent), Ok(()));
+            assert!(!lock_path(&f.dir, &agent.session_id).exists());
+        }
+        assert_eq!(states(&f.db), pairs(&[]));
+    }
+
+    #[test]
+    fn a_lock_held_by_another_nick_refuses_to_delete_and_deletes_nothing() {
+        let f = fixture();
+        let agent =
+            f.db.insert_agent(
+                Owner::Ticket(f.ticket),
+                "po",
+                "s-1",
+                "proj · PO · NS-1",
+                "NS-1",
+            )
+            .unwrap();
+        let path = lock_path(&f.dir, "s-1");
+        let mut other = test_support::hold_lock(&path);
+        let mut called = false;
+        let err = delete_with(&f.dir, &agent, &mut || {
+            called = true;
+            f.db.delete_agent(agent.id)
+        })
+        .unwrap_err();
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(
+            err,
+            "O agente proj · PO · NS-1 está ativo em outro nick e não pode ser apagado aqui."
+        );
+        assert!(!called, "the delete is not tried");
+        assert_eq!(states(&f.db), pairs(&[("s-1", "active")]));
+        assert!(path.exists(), "not ours to remove");
+    }
+
+    #[test]
+    fn a_failing_or_gone_delete_says_why_and_lets_go_of_the_lock() {
+        let f = fixture();
+        let agent = stopped(&f, "s-1");
+        let err =
+            delete_with(&f.dir, &agent, &mut || Err(rusqlite::Error::InvalidQuery)).unwrap_err();
+        assert_eq!(err, db_error_message(&rusqlite::Error::InvalidQuery));
+        assert!(!lock_path(&f.dir, "s-1").exists(), "the lock went");
+        assert!(!held_elsewhere(&f.dir, "s-1"));
+        assert_eq!(states(&f.db), pairs(&[("s-1", "stopped")]));
+        f.db.connection().execute("DELETE FROM agents", []).unwrap();
+        assert_eq!(
+            delete(&f.db, &f.dir, &agent),
+            Err("O agente proj · PO · NS-1 não existe mais no banco.".to_string())
+        );
         assert!(!lock_path(&f.dir, "s-1").exists(), "the lock went");
     }
 

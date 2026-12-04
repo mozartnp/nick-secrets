@@ -549,6 +549,8 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
             "a arquivar · n abrir novo agente nesta etapa · Esc cancelar"
         }
         Dialog::ConfirmArchive { .. } => "s arquivar · qualquer outra tecla cancela",
+        Dialog::ConfirmDeleteAgent { .. } => "s continuar · qualquer outra tecla cancela",
+        Dialog::ConfirmDeleteAgentAgain { .. } => "s apagar · qualquer outra tecla cancela",
         Dialog::ConfirmQuit => "s encerrar e sair · qualquer outra tecla cancela",
         Dialog::CaptureShortcut { .. } => "Esc cancelar",
         Dialog::ChooseTicketStage { .. } => "↑/↓ escolher · Enter escolher · Esc cancelar",
@@ -597,22 +599,28 @@ fn help_text_for(
         Place::Ticket => "↑/↓ mover · →/Enter abrir · ← fechar/subir · e editar título · \
                           o ocultar/restaurar · g abrir agente · m etapa · i ID · p épico"
             .into(),
-        Place::LiveAgent => {
-            format!("↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · {shortcut} alternar")
-        }
+        // NS-68, D9: `Delete apagar` after the last action of the node, on every agent it
+        // works on (not on one active in another nick: refused).
+        Place::LiveAgent => format!(
+            "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · Delete apagar · \
+             {shortcut} alternar"
+        ),
         Place::LiveAgentInJail => format!(
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
-             {shortcut} alternar"
+             Delete apagar · {shortcut} alternar"
         ),
         Place::LiveAgentReleased => format!(
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l prender na jail · \
-             {shortcut} alternar"
+             Delete apagar · {shortcut} alternar"
         ),
-        Place::StoppedAgent => "↑/↓ mover · r retomar · o arquivar · ← subir".to_string(),
-        Place::StoppedAgentInJail => {
-            "↑/↓ mover · r retomar · o arquivar · l liberar jail · ← subir".to_string()
+        Place::StoppedAgent => {
+            "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir".to_string()
         }
-        Place::ArchivedAgent => "↑/↓ mover · o desarquivar · ← subir".to_string(),
+        Place::StoppedAgentInJail => {
+            "↑/↓ mover · r retomar · o arquivar · l liberar jail · Delete apagar · ← subir"
+                .to_string()
+        }
+        Place::ArchivedAgent => "↑/↓ mover · o desarquivar · Delete apagar · ← subir".to_string(),
         Place::ElsewhereAgent => "↑/↓ mover · ← subir".to_string(),
     };
     let hidden = if show_hidden {
@@ -2059,6 +2067,22 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 "Arquivar o agente {}? Ele sai da árvore e volta com f. (s/N)",
                 printable(&agent.name)
             ))],
+            None,
+        ),
+        Dialog::ConfirmDeleteAgent { agent, live } => {
+            let mut text = format!(
+                "Apagar o agente {}? Ele sai do nick e não pode ser retomado por aqui. A \
+                 conversa do claude continua em ~/.claude.",
+                printable(&agent.name)
+            );
+            if *live {
+                text.push_str(" Ele está rodando e será encerrado.");
+            }
+            (" Apagar agente ", vec![Line::from(text)], None)
+        }
+        Dialog::ConfirmDeleteAgentAgain { .. } => (
+            " Apagar agente ",
+            vec![Line::from("Tem certeza? Isso não tem volta. (s/N)")],
             None,
         ),
         Dialog::ConfirmQuit => (" Sair do nick ", vec![Line::from(quit_question(app))], None),
@@ -4949,7 +4973,7 @@ mod tests {
         );
         assert_eq!(
             help_text(&f.app),
-            "↑/↓ mover · r retomar · o arquivar · ← subir · f mostrar ocultos · \
+            "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir · f mostrar ocultos · \
              d esconder concluídos · v agentes \
              ativos · q sair"
         );
@@ -5114,8 +5138,8 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
-             Ctrl+\\ alternar · f mostrar ocultos · d esconder concluídos · v agentes ativos (1) \
-             · q sair"
+             Delete apagar · Ctrl+\\ alternar · f mostrar ocultos · d esconder concluídos · \
+             v agentes ativos (1) · q sair"
         );
         f.app.tree.show_hidden = true;
         f.app.tree.only_active = true;
@@ -5368,6 +5392,60 @@ mod tests {
         }
     }
 
+    /// NS-68, D9: `Delete apagar` is in the help of every agent it works on, after its last
+    /// action, and not in the one of an agent active in another nick (refused, D1).
+    #[test]
+    fn the_help_has_delete_on_the_agents_it_works_on() {
+        let f = fixture();
+        let shortcut = f.app.shortcut().label();
+        let keys = |place| {
+            help_text_for(&f.app, (place, false, false, false), false, None, None)
+                .split(" · f ")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        for (place, expected) in [
+            (
+                Place::LiveAgent,
+                format!(
+                    "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · Delete apagar · \
+                     {shortcut} alternar"
+                ),
+            ),
+            (
+                Place::LiveAgentInJail,
+                format!(
+                    "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
+                     Delete apagar · {shortcut} alternar"
+                ),
+            ),
+            (
+                Place::LiveAgentReleased,
+                format!(
+                    "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l prender na \
+                     jail · Delete apagar · {shortcut} alternar"
+                ),
+            ),
+            (
+                Place::StoppedAgent,
+                "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir".to_string(),
+            ),
+            (
+                Place::StoppedAgentInJail,
+                "↑/↓ mover · r retomar · o arquivar · l liberar jail · Delete apagar · ← subir"
+                    .to_string(),
+            ),
+            (
+                Place::ArchivedAgent,
+                "↑/↓ mover · o desarquivar · Delete apagar · ← subir".to_string(),
+            ),
+            (Place::ElsewhereAgent, "↑/↓ mover · ← subir".to_string()),
+        ] {
+            assert_eq!(keys(place), expected, "{place:?}");
+        }
+    }
+
     /// NS-57, D9: `l` is in the help only where it works: a live agent of a project with the jail
     /// (to release it, or to jail it again), a stopped one whose project the last check said has
     /// the jail on.
@@ -5379,18 +5457,19 @@ mod tests {
         assert_eq!(
             keys(&f),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
-             Ctrl+\\ alternar"
+             Delete apagar · Ctrl+\\ alternar"
         );
         f.app.agents[0].jail = false;
         assert_eq!(
             keys(&f),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l prender na jail · \
-             Ctrl+\\ alternar"
+             Delete apagar · Ctrl+\\ alternar"
         );
         f.app.agents[0].project_jail = false;
         assert_eq!(
             keys(&f),
-            "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · Ctrl+\\ alternar",
+            "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · Delete apagar · \
+             Ctrl+\\ alternar",
             "the help of before"
         );
         // A stopped agent of the same project.
@@ -5411,11 +5490,17 @@ mod tests {
         f.app.refresh_tree();
         f.app.select(NodeId::Agent(ended.id));
         for (jail, expected) in [
-            (None, "↑/↓ mover · r retomar · o arquivar · ← subir"),
-            (Some(false), "↑/↓ mover · r retomar · o arquivar · ← subir"),
+            (
+                None,
+                "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir",
+            ),
+            (
+                Some(false),
+                "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir",
+            ),
             (
                 Some(true),
-                "↑/↓ mover · r retomar · o arquivar · l liberar jail · ← subir",
+                "↑/↓ mover · r retomar · o arquivar · l liberar jail · Delete apagar · ← subir",
             ),
         ] {
             f.app.rows[0].jail = jail;
@@ -5623,7 +5708,7 @@ mod tests {
         assert!(!text(&buffer).contains("r retomar"), "{}", text(&buffer));
         assert_eq!(
             help_text(&f.app),
-            "↑/↓ mover · o desarquivar · ← subir · f esconder ocultos · \
+            "↑/↓ mover · o desarquivar · Delete apagar · ← subir · f esconder ocultos · \
              d esconder concluídos · v agentes ativos · q sair"
         );
     }
@@ -5766,6 +5851,104 @@ mod tests {
             last_line(&buffer).trim(),
             "s arquivar · qualquer outra tecla cancela"
         );
+    }
+
+    /// NS-68, D3: the two questions of deleting an agent, red (no cyan cell), with the title,
+    /// the text (the warning of the live one only when live), the name through `printable` and
+    /// the keys.
+    #[test]
+    fn the_two_dialogs_of_deleting_an_agent_are_red_and_say_what_happens() {
+        let (mut f, _) = with_tree();
+        let mut agent = ns1_agents(&f)[0].clone();
+        agent.name = "alfa · Dev\x1b · NS-1".into();
+        let first = "Apagar o agente alfa · Dev? · NS-1? Ele sai do nick e não pode ser retomado \
+                     por aqui. A conversa do claude continua em ~/.claude.";
+        let running = "Ele está rodando e será encerrado.";
+        let again = "Tem certeza? Isso não tem volta. (s/N)";
+        let next = "s continuar · qualquer outra tecla cancela";
+        let delete = "s apagar · qualquer outra tecla cancela";
+        for (dialog, expected, live, keys) in [
+            (
+                Dialog::ConfirmDeleteAgent {
+                    agent: agent.clone(),
+                    live: false,
+                },
+                first.to_string(),
+                false,
+                next,
+            ),
+            (
+                Dialog::ConfirmDeleteAgent {
+                    agent: agent.clone(),
+                    live: true,
+                },
+                format!("{first} {running}"),
+                true,
+                next,
+            ),
+            (
+                Dialog::ConfirmDeleteAgentAgain {
+                    agent: agent.clone(),
+                    live: true,
+                },
+                again.to_string(),
+                false,
+                delete,
+            ),
+            (
+                Dialog::ConfirmDeleteAgentAgain {
+                    agent: agent.clone(),
+                    live: false,
+                },
+                again.to_string(),
+                false,
+                delete,
+            ),
+        ] {
+            let name = format!("{dialog:?}");
+            f.app.dialog = Some(dialog);
+            let buffer = render(&f.app);
+            assert_has(&buffer, " Apagar agente ");
+            assert!(
+                flat(&buffer).contains(&expected),
+                "{name}: {}",
+                text(&buffer)
+            );
+            assert_eq!(
+                flat(&buffer).contains(running),
+                live,
+                "{name}: the warning only when live"
+            );
+            assert!(!flat(&buffer).contains('\x1b'), "{name}");
+            assert_eq!(last_line(&buffer).trim(), keys, "{name}");
+            let corners = all_of(&buffer, "┏");
+            assert_eq!(corners.len(), 1, "{name}");
+            let (x, y) = corners[0];
+            assert_border_color(&buffer, (x, y), "┏", Some(IRREVERSIBLE_COLOR));
+            assert_border_color(&buffer, (x, y + 1), "┃", Some(IRREVERSIBLE_COLOR));
+            assert!(
+                buffer.content.iter().all(|cell| cell.fg != FOCUS_COLOR),
+                "{name}: no cyan cell"
+            );
+        }
+    }
+
+    /// NS-68, D3: in a narrow terminal (40 columns) the first question wraps by words, and the
+    /// warning of a live one is whole.
+    #[test]
+    fn the_first_question_of_deleting_wraps_in_a_narrow_terminal() {
+        let (mut f, _) = with_tree();
+        let agent = ns1_agents(&f)[0].clone();
+        f.app.dialog = Some(Dialog::ConfirmDeleteAgent { agent, live: true });
+        let buffer = render_at(&f.app, 40, 30, None);
+        let flat = flat(&buffer);
+        for piece in [
+            "Apagar o agente alfa · Dev · NS-1?",
+            "~/.claude.",
+            "Ele está rodando e será encerrado.",
+        ] {
+            assert!(flat.contains(piece), "{piece}: {}", text(&buffer));
+        }
     }
 
     /// Review of the NS-39, point 6: a state this nick does not know is not shown as stopped,

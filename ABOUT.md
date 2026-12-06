@@ -3846,6 +3846,11 @@ do helper ele cai, conforme a sabotagem registrada em `.nick/docs/NS-37/review_s
 
 ## Rust no projeto: navegação em árvore (NS-38)
 
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): as teclas da
+> árvore (a "tabela do plano" de ações por nó) deixaram de estar em `App::key_tree` e `key_node`,
+> que saíram: estão em `bindings::BINDINGS`, e `App::run` as executa. O lugar da ajuda passou a
+> ser `App::place`, o mesmo das teclas. Teclas, textos e mensagens não mudaram.
+
 > **Mudou no NS-73** (seção "Rust no projeto: ícones de módulo e projeto na árvore (NS-73)"): a
 > linha do módulo e a de um projeto ganharam um ícone depois da seta (`◆` no módulo, `■` no
 > projeto, mais um espaço) e o nome em negrito: `▾ ◆ auto_scrum`, `▸ ■ alfa`, `  ■ beta
@@ -4571,6 +4576,12 @@ sabotagens, as telas e o roteiro de verificação manual ficam em `.nick/docs/NS
 
 ## Rust no projeto: atalhos de letra sem diferença de maiúscula (NS-43)
 
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): os handlers
+> `key_tree`, `key_node`, `key_ticket_node`, `key_epic_node`, `key_settings` e o `is_quit` saíram.
+> As teclas da árvore e das Configurações estão em `bindings::BINDINGS` (o `q` sem modificadores
+> é `Mods::None`; as letras, `Mods::Any`), e a normalização continua num ponto só, antes da
+> consulta à tabela. O `is_yes` e os handlers dos diálogos não mudaram.
+
 Um bug filho do épico NS-28. Com o Caps Lock ligado (ou com Shift), o terminal manda a letra
 maiúscula, e o painel só reconhecia a minúscula: `j`/`k`, `a`, `n`, `e`, `o`, `g`, `p`, `m`, `i`,
 `r`, `x`, `f`, `v`, `c`, `t` etc. não faziam nada. Só o `s`/`S` das confirmações, o `q`/`Q` das
@@ -4645,6 +4656,11 @@ passaram sem edição.
 minúscula (proibidos acima).
 
 ## Rust no projeto: Ctrl+Z descartado no terminal do agente (NS-44)
+
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): o `App::key_agent`
+> saiu. O Ctrl+Z (`KeyMatch::Suspend`, que usa `keys::is_suspend_key`) e o Shift+PageUp/PageDown
+> são linhas `Context::Terminal` de `bindings::BINDINGS`, consultadas antes do `encode_key`, na
+> mesma ordem. A mensagem e o comportamento não mudaram.
 
 Um bug filho do épico NS-28. Com o foco no terminal de um agente, o Ctrl+Z ia para o `claude`
 como o byte `0x1A` (SUSP). O `claude` se suspendia e esperava um `fg`, e o painel desse agente
@@ -5809,6 +5825,10 @@ ficam em `.nick/docs/NS-53/`.
 
 ## Rust no projeto: concluir épicos e filtro de concluídos (NS-54)
 
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): o `d` saiu do
+> `App::key_tree` e virou uma linha de `bindings::BINDINGS` (`Text::Filter`), executada por
+> `App::run`; o `c` do épico também. Comportamento e textos iguais.
+
 > **Mudou no NS-61** (seção "Rust no projeto: etapa Rejeitado (NS-61)"): "concluído"
 > passou a ser "fechado" (`TicketStage::CLOSED`: Concluído ou Rejeitado). O `d` esconde também os
 > rejeitados, e o `complete_epic` e o `reopen_if_pending` contam como pendente só o ticket não
@@ -6482,6 +6502,11 @@ dentro de um teste.
 - **P7:** `rejection_lines` recebe `Option<&str>` em vez de `&Option<String>`.
 
 ## Rust no projeto: liberar e prender a jail de um agente (NS-57)
+
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): o `l` saiu do
+> `App::key_node` e virou linhas de `bindings::BINDINGS`, só nos lugares onde funciona. O lugar
+> (`App::place`, antes `ui::help_state`) continua decidido pelo `jail_toggle`, agora para a tecla
+> e para a ajuda. O `jail_key` e suas guardas não mudaram.
 
 História filha do épico NS-28. Até aqui a jail era decidida por projeto (`JAIL_ENABLED` no
 `.nick/nick.conf`) e valia para todos os agentes. A tecla `l`, no nó de um agente da árvore,
@@ -7300,6 +7325,10 @@ as telas em `.nick/docs/NS-67/telas.txt` (com cores em `.nick/docs/NS-67/telas_a
 
 ## Rust no projeto: apagar um agente (NS-68)
 
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): o `Delete` saiu
+> do `App::key_node` e virou linhas de `bindings::BINDINGS` (`Mods::None`): visível nos agentes
+> que ele apaga e escondida no de outro nick (onde o `delete_key` recusa). Comportamento igual.
+
 História filha do épico NS-28. Um agente podia ser encerrado (`x`), retomado (`r`) e arquivado
 (`o`), mas não apagado: o NS-39 deixou "apagar agentes de vez" fora do escopo, e um agente que
 começou errado ficava para sempre no ticket ou no épico. Agora, com um agente selecionado na árvore
@@ -7762,3 +7791,159 @@ README × helper confere os dois).
 - Dois testes e2e do NS-52 (`nick/tests/agent.rs`, sem ai-jail e bwrap no `PATH`) conferiam o
   texto antigo da jail na barra; passaram a conferir o texto dos requisitos. O caso do `PATH`
   vazio (o launcher nem roda) continua com o texto antigo, e prova o fallback.
+
+## Rust no projeto: tabela única de teclas (NS-59)
+
+História filha do épico NS-28. Antes, a tecla era tratada no `app.rs` (`key_tree`, `key_node`,
+`key_ticket_node`, `key_epic_node`, `key_settings`, `key_agent`, `is_quit`) e o texto da ajuda
+era escrito à parte no `ui.rs` (`help_text_for`, com o lugar calculado por conta própria em
+`help_state`). Nada ligava as duas pontas. Agora as duas saem de uma tabela só, e o `man nick`
+(NS-58) vai ler a mesma tabela.
+
+**A regra: tecla nova da árvore, das Configurações ou do terminal do agente entra pela tabela
+`bindings::BINDINGS` (`nick/src/bindings.rs`), nunca por um `match key.code` num handler.** As
+exceções estão no fim desta seção.
+
+**A forma** (dados `const`, sem closures, e uma função de consulta pura):
+
+- `Binding { context, label, text, keys }`. Uma linha é **um item da ajuda**. `keys` é a lista de
+  pares `(KeyMatch, Command)`, porque um item como "↑/↓ mover" cobre duas ações e teclas
+  escondidas (`j`/`k`). Os três primeiros campos são públicos para o NS-58: lugar, tecla, texto.
+- `Context`: `Always` (o atalho reservado), `List` (Ctrl+C, com o foco na lista, diálogos
+  inclusive), `Terminal` (só o que o nick trata no terminal do agente) e `Places(&[Place])`
+  (árvore e Configurações, sem diálogo). Há constantes de conjunto: `TREE_PLACES`,
+  `LIST_PLACES`, `NODE_PLACES`, `AGENT_PLACES`, `LIVE_AGENT_PLACES`, `NOT_LIVE_AGENT_PLACES` etc.
+  A consulta usa `Query` (`Always`, `List`, `Terminal`, `Place(p)`); `Context::covers` diz se uma
+  linha vale nela.
+- `Text`: `Hidden`, `Static`, `Filter(filtro, ligado, desligado)` (os `f`, `d` e `v`) e
+  `Shortcut(sufixo)` (o atalho reservado, cujo rótulo é configurável).
+- `KeyMatch`: `Code(códigos, Mods)`, `Reserved` (`Shortcut::matches`) e `Suspend`
+  (`keys::is_suspend_key`). `Mods` copia a regra de modificadores de antes: `Any` (as letras e as
+  setas ignoravam modificadores; Ctrl+J/K movem), `None` (`q` e `Delete`) e `Has` (Ctrl+C com
+  `contains(CONTROL)`; Shift+PageUp/PageDown com `contains(SHIFT)`).
+- `Command`: um enum sem dados, uma variante por comportamento. Quando o comportamento muda com o
+  tipo de nó, a variante é outra (`EditTicketTitle`/`EditEpicTitle`, `OpenTicketAgent`/
+  `OpenEpicAgent` etc.). `Command::ALL` lista todas.
+- `bindings::command(query, key, shortcut)` devolve a ação da primeira linha de `query` que casa
+  com a tecla.
+- O `Place` (com as 12 variantes de antes) e o `TREE_PLACES` mudaram do `ui.rs` para o
+  `bindings.rs`, sem alteração; o `ui.rs` os reexporta.
+
+**O tratamento** (`App::handle_key`) tem a mesma precedência de antes, com cada teste literal
+trocado pela consulta à tabela:
+
+1. a soltura é ignorada;
+2. a captura do atalho (`Dialog::CaptureShortcut`) pega tudo;
+3. `Query::Always`: o atalho reservado (`ToggleFocus`, que só alterna com `Press`);
+4. com o foco no terminal, `Query::Terminal` (Ctrl+Z descartado com mensagem, Shift+PageUp e
+   Shift+PageDown); o resto vai ao programa pelo `keys::encode_key`;
+5. `Query::List`: o Ctrl+C, antes da normalização;
+6. a normalização do NS-43 e os diálogos, iguais;
+7. sem diálogo, `Query::Place(self.place())` → `App::run`; uma tecla sem linha não faz nada;
+8. o `refresh_tree` depois da tecla, igual.
+
+O `App::run` tem `match` **exaustivo, sem `_`**: um `Command` sem braço não compila
+(`.nick/docs/NS-59/command_sem_braco.log`). Os corpos dos handlers que saíram viraram os braços
+do `run`, ou métodos pequenos chamados por ele (`selected_ticket`, `selected_epic`,
+`new_ticket_in_epic`, `hide_or_restore_epic`, `complete_or_reopen_epic`). `tree_enter`,
+`tree_back`, `archive_key`, `jail_key`, `delete_key`, `ask_resume` e afins são chamados como
+estavam.
+
+**O lugar é um só: `App::place`.** É o cálculo que estava em `ui::help_state` (o nó selecionado,
+com o `jail_toggle` e o `AgentState` do agente), agora no `App`. O `help_state` passou a usá-lo.
+Assim a ajuda e a tecla não podem discordar sobre onde o operador está. Um nó de agente sem
+registro, ou ativo em outro nick, é `ElsewhereAgent`, como já era na ajuda.
+
+**A tabela decide qual comando uma tecla é num lugar; a recusa pelo estado fica no handler.**
+Cada braço do `run` pega o nó de `self.selected` e mantém as guardas e as mensagens de antes
+(épico oculto no `a`, agente ativo no `o`, trava de outro nick no `r`/`Delete` etc.).
+
+**Linhas escondidas (`Text::Hidden`)** são teclas tratadas num lugar mas fora da ajuda dele.
+Precisam estar na tabela para continuar funcionando:
+
+- `j`/`k` e `Esc` ficam no par da linha visível ("↑/↓ mover", "← …"); nas Configurações, o `←`
+  fica no par do "Esc voltar"; num agente vivo, o `→` fica no par do "Enter ir ao terminal";
+- num agente vivo, o `o` (recusa: "Um agente ativo não pode ser arquivado.");
+- num agente não vivo, `Enter`/`→` (mensagem dizendo qual tecla usar);
+- num agente arquivado ou de outro nick, o `r`; no de outro nick, o `o` e o `Delete`, que
+  recusam, ou seguem quando a trava está livre;
+- o atalho reservado (`Always`) e o Ctrl+C (`List`).
+
+Uma tecla cujo handler não faz nada naquele lugar (o `x` num agente parado, o `l` sem jail) não
+tem linha: sem linha, nada acontece, como antes.
+
+**A ajuda sai da tabela.** `help_text_for` (mesma assinatura e mesmo resultado, byte a byte) junta
+as linhas visíveis do lugar **na ordem da tabela**, cada uma como `"{label} {texto}"`, com `" · "`.
+O `Text::Filter` escolhe o texto pelo estado do filtro, e a contagem dos agentes entra logo
+depois do `v`. O `Text::Shortcut` usa o rótulo do atalho atual. Por isso **a ordem das linhas é a
+ordem da ajuda**: um item compartilhado que aparece em posição diferente em cada lugar vira uma
+linha por grupo de lugares (o "← subir" do agente vivo e o do agente parado, por exemplo).
+`terminal_help_items` (mesma assinatura) monta o item 0 com a linha visível do
+`Context::Terminal` e os itens 1 e 2 com `TERMINAL_NOTES`. `HELP_STATES`, `help_rows`,
+`terminal_help_line`, `wrap_words` e `dialog_keys` não mudaram.
+
+**Testes** (no `bindings.rs`):
+
+- cada tecla da tabela produz a sua ação em cada lugar do seu contexto (um `KeyEvent`
+  representativo por código e modificador; `Reserved` com o atalho padrão e com outro);
+- nenhuma tecla aparece duas vezes no mesmo lugar;
+- todo `Command` está numa linha, e `Command::ALL` está completo. Uma função de teste com `match`
+  sem `_` dá a posição de cada variante, e outro teste confere o tamanho;
+- toda linha tem rótulo, e toda linha escondida tem pelo menos um par;
+- todo lugar da árvore tem ↑/↓, `←`, `f`, `d`, `v` e `q` na ajuda, e as Configurações têm `q`;
+- o inventário do código de antes: lugar → tecla → comando, inclusive as teclas que não fazem
+  nada.
+- nenhuma tecla de um lugar (ou do terminal) é engolida por um contexto consultado antes dela no
+  `handle_key` (o atalho reservado, o Ctrl+C), que o teste de repetição, por `Query`, não vê: uma
+  linha toda engolida falha; uma engolida em parte tem de estar na lista explícita do teste. Hoje
+  são só o `c` do módulo e o do épico, cujo Ctrl+C sempre saiu do nick (`Mods::Any`, como antes do
+  NS-59). O atalho das linhas "{atalho} alternar" e "{atalho} voltar à lista" fica de fora, porque
+  é o próprio `Always` (review do NS-59);
+- os conjuntos de lugares escritos à mão são o que dizem: `LIST_PLACES` = `TREE_PLACES` +
+  Configurações, `DELETABLE_AGENT_PLACES` = `AGENT_PLACES` sem `ElsewhereAgent`, e vivos + não
+  vivos = `AGENT_PLACES` (review do NS-59).
+
+**O retrato das teclas** (`app::tests::snapshot_of_every_key_on_every_place`, `#[ignore]`) é a
+rede contra regressão de qualquer mudança de teclas (o NS-65 vai usá-lo). Ele monta 15 contextos
+com uma fixture nova por tecla: os 11 lugares da árvore, as Configurações, o terminal do agente,
+um diálogo de texto e uma confirmação. Em cada um aplica 200 teclas: `a`–`z`, as setas e as
+teclas especiais com nenhum modificador, Ctrl, Alt e Shift; as maiúsculas com Shift; `Ctrl+\` e
+`Ctrl+Z`. Grava uma linha por caso: lugar, tecla, a ação e o estado depois dela
+(`Fixture::outcome`), o `hide_done` e o banco inteiro (`snapshot_db`). O `snapshot_db` é um dump
+próprio: o `db_dump` mostra texto como bytes, e o `scrub` não alcança. Nele, os horários (`*_at`)
+viram `<t>`. Tudo passa pelo `scrub`. Para rodar, com o cwd em `nick/`:
+
+```
+NICK_KEYS_SNAPSHOT=/caminho/antes.txt cargo test --lib snapshot_of_every_key_on_every_place -- --ignored
+```
+
+Rode antes e depois da mudança e faça `diff` dos dois arquivos: tem de ser vazio, salvo o que a
+mudança quis mudar. Sem a variável, o teste falha dizendo como rodar. No NS-59, o retrato foi
+idêntico em duas rodadas (determinismo) e idêntico antes/depois (`.nick/docs/NS-59/`). Numa cópia
+sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ctrl+Q/Alt+Q.
+
+**Exceções, fora da tabela, com o motivo:**
+
+- **Os diálogos** (os 31 de `Dialog`: confirmações `(s/N)`, campos de texto, listas de escolha,
+  preview, conversa perdida e a captura do atalho). São respostas a uma pergunta aberta, não
+  atalhos, e o ATALHOS do `man` não precisa deles (decisão do usuário em 2026-12-06). Os
+  handlers `key_*` dos diálogos e o `dialog_keys` continuam como estavam.
+- **As teclas repassadas ao programa no terminal do agente** (`keys::encode_key`): são do
+  programa, não do nick (fora do escopo do ticket).
+- **Os dois avisos da ajuda do terminal** (`TERMINAL_NOTES`): "Alt+Enter nova linha" é uma tecla
+  do `claude`, repassada; "Shift+clique: copiar/colar" é do mouse do terminal de fora. Nenhum dos
+  dois é tecla tratada pelo nick. Ficam numa constante pública para o NS-58 lê-los sem duplicar o
+  texto.
+- **As recusas por estado dentro dos handlers**: a tabela diz qual comando a tecla é; a recusa
+  pelo estado do nó (com a mensagem dela) continua no handler, porque depende de dados lidos na
+  hora.
+- **A dica do painel de um agente não vivo** (`ui::agent_panel_hint`, a última linha do painel
+  da direita): "r retomar esta conversa · o arquivar" (parado) e "o desarquivar" (arquivado). Não é
+  a linha de ajuda, e sim uma frase sobre o estado do agente (no ativo em outro nick e no estado
+  desconhecido ela nem cita tecla), com texto diferente do da ajuda ("retomar esta conversa"). Para
+  gerá-la da tabela seria preciso mudar o texto ou criar um campo só para ela (decisão do usuário
+  em 2026-12-06). O risco de a frase citar uma tecla antiga fica coberto por um teste
+  (`ui::tests::the_keys_of_the_agent_panel_are_the_ones_of_the_table`): ele lê as teclas de cada
+  item `"<letra> <texto>"` da dica e confere em `bindings::BINDINGS` que cada uma faz, nos lugares
+  daquele estado, o comando que o texto diz. Trocar a tecla na tabela quebra o teste. Uma dica nova
+  que cite tecla entra nesse teste.

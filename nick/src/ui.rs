@@ -16,6 +16,11 @@ use crate::agents::{self, Agent, AgentState, Holder, Owner};
 use crate::app::{
     App, Button, Dialog, EpicDetail, NewItem, Row, RunningAgent, Screen, TicketDetail, TicketField,
 };
+/// `Place` lives in bindings.rs since the NS-59 (the place of a key and of its help).
+pub(crate) use crate::bindings::Place;
+use crate::bindings::{
+    BINDINGS, Binding, Context, Filter, Query, TERMINAL_NOTES, TREE_PLACES, Text,
+};
 use crate::db::{Epic, StageChangeRow};
 use crate::docs;
 use crate::launch::{Precheck, Rendered};
@@ -443,68 +448,15 @@ fn wrap_words(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
-/// Where the help is (NS-38): the kind of the selected node of the tree, or the settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Place {
-    Module,
-    Project,
-    /// The node of an epic (NS-40).
-    Epic,
-    Ticket,
-    /// A live agent of a project without the jail (NS-57: no `l`).
-    LiveAgent,
-    /// A live agent of a project with the jail (NS-57): in it (`l liberar jail`) or released by
-    /// the operator (`l prender na jail`).
-    LiveAgentInJail,
-    LiveAgentReleased,
-    /// An agent not live (NS-39): stopped (resumable), archived, or active in another nick.
-    StoppedAgent,
-    /// A stopped agent whose project the last check said has the jail on (NS-57: `Row.jail`,
-    /// `l liberar jail`).
-    StoppedAgentInJail,
-    ArchivedAgent,
-    ElsewhereAgent,
-    Settings,
-}
-
 /// The place of the help, with the filters of the tree (the hidden tickets, the done ones since
 /// the NS-54, only the active agents), in the order of the help: `f`, `d`, `v`.
 type HelpState = (Place, bool, bool, bool);
 
 /// The state of the help of `app` now.
+/// The place is `App::place`, the one the keys are handled by (NS-59).
 fn help_state(app: &App) -> HelpState {
-    let place = if app.screen == Screen::Settings {
-        Place::Settings
-    } else {
-        match app.selected() {
-            NodeId::Module(_) => Place::Module,
-            NodeId::Project(_) => Place::Project,
-            NodeId::Epic(_) => Place::Epic,
-            NodeId::Ticket(_) => Place::Ticket,
-            // NS-57: by `App::jail_toggle`, the rule of the key itself, so the help and the key
-            // always agree.
-            NodeId::Agent(id) if app.agent(id).is_some() => match app.jail_toggle(id) {
-                None => Place::LiveAgent,
-                Some(true) => Place::LiveAgentInJail,
-                Some(false) => Place::LiveAgentReleased,
-            },
-            NodeId::Agent(id) => {
-                match app
-                    .agent_record(id)
-                    .and_then(|agent| AgentState::from_key(&agent.state))
-                {
-                    Some(AgentState::Stopped) if app.jail_toggle(id).is_some() => {
-                        Place::StoppedAgentInJail
-                    }
-                    Some(AgentState::Stopped) => Place::StoppedAgent,
-                    Some(AgentState::Archived) => Place::ArchivedAgent,
-                    _ => Place::ElsewhereAgent,
-                }
-            }
-        }
-    };
     let (show_hidden, only_active) = app.filters();
-    (place, show_hidden, app.hide_done(), only_active)
+    (app.place(), show_hidden, app.hide_done(), only_active)
 }
 
 /// The keys of the selected node, in the help line. With the focus on the terminal, only the
@@ -574,8 +526,9 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
 
 /// `help_text` in a given state: the place with the filters, the focus on the terminal, the
 /// open dialog, and the count of the agents (`None` without agents running). On the tree: the
-/// keys of the node, then the two filters (`v` always, as the view of before, which worked
-/// without agents too), then `q sair`.
+/// visible rows of `bindings::BINDINGS` on the place, in the order of the table (NS-59): the
+/// keys of the node, then the filters (`v` always, as the view of before, which worked without
+/// agents too, with the count after it), then `q sair`.
 fn help_text_for(
     app: &App,
     (place, show_hidden, hide_done, only_active): HelpState,
@@ -590,78 +543,60 @@ fn help_text_for(
     if let Some(dialog) = dialog {
         return dialog_keys(dialog).to_string();
     }
-    let keys = match place {
-        Place::Settings => return "t trocar · p voltar ao padrão · Esc voltar · q sair".into(),
-        Place::Module => {
-            "↑/↓ mover · →/Enter abrir · ← fechar · a adicionar projeto · c configurações".into()
+    let filters = (show_hidden, hide_done, only_active);
+    let items: Vec<String> = BINDINGS
+        .iter()
+        .filter(|binding| binding.context.covers(Query::Place(place)))
+        .filter_map(|binding| help_item(binding, filters, &shortcut, count.as_deref()))
+        .collect();
+    items.join(" · ")
+}
+
+/// The item of `binding` on the help, or `None` when it is hidden: `"{label} {text}"`, the
+/// text of a filter by its state now (`filters`: `f`, `d`, `v`), the count of the agents after
+/// the `v`, and the reserved `shortcut` in the place of the label of its rows.
+fn help_item(
+    binding: &Binding,
+    (show_hidden, hide_done, only_active): (bool, bool, bool),
+    shortcut: &str,
+    count: Option<&str>,
+) -> Option<String> {
+    let label = binding.label;
+    Some(match binding.text {
+        Text::Hidden => return None,
+        Text::Static(text) => format!("{label} {text}"),
+        Text::Filter(filter, on, off) => {
+            let now = match filter {
+                Filter::ShowHidden => show_hidden,
+                Filter::HideDone => hide_done,
+                Filter::OnlyActive => only_active,
+            };
+            let text = if now { on } else { off };
+            match count {
+                Some(count) if filter == Filter::OnlyActive => format!("{label} {text} ({count})"),
+                _ => format!("{label} {text}"),
+            }
         }
-        Place::Project => "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · \
-                           n novo épico · r remover"
-            .into(),
-        Place::Epic => "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · \
-                        e editar título · o ocultar/restaurar · c concluir/reabrir · \
-                        g abrir agente · i editar ID"
-            .into(),
-        // Shorter since the NS-40 (`m etapa · i ID`), to make room for `p` with the same rows.
-        Place::Ticket => "↑/↓ mover · →/Enter abrir · ← fechar/subir · e editar título · \
-                          o ocultar/restaurar · g abrir agente · m etapa · i ID · p épico"
-            .into(),
-        // NS-68, D9: `Delete apagar` after the last action of the node, on every agent it
-        // works on (not on one active in another nick: refused).
-        Place::LiveAgent => format!(
-            "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · Delete apagar · \
-             {shortcut} alternar"
-        ),
-        Place::LiveAgentInJail => format!(
-            "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
-             Delete apagar · {shortcut} alternar"
-        ),
-        Place::LiveAgentReleased => format!(
-            "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l prender na jail · \
-             Delete apagar · {shortcut} alternar"
-        ),
-        Place::StoppedAgent => {
-            "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir".to_string()
-        }
-        Place::StoppedAgentInJail => {
-            "↑/↓ mover · r retomar · o arquivar · l liberar jail · Delete apagar · ← subir"
-                .to_string()
-        }
-        Place::ArchivedAgent => "↑/↓ mover · o desarquivar · Delete apagar · ← subir".to_string(),
-        Place::ElsewhereAgent => "↑/↓ mover · ← subir".to_string(),
-    };
-    let hidden = if show_hidden {
-        "f esconder ocultos"
-    } else {
-        "f mostrar ocultos"
-    };
-    // NS-54: the filter of the done tickets and epics, off by default.
-    let done = if hide_done {
-        "d mostrar concluídos"
-    } else {
-        "d esconder concluídos"
-    };
-    let active = if only_active {
-        "v mostrar tudo"
-    } else {
-        "v agentes ativos"
-    };
-    let count = count.map_or(String::new(), |count| format!(" ({count})"));
-    format!("{keys} · {hidden} · {done} · {active}{count} · q sair")
+        Text::Shortcut(suffix) => format!("{shortcut} {suffix}"),
+    })
 }
 
 /// The items of the help with the focus on the terminal, in the order of priority (NS-56, D1):
-/// the way back with the reserved `shortcut`, then the Alt+Enter, always (NS-49: the new line
-/// of the `claude` on any terminal; the Shift+Enter only works with the kitty keyboard protocol,
-/// and isn't shown), then the Shift+clique (NS-56, D5: the nick captures the mouse, so the
-/// outer terminal only selects and opens its menu with the Shift). `help_text_for` joins them
-/// all, `terminal_help_line` fits them.
+/// the way back with the reserved `shortcut` (the visible row of the terminal in
+/// `bindings::BINDINGS`, NS-59), then the Alt+Enter, always (NS-49: the new line of the
+/// `claude` on any terminal; the Shift+Enter only works with the kitty keyboard protocol, and
+/// isn't shown), then the Shift+clique (NS-56, D5: the nick captures the mouse, so the outer
+/// terminal only selects and opens its menu with the Shift). The last two are no key of the
+/// nick (`bindings::TERMINAL_NOTES`). `help_text_for` joins them all, `terminal_help_line` fits
+/// them.
 fn terminal_help_items(shortcut: &str) -> [String; 3] {
-    [
-        format!("{shortcut} voltar à lista"),
-        "Alt+Enter nova linha".to_string(),
-        "Shift+clique: copiar/colar".to_string(),
-    ]
+    let back = BINDINGS
+        .iter()
+        .filter(|binding| binding.context == Context::Terminal)
+        .find_map(|binding| help_item(binding, (false, false, false), shortcut, None))
+        .unwrap_or_default();
+    let [newline, mouse] = TERMINAL_NOTES;
+    [back, newline.to_string(), mouse.to_string()]
 }
 
 /// The `items` joined with ` · ` in one line of at most `width` columns (NS-56, D2): the longest
@@ -689,21 +624,6 @@ fn terminal_help_line(items: &[String], width: u16) -> String {
         _ => line,
     }
 }
-
-/// The places of the tree, each with every combination of the three filters in `HELP_STATES`.
-const TREE_PLACES: [Place; 11] = [
-    Place::Module,
-    Place::Project,
-    Place::Epic,
-    Place::Ticket,
-    Place::LiveAgent,
-    Place::LiveAgentInJail,
-    Place::LiveAgentReleased,
-    Place::StoppedAgent,
-    Place::StoppedAgentInJail,
-    Place::ArchivedAgent,
-    Place::ElsewhereAgent,
-];
 
 /// Every state of the help without a dialog: each kind of node with the 8 combinations of the
 /// three filters (NS-54: 8 × 8; NS-57: 11 kinds), and the settings. `help_rows` reserves rows
@@ -1342,14 +1262,23 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 Some(_) => {}
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(match AgentState::from_key(&agent.state) {
-                Some(AgentState::Active) => "Ativo em outro nick: feche-o lá para retomar aqui.",
-                Some(AgentState::Archived) => "o desarquivar",
-                Some(AgentState::Stopped) => "r retomar esta conversa · o arquivar",
-                None => "Este nick não conhece o estado deste agente: nada a fazer aqui.",
-            }));
+            lines.push(Line::from(agent_panel_hint(AgentState::from_key(
+                &agent.state,
+            ))));
             paragraph(frame, " Agente ".to_string(), lines);
         }
+    }
+}
+
+/// The last line of the panel of an agent not live (NS-39): what can be done with it by its
+/// `state`. It cites keys of the tree out of the help line, an exception of the table of the
+/// NS-59 (ABOUT.md): a test checks each key it cites against `bindings::BINDINGS`.
+fn agent_panel_hint(state: Option<AgentState>) -> &'static str {
+    match state {
+        Some(AgentState::Active) => "Ativo em outro nick: feche-o lá para retomar aqui.",
+        Some(AgentState::Archived) => "o desarquivar",
+        Some(AgentState::Stopped) => "r retomar esta conversa · o arquivar",
+        None => "Este nick não conhece o estado deste agente: nada a fazer aqui.",
     }
 }
 
@@ -7885,6 +7814,63 @@ mod tests {
                     "{} at {height} rows",
                     stage.label()
                 );
+            }
+        }
+    }
+
+    /// NS-59: the hint of the panel of an agent not live cites keys of the tree out of the help
+    /// (an exception of the table, ABOUT.md). Each key it cites does, on the places of that
+    /// state, the command its text says, by `bindings::BINDINGS`: a key changed in the table
+    /// breaks this test, and the panel can't say an old key. The hints without a key cite none.
+    #[test]
+    fn the_keys_of_the_agent_panel_are_the_ones_of_the_table() {
+        use crate::bindings::{self, Command, Query};
+        use crate::keys::Shortcut;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        // The state of the agent, the places of that state, and the keys of its hint.
+        type Case = (
+            Option<AgentState>,
+            &'static [Place],
+            &'static [(char, Command)],
+        );
+        let cases: [Case; 4] = [
+            (
+                Some(AgentState::Stopped),
+                &[Place::StoppedAgent, Place::StoppedAgentInJail],
+                &[('r', Command::ResumeAgent), ('o', Command::ArchiveAgent)],
+            ),
+            (
+                Some(AgentState::Archived),
+                &[Place::ArchivedAgent],
+                &[('o', Command::ArchiveAgent)],
+            ),
+            (Some(AgentState::Active), &[Place::ElsewhereAgent], &[]),
+            (None, &[Place::ElsewhereAgent], &[]),
+        ];
+        for (state, places, expected) in cases {
+            let hint = agent_panel_hint(state);
+            // An item with a key is "<letter> <text>".
+            let keys: Vec<char> = hint
+                .split(" · ")
+                .filter_map(|item| {
+                    let mut chars = item.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(key), Some(' ')) if key.is_ascii_lowercase() => Some(key),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let wanted: Vec<char> = expected.iter().map(|(key, _)| *key).collect();
+            assert_eq!(keys, wanted, "{state:?}: {hint}");
+            for place in places {
+                for (key, command) in expected {
+                    let event = KeyEvent::new(KeyCode::Char(*key), KeyModifiers::NONE);
+                    assert_eq!(
+                        bindings::command(Query::Place(*place), &event, &Shortcut::DEFAULT),
+                        Some(*command),
+                        "{place:?} {key}: {hint}"
+                    );
+                }
             }
         }
     }

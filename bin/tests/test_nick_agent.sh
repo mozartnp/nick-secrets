@@ -35,6 +35,11 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 source "$ROOT_DIR/lib/tests/assert.sh"
 
 BASH_BIN="$(command -v bash)"
+# shellcheck source=SCRIPTDIR/../../tests/nick_bin.sh
+source "$ROOT_DIR/tests/nick_bin.sh"
+# O nick deste checkout (NS-77): o launcher lê a configuração por ele (NICK_BIN, que o nick sempre
+# passa). O run_agent o passa por padrão; UNSET:NICK_BIN ou um NICK_BIN=... dos casos o troca.
+NICK_BIN_PATH="$(nick_test_bin)"
 # Um UUID e um nome de exemplo, como a casca passa.
 SESSION_ID="0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60"
 AGENT_NAME="proj · Dev · NS-1"
@@ -104,16 +109,19 @@ run_agent() {
     shift
   done
   [ "$#" -gt 0 ] && shift
-  local logs_env=(NICK_PROMPT_LOGS_DIR="$case_dir/logs")
+  local logs_env=(NICK_PROMPT_LOGS_DIR="$case_dir/logs") nick_env=(NICK_BIN="$NICK_BIN_PATH")
   case " ${unset_args[*]} " in
     *" NICK_PROMPT_LOGS_DIR "*) logs_env=() ;;
+  esac
+  case " ${unset_args[*]} " in
+    *" NICK_BIN "*) nick_env=() ;;
   esac
   mkdir -p "$case_dir/home"
   (cd "$cwd" && timeout 10 env "${unset_args[@]}" -u PLAYWRIGHT_BROWSERS_PATH -u FAKE_JAIL_VERSION -u FAKE_CLAUDE_MODE \
     -u JAIL_ENABLED -u JAIL_CLIPBOARD -u JAIL_ALLOW_HOSTS -u JAIL_FORWARD_PORTS -u CLAUDE_CONFIG_DIR \
     HOME="$case_dir/home" PATH="$FIXTURES_BIN:$PATH" FAKE_JAIL_LOG="$case_dir/jail.argv" \
     FAKE_CLAUDE_LOG="$case_dir/claude.argv" FAKE_CLAUDE_ENV="$case_dir/claude.env" \
-    FAKE_ORDER_LOG="$case_dir/order" "${logs_env[@]}" "${env_args[@]}" "$BASH_BIN" "$LAUNCHER" "$@" < /dev/null \
+    FAKE_ORDER_LOG="$case_dir/order" "${logs_env[@]}" "${nick_env[@]}" "${env_args[@]}" "$BASH_BIN" "$LAUNCHER" "$@" < /dev/null \
     > "$case_dir/out" 2> "$case_dir/err") || rc=$?
   echo "$rc" > "$case_dir/rc"
 }
@@ -374,7 +382,7 @@ for check_case in "true|jail=true" "false|jail=false" "TRUE|jail=false" "|jail=f
   assert_eq "0" "$(file_of "$case_dir/rc")" "$label: sai com 0"
   assert_eq "$check_expected" "$(file_of "$case_dir/out")" "$label: o stdout são as quatro linhas, nesta ordem: ${check_expected//$'\n'/ }"
   if [ "$check_value" = "TRUE" ]; then
-    assert_contains "$(file_of "$case_dir/err")" "valor \"TRUE\" inválido para JAIL_ENABLED" "$label: o aviso de valor inválido do config_load vai pro stderr, sem mudar o resultado"
+    assert_contains "$(file_of "$case_dir/err")" "valor \"TRUE\" inválido para JAIL_ENABLED" "$label: o aviso de valor inválido da leitura vai pro stderr, sem mudar o resultado"
   else
     assert_eq "" "$(file_of "$case_dir/err")" "$label: nada no stderr (configuração completa)"
   fi
@@ -393,7 +401,7 @@ proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
 grep -v '^STACK_DESCRIPTION=' "$proj/.nick/nick.conf" > "$case_dir/conf" && mv "$case_dir/conf" "$proj/.nick/nick.conf"
 run_agent "$case_dir" "$proj" -- --check
 assert_eq "0|jail=false"$'\n'"jira=false"$'\n'"sentry=false"$'\n'"jira_url=" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "--check com chave ausente: sai com 0 e o stdout continua só as quatro linhas"
-assert_contains "$(file_of "$case_dir/err")" "Aviso: $proj/.nick/nick.conf não tem todas as chaves" "--check com chave ausente: o aviso do config_load vai pro stderr"
+assert_contains "$(file_of "$case_dir/err")" "Aviso: $proj/.nick/nick.conf não tem todas as chaves" "--check com chave ausente: o aviso da leitura vai pro stderr"
 # jira=/sentry=: true só com "true" exato (a regra do type_available e do jail_exec).
 for flag_case in "true|true|true" "TRUE|false|false" " true|false|false" "|false|false" "false|false|true"; do
   IFS='|' read -r flag_value flag_jira flag_sentry <<< "$flag_case"
@@ -468,7 +476,7 @@ for mode in check launch render; do
   fi
   assert_eq "1" "$(file_of "$case_dir/rc")" "só o .nick.conf antigo ($mode): sai com 1"
   assert_contains "$(file_of "$case_dir/err")" "Erro: a configuração do projeto agora fica em .nick/nick.conf, e $case_dir/proj/.nick.conf não é mais lido." \
-    "só o .nick.conf antigo ($mode): a mensagem de migração do config_cwd_legacy_check"
+    "só o .nick.conf antigo ($mode): a mensagem de migração da checagem do antigo"
   assert_eq "" "$(file_of "$case_dir/order")" "só o .nick.conf antigo ($mode): nem o ai-jail nem o claude"
 done
 
@@ -899,7 +907,7 @@ assert_eq "" "$(file_of "$case_dir/out")" "sem argumentos: nada no stdout"
 # O ramo do --jail-requirements no main não carrega configuração nem as regras do claude.
 req_branch="$(sed -n '/^    --jail-requirements)$/,/^      ;;$/p' "$LAUNCHER")"
 assert_contains "$req_branch" "jail_print_requirements" "o ramo do --jail-requirements chama o jail_print_requirements"
-assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|claude_settings_load|jail_check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda o jail_check nem lê as regras do claude"
+assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|config_bridge_|claude_settings_load|jail_check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda o jail_check nem lê as regras do claude"
 assert_contains "$(sed -n '2,/^set -euo pipefail$/p' "$LAUNCHER")" "nick-agent --jail-requirements" "o cabeçalho do launcher documenta o --jail-requirements"
 
 echo
@@ -924,7 +932,7 @@ echo
 echo "== diferencial (NS-75): os 8 tipos e a matriz de flags; o log é o do render_prompt do prompt.sh, e o argv do claude e as opções do ai-jail seguem o esqueleto literal de antes =="
 # Até o NS-75, o oráculo destes casos era o antigo script de linha de comando do auto_scrum,
 # rodado lado a lado. Ele saiu do repositório, e o oráculo virou: (1) para o log, o render_prompt
-# do prompt.sh num bash à parte, com a configuração do projeto pelo config_load e as respostas
+# do prompt.sh num bash à parte, com a configuração do projeto pela ponte e as respostas
 # escritas aqui (não as do launcher), então o caminho do --render (o parse das respostas, o
 # plano padrão, a configuração e a montagem) continua conferido byte a byte; (2) para o argv, o
 # esqueleto literal que o script produzia, capturado antes da remoção
@@ -955,7 +963,7 @@ oracle_answers() {
 oracle_render() {
   local answers
   mapfile -t -d '' answers < <(oracle_answers "$2")
-  (cd "$1" && timeout 10 env -u NICK_PROMPT_LOGS_DIR "${answers[@]}" "$BASH_BIN" "$RENDER_ORACLE" "$2" "$3" < /dev/null)
+  (cd "$1" && timeout 10 env -u NICK_PROMPT_LOGS_DIR ORACLE_NICK_BIN="$NICK_BIN_PATH" "${answers[@]}" "$BASH_BIN" "$RENDER_ORACLE" "$2" "$3" < /dev/null)
 }
 # options_until_dashes <file>: as linhas de <file> até o "--" (as opções do ai-jail).
 options_until_dashes() {
@@ -1764,14 +1772,87 @@ assert_eq "$(id_notice NS-1 NS-9)" "$(notice_of NS-1 NS-9 ticket)" "com ticket: 
 assert_eq "$(epic_id_notice E-1 E-2)" "$(notice_of E-1 E-2 epic)" "com epic: o texto do épico"
 
 echo
+echo "== NICK_BIN (NS-77): a configuração é lida pelo binário nick, que nunca chega ao claude =="
+nick_bin_error="Erro: o bin/nick-agent precisa do binário nick (NICK_BIN), que o nick sempre informa. Abra o agente pelo nick."
+nb_dir="$TEST_TMP/nick_bin"
+mkdir -p "$nb_dir"
+: > "$nb_dir/not_executable"
+for nb_case in unset empty relative not_executable missing; do
+  case "$nb_case" in
+    unset) nb_env=(UNSET:NICK_BIN) ;;
+    empty) nb_env=(NICK_BIN=) ;;
+    relative) nb_env=(NICK_BIN=nick) ;;
+    not_executable) nb_env=(NICK_BIN="$nb_dir/not_executable") ;;
+    missing) nb_env=(NICK_BIN="$nb_dir/nao-existe") ;;
+  esac
+  for nb_mode in --check --jira-url launch; do
+    case_dir="$TEST_TMP/nick_bin_${nb_case}_${nb_mode#--}"
+    proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+    if [ "$nb_mode" = "launch" ]; then
+      launch "$case_dir" "$proj" "${nb_env[@]}"
+    else
+      run_agent "$case_dir" "$proj" "${nb_env[@]}" -- "$nb_mode"
+    fi
+    label="NICK_BIN $nb_case ($nb_mode)"
+    assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+    assert_eq "$nick_bin_error" "$(file_of "$case_dir/err")" "$label: a mensagem exata"
+    assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout"
+    assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
+  done
+done
+# Os modos que não leem a configuração funcionam sem ele, com a mesma saída.
+nb_uuid="1a2b3c4d-0000-4000-8000-000000000000"
+for nb_mode in --jail-requirements --has-conversation --link-check; do
+  nb_args=("$nb_mode")
+  [ "$nb_mode" = "--jail-requirements" ] || nb_args+=("$nb_uuid")
+  for nb_with in with without; do
+    case_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_$nb_with"
+    mkdir -p "$case_dir/cwd"
+    if [ "$nb_with" = "with" ]; then
+      run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" -- "${nb_args[@]}"
+    else
+      run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" UNSET:NICK_BIN -- "${nb_args[@]}"
+    fi
+  done
+  with_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_with"
+  without_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_without"
+  assert_eq "$(file_of "$with_dir/rc")|$(file_of "$with_dir/out")|$(file_of "$with_dir/err")" "$(file_of "$without_dir/rc")|$(file_of "$without_dir/out")|$(file_of "$without_dir/err")" "$nb_mode sem NICK_BIN: o mesmo código, stdout e stderr que com ele"
+  assert_not_contains "$(file_of "$without_dir/err")" "NICK_BIN" "$nb_mode sem NICK_BIN: não fala do binário"
+done
+# A leitura é a do binário: um nick falso que responde outra JIRA_URL muda a saída do --check.
+fake_reader="$nb_dir/fake_nick"
+cat > "$fake_reader" << 'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${0%/*}/fake_nick.argv"
+case "$3" in
+  load) printf '%s\n' 'JIRA_URL=do-binario' ;;
+esac
+FAKE
+chmod +x "$fake_reader"
+case_dir="$TEST_TMP/nick_bin_fake_reader"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' 'JIRA_URL="do-arquivo"')"
+run_agent "$case_dir" "$proj" NICK_BIN="$fake_reader" -- --check
+assert_eq "0|jail=false"$'\n'"jira=false"$'\n'"sentry=false"$'\n'"jira_url=do-binario" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "um NICK_BIN falso: o --check mostra o valor que o binário deu"
+assert_eq "__bridge config legacy-check $proj"$'\n'"__bridge config load $proj/.nick/nick.conf" "$(file_of "$nb_dir/fake_nick.argv")" "um NICK_BIN falso: o launcher chama a checagem do antigo e a leitura, nessa ordem"
+# O NICK_BIN não chega ao claude (fora e dentro da jail).
+for nb_jail in false true; do
+  case_dir="$TEST_TMP/nick_bin_env_$nb_jail"
+  proj="$(new_project "$case_dir" "JAIL_ENABLED=\"$nb_jail\"")"
+  launch "$case_dir" "$proj"
+  assert_eq "0" "$(file_of "$case_dir/rc")" "jail=$nb_jail: o agente abre com o NICK_BIN"
+  assert_contains "$(file_of "$case_dir/claude.env")" "PWD=" "jail=$nb_jail: o claude falso gravou o ambiente (amostra não vazia)"
+  assert_eq "" "$(grep '^NICK_BIN=' "$case_dir/claude.env" 2> /dev/null || true)" "jail=$nb_jail: o ambiente do claude não tem NICK_BIN"
+done
+
+echo
 echo "== estrutura do launcher =="
 launcher_code="$(code_lines "$LAUNCHER")"
 assert_contains "$(head -n 1 "$LAUNCHER")" "#!/usr/bin/env bash" "o launcher é um script bash (shebang)"
 assert_eq "set -euo pipefail" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | sed -n 1p)" "a 1ª linha de código depois do shebang (e do cabeçalho) é set -euo pipefail"
 assert_eq "x" "$([ -x "$LAUNCHER" ] && echo x || true)" "o launcher tem bit de execução (como o bin/nick-init)"
 # shellcheck disable=SC2016
-assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"'$'\n''source "$SCRIPT_DIR/../lib/claude/claude.sh"'$'\n''source "$SCRIPT_DIR/../auto_scrum/prompt.sh"' \
-  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as quatro do lib/, na ordem de sempre, e a quinta, do auto_scrum/prompt.sh"
+assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"'$'\n''source "$SCRIPT_DIR/../lib/claude/claude.sh"'$'\n''source "$SCRIPT_DIR/../auto_scrum/prompt.sh"' \
+  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as cinco do lib/ (com a ponte da configuração, NS-77), na ordem de sempre, e a sexta, do auto_scrum/prompt.sh"
 assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'auto_scrum/prompt.sh"$' | tail -n 1)" \
   "config_register_nick_keys vem logo depois das linhas source, no topo (fora de função)"
 assert_eq "" "$(claude_command_lines "$LAUNCHER")" "nenhuma linha de código chama claude ou ai-jail fora do jail_exec \"\$JAIL_ENABLED\""

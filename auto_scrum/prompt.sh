@@ -18,7 +18,8 @@
 # printing nothing and running nothing but the $(cd ...; pwd) of BASH_SOURCE; no exit, no source
 # and no eval. It needs lib/config/config.sh loaded first (CONFIG_*_NAME), and the config keys
 # it reads (STACK_DESCRIPTION, SENTRY_ENABLED, PERMISSION_ENABLED, PRODUCTION_ENABLED and
-# TDD_ENABLED) are the caller's globals, written by config_load.
+# TDD_ENABLED) are the caller's globals, written by the read of the config (config_bridge_load,
+# NS-77).
 
 # The answers of the stage questions (the --render arguments of bin/nick-agent).
 TITLE=""
@@ -82,7 +83,8 @@ prompt_logs_dir() {
 # jira_id_valid <id>: returns 0 when <id> can name the ticket's docs dir ($NICK_DOCS_DIR/<id>/),
 # 1 otherwise, with no output. Refuses any /, any .., exactly ".", any whitespace and any
 # control character ([:cntrl:] and not [:print:], so an accent isn't refused under LC_ALL=C —
-# same reason as config_warn_invalid_toggle). Empty is the caller's job (a required answer).
+# the same reason the warnings of the config reader had in bash). Empty is the caller's job (a
+# required answer).
 jira_id_valid() {
   case "$1" in
     "" | . | */* | *..* | *[[:space:]]* | *[[:cntrl:]]*) return 1 ;;

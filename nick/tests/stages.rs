@@ -105,7 +105,7 @@ fn variable_of(flag: &str) -> &'static str {
 /// bin/tests/fixtures/render_oracle.sh, the same of bin/tests/test_nick_agent.sh, with the cwd at
 /// `project` and the answers of `values` as the read of the old menu left them (a line answer
 /// without the spaces, tabs and line breaks at its ends; the editor text as it is), writing the
-/// prompt into `root`. It loads the config by `config_load`, fills the default plan of before and
+/// prompt into `root`. It loads the config by the bridge (with this nick, ORACLE_NICK_BIN), fills the default plan of before and
 /// runs `render_prompt` of prompt.sh: never the code of the App nor the one of the launcher.
 fn oracle_log(project: &Path, kind: StageType, values: &[String], root: &Path) -> PathBuf {
     let log = root.join(format!("oracle_{}.md", kind.key()));
@@ -116,6 +116,7 @@ fn oracle_log(project: &Path, kind: StageType, values: &[String], root: &Path) -
         .arg(&log)
         .current_dir(project)
         .env_remove("NICK_PROMPT_LOGS_DIR")
+        .env("ORACLE_NICK_BIN", env!("CARGO_BIN_EXE_nick"))
         .stdin(Stdio::null());
     for (field, value) in kind.fields().iter().zip(values) {
         let answer = if script_reads(kind, field) {
@@ -185,6 +186,8 @@ fn without_session(argv: &str) -> String {
 #[test]
 fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     let _env = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // NS-77: the launcher reads the config through this nick (NICK_BIN, launch.rs).
+    launch::set_nick_bin(env!("CARGO_BIN_EXE_nick").into());
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let project = root.join("proj");

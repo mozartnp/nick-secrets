@@ -869,6 +869,11 @@ o roteiro `.nick/troca/24_teste_manual.md`.
 
 ## Configuração do projeto: só `.nick/nick.conf` no cwd
 
+> **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): quem lê o
+> `.nick/nick.conf` e confere o `.nick.conf` antigo é o leitor em Rust (`nick/src/config.rs`),
+> chamado pelo `bin/nick-agent` através do binário (`nick __bridge config load|legacy-check`). O
+> comportamento e os textos são os mesmos, conferidos byte a byte pela ferramenta de paridade.
+
 A configuração de cada projeto alvo (a stack e as flags, ou seja, as chaves registradas em
 `lib/config/keys.sh`) mora **só** em `.nick/nick.conf`, no cwd. `resolve_stack()` (sem
 parâmetro), chamada em `main()` logo depois de `check_requirements` e antes de `jail_check`, do
@@ -1039,6 +1044,11 @@ do `=`.
 
 ## Validação da configuração do projeto: chave ausente e valor inválido
 
+> **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): os três avisos
+> (formato, valor inválido e chave ausente) saíram do `config_load` em bash e são escritos pelo
+> leitor em Rust, com o mesmo texto byte a byte. O `config_load`, os `config_warn_*`, o
+> `config_key_default` e o `config_key_note` não existem mais.
+
 Além do aviso de formato (seção acima), o leitor (`config_load`) faz duas checagens no arquivo
 que carregou. Nenhuma delas interrompe a execução: a função sempre retorna 0, e `main()`
 segue até o prompt.
@@ -1149,6 +1159,12 @@ checagens.
   prontas pra colar.
 
 ## Código compartilhado entre ferramentas (`lib/`)
+
+> **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): a `lib/config/`
+> ganhou o `bridge.sh`, o lado bash da ponte (temporário, até a R5). Ele segue as regras da
+> biblioteca e, como o leitor fazia, escreve com `printf -v` só as globais das chaves registradas.
+> O leitor e a checagem do antigo saíram do `config.sh`; o registro, o esqueleto, o
+> `config_dir_prepare` e o `config_init` ficam em bash até a R6.
 
 > **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
 > `auto_scrum.sh` saiu; hoje quem carrega a `lib/` são o `bin/nick-agent` e o `bin/nick-init`. A
@@ -1333,6 +1349,11 @@ projeto: a casca `nick` (NS-31)") e `bash prototype/panel/tests/test_launch_sess
 launcher do protótipo do painel; ver "Rust no projeto: protótipo do painel (NS-29)").
 
 ## Registro de chaves da configuração
+
+> **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): até a R6 há dois
+> registros, o `lib/config/keys.sh` (nome, padrão, nota, comentário e pergunta: esqueleto e init)
+> e o `NICK_KEYS` de `nick/src/config.rs` (nome, padrão e nota: o leitor). O teste-guarda
+> `nick/tests/config_registry.rs` falha se os dois divergirem. Uma chave nova entra nos dois.
 
 > **Mudou no NS-53** (seção "Rust no projeto: link do Jira montado pelo ID (NS-53)"): o
 > `config_register_key` aceita um **5º argumento opcional**, a pergunta do init, guardada no array
@@ -2435,6 +2456,11 @@ pela verificação manual do `nick` no NS-31).
   NS-29. Fica em aberto de onde vêm a lista de projetos e os caminhos.
 
 ## Rust no projeto: a casca `nick` (NS-31)
+
+> **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): a regra de
+> linguagem mudou. Agora um código em Rust lê a configuração do projeto (`nick/src/config.rs`),
+> mas só atrás do subcomando oculto `nick __bridge`, que o `bin/nick-agent` chama. A TUI continua
+> sem ler o `nick.conf` sozinha.
 
 > **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
 > (NS-67)"): o bracketed paste fica ligado o tempo todo na TUI, e a colagem num campo de texto não é
@@ -7947,3 +7973,119 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
   item `"<letra> <texto>"` da dica e confere em `bindings::BINDINGS` que cada uma faz, nos lugares
   daquele estado, o comando que o texto diz. Trocar a tecla na tabela quebra o teste. Uma dica nova
   que cite tecla entra nesse teste.
+
+## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
+
+Primeira fatia (R1) do épico NS-76, que leva o bash para o Rust (plano em
+`.nick/docs/plans/migracao_rust.md`). O leitor do `.nick/nick.conf` e a checagem do `.nick.conf`
+antigo agora são Rust (`nick/src/config.rs`). O `bin/nick-agent` continua em bash até a R5 e os
+chama através do próprio binário, pela ponte.
+
+### A ordem das fatias
+
+O Tech Leader conferiu a ordem R1 a R7 contra as dependências reais, e ela **fica como está**
+(o Q3 do plano do épico está fechado):
+
+- a R1 vem primeiro porque todo o resto lê a configuração;
+- R2 (prompt) e R3 (`claude`) vêm antes da jail: são menores, e a R3 treina a paridade de argv;
+- R4 (jail) é a última das bibliotecas, por ser a mais sensível;
+- R5 (launcher) só vem quando todas as peças que ele carrega já são Rust;
+- R6 (`nick-init` e o resto da `lib/config/`) só vem depois da R5, porque o launcher ainda chama
+  o `config_dir_prepare`;
+- R7 é a limpeza.
+
+### Dois registros de chaves até a R6
+
+O `lib/config/keys.sh` continua sendo a fonte do esqueleto e das perguntas do `nick-init`. O
+`NICK_KEYS` de `nick/src/config.rs` tem o que o leitor precisa: nome, padrão e nota. O teste-guarda
+`nick/tests/config_registry.rs` roda o registro do bash e compara com o do Rust, com controles numa
+cópia do `keys.sh` (nota mudada, padrão mudado, chave a mais). **Uma chave nova entra nos dois**; o
+`test_keys.sh` confere só que ela aparece no esqueleto, e o guarda cobra o lado Rust. A R6 apaga o
+lado bash.
+
+### O leitor em Rust
+
+O leitor repete o `config_load` do bash **byte a byte**, inclusive nos cantos que o bash herdava do
+glibc:
+
+- O arquivo é lido como bytes, não como texto.
+- O NUL é descartado, como o `read` fazia.
+- A última linha sem quebra conta se não estiver vazia.
+- O aparo e os `?` do aviso seguem as classes `[[:space:]]` e `[[:cntrl:]]` de um locale UTF-8
+  (`C.UTF-8` e `pt_BR.UTF-8` são iguais), incluindo os espaços Unicode (U+00A0, U+2003, U+3000),
+  os controles C1 e U+2028/U+2029.
+- Uma linha que não é UTF-8 válido para o glibc é tratada byte a byte, só com as classes ASCII,
+  como o bash fazia.
+- O decodificador segue o do glibc: aceita sequências de 5 e 6 bytes e valores acima de U+10FFFF,
+  e recusa formas longas demais, surrogates e os bytes C0, C1, FE e FF.
+
+O valor nunca é expandido (`$(...)`, crase, `\` e `$HOME` ficam literais) e nada do arquivo é
+executado.
+
+### O padrão da ponte
+
+A ponte é como o bash, ainda presente, chama uma peça que já virou Rust. As fatias seguintes
+reusam o mesmo padrão:
+
+- **`nick __bridge <peça> <operação> [args]`** (`nick/src/bridge.rs`): um subcomando oculto, fora do
+  `Uso: nick`, tratado no `handle_args` do `main.rs` antes de qualquer coisa da TUI. Um uso errado é
+  erro interno, `Erro: uso interno do nick: ...`, com código 2.
+- **Protocolo por linhas e estrito**, no estilo do `--check`:
+  - `config load <arquivo>`: no stdout, uma linha `CHAVE=valor` por chave atribuída, na ordem do
+    registro, com o valor final (os bytes como estão). No stderr, os avisos byte a byte. Código 0.
+    Um arquivo que não dá para ler dá `Erro: não consegui ler <arquivo>: <motivo>.` e código 1.
+  - `config legacy-check <diretório>`: o diretório é o `$PWD` do bash, o caminho lógico que a
+    mensagem mostra. A mensagem vai no stderr, com código 0 ou 1.
+- **`lib/<peça>/bridge.sh`** (aqui, `lib/config/bridge.sh`): o lado bash. Segue as regras da `lib/`
+  e recebe o binário como parâmetro, nunca do `PATH`. O `config_bridge_load` lê a saída com
+  `mapfile` e `wait "$!"`, e confere tudo antes de atribuir qualquer coisa: cada linha tem que ser
+  `CHAVE=valor`, com a chave em `CONFIG_KEYS` e sem repetir. Qualquer coisa fora disso, ou um
+  código diferente de 0, não atribui nada e retorna 1.
+- **`NICK_BIN`**: o `main.rs` guarda o `current_exe` (`launch::set_nick_bin`). Só duas funções montam
+  o processo do launcher, `launcher_command` (fora do PTY) e `launcher_pty_command` (no PTY). As
+  duas põem o `NICK_BIN` por cima de qualquer valor herdado, e um teste estrutural garante que não
+  há outra. Nos testes unitários, o `NICK_BIN` aponta para o `target/<perfil>/nick`; nos de
+  integração, para o `env!("CARGO_BIN_EXE_nick")`. Nas suítes em bash, o `tests/nick_bin.sh`
+  (`nick_test_bin`) compila o binário e dá o caminho dele.
+- **No `bin/nick-agent`**: logo depois do `set -euo pipefail`, o valor é guardado em
+  `AGENT_NICK_BIN` e vem o `unset NICK_BIN`, então a variável nunca chega ao `claude` nem ao
+  `ai-jail`. Só o `load_config` exige o binário. Vazio, relativo ou não executável, ele dá
+  `Erro: o bin/nick-agent precisa do binário nick (NICK_BIN), que o nick sempre informa. Abra o
+  agente pelo nick.` com código 1. O `--jail-requirements`, o `--has-conversation` e o
+  `--link-check` funcionam sem ele.
+- **Segurança**: o cabeçalho do `nick-agent` continua valendo ("nenhuma variável troca este script
+  nem parte do lançamento"), porque o `nick` sempre sobrescreve o `NICK_BIN`. Quem roda o
+  `nick-agent` à mão com outro `NICK_BIN` já controla a própria máquina.
+- A ponte é **temporária**: sai na R5, com o launcher.
+
+### A ferramenta de paridade
+
+`tests/parity/parity.sh` é uma biblioteca, não uma suíte, que compara o bash com o Rust. As R2 a R4
+devem reusá-la:
+
+- **Como usar:** `parity_init <dir de trabalho>`, depois um
+  `parity_case <nome> <dir> <comando bash> <comando rust>` por caso, e no fim
+  `parity_report <arquivo>`.
+- **O que compara:** stdout, stderr e código de saída, byte a byte, incluindo `\r`, NUL e a falta
+  de quebra final.
+- **O ambiente de cada lado:** limpo (`env -i` só com `HOME`, `LC_ALL` e `PATH`), com o cwd no
+  diretório do caso, o stdin em `/dev/null` e um prazo (`PARITY_TIMEOUT`). Um tempo esgotado conta
+  como diferença.
+- **A matriz de locale:** rode os casos em `C.UTF-8`, `pt_BR.UTF-8` e `C` (`PARITY_LC_ALL`).
+- **O relatório:** data, commit (avisando quando há mudanças não commitadas), contagens, a tabela
+  dos casos e os dois lados de cada diferença.
+- **Guarda:** `tests/test_parity_tool.sh`, com controles negativos (uma diferença só no stderr, só
+  no `\r` etc.).
+
+O corpus da R1 (`tests/parity/config_cases.sh`) foi apagado junto com o bash que ele comparava. O
+relatório está em `.nick/docs/NS-77/paridade.md`: 456 casos, 446 iguais.
+
+**Toda diferença vai para o analista antes de seguir.** As 10 diferenças da R1 foram aceitas:
+
+- **`LC_ALL=C` (7 casos):** nesse locale, as classes do bash só valem para ASCII. O Rust segue
+  sempre o comportamento dos locales UTF-8, que é o uso real, para o resultado não depender do
+  locale de quem abre o agente.
+- **Arquivo ilegível (3 casos, um por locale):** o bash dava um erro cru dele, com o nome do
+  `config.sh`, a linha e o texto do locale, e saía com 1 pelo `set -e`. O Rust dá
+  `Erro: não consegui ler <arquivo>: <motivo>.`, com o motivo do sistema em inglês como nas
+  mensagens do `launch.rs`, e também sai com 1.

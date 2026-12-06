@@ -2,14 +2,17 @@
 #
 # test_keys: testes em bash puro (sem framework) de lib/config/keys.sh, o registro de todas as
 # chaves da configuração do nick (config_register_nick_keys). Cada caso roda num bash -c
-# separado, que dá source em lib/config/config.sh e lib/config/keys.sh, nessa ordem. A
-# biblioteca genérica (lib/config/config.sh) é testada só com chaves de mentira em
-# lib/tests/test_config.sh; as chaves concretas são testadas aqui.
+# separado, que dá source em lib/config/config.sh e lib/config/keys.sh, nessa ordem (e na
+# lib/config/bridge.sh: desde o NS-77 o nick.conf é lido pelo binário nick, pela ponte, com o
+# nick deste checkout de tests/nick_bin.sh). A biblioteca genérica (lib/config/config.sh) é
+# testada só com chaves de mentira em lib/tests/test_config.sh; as chaves concretas são testadas
+# aqui.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_SH="$SCRIPT_DIR/../config/config.sh"
 KEYS_SH="$SCRIPT_DIR/../config/keys.sh"
+BRIDGE_SH="$SCRIPT_DIR/../config/bridge.sh"
 
 failures=0
 
@@ -20,18 +23,24 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 
 # shellcheck source=SCRIPTDIR/assert.sh
 source "$SCRIPT_DIR/assert.sh"
+# shellcheck source=SCRIPTDIR/../../tests/nick_bin.sh
+source "$SCRIPT_DIR/../../tests/nick_bin.sh"
+
+# O nick deste checkout, que lê o nick.conf (`nick __bridge config load`, NS-77).
+NICK_BIN_PATH="$(nick_test_bin)"
 
 # code_lines <file>: imprime as linhas de <file> que não são comentário de linha inteira.
 code_lines() {
   grep -vE '^[[:space:]]*#' "$1" || true
 }
 
-# LOADER_SH: carrega as duas partes da biblioteca e registra as chaves do nick, como fazem as
-# ferramentas (bin/nick-agent, bin/nick-init).
+# LOADER_SH: carrega as duas partes da biblioteca e a ponte e registra as chaves do nick, como
+# fazem as ferramentas (bin/nick-agent, bin/nick-init).
 LOADER_SH="$TEST_TMP/loader.sh"
 cat > "$LOADER_SH" <<EOF
 source '$CONFIG_SH'
 source '$KEYS_SH'
+source '$BRIDGE_SH'
 config_register_nick_keys
 EOF
 
@@ -42,19 +51,26 @@ run_keys() {
   timeout 2 bash -c "set -euo pipefail; source '$LOADER_SH'; $1" 2>/dev/null || true
 }
 
+# key_note <chave>: imprime a nota registrada de <chave> (CONFIG_KEY_NOTES; o config_key_note saiu
+# do bash no NS-77, com o leitor), ou "<não registrada>".
+key_note() {
+  run_keys "if t_index=\"\$(config_key_index '$1')\"; then printf '%s' \"\${CONFIG_KEY_NOTES[\$t_index]}\"; else printf '<não registrada>'; fi"
+}
+
 # run_loader <config_file> <out_prefix> [setup]: num bash separado, com as chaves do nick
-# registradas, roda [setup] (padrão: nada), chama config_load <config_file> com stdout em
+# registradas, roda [setup] (padrão: nada), lê <config_file> pela ponte (config_bridge_load com o
+# nick deste checkout) com stdout em
 # <out_prefix>.out e stderr em <out_prefix>.err e imprime as 5 primeiras chaves separadas por
 # '|' (chave não atribuída sai vazia).
 run_loader() {
   local config_file="$1" out_prefix="$2" setup="${3:-:}"
-  timeout 2 bash -c "source '$LOADER_SH'; $setup; config_load '$config_file' >'$out_prefix.out' 2>'$out_prefix.err'; printf '%s|%s|%s|%s|%s' \"\${STACK_DESCRIPTION-}\" \"\${SENTRY_ENABLED-}\" \"\${PERMISSION_ENABLED-}\" \"\${JIRA_ENABLED-}\" \"\${PRODUCTION_ENABLED-}\"" 2>/dev/null || true
+  timeout 2 bash -c "source '$LOADER_SH'; $setup; config_bridge_load '$NICK_BIN_PATH' '$config_file' >'$out_prefix.out' 2>'$out_prefix.err'; printf '%s|%s|%s|%s|%s' \"\${STACK_DESCRIPTION-}\" \"\${SENTRY_ENABLED-}\" \"\${PERMISSION_ENABLED-}\" \"\${JIRA_ENABLED-}\" \"\${PRODUCTION_ENABLED-}\"" 2>/dev/null || true
 }
 
-# loaded_value <arquivo> <chave>: imprime o valor que config_load atribui a <chave>.
+# loaded_value <arquivo> <chave>: imprime o valor que a leitura (pela ponte) atribui a <chave>.
 loaded_value() {
   local file="$1" key="$2"
-  timeout 2 bash -c "source '$LOADER_SH'; config_load '$file' 2>/dev/null; loaded_key='$key'; printf '%s' \"\${!loaded_key-}\"" 2>/dev/null || true
+  timeout 2 bash -c "source '$LOADER_SH'; config_bridge_load '$NICK_BIN_PATH' '$file' 2>/dev/null; loaded_key='$key'; printf '%s' \"\${!loaded_key-}\"" 2>/dev/null || true
 }
 
 # config_keys_blank [except_key]: imprime uma linha CHAVE="" pra cada chave registrada, menos
@@ -72,11 +88,6 @@ production_note='a pergunta de impacto em produção está desligada no prompt d
 tdd_note='a metodologia TDD continua ligada nos prompts de Tech Leader, Desenvolvimento e Review. Use "false" só em projeto sem testes automatizados.'
 # Fim padrão do aviso de valor inválido, pra chave sem nota própria.
 default_off_note="a opção está desligada."
-# As notas como entram no aviso de chave ausente (a linha de comentário antes da chave).
-production_note_line="# PRODUCTION_ENABLED: $production_note"
-tdd_note_line="# TDD_ENABLED: $tdd_note"
-# "Aviso de chave ausente" é o bloco do stderr cuja 1ª linha contém missing_marker.
-missing_marker="não tem todas as chaves da configuração"
 
 # missing_warning <file> [linha...]: imprime, sem \n final, o texto exato do aviso de chave
 # ausente pra <file>, com uma linha "  <linha>" pra cada argumento.
@@ -98,12 +109,6 @@ value_warning() {
 # count_warnings <file>: imprime quantas linhas de <file> começam com "Aviso:".
 count_warnings() {
   grep -c '^Aviso:' "$1" 2>/dev/null || true
-}
-
-# count_missing_warnings <file>: imprime quantos avisos de chave ausente há em <file> (nada, se
-# o arquivo não existir).
-count_missing_warnings() {
-  grep -cF "$missing_marker" "$1" 2>/dev/null || true
 }
 
 # Variáveis que o próprio bash cria ou mexe entre os retratos (não são da biblioteca).
@@ -298,7 +303,7 @@ sed -E 's/^config_register_nick_keys\(\) \{$/config_register_nick_keys_old() {/'
 assert_contains "$(register_block_problems "$register_dir/no_function.sh" "$registered_keys")" "sem chamada de registro ou sem config_register_nick_keys() no arquivo" "sem config_register_nick_keys(): a checagem acusa"
 
 echo
-echo "== esqueleto: amigável a lint/pre-commit e consistente com config_load =="
+echo "== esqueleto: amigável a lint/pre-commit, e o esqueleto do bash, lido pela ponte, não gera aviso =="
 skel_file="$skel_dir/skeleton.conf"
 skel_first_line="$(head -n1 "$skel_file" 2>/dev/null || true)"
 assert_eq "sem shebang" "$(case "$skel_first_line" in '#!'*) echo 'com shebang' ;; *) echo 'sem shebang' ;; esac)" "esqueleto não começa com shebang"
@@ -375,19 +380,9 @@ skeleton_pasted_result="$(run_loader "$skeleton_guard_dir/pasted.conf" "$skeleto
 assert_eq "|false|false|false|false" "$skeleton_pasted_result" "bloco do aviso de chave ausente colado num arquivo: as chaves carregam com o padrão do esqueleto"
 assert_eq "" "$(cat "$skeleton_guard_dir/pasted.err" 2>/dev/null || echo 'sem stderr')" "bloco do aviso de chave ausente colado num arquivo: carrega sem nenhum aviso"
 
-# Chave nova só no registro (config_register_key): entra nas duas checagens sem mudar a lógica.
-skeleton_new_setup="config_register_key NEW_FLAG_ENABLED 'false' '' 'NEW_FLAG_ENABLED: flag nova.'; config_register_key NEW_TEXT '' '' 'NEW_TEXT: texto novo.'"
-skeleton_new_file="$skeleton_guard_dir/new_keys.conf"
-{ cat "$skel_file"; printf '%s\n' 'NEW_FLAG_ENABLED="sim"' 'NEW_TEXT="sim"'; } > "$skeleton_new_file"
-skeleton_new_line="$(grep -nxF 'NEW_FLAG_ENABLED="sim"' "$skeleton_new_file" | cut -d: -f1)"
-run_loader "$skeleton_new_file" "$skeleton_guard_dir/new_keys" "$skeleton_new_setup" >/dev/null
-assert_eq "1" "$(count_warnings "$skeleton_guard_dir/new_keys.err")" "chaves novas NEW_FLAG_ENABLED/NEW_TEXT com \"sim\": exatamente um aviso"
-assert_eq "$(value_warning "$skeleton_new_file:$skeleton_new_line" NEW_FLAG_ENABLED sim "$default_off_note")" "$(cat "$skeleton_guard_dir/new_keys.err" 2>/dev/null || true)" "chaves novas com \"sim\": só NEW_FLAG_ENABLED recebe o aviso de valor"
-
-run_loader "$skel_file" "$skeleton_guard_dir/new_keys_missing" "$skeleton_new_setup" >/dev/null
-assert_eq "1" "$(count_warnings "$skeleton_guard_dir/new_keys_missing.err")" "chaves novas ausentes do esqueleto: exatamente um aviso"
-assert_eq "$(missing_warning "$skel_file" 'NEW_FLAG_ENABLED="false"' 'NEW_TEXT=""')" "$(cat "$skeleton_guard_dir/new_keys_missing.err" 2>/dev/null || true)" "chaves novas ausentes do esqueleto: o aviso de chave ausente lista as duas, com o padrão de cada tipo"
-
+# Uma chave nova entra nas checagens do leitor quando entra nos dois registros: o do bash
+# (keys.sh) e o do Rust (nick/src/config.rs), que o teste-guarda nick/tests/config_registry.rs
+# mantém iguais até a R6.
 config_keys_blank > "$skeleton_guard_dir/blank.conf"
 run_loader "$skeleton_guard_dir/blank.conf" "$skeleton_guard_dir/blank" >/dev/null
 assert_eq "" "$(cat "$skeleton_guard_dir/blank.err" 2>/dev/null || echo 'sem stderr')" "config_keys_blank monta uma fixture completa: carrega sem nenhum aviso"
@@ -405,7 +400,7 @@ done
 # cobertas pela guarda tests/test_legacy_refs.sh, que varre o lib/config/keys.sh).
 assert_not_contains "$jail_skeleton" "auto_scrum para" "o esqueleto não diz que o auto_scrum para"
 assert_contains "$jail_skeleton_comment" "o nick não abre o agente e mostra o erro" "o comentário de JAIL_ENABLED diz o que o nick faz com a jail quebrada"
-assert_eq "" "$(run_keys "config_key_note JAIL_ENABLED")" "JAIL_ENABLED não tem nota (o aviso de valor termina em \"a opção está desligada.\")"
+assert_eq "" "$(key_note JAIL_ENABLED)" "JAIL_ENABLED não tem nota (o aviso de valor termina em \"a opção está desligada.\")"
 jail_reg_dir="$TEST_TMP/jail_register"
 mkdir -p "$jail_reg_dir"
 printf '%s\n' "$(config_keys_blank JAIL_ENABLED)" 'JAIL_ENABLED="sim"' > "$jail_reg_dir/invalid.conf"
@@ -427,7 +422,7 @@ assert_not_contains "$clip_skeleton_comment" "Shift+Insert" "o comentário de JA
 # jail_print_status mostra só o nível; o risco fica no comentário e no README.
 assert_not_contains "$clip_skeleton_comment" "e o risco" "o comentário de JAIL_CLIPBOARD não promete mostrar o risco a cada execução"
 assert_contains "$clip_skeleton_comment" "mostra o nível a cada execução" "o comentário de JAIL_CLIPBOARD diz que o nick mostra o nível a cada execução"
-assert_eq "" "$(run_keys "config_key_note JAIL_CLIPBOARD")" "JAIL_CLIPBOARD não tem nota"
+assert_eq "" "$(key_note JAIL_CLIPBOARD)" "JAIL_CLIPBOARD não tem nota"
 # Chave de texto: a config.sh não valida o valor (quem valida é jail_check, com a jail ligada).
 printf '%s\n' "$(config_keys_blank JAIL_CLIPBOARD)" 'JAIL_CLIPBOARD="total"' > "$jail_reg_dir/clip_invalid.conf"
 run_loader "$jail_reg_dir/clip_invalid.conf" "$jail_reg_dir/clip_invalid" >/dev/null
@@ -443,7 +438,7 @@ ports_skeleton_comment="$(awk '/^# JAIL_FORWARD_PORTS:/{found=1} /^JAIL_FORWARD_
 for ports_word in 'JAIL_ENABLED="true"' localhost --forward-port 'JAIL_FORWARD_PORTS="54320 6379"' "separadas por espaço" "commitado" README; do
   assert_contains "$ports_skeleton_comment" "$ports_word" "o comentário de JAIL_FORWARD_PORTS no esqueleto cita $ports_word"
 done
-assert_eq "" "$(run_keys "config_key_note JAIL_FORWARD_PORTS")" "JAIL_FORWARD_PORTS não tem nota"
+assert_eq "" "$(key_note JAIL_FORWARD_PORTS)" "JAIL_FORWARD_PORTS não tem nota"
 printf '%s\n' "$(config_keys_blank JAIL_FORWARD_PORTS)" 'JAIL_FORWARD_PORTS="abc"' > "$jail_reg_dir/ports_invalid.conf"
 run_loader "$jail_reg_dir/ports_invalid.conf" "$jail_reg_dir/ports_invalid" >/dev/null
 assert_eq "" "$(cat "$jail_reg_dir/ports_invalid.err" 2>/dev/null || true)" "JAIL_FORWARD_PORTS=\"abc\": a carga da configuração não avisa (a validação é da jail)"
@@ -458,7 +453,7 @@ hosts_skeleton_comment="$(awk '/^# JAIL_ALLOW_HOSTS:/{found=1} /^JAIL_ALLOW_HOST
 for hosts_word in 'JAIL_ENABLED="true"' --allow-host 'JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"' "separados por espaço" "subdomínios" "lista padrão do nick" "lib/jail/allow_hosts.txt" "commitado" README; do
   assert_contains "$hosts_skeleton_comment" "$hosts_word" "o comentário de JAIL_ALLOW_HOSTS no esqueleto cita $hosts_word"
 done
-assert_eq "" "$(run_keys "config_key_note JAIL_ALLOW_HOSTS")" "JAIL_ALLOW_HOSTS não tem nota"
+assert_eq "" "$(key_note JAIL_ALLOW_HOSTS)" "JAIL_ALLOW_HOSTS não tem nota"
 printf '%s\n' "$(config_keys_blank JAIL_ALLOW_HOSTS)" 'JAIL_ALLOW_HOSTS="https://x"' > "$jail_reg_dir/hosts_invalid.conf"
 run_loader "$jail_reg_dir/hosts_invalid.conf" "$jail_reg_dir/hosts_invalid" >/dev/null
 assert_eq "" "$(cat "$jail_reg_dir/hosts_invalid.err" 2>/dev/null || true)" "JAIL_ALLOW_HOSTS=\"https://x\": a carga da configuração não avisa (a validação é da jail)"
@@ -472,7 +467,7 @@ jira_url_prompt='URL base dos links do Jira (opcional, Enter para pular; ex: htt
 assert_eq "JIRA_ENABLED JIRA_URL" "$(grep -oE '^(JIRA_ENABLED|JIRA_URL)$' <<< "$registered_keys" | paste -sd ' ' -)" "JIRA_URL vem logo depois de JIRA_ENABLED em CONFIG_KEYS"
 assert_eq "$(($(grep -nx JIRA_ENABLED <<< "$registered_keys" | cut -d: -f1) + 1))" "$(grep -nx JIRA_URL <<< "$registered_keys" | cut -d: -f1)" "JIRA_URL está na posição seguinte à de JIRA_ENABLED"
 assert_eq "JIRA_URL|$jira_url_prompt" "$(run_keys "for i in \"\${!CONFIG_KEYS[@]}\"; do [ -z \"\${CONFIG_KEY_PROMPTS[\$i]}\" ] || printf '%s|%s\n' \"\${CONFIG_KEYS[\$i]}\" \"\${CONFIG_KEY_PROMPTS[\$i]}\"; done")" "JIRA_URL é a única chave com pergunta do init, com o texto fixado"
-assert_eq "" "$(run_keys "config_key_note JIRA_URL")" "JIRA_URL não tem nota"
+assert_eq "" "$(key_note JIRA_URL)" "JIRA_URL não tem nota"
 assert_contains "$jail_skeleton" 'JIRA_URL=""' "o esqueleto tem JIRA_URL=\"\""
 printf '%s\n' "$(config_keys_blank JIRA_URL)" 'JIRA_URL="qualquer coisa, sem validar"' > "$jail_reg_dir/jira_url_any.conf"
 run_loader "$jail_reg_dir/jira_url_any.conf" "$jail_reg_dir/jira_url_any" >/dev/null
@@ -485,293 +480,6 @@ assert_eq "$(missing_warning "$jail_reg_dir/jira_url_missing.conf" 'JIRA_URL=""'
 echo
 echo "== nenhuma chave de configuração nova: CONFIG_KEYS igual à de antes do ticket 21 =="
 assert_eq "$nick_keys" "$(run_keys "printf '%s' \"\${CONFIG_KEYS[*]}\"")" "CONFIG_KEYS não ganhou chave além da JIRA_URL do NS-53 (as regras do claude não têm flag para desligar)"
-
-echo
-echo '== config_load (migrado da suíte do antigo script do auto_scrum, NS-75): lê só CHAVE="valor" das chaves conhecidas, sem executar nada =='
-lpc_dir="$TEST_TMP/load_project_config"
-mkdir -p "$lpc_dir"
-
-printf '%s\n' \
-  "$(config_keys_blank)" \
-  '# Config de exemplo, no formato do esqueleto.' \
-  '# Exemplo: STACK_DESCRIPTION="não deve ser lido"' \
-  'STACK_DESCRIPTION="Bash (POSIX [ ], set -euo pipefail), pytest e TDD"' \
-  '' \
-  'SENTRY_ENABLED="true"' \
-  'PERMISSION_ENABLED="false"' \
-  'JIRA_ENABLED="true"' \
-  'PRODUCTION_ENABLED="true"' \
-  'TDD_ENABLED="true"' > "$lpc_dir/skeleton.conf"
-lpc_result="$(run_loader "$lpc_dir/skeleton.conf" "$lpc_dir/skeleton")"
-assert_eq "Bash (POSIX [ ], set -euo pipefail), pytest e TDD|true|false|true|true" "$lpc_result" "formato do esqueleto: as 5 chaves carregam com o valor do arquivo (inclusive [ ], vírgula e parênteses)"
-assert_eq "" "$(cat "$lpc_dir/skeleton.err" 2>/dev/null || echo 'sem stderr')" "formato do esqueleto: nenhum aviso no stderr (nem pela linha '# Exemplo: STACK_DESCRIPTION=...')"
-
-printf '%s\n' 'echo executou' "touch \"$lpc_dir/marker1\"" > "$lpc_dir/commands.conf"
-run_loader "$lpc_dir/commands.conf" "$lpc_dir/commands" >/dev/null
-assert_not_contains "$(cat "$lpc_dir/commands.out" "$lpc_dir/commands.err" 2>/dev/null)" "executou" "linha 'echo executou' não é executada"
-assert_not_exists "$lpc_dir/marker1" "linha 'touch <marker>' não é executada"
-
-printf '%s\n' "STACK_DESCRIPTION=\"\$(touch $lpc_dir/marker2)\"" > "$lpc_dir/subst.conf"
-lpc_result="$(run_loader "$lpc_dir/subst.conf" "$lpc_dir/subst")"
-assert_not_exists "$lpc_dir/marker2" "\$(...) dentro do valor não é executado"
-assert_eq "\$(touch $lpc_dir/marker2)||||" "$lpc_result" "\$(...) dentro do valor vira texto literal em STACK_DESCRIPTION"
-
-printf '%s\n' '# linha 1' "JIRA_ENABLED=\"true\" && touch \"$lpc_dir/marker3\"" > "$lpc_dir/hybrid.conf"
-lpc_result="$(run_loader "$lpc_dir/hybrid.conf" "$lpc_dir/hybrid")"
-assert_not_exists "$lpc_dir/marker3" "linha 'CHAVE=\"x\" && touch <marker>' não executa o comando"
-assert_eq "||||" "$lpc_result" "linha 'CHAVE=\"x\" && touch <marker>' não altera JIRA_ENABLED"
-assert_contains "$(cat "$lpc_dir/hybrid.err" 2>/dev/null)" "Aviso: $lpc_dir/hybrid.conf:2: linha de JIRA_ENABLED ignorada" "linha híbrida gera aviso no stderr com arquivo e número da linha"
-
-printf '%s\n' 'SENTRY_ENABLED=true' > "$lpc_dir/unquoted.conf"
-lpc_result="$(run_loader "$lpc_dir/unquoted.conf" "$lpc_dir/unquoted")"
-assert_eq "||||" "$lpc_result" "valor sem aspas (SENTRY_ENABLED=true) é ignorado"
-assert_contains "$(cat "$lpc_dir/unquoted.err" 2>/dev/null)" "Aviso: $lpc_dir/unquoted.conf:1: linha de SENTRY_ENABLED ignorada (formato esperado: SENTRY_ENABLED=\"valor\", sem aspas duplas dentro do valor)" "valor sem aspas gera aviso no stderr"
-
-printf '%s\n' "$(config_keys_blank)" 'FOO="bar"' 'TYPE="review"' 'PATH="/nao/existe"' > "$lpc_dir/unknown.conf"
-unknown_result="$(timeout 2 bash -c "source '$LOADER_SH'; config_load '$lpc_dir/unknown.conf' 2>'$lpc_dir/unknown.err'; printf '%s|' \"\$TYPE\"; command -v ls >/dev/null && printf 'ls ok'" 2>/dev/null || true)"
-assert_eq "|ls ok" "$unknown_result" "chaves desconhecidas (FOO, TYPE, PATH) não alteram variáveis nem quebram a execução"
-assert_eq "" "$(cat "$lpc_dir/unknown.err" 2>/dev/null || echo 'sem stderr')" "chaves desconhecidas não geram aviso"
-
-printf '%s\n' '  PERMISSION_ENABLED="true"' > "$lpc_dir/indented.conf"
-lpc_result="$(run_loader "$lpc_dir/indented.conf" "$lpc_dir/indented")"
-assert_eq "||true||" "$lpc_result" "linha com espaços no início é aceita"
-
-printf 'JIRA_ENABLED="true"\r' > "$lpc_dir/crlf.conf"
-lpc_result="$(run_loader "$lpc_dir/crlf.conf" "$lpc_dir/crlf")"
-assert_eq "|||true|" "$lpc_result" "última linha com CRLF e sem \\n final é aceita, sem o \\r no valor"
-
-printf '%s\n' "$(config_keys_blank)" 'STACK_DESCRIPTION_EXTRA="x"' > "$lpc_dir/prefix.conf"
-lpc_result="$(run_loader "$lpc_dir/prefix.conf" "$lpc_dir/prefix")"
-assert_eq "||||" "$lpc_result" "chave com prefixo parecido (STACK_DESCRIPTION_EXTRA) é ignorada"
-assert_eq "" "$(cat "$lpc_dir/prefix.err" 2>/dev/null || echo 'sem stderr')" "chave com prefixo parecido não gera aviso"
-
-config_keys_blank > "$lpc_dir/empty.conf"
-lpc_result="$(run_loader "$lpc_dir/empty.conf" "$lpc_dir/empty" "STACK_DESCRIPTION=antes")"
-assert_eq "||||" "$lpc_result" "CHAVE=\"\" atribui valor vazio"
-assert_eq "" "$(cat "$lpc_dir/empty.err" 2>/dev/null || echo 'sem stderr')" "CHAVE=\"\" não gera aviso"
-
-# Formas "quase certas" de chave conhecida: continuam não aceitas, mas avisam (uma vez só
-# por linha), senão a flag ficaria desligada sem explicação.
-lpc_near_case=0
-for lpc_near_line in 'export JIRA_ENABLED="true"' 'SENTRY_ENABLED = "true"' 'PERMISSION_ENABLED ="true"'; do
-  lpc_near_case=$((lpc_near_case + 1))
-  lpc_near_key="${lpc_near_line#export }"
-  lpc_near_key="${lpc_near_key%%[ =]*}"
-  printf '%s\n' '# linha 1' "$lpc_near_line" "$(config_keys_blank "$lpc_near_key")" > "$lpc_dir/near_$lpc_near_case.conf"
-  lpc_result="$(run_loader "$lpc_dir/near_$lpc_near_case.conf" "$lpc_dir/near_$lpc_near_case")"
-  lpc_near_err="$(cat "$lpc_dir/near_$lpc_near_case.err" 2>/dev/null || true)"
-  assert_eq "||||" "$lpc_result" "linha '$lpc_near_line' não altera $lpc_near_key"
-  assert_contains "$lpc_near_err" "Aviso: $lpc_dir/near_$lpc_near_case.conf:2: linha de $lpc_near_key ignorada" "linha '$lpc_near_line' gera aviso no stderr com arquivo e número da linha"
-  assert_eq "1" "$(grep -c 'Aviso:' "$lpc_dir/near_$lpc_near_case.err" 2>/dev/null || true)" "linha '$lpc_near_line' gera um aviso só"
-done
-
-printf '%s\n' "$(config_keys_blank)" 'STACK_DESCRIPTION_EXTRA = "x"' > "$lpc_dir/prefix_spaced.conf"
-lpc_result="$(run_loader "$lpc_dir/prefix_spaced.conf" "$lpc_dir/prefix_spaced")"
-assert_eq "||||" "$lpc_result" "chave com prefixo parecido e espaço em volta do = (STACK_DESCRIPTION_EXTRA = \"x\") é ignorada"
-assert_eq "" "$(cat "$lpc_dir/prefix_spaced.err" 2>/dev/null || echo 'sem stderr')" "chave com prefixo parecido e espaço em volta do = não gera aviso"
-
-echo
-echo '== config_load (migrado da suíte do antigo script do auto_scrum, NS-75): aviso de chave ausente (um bloco só, com as linhas a adicionar) =='
-miss_dir="$TEST_TMP/missing_keys"
-mkdir -p "$miss_dir"
-
-config_keys_blank PRODUCTION_ENABLED > "$miss_dir/only_production.conf"
-miss_result="$(run_loader "$miss_dir/only_production.conf" "$miss_dir/only_production")"
-miss_err="$(cat "$miss_dir/only_production.err" 2>/dev/null || true)"
-assert_eq "||||" "$miss_result" "só PRODUCTION_ENABLED ausente: as outras chaves carregam e PRODUCTION_ENABLED fica vazio"
-assert_eq "1" "$(count_warnings "$miss_dir/only_production.err")" "só PRODUCTION_ENABLED ausente: exatamente um aviso no stderr"
-assert_eq "$(missing_warning "$miss_dir/only_production.conf" "$production_note_line" 'PRODUCTION_ENABLED="false"')" "$miss_err" "só PRODUCTION_ENABLED ausente: o aviso tem o texto exato, com o caminho do arquivo, a nota e a linha a adicionar"
-assert_not_contains "$miss_err" "Existe impacto em produção?" "só PRODUCTION_ENABLED ausente: o aviso não repete a pergunta literal do prompt"
-assert_not_contains "$miss_err" "--init" "só PRODUCTION_ENABLED ausente: o aviso não sugere --init (sobrescreveria o arquivo)"
-
-config_keys_blank TDD_ENABLED > "$miss_dir/only_tdd.conf"
-run_loader "$miss_dir/only_tdd.conf" "$miss_dir/only_tdd" >/dev/null
-miss_err="$(cat "$miss_dir/only_tdd.err" 2>/dev/null || true)"
-assert_eq "1" "$(count_warnings "$miss_dir/only_tdd.err")" "só TDD_ENABLED ausente: exatamente um aviso no stderr"
-assert_eq "$(missing_warning "$miss_dir/only_tdd.conf" "$tdd_note_line" 'TDD_ENABLED="true"')" "$miss_err" "só TDD_ENABLED ausente: o aviso sugere TDD_ENABLED=\"true\", precedido da nota da chave"
-assert_not_contains "$miss_err" "--init" "só TDD_ENABLED ausente: o aviso não sugere --init (sobrescreveria o arquivo)"
-assert_not_contains "$miss_err" "ficam desligadas" "só TDD_ENABLED ausente: o cabeçalho do aviso não diz que as opções ausentes ficam desligadas"
-
-printf '%s\n' 'STACK_DESCRIPTION="stack-secreta-19"' 'JIRA_ENABLED="true"' > "$miss_dir/several.conf"
-miss_result="$(run_loader "$miss_dir/several.conf" "$miss_dir/several")"
-miss_err="$(cat "$miss_dir/several.err" 2>/dev/null || true)"
-assert_eq "stack-secreta-19|||true|" "$miss_result" "várias ausentes: as chaves presentes carregam"
-assert_eq "1" "$(count_warnings "$miss_dir/several.err")" "várias ausentes: exatamente um aviso no stderr"
-assert_eq "$(missing_warning "$miss_dir/several.conf" 'SENTRY_ENABLED="false"' 'PERMISSION_ENABLED="false"' 'JIRA_URL=""' "$production_note_line" 'PRODUCTION_ENABLED="false"' "$tdd_note_line" 'TDD_ENABLED="true"' 'JAIL_ENABLED="false"' 'JAIL_CLIPBOARD=""' 'JAIL_FORWARD_PORTS=""' 'JAIL_ALLOW_HOSTS=""')" "$miss_err" "várias ausentes: um bloco só, com as linhas na ordem de CONFIG_KEYS"
-assert_not_contains "$miss_err" "stack-secreta-19" "várias ausentes: o aviso não mostra o valor de STACK_DESCRIPTION"
-
-: > "$miss_dir/empty_file.conf"
-miss_result="$(run_loader "$miss_dir/empty_file.conf" "$miss_dir/empty_file")"
-assert_eq "||||" "$miss_result" "arquivo vazio (0 byte): todas as chaves ficam vazias"
-assert_eq "1" "$(count_warnings "$miss_dir/empty_file.err")" "arquivo vazio (0 byte): exatamente um aviso no stderr"
-assert_eq "$(missing_warning "$miss_dir/empty_file.conf" 'STACK_DESCRIPTION=""' 'SENTRY_ENABLED="false"' 'PERMISSION_ENABLED="false"' 'JIRA_ENABLED="false"' 'JIRA_URL=""' "$production_note_line" 'PRODUCTION_ENABLED="false"' "$tdd_note_line" 'TDD_ENABLED="true"' 'JAIL_ENABLED="false"' 'JAIL_CLIPBOARD=""' 'JAIL_FORWARD_PORTS=""' 'JAIL_ALLOW_HOSTS=""')" "$(cat "$miss_dir/empty_file.err" 2>/dev/null || true)" "arquivo vazio (0 byte): o aviso lista as onze chaves na ordem de CONFIG_KEYS"
-
-# Contam como ausentes: o leitor não vê a chave em nenhum destes. A linha vem depois das
-# outras chaves, então o bloco só pode listar a chave do caso.
-miss_absent_case=0
-for miss_absent in \
-  'PRODUCTION_ENABLED|# PRODUCTION_ENABLED="true"' \
-  'PRODUCTION_ENABLED|PRODUCTION_ENABLED_OLD="true"' \
-  'JIRA_ENABLED|JIRA_ENABLE="true"' \
-  'JIRA_ENABLED|# JIRA_ENABLED="true"' \
-  'JIRA_ENABLED|JIRA_ENABLED_OLD="true"' \
-  'STACK_DESCRIPTION|# STACK_DESCRIPTION="x"'; do
-  miss_absent_case=$((miss_absent_case + 1))
-  miss_absent_key="${miss_absent%%|*}"
-  miss_absent_line="${miss_absent#*|}"
-  miss_absent_file="$miss_dir/absent_$miss_absent_case.conf"
-  printf '%s\n' "$(config_keys_blank "$miss_absent_key")" "$miss_absent_line" > "$miss_absent_file"
-  case "$miss_absent_key" in
-    PRODUCTION_ENABLED) miss_expected="$(missing_warning "$miss_absent_file" "$production_note_line" 'PRODUCTION_ENABLED="false"')" ;;
-    JIRA_ENABLED) miss_expected="$(missing_warning "$miss_absent_file" 'JIRA_ENABLED="false"')" ;;
-    *) miss_expected="$(missing_warning "$miss_absent_file" 'STACK_DESCRIPTION=""')" ;;
-  esac
-  miss_result="$(run_loader "$miss_absent_file" "$miss_dir/absent_$miss_absent_case")"
-  assert_eq "||||" "$miss_result" "linha '$miss_absent_line': $miss_absent_key fica vazia"
-  assert_eq "1" "$(count_warnings "$miss_dir/absent_$miss_absent_case.err")" "linha '$miss_absent_line': exatamente um aviso no stderr"
-  assert_eq "$miss_expected" "$(cat "$miss_dir/absent_$miss_absent_case.err" 2>/dev/null || true)" "linha '$miss_absent_line': o aviso de chave ausente lista só $miss_absent_key"
-done
-
-# Linha fora do formato conta como presente: sai só o aviso de formato, que já aponta
-# arquivo e linha — dois avisos pro mesmo problema seriam ruído. JIRA_ENABLED=TRUE também
-# garante que linha fora do formato não recebe aviso de valor.
-miss_bad_case=0
-for miss_bad_line in 'PRODUCTION_ENABLED=true' 'PRODUCTION_ENABLED="true" # comentário' 'export PRODUCTION_ENABLED="true"' 'PRODUCTION_ENABLED = "true"' 'STACK_DESCRIPTION=x' 'JIRA_ENABLED=TRUE'; do
-  miss_bad_case=$((miss_bad_case + 1))
-  miss_bad_key="${miss_bad_line#export }"
-  miss_bad_key="${miss_bad_key%%[ =]*}"
-  miss_bad_file="$miss_dir/malformed_$miss_bad_case.conf"
-  printf '%s\n' '# linha 1' "$miss_bad_line" "$(config_keys_blank "$miss_bad_key")" > "$miss_bad_file"
-  miss_result="$(run_loader "$miss_bad_file" "$miss_dir/malformed_$miss_bad_case")"
-  miss_err="$(cat "$miss_dir/malformed_$miss_bad_case.err" 2>/dev/null || true)"
-  assert_eq "||||" "$miss_result" "linha '$miss_bad_line': $miss_bad_key fica vazia"
-  assert_eq "1" "$(count_warnings "$miss_dir/malformed_$miss_bad_case.err")" "linha '$miss_bad_line': exatamente um aviso no stderr"
-  assert_contains "$miss_err" "$miss_bad_file:2: linha de $miss_bad_key ignorada" "linha '$miss_bad_line': o aviso é o de formato, com arquivo e número da linha"
-  assert_eq "0" "$(count_missing_warnings "$miss_dir/malformed_$miss_bad_case.err")" "linha '$miss_bad_line': conta como presente, sem aviso de chave ausente"
-done
-
-# Com a linha e um valor aceito, nenhum aviso (inclusive "", que não liga a pergunta).
-miss_with_case=0
-for miss_value in true false ""; do
-  miss_with_case=$((miss_with_case + 1))
-  printf '%s\n' "$(config_keys_blank PRODUCTION_ENABLED)" "PRODUCTION_ENABLED=\"$miss_value\"" > "$miss_dir/with_$miss_with_case.conf"
-  miss_result="$(run_loader "$miss_dir/with_$miss_with_case.conf" "$miss_dir/with_$miss_with_case")"
-  assert_eq "||||$miss_value" "$miss_result" "PRODUCTION_ENABLED=\"$miss_value\": o valor é carregado"
-  assert_eq "" "$(cat "$miss_dir/with_$miss_with_case.err" 2>/dev/null || echo 'sem stderr')" "PRODUCTION_ENABLED=\"$miss_value\": nenhum aviso no stderr"
-done
-
-miss_continue="$(timeout 2 bash -c "source '$LOADER_SH'; config_load '$miss_dir/empty_file.conf' 2>/dev/null; printf fim" 2>/dev/null || true)"
-assert_eq "fim" "$miss_continue" "o aviso de chave ausente não interrompe: config_load retorna 0"
-
-echo
-echo '== config_load (migrado da suíte do antigo script do auto_scrum, NS-75): aviso de valor inválido em chave liga/desliga (um por linha, o valor continua atribuído) =='
-val_dir="$TEST_TMP/invalid_toggle_value"
-mkdir -p "$val_dir"
-
-# Nas fixtures, a linha testada vai sempre por último: o número dela é o wc -l do arquivo.
-val_case=0
-for val_key in SENTRY_ENABLED PERMISSION_ENABLED JIRA_ENABLED PRODUCTION_ENABLED TDD_ENABLED; do
-  case "$val_key" in
-    PRODUCTION_ENABLED) val_off="$production_note" ;;
-    TDD_ENABLED) val_off="$tdd_note" ;;
-    *) val_off="$default_off_note" ;;
-  esac
-  for val_value in TRUE True sim; do
-    val_case=$((val_case + 1))
-    val_label="$val_key=\"$val_value\""
-    val_file="$val_dir/invalid_$val_case.conf"
-    printf '%s\n' "$(config_keys_blank "$val_key")" "$val_label" > "$val_file"
-    val_line="$(wc -l < "$val_file")"
-    run_loader "$val_file" "$val_dir/invalid_$val_case" >/dev/null
-    val_err="$(cat "$val_dir/invalid_$val_case.err" 2>/dev/null || true)"
-    assert_eq "1" "$(count_warnings "$val_dir/invalid_$val_case.err")" "$val_label: exatamente um aviso no stderr"
-    assert_eq "$(value_warning "$val_file:$val_line" "$val_key" "$val_value" "$val_off")" "$val_err" "$val_label: o aviso de valor tem o texto exato (arquivo, linha, chave, valor, valores aceitos e opção desligada)"
-    assert_eq "0" "$(count_missing_warnings "$val_dir/invalid_$val_case.err")" "$val_label: a linha conta como presente, sem aviso de chave ausente"
-    assert_eq "$val_value" "$(loaded_value "$val_file" "$val_key")" "$val_label: a variável recebe o valor literal (o leitor não mudou)"
-    if [ "$val_key" = "PRODUCTION_ENABLED" ]; then
-      assert_not_contains "$val_err" "Existe impacto em produção?" "$val_label: o aviso não repete a pergunta literal do prompt"
-    fi
-  done
-done
-
-val_case=0
-for val_key in SENTRY_ENABLED PERMISSION_ENABLED JIRA_ENABLED PRODUCTION_ENABLED TDD_ENABLED; do
-  for val_value in true false ""; do
-    val_case=$((val_case + 1))
-    val_label="$val_key=\"$val_value\""
-    val_file="$val_dir/accepted_$val_case.conf"
-    printf '%s\n' "$(config_keys_blank "$val_key")" "$val_label" > "$val_file"
-    run_loader "$val_file" "$val_dir/accepted_$val_case" >/dev/null
-    assert_eq "" "$(cat "$val_dir/accepted_$val_case.err" 2>/dev/null || echo 'sem stderr')" "$val_label: valor aceito, nenhum aviso no stderr"
-    assert_eq "$val_value" "$(loaded_value "$val_file" "$val_key")" "$val_label: o valor é carregado"
-  done
-done
-
-# TDD_ENABLED é a única flag ligada por padrão: o aviso de valor diz que a TDD continua
-# ligada, e não que a opção está desligada.
-val_file="$val_dir/tdd_sim.conf"
-printf '%s\n' "$(config_keys_blank TDD_ENABLED)" 'TDD_ENABLED="sim"' > "$val_file"
-run_loader "$val_file" "$val_dir/tdd_sim" >/dev/null
-assert_not_contains "$(cat "$val_dir/tdd_sim.err" 2>/dev/null || true)" "a opção está desligada" "TDD_ENABLED=\"sim\": o aviso não diz que a opção está desligada"
-assert_contains "$(cat "$val_dir/tdd_sim.err" 2>/dev/null || true)" "continua ligada" "TDD_ENABLED=\"sim\": o aviso diz que a TDD continua ligada"
-
-# Guardas do lado perigoso: nada além de uma linha TDD_ENABLED="false" válida desliga a TDD.
-# A linha híbrida não é aplicada (só o aviso de formato, e ela conta como presente); a
-# comentada não é vista pelo leitor (só o aviso de chave ausente, que sugere "true").
-val_file="$val_dir/tdd_hybrid.conf"
-printf '%s\n' "$(config_keys_blank TDD_ENABLED)" "TDD_ENABLED=\"false\" && touch \"$val_dir/tdd_marker\"" > "$val_file"
-run_loader "$val_file" "$val_dir/tdd_hybrid" >/dev/null
-assert_eq "" "$(loaded_value "$val_file" TDD_ENABLED)" "linha 'TDD_ENABLED=\"false\" && touch <marker>': TDD_ENABLED não recebe \"false\""
-assert_not_exists "$val_dir/tdd_marker" "linha 'TDD_ENABLED=\"false\" && touch <marker>': o comando não é executado"
-assert_eq "1" "$(count_warnings "$val_dir/tdd_hybrid.err")" "linha 'TDD_ENABLED=\"false\" && touch <marker>': exatamente um aviso"
-assert_eq "Aviso: $val_file:$(wc -l < "$val_file"): linha de TDD_ENABLED ignorada (formato esperado: TDD_ENABLED=\"valor\", sem aspas duplas dentro do valor)" "$(cat "$val_dir/tdd_hybrid.err" 2>/dev/null || true)" "linha 'TDD_ENABLED=\"false\" && touch <marker>': só o aviso de formato, sem aviso de chave ausente"
-
-val_file="$val_dir/tdd_commented.conf"
-printf '%s\n' "$(config_keys_blank TDD_ENABLED)" '# TDD_ENABLED="false"' > "$val_file"
-run_loader "$val_file" "$val_dir/tdd_commented" >/dev/null
-assert_eq "" "$(loaded_value "$val_file" TDD_ENABLED)" "linha '# TDD_ENABLED=\"false\"': TDD_ENABLED não recebe \"false\""
-assert_eq "$(missing_warning "$val_file" "$tdd_note_line" 'TDD_ENABLED="true"')" "$(cat "$val_dir/tdd_commented.err" 2>/dev/null || true)" "linha '# TDD_ENABLED=\"false\"': só o aviso de chave ausente, sugerindo TDD_ENABLED=\"true\" com a nota"
-
-# STACK_DESCRIPTION é texto livre: nenhum valor gera aviso de valor.
-val_case=0
-for val_value in "" TRUE sim "Django, DRF"; do
-  val_case=$((val_case + 1))
-  val_label="STACK_DESCRIPTION=\"$val_value\""
-  val_file="$val_dir/stack_$val_case.conf"
-  printf '%s\n' "$(config_keys_blank STACK_DESCRIPTION)" "$val_label" > "$val_file"
-  run_loader "$val_file" "$val_dir/stack_$val_case" >/dev/null
-  assert_eq "" "$(cat "$val_dir/stack_$val_case.err" 2>/dev/null || echo 'sem stderr')" "$val_label: STACK_DESCRIPTION não é checada, nenhum aviso no stderr"
-done
-
-val_file="$val_dir/two_lines.conf"
-printf '%s\n' "$(config_keys_blank)" 'SENTRY_ENABLED="TRUE"' 'PERMISSION_ENABLED="sim"' > "$val_file"
-val_line="$(wc -l < "$val_file")"
-run_loader "$val_file" "$val_dir/two_lines" >/dev/null
-assert_eq "2" "$(count_warnings "$val_dir/two_lines.err")" "duas linhas com valor inválido: dois avisos no stderr"
-assert_eq "$(value_warning "$val_file:$((val_line - 1))" SENTRY_ENABLED TRUE "$default_off_note")"$'\n'"$(value_warning "$val_file:$val_line" PERMISSION_ENABLED sim "$default_off_note")" "$(cat "$val_dir/two_lines.err" 2>/dev/null || true)" "duas linhas com valor inválido: um aviso por linha (as duas últimas), na ordem do arquivo"
-
-val_file="$val_dir/invalid_and_missing.conf"
-printf '%s\n' 'JIRA_ENABLED="sim"' > "$val_file"
-run_loader "$val_file" "$val_dir/invalid_and_missing" >/dev/null
-assert_eq "2" "$(count_warnings "$val_dir/invalid_and_missing.err")" "valor inválido e chaves ausentes: dois avisos no stderr"
-assert_eq "$(value_warning "$val_file:1" JIRA_ENABLED sim "$default_off_note")"$'\n'"$(missing_warning "$val_file" 'STACK_DESCRIPTION=""' 'SENTRY_ENABLED="false"' 'PERMISSION_ENABLED="false"' 'JIRA_URL=""' "$production_note_line" 'PRODUCTION_ENABLED="false"' "$tdd_note_line" 'TDD_ENABLED="true"' 'JAIL_ENABLED="false"' 'JAIL_CLIPBOARD=""' 'JAIL_FORWARD_PORTS=""' 'JAIL_ALLOW_HOSTS=""')" "$(cat "$val_dir/invalid_and_missing.err" 2>/dev/null || true)" "valor inválido e chaves ausentes: primeiro o de valor (:1:), depois o de chave ausente, que não lista JIRA_ENABLED"
-
-val_file="$val_dir/control_char.conf"
-val_raw="a"$'\e'"[31mb"
-printf '%s\n' "$(config_keys_blank PERMISSION_ENABLED)" "PERMISSION_ENABLED=\"$val_raw\"" > "$val_file"
-run_loader "$val_file" "$val_dir/control_char" >/dev/null
-assert_contains "$(cat "$val_dir/control_char.err" 2>/dev/null || true)" 'valor "a?[31mb"' "caractere de controle no valor: sai como ? no aviso"
-assert_eq "0" "$(grep -c $'\e' "$val_dir/control_char.err" 2>/dev/null || true)" "caractere de controle no valor: nenhum byte ESC no stderr"
-assert_eq "$val_raw" "$(loaded_value "$val_file" PERMISSION_ENABLED)" "caractere de controle no valor: a variável recebe o valor bruto, com o ESC"
-
-# Com LC_ALL=C, [![:print:]] também trocaria os bytes de "não" por "?"; a troca usa
-# [[:cntrl:]], que nesse locale só pega os controles ASCII. O LC_ALL=C vai no setup porque o
-# bash reaplica o locale quando LC_ALL muda.
-val_file="$val_dir/non_ascii.conf"
-printf '%s\n' "$(config_keys_blank JIRA_ENABLED)" 'JIRA_ENABLED="não"' > "$val_file"
-run_loader "$val_file" "$val_dir/non_ascii" "LC_ALL=C" >/dev/null
-assert_eq "$(value_warning "$val_file:$(wc -l < "$val_file")" JIRA_ENABLED "não" "$default_off_note")" "$(cat "$val_dir/non_ascii.err" 2>/dev/null || true)" "valor com acento sob LC_ALL=C: sai intacto no aviso (a troca usa [[:cntrl:]], não [![:print:]])"
-assert_not_contains "$(cat "$val_dir"/*.err 2>/dev/null || true)" "--init" "nenhum aviso desta seção sugere --init"
 
 echo
 echo "== lib/config/config.sh: nenhuma chave concreta na parte genérica da biblioteca nem nos testes dela =="
@@ -789,18 +497,15 @@ for registered_key in $concrete_keys; do
 done
 
 echo
-echo "== chave nova só no registro aparece no esqueleto e nos dois avisos =="
-newkey_dir="$TEST_TMP/new_key"
-mkdir -p "$newkey_dir"
+echo "== chave nova só no registro do bash: aparece no esqueleto, e o teste-guarda do Rust a cobra =="
 newkey_setup="config_register_key NEW_X_ENABLED 'false' '' 'NEW_X_ENABLED: chave extra de teste.'"
 newkey_skeleton="$(timeout 2 bash -c "source '$LOADER_SH'; $newkey_setup; config_print_skeleton nick" 2>/dev/null || true)"
 assert_contains "$newkey_skeleton" $'# NEW_X_ENABLED: chave extra de teste.\nNEW_X_ENABLED="false"' "a chave extra aparece no esqueleto, com o comentário e NEW_X_ENABLED=\"false\""
-config_keys_blank > "$newkey_dir/without.conf"
-run_loader "$newkey_dir/without.conf" "$newkey_dir/without" "$newkey_setup" >/dev/null
-assert_eq "$(missing_warning "$newkey_dir/without.conf" 'NEW_X_ENABLED="false"')" "$(cat "$newkey_dir/without.err" 2>/dev/null || true)" "a chave extra entra no aviso de chave ausente"
-printf '%s\n' "$(config_keys_blank)" 'NEW_X_ENABLED="sim"' > "$newkey_dir/invalid.conf"
-run_loader "$newkey_dir/invalid.conf" "$newkey_dir/invalid" "$newkey_setup" >/dev/null
-assert_eq "$(value_warning "$newkey_dir/invalid.conf:$(wc -l < "$newkey_dir/invalid.conf")" NEW_X_ENABLED sim "$default_off_note")" "$(cat "$newkey_dir/invalid.err" 2>/dev/null || true)" "a chave extra com \"sim\" recebe o aviso de valor"
+# Os avisos dela vêm do leitor em Rust, que só a conhece quando ela entra também no NICK_KEYS de
+# nick/src/config.rs: até lá, o teste-guarda dos dois registros falha (com um controle que
+# acrescenta uma chave numa cópia do keys.sh).
+registry_guard="$SCRIPT_DIR/../../nick/tests/config_registry.rs"
+assert_contains "$(cat "$registry_guard" 2>/dev/null || true)" "config_register_nick_keys" "o teste-guarda nick/tests/config_registry.rs compara o registro do bash com o do Rust"
 
 echo
 echo "== shellcheck -x em lib/config/keys.sh e nesta suíte =="

@@ -12,11 +12,12 @@
 #       success prints exactly four lines on stdout, jail=, jira= and sentry=, each true or
 #       false (true only with "true" exactly in the config: the rule of jail_exec and of
 #       choose_type), and jira_url=<the JIRA_URL of the config, literally, maybe empty> (NS-53),
-#       and exits with 0; the warnings of config_load go to stderr and don't change the result.
+#       and exits with 0; the warnings of the config reading go to stderr and don't change the
+#       result.
 #       On failure, the message of the lib on stderr and exit 1.
 #   nick-agent --jira-url
 #       (NS-53) only the config, without the jail and the claude rules: the old .nick.conf, the
-#       cwd config and config_load (load_config), then exactly one line, jira_url=<the JIRA_URL,
+#       cwd config and its reading (load_config), then exactly one line, jira_url=<the JIRA_URL,
 #       literally, maybe empty>, and exit 0. The nick shell runs it to show the Jira links of a
 #       project (the shell never reads the config itself), so a broken jail must not hide them:
 #       the jail error shows up when an agent is opened. Writes nothing. On failure (no config,
@@ -94,7 +95,17 @@
 # generates a valid one).
 # There is no variable that swaps this script nor any part of the launch: the shell finds it by a
 # path fixed at build time, and this is the path that guarantees the jail and the rules.
+# NICK_BIN (NS-77) is the path of the nick binary, which reads the project config
+# (`nick __bridge config ...`, lib/config/bridge.sh). The nick always sets it, over any inherited
+# value, so in real use it swaps nothing; whoever runs this script by hand with another NICK_BIN
+# already controls the machine. It is removed from the environment at the start (it never reaches
+# claude nor ai-jail), and only the modes that read the config need it: without it (empty,
+# relative or not executable) they exit with 1 and an error on stderr.
 set -euo pipefail
+
+# The nick binary (NICK_BIN), out of the environment from here on.
+AGENT_NICK_BIN="${NICK_BIN:-}"
+unset NICK_BIN
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The command that creates the project config in the cwd, absolute so the user can paste it from
@@ -104,6 +115,8 @@ AGENT_INIT_BIN="$SCRIPT_DIR/nick-init"
 source "$SCRIPT_DIR/../lib/config/config.sh"
 # shellcheck source=SCRIPTDIR/../lib/config/keys.sh
 source "$SCRIPT_DIR/../lib/config/keys.sh"
+# shellcheck source=SCRIPTDIR/../lib/config/bridge.sh
+source "$SCRIPT_DIR/../lib/config/bridge.sh"
 # shellcheck source=SCRIPTDIR/../lib/jail/jail.sh
 source "$SCRIPT_DIR/../lib/jail/jail.sh"
 # shellcheck source=SCRIPTDIR/../lib/claude/claude.sh
@@ -117,7 +130,7 @@ source "$SCRIPT_DIR/../auto_scrum/prompt.sh"
 # (set -e): it is a programming error.
 config_register_nick_keys
 
-# The keys this script reads, written by config_load (empty when the file lacks them; an
+# The keys this script reads, written by config_bridge_load (empty when the file lacks them; an
 # inherited environment variable of the same name never counts). The prompt blocks read
 # STACK_DESCRIPTION and the *_ENABLED flags; --check and --jira-url print JIRA_URL (NS-53).
 STACK_DESCRIPTION=""
@@ -149,22 +162,31 @@ usage_error() {
   exit 1
 }
 
-# load_config: the start of load_and_check, alone in --jira-url (NS-53) — the old .nick.conf, the
-# cwd config (the message of the old menu when it is missing) and config_load. Any
-# failure exits with 1, with the message of the lib on stderr. Never the jail nor the claude rules.
+# load_config: the start of load_and_check, alone in --jira-url (NS-53) — the nick binary
+# (AGENT_NICK_BIN), the old .nick.conf, the cwd config (the message of the old menu when it is
+# missing) and its reading, the last two by the binary (NS-77, lib/config/bridge.sh). Any failure
+# exits with 1, with the message on stderr. Never the jail nor the claude rules.
 load_config() {
   local cwd_config
-  config_cwd_legacy_check || exit 1
+  case "$AGENT_NICK_BIN" in
+    /*) ;;
+    *) AGENT_NICK_BIN="" ;;
+  esac
+  if [ -z "$AGENT_NICK_BIN" ] || [ ! -f "$AGENT_NICK_BIN" ] || [ ! -x "$AGENT_NICK_BIN" ]; then
+    echo "Erro: o bin/nick-agent precisa do binário nick (NICK_BIN), que o nick sempre informa. Abra o agente pelo nick." >&2
+    exit 1
+  fi
+  config_bridge_legacy_check "$AGENT_NICK_BIN" "$PWD" || exit 1
   cwd_config="$(config_cwd_file)"
   if [ ! -f "$cwd_config" ]; then
     echo "Erro: não há configuração do projeto em $cwd_config. Rode na raiz do projeto: $AGENT_INIT_BIN" >&2
     exit 1
   fi
-  config_load "$cwd_config"
+  config_bridge_load "$AGENT_NICK_BIN" "$cwd_config" || exit 1
 }
 
 # load_and_check: the checks of every mode, in order — load_config (the old .nick.conf, the cwd
-# config and config_load), jail_check (the config of the cwd is always the team's shared one)
+# config and its reading), jail_check (the config of the cwd is always the team's shared one)
 # and claude_settings_load. Any failure exits with 1, with the message of the lib on stderr.
 load_and_check() {
   local cwd_config

@@ -4,17 +4,19 @@
 # auto_scrum (auto_scrum/prompt.sh) e dos templates (auto_scrum/templates/). O NS-75 tirou o
 # script de linha de comando do repositório, e estes testes vieram da suíte dele: cada caso roda
 # num bash -c separado que carrega lib/config/config.sh, lib/config/keys.sh (com
-# config_register_nick_keys) e o prompt.sh, nessa ordem, como faz o bin/nick-agent, e chama as
-# funções do prompt.sh direto (build_*_blocks, render_prompt, jira_id_valid, warn_legacy_plan,
-# prompt_logs_dir). Os testes de ponta a ponta das flags (PRODUCTION_ENABLED e TDD_ENABLED em
-# cada ponto de entrada) carregam um .nick/nick.conf pelo config_load e montam o prompt pelo
-# render_prompt. Nada é escrito no repositório. Achada pelo tests/run_all.sh (make test) sozinha.
+# config_register_nick_keys), lib/config/bridge.sh e o prompt.sh, como faz o bin/nick-agent, e
+# chama as funções do prompt.sh direto (build_*_blocks, render_prompt, jira_id_valid,
+# warn_legacy_plan, prompt_logs_dir). Os testes de ponta a ponta das flags (PRODUCTION_ENABLED e
+# TDD_ENABLED em cada ponto de entrada) carregam um .nick/nick.conf pela ponte
+# (config_bridge_load, com o nick deste checkout, NS-77) e montam o prompt pelo render_prompt.
+# Nada é escrito no repositório. Achada pelo tests/run_all.sh (make test) sozinha.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROMPT_SH="$SCRIPT_DIR/../prompt.sh"
 CONFIG_SH="$SCRIPT_DIR/../../lib/config/config.sh"
 KEYS_SH="$SCRIPT_DIR/../../lib/config/keys.sh"
+BRIDGE_SH="$SCRIPT_DIR/../../lib/config/bridge.sh"
 TEMPLATES_DIR="$(cd "$SCRIPT_DIR/../templates" && pwd)"
 
 failures=0
@@ -27,15 +29,22 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 # Os assert_* (e o contador failures que eles incrementam) vêm do helper compartilhado.
 # shellcheck source=SCRIPTDIR/../../lib/tests/assert.sh
 source "$SCRIPT_DIR/../../lib/tests/assert.sh"
+# shellcheck source=SCRIPTDIR/../../tests/nick_bin.sh
+source "$SCRIPT_DIR/../../tests/nick_bin.sh"
+
+# O nick deste checkout: a configuração é lida por ele (`nick __bridge config load`), como no
+# bin/nick-agent.
+NICK_BIN_PATH="$(nick_test_bin)"
 
 # LOADER_SH: carrega a configuração (as duas partes da biblioteca, com as chaves do nick
-# registradas) e o prompt.sh, na ordem do bin/nick-agent. O NICK_PROMPT_LOGS_DIR de quem roda a
-# suíte nunca conta: cada caso que precisa dele o define.
+# registradas, e a ponte) e o prompt.sh, na ordem do bin/nick-agent. O NICK_PROMPT_LOGS_DIR de
+# quem roda a suíte nunca conta: cada caso que precisa dele o define.
 LOADER_SH="$TEST_TMP/loader.sh"
 cat > "$LOADER_SH" << LOADER
 unset NICK_PROMPT_LOGS_DIR
 source '$CONFIG_SH'
 source '$KEYS_SH'
+source '$BRIDGE_SH'
 config_register_nick_keys
 source '$PROMPT_SH'
 LOADER
@@ -48,16 +57,17 @@ config_keys_blank() {
 }
 
 # run_render <case_dir> <conf> <type> [answers]: num bash separado, com o cwd em <case_dir>/cwd
-# (criado com um .nick/nick.conf de conteúdo <conf>), carrega a configuração pelo config_load (os
-# avisos vão para <case_dir>/output), roda [answers] (as atribuições das respostas, globais do
-# prompt.sh: TITLE=..., JIRA_ID=...), monta os blocos (build_prompt_blocks) e grava o prompt de
-# <type> em <case_dir>/logs/<type>.md (render_prompt, com os templates reais): o caminho do
-# --render do bin/nick-agent, sem a jail e sem o claude. Imprime o código de saída.
+# (criado com um .nick/nick.conf de conteúdo <conf>), carrega a configuração pela ponte
+# (config_bridge_load com o nick deste checkout; os avisos vão para <case_dir>/output), roda
+# [answers] (as atribuições das respostas, globais do prompt.sh: TITLE=..., JIRA_ID=...), monta
+# os blocos (build_prompt_blocks) e grava o prompt de <type> em <case_dir>/logs/<type>.md
+# (render_prompt, com os templates reais): o caminho do --render do bin/nick-agent, sem a jail e
+# sem o claude. Imprime o código de saída.
 run_render() {
   local case_dir="$1" conf="$2" type="$3" answers="${4:-:}" rc=0
   mkdir -p "$case_dir/cwd/.nick" "$case_dir/logs"
   printf '%s\n' "$conf" > "$case_dir/cwd/.nick/nick.conf"
-  (cd "$case_dir/cwd" && timeout 5 bash -c "source '$LOADER_SH'; config_load \"\$(config_cwd_file)\"; $answers; build_prompt_blocks; render_prompt '$TEMPLATES_DIR' '$type' '$case_dir/logs/$type.md'" \
+  (cd "$case_dir/cwd" && timeout 5 bash -c "source '$LOADER_SH'; config_bridge_load '$NICK_BIN_PATH' \"\$(config_cwd_file)\"; $answers; build_prompt_blocks; render_prompt '$TEMPLATES_DIR' '$type' '$case_dir/logs/$type.md'" \
     < /dev/null > "$case_dir/output" 2>&1) || rc=$?
   printf '%s' "$rc"
 }
@@ -494,13 +504,13 @@ assert_not_contains "$po_block" "Existe impacto em produção?" "PRODUCTION_ENAB
 assert_contains "$po_block" "- Quais são os impactos negativos possíveis?" "PRODUCTION_ENABLED com o valor global padrão: o bloco continua montado"
 
 echo
-echo "== render_prompt: PRODUCTION_ENABLED de ponta a ponta nos quatro pontos de entrada do PO (a configuração carregada pelo config_load) =="
+echo "== render_prompt: PRODUCTION_ENABLED de ponta a ponta nos quatro pontos de entrada do PO (a configuração carregada pela ponte) =="
 # check_production_e2e <type> <variant> <extra_conf_line> <answers>: roda run_render num
 # case_dir próprio e confere o prompt gravado (o texto exato que o claude recebe). O
 # .nick/nick.conf tem as outras chaves vazias (config_keys_blank), depois a <extra_conf_line>
 # (que vence o valor vazio da mesma chave) e, fora da variante sem_linha,
 # PRODUCTION_ENABLED="<variant>". <variant> é true, false, TRUE (valor inválido, que desliga com
-# aviso) ou sem_linha. Os avisos são os do config_load, na saída do caso.
+# aviso) ou sem_linha. Os avisos são os da leitura (o binário, pela ponte), na saída do caso.
 check_production_e2e() {
   local type="$1" variant="$2" extra_line="$3" answers="$4"
   local case_dir="$TEST_TMP/render_e2e_production/${type}_$variant"
@@ -564,7 +574,7 @@ assert_not_contains "$none_log_text" "Existe impacto em produção?" "chaves vaz
 assert_eq "0" "$(count_warnings "$none_dir/output")" "chaves vazias: nenhum aviso na saída"
 
 echo
-echo "== render_prompt: TDD_ENABLED de ponta a ponta nos prompts de Tech Leader, Desenvolvimento e Review (a configuração carregada pelo config_load) =="
+echo "== render_prompt: TDD_ENABLED de ponta a ponta nos prompts de Tech Leader, Desenvolvimento e Review (a configuração carregada pela ponte) =="
 # Referências fixas dos blocos que dependem de TDD_ENABLED. Com a TDD ligada, cada uma é o
 # texto de antes da flag (o de Tech Leader, com o parágrafo de reaproveitamento do ticket 26).
 tdd_tl_rules_on='Se faltar informação técnica essencial para montar o plano, pergunte antes de concluir —

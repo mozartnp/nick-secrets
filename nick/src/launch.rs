@@ -9,16 +9,22 @@
 //! lines whether the agent runs in the jail, which stage types the project offers (Jira,
 //! Sentry) and the base of the Jira links (NS-53). `bash <launcher> --jira-url` (NS-53) gives only
 //! that base, without the jail, for the panels of the list. Then `bash <launcher> --render <type> <answers>` (NS-35) builds the prompt by bash,
-//! into its log, and the shell only reads that log for the preview: no Rust builds a prompt, reads
-//! a template or reads the config of the project. The launch goes through the `AgentLauncher`
+//! into its log, and the shell only reads that log for the preview: no Rust of the TUI builds a
+//! prompt or reads a template, and the config of the project is read by the launcher — through
+//! this same binary since the NS-77 (`nick __bridge config ...`, bridge.rs and config.rs), whose
+//! path every process of the launcher gets as NICK_BIN (`launcher_command` and
+//! `launcher_pty_command`, the only two builders). The launch goes through the `AgentLauncher`
 //! trait, so the TUI state (app.rs) is tested with a fake one that only records the calls.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
+
+use portable_pty::CommandBuilder;
 
 use crate::agent_session::{AgentEvent, AgentSession};
 use crate::agents::Stage;
@@ -111,6 +117,54 @@ impl Launch<'_> {
         }
         args
     }
+}
+
+/// The path of this nick binary (NS-77), given to every process of bin/nick-agent as NICK_BIN:
+/// the launcher reads the config through it (`nick __bridge config ...`, bridge.rs), so the
+/// bridge is always the one of the same binary — no lookup in the PATH, no fixed path, no
+/// fallback. Set once by main.rs, the only reader of `current_exe`.
+static NICK_BIN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keeps the path of this binary for the launcher (main.rs, once, before the TUI). A second call
+/// changes nothing.
+pub fn set_nick_bin(path: PathBuf) {
+    let _ = NICK_BIN.set(path);
+}
+
+/// The path set by `set_nick_bin`. In the unit tests (where `current_exe` is the test binary) it
+/// is the nick of the same target dir (`test_support`).
+fn nick_bin() -> Option<&'static Path> {
+    #[cfg(test)]
+    let path = Some(NICK_BIN.get_or_init(test_support::target_nick));
+    #[cfg(not(test))]
+    let path = NICK_BIN.get();
+    path.map(PathBuf::as_path)
+}
+
+/// The only command of the launcher out of the PTY: `bash <launcher>` with NICK_BIN set
+/// explicitly over any value inherited from the environment of the nick (removed when the path
+/// is unknown, so an inherited one never reaches the launcher). Every run of launch.rs starts
+/// from it (a structural test guards that).
+pub(crate) fn launcher_command(launcher: &Path) -> Command {
+    let mut command = Command::new("bash");
+    command.arg(launcher);
+    match nick_bin() {
+        Some(path) => command.env("NICK_BIN", path),
+        None => command.env_remove("NICK_BIN"),
+    };
+    command
+}
+
+/// The only command of the launcher in the PTY (agent_session.rs), the same as
+/// `launcher_command`.
+pub(crate) fn launcher_pty_command(launcher: &Path) -> CommandBuilder {
+    let mut command = CommandBuilder::new("bash");
+    command.arg(launcher);
+    match nick_bin() {
+        Some(path) => command.env("NICK_BIN", path),
+        None => command.env_remove("NICK_BIN"),
+    }
+    command
 }
 
 /// The launcher: bin/nick-agent under `root` (resources.rs, NS-52: the prefix of an installation
@@ -222,8 +276,7 @@ pub fn parse_jira_url(code: Option<i32>, stdout: &[u8]) -> Option<String> {
 /// warnings of the config) is ignored: they show up in the preview of the `g`. Without the jail
 /// check, so a broken jail never hides the links; synchronous, like `run_check`.
 pub fn run_jira_url(launcher: &Path, project: &Path) -> Option<String> {
-    let output = Command::new("bash")
-        .arg(launcher)
+    let output = launcher_command(launcher)
         .arg("--jira-url")
         .current_dir(project)
         .stdin(Stdio::null())
@@ -268,9 +321,8 @@ pub(crate) fn run_jail_requirements_with_env(
     timeout: Duration,
 ) -> Option<Vec<String>> {
     use std::os::unix::process::CommandExt;
-    let mut command = Command::new("bash");
+    let mut command = launcher_command(launcher);
     command
-        .arg(launcher)
         .arg("--jail-requirements")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -301,8 +353,7 @@ pub(crate) fn run_jail_requirements_with_env(
 /// captured (outside the PTY), and reads it with `parse_check`. Synchronous: the jail check
 /// runs `ai-jail ... -- true`, and the TUI waits for it.
 pub fn run_check(launcher: &Path, project: &Path) -> Result<Precheck, String> {
-    let output = Command::new("bash")
-        .arg(launcher)
+    let output = launcher_command(launcher)
         .arg("--check")
         .current_dir(project)
         .stdin(Stdio::null())
@@ -373,9 +424,8 @@ pub(crate) fn run_has_conversation_with_env(
     session_id: &str,
     env: &[(&str, &str)],
 ) -> Result<Option<String>, String> {
-    let mut command = Command::new("bash");
+    let mut command = launcher_command(launcher);
     command
-        .arg(launcher)
         .arg("--has-conversation")
         .arg(session_id)
         .current_dir(project)
@@ -468,9 +518,8 @@ pub(crate) fn run_link_check_with_env(
     session_id: &str,
     env: &[(&str, &str)],
 ) -> Result<LinkCheck, String> {
-    let mut command = Command::new("bash");
+    let mut command = launcher_command(launcher);
     command
-        .arg(launcher)
         .arg("--link-check")
         .arg(session_id)
         .current_dir(project)
@@ -567,9 +616,8 @@ pub(crate) fn run_render_with_env(
     request: &RenderRequest,
     env: &[(&str, &str)],
 ) -> Result<Rendered, String> {
-    let mut command = Command::new("bash");
+    let mut command = launcher_command(launcher);
     command
-        .arg(launcher)
         .arg("--render")
         .arg(request.kind.key())
         .current_dir(project)
@@ -725,6 +773,35 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
     }
 }
 
+/// The nick binary of the unit tests (NS-77): `target/<profile>/nick`, next to the
+/// `target/<profile>/deps/` of the test binary. `cargo test` builds it for the integration
+/// tests; `cargo test --lib` alone doesn't, hence the message.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
+    pub(crate) fn target_nick() -> PathBuf {
+        let exe = std::env::current_exe().expect("current_exe");
+        let path = exe
+            .parent()
+            .and_then(Path::parent)
+            .expect("target/<profile>/deps")
+            .join("nick");
+        assert!(
+            path.is_file(),
+            "o binário nick não existe em {}: rode `cargo build` (o `cargo test` inteiro já o \
+             compila)",
+            path.display()
+        );
+        path
+    }
+
+    /// The NICK_BIN every launcher of the unit tests gets.
+    pub(crate) fn nick_bin() -> &'static Path {
+        super::nick_bin().expect("the nick of the tests")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +813,107 @@ mod tests {
     /// `launcher_path` on the checkout (the root of the tests).
     fn launcher_path() -> PathBuf {
         super::launcher_path(Resources::checkout().root())
+    }
+
+    // ---- NICK_BIN (NS-77): every process of bin/nick-agent gets the path of the nick ----
+
+    /// The text of a file of src/, without its test modules (from the first `#[cfg(test)]` at the
+    /// start of a line).
+    fn production_source(name: &str) -> String {
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name))
+            .unwrap();
+        text.split("\n#[cfg(test)]").next().unwrap().to_string()
+    }
+
+    /// The body of `fn <name>` in `source` (up to the next `\n}\n`).
+    fn body_of<'a>(source: &'a str, name: &str) -> &'a str {
+        let start = source
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name}"));
+        let end = source[start..].find("\n}\n").unwrap() + start;
+        &source[start..end]
+    }
+
+    /// A single function builds the command of the launcher out of the PTY and a single one in
+    /// it, both in this file; no other place of launch.rs nor of agent_session.rs creates a
+    /// process.
+    #[test]
+    fn only_the_two_builders_create_a_process_of_the_launcher() {
+        // Built with concat!, so this test is no process for the structural test of agent.rs.
+        const COMMAND: &str = concat!("Command", "::new(");
+        const PTY: &str = concat!("CommandBuilder", "::new(");
+        let bash = |builder: &str| format!("{builder}{}", concat!("\"", "bash", "\")"));
+        let launch = production_source("launch.rs");
+        let session = production_source("agent_session.rs");
+        assert_eq!(launch.matches(COMMAND).count(), 1, "one {COMMAND}");
+        assert!(body_of(&launch, "launcher_command").contains(&bash(COMMAND)));
+        assert_eq!(launch.matches(PTY).count(), 1, "one {PTY}");
+        assert!(body_of(&launch, "launcher_pty_command").contains(&bash(PTY)));
+        for builder in [COMMAND, PTY] {
+            assert!(!session.contains(builder), "agent_session.rs: {builder}");
+        }
+        assert!(session.contains("launch::launcher_pty_command(launcher)"));
+        // Positive control: a second one would be counted.
+        let doubled = format!("{launch}\nfn x() {{ {}; }}\n", bash(COMMAND));
+        assert_eq!(doubled.matches(COMMAND).count(), 2);
+    }
+
+    /// The command out of the PTY: bash <launcher>, with NICK_BIN set explicitly, so it wins over
+    /// any value inherited from the environment of the nick.
+    #[test]
+    fn the_command_of_the_launcher_carries_the_nick_bin() {
+        let command = launcher_command(Path::new("/x/nick-agent"));
+        assert_eq!(command.get_program(), "bash");
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args, [OsStr::new("/x/nick-agent")]);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+        assert_eq!(
+            envs,
+            [(
+                OsStr::new("NICK_BIN"),
+                Some(test_support::nick_bin().as_os_str())
+            )]
+        );
+    }
+
+    #[test]
+    fn the_pty_command_of_the_launcher_carries_the_nick_bin() {
+        let command = launcher_pty_command(Path::new("/x/nick-agent"));
+        let argv: Vec<&OsStr> = command.get_argv().iter().map(|a| a.as_os_str()).collect();
+        assert_eq!(argv, [OsStr::new("bash"), OsStr::new("/x/nick-agent")]);
+        assert_eq!(
+            command.get_env("NICK_BIN"),
+            Some(test_support::nick_bin().as_os_str())
+        );
+    }
+
+    /// Each run of the launcher out of the PTY gets the NICK_BIN: a fake launcher records it.
+    #[test]
+    fn every_run_of_the_launcher_gets_the_nick_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = tmp.path().join("nick_bin");
+        let fake = tmp.path().join("nick-agent");
+        fs::write(
+            &fake,
+            format!(
+                "printf '%s\\n' \"${{NICK_BIN-<unset>}}\" >> '{}'\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        let request = RenderRequest {
+            kind: StageType::PoDiscussion,
+            answers: vec![],
+            logs_dir: None,
+        };
+        let _ = run_check(&fake, tmp.path());
+        let _ = run_jira_url(&fake, tmp.path());
+        let _ = run_render(&fake, tmp.path(), &request);
+        let _ = run_has_conversation(&fake, tmp.path(), "x");
+        let _ = run_link_check(&fake, tmp.path(), "x");
+        let _ = run_jail_requirements(&fake);
+        let expected = format!("{}\n", test_support::nick_bin().display()).repeat(6);
+        assert_eq!(fs::read_to_string(&record).unwrap(), expected);
     }
 
     /// Moving the crate without fixing the path breaks the agents: this pins it to

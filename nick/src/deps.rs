@@ -4,6 +4,13 @@
 //! stops the nick: the status bar says what is missing and what stops working. Without claude no
 //! agent opens (app.rs refuses before the launcher). Without the jail the nick does not turn it
 //! off: a project with `JAIL_ENABLED="true"` keeps the error of `jail_check`.
+//!
+//! The jail is also judged by `bin/nick-agent --jail-requirements` (NS-75, run once by main.rs):
+//! when it says something is missing or out of date, the status bar shows the detected system
+//! and each such line with its command (`JailState::Broken`) in the place of the generic phrase,
+//! which also catches an ai-jail in the PATH but out of the supported version. When the launcher
+//! does not answer as expected (`JailState::Unknown`), the warning is the one of the PATH, as
+//! before: it never goes away because of a failure of the launcher.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -47,6 +54,53 @@ impl Default for Deps {
     }
 }
 
+/// What `bin/nick-agent --jail-requirements` said about the jail of this machine (NS-75).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JailState {
+    /// No answer, or not the one of `jail_print_requirements`: the PATH decides.
+    Unknown,
+    /// No line `[falta]` nor `[atualizar]`: the jail works here.
+    Ok,
+    /// The text of the status bar: the detected system and each `[falta]`/`[atualizar]` line
+    /// with its command, joined by " · ".
+    Broken(String),
+}
+
+/// The header of `jail_print_requirements` (lib/jail/jail.sh) and the system after it.
+const REQUIREMENTS_HEADER: &str = "Requisitos da jail";
+const REQUIREMENTS_SYSTEM: &str = "sistema detectado: ";
+
+impl JailState {
+    /// Reads the lines of `--jail-requirements` (`launch::run_jail_requirements`): without them,
+    /// or without the header of `jail_print_requirements` as the first line, `Unknown`.
+    pub fn from_requirements(lines: Option<Vec<String>>) -> JailState {
+        let Some(lines) = lines else {
+            return JailState::Unknown;
+        };
+        let Some(header) = lines
+            .first()
+            .filter(|line| line.starts_with(REQUIREMENTS_HEADER))
+        else {
+            return JailState::Unknown;
+        };
+        let problems: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| line.starts_with("[falta]") || line.starts_with("[atualizar]"))
+            .collect();
+        if problems.is_empty() {
+            return JailState::Ok;
+        }
+        let system = header
+            .split_once(REQUIREMENTS_SYSTEM)
+            .map_or("não identificado", |(_, system)| system.trim());
+        JailState::Broken(format!(
+            "A jail não funciona nesta máquina (sistema detectado: {system}): {}",
+            problems.join(" · ")
+        ))
+    }
+}
+
 impl Deps {
     /// Looks each program up in `path`.
     pub fn check(path: Option<&OsStr>) -> Deps {
@@ -58,33 +112,49 @@ impl Deps {
         }
     }
 
-    /// The warning of the status bar when something is missing (None when nothing is).
-    pub fn warning(&self) -> Option<String> {
+    /// The warning of the status bar when something is missing (None when nothing is). With the
+    /// jail judged by its requirements (`jail` not `Unknown`), ai-jail and bwrap leave the list
+    /// of the PATH: a broken jail shows its requirements instead, ending with " · Veja o
+    /// INSTALL.md." (no period right after a command, which would be copied with it).
+    pub fn warning(&self, jail: &JailState) -> Option<String> {
+        let by_path = *jail == JailState::Unknown;
         let missing: Vec<&str> = [
             (self.claude, "claude"),
             (self.envsubst, "envsubst"),
-            (self.ai_jail, "ai-jail"),
-            (self.bwrap, "bwrap"),
+            (self.ai_jail || !by_path, "ai-jail"),
+            (self.bwrap || !by_path, "bwrap"),
         ]
         .into_iter()
         .filter(|(found, _)| !found)
         .map(|(_, name)| name)
         .collect();
-        if missing.is_empty() {
+        let broken = match jail {
+            JailState::Broken(text) => Some(text),
+            _ => None,
+        };
+        if missing.is_empty() && broken.is_none() {
             return None;
         }
-        let mut text = format!("Faltam no PATH: {}.", missing.join(", "));
+        let mut parts: Vec<String> = Vec::new();
+        if !missing.is_empty() {
+            parts.push(format!("Faltam no PATH: {}.", missing.join(", ")));
+        }
         if !self.claude {
-            text.push_str(" Sem o claude, o nick não abre agentes.");
+            parts.push("Sem o claude, o nick não abre agentes.".into());
         }
         if !self.envsubst {
-            text.push_str(" Sem o envsubst (pacote gettext), o prompt não é montado.");
+            parts.push("Sem o envsubst (pacote gettext), o prompt não é montado.".into());
         }
-        if !self.ai_jail || !self.bwrap {
-            text.push_str(" Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\".");
+        if by_path && (!self.ai_jail || !self.bwrap) {
+            parts.push(
+                "Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\".".into(),
+            );
         }
-        text.push_str(" Veja o INSTALL.md.");
-        Some(text)
+        match broken {
+            Some(text) => parts.push(format!("{text} · Veja o INSTALL.md.")),
+            None => parts.push("Veja o INSTALL.md.".into()),
+        }
+        Some(parts.join(" "))
     }
 }
 
@@ -186,42 +256,173 @@ mod tests {
 
     #[test]
     fn nothing_missing_means_no_warning() {
-        assert_eq!(Deps::default().warning(), None);
-        assert_eq!(deps(true, true, true, true).warning(), None);
+        for jail in [JailState::Unknown, JailState::Ok] {
+            assert_eq!(Deps::default().warning(&jail), None, "{jail:?}");
+            assert_eq!(
+                deps(true, true, true, true).warning(&jail),
+                None,
+                "{jail:?}"
+            );
+        }
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    const ARCH_OK: &str = "Requisitos da jail (JAIL_ENABLED=\"true\") — sistema detectado: Linux (Arch)\n  \
+         [ok]    ai-jail 3.5.0\n  [ok]    bwrap (bubblewrap)\nVersão suportada do ai-jail: 3.2.0 ou mais \
+         nova da série 3.x.\nO nick não instala nada: rode os comandos acima você mesmo.\n";
+    const ARCH_BROKEN: &str = "Requisitos da jail (JAIL_ENABLED=\"true\") — sistema detectado: Linux \
+         (Arch)\n  [atualizar] ai-jail 2.14.0  →  yay -S ai-jail-bin\n  [falta] bwrap (bubblewrap)  \
+         →  sudo pacman -S bubblewrap\nVersão suportada do ai-jail: 3.2.0 ou mais nova da série \
+         3.x.\nO nick não instala nada: rode os comandos acima você mesmo.\n";
+
+    #[test]
+    fn the_state_of_the_jail_comes_from_the_requirement_lines() {
+        assert_eq!(JailState::from_requirements(None), JailState::Unknown);
+        assert_eq!(
+            JailState::from_requirements(Some(lines(ARCH_OK))),
+            JailState::Ok
+        );
+        assert_eq!(
+            JailState::from_requirements(Some(lines(ARCH_BROKEN))),
+            JailState::Broken(
+                "A jail não funciona nesta máquina (sistema detectado: Linux (Arch)): \
+                 [atualizar] ai-jail 2.14.0  →  yay -S ai-jail-bin · [falta] bwrap (bubblewrap)  →  \
+                 sudo pacman -S bubblewrap"
+                    .into()
+            )
+        );
+        // Only ai-jail missing.
+        let missing = "Requisitos da jail (JAIL_ENABLED=\"true\") — sistema detectado: Linux (Debian/Ubuntu)\n  \
+             [falta] ai-jail  →  cargo install --locked ai-jail\n  [ok]    bwrap (bubblewrap)\n";
+        assert_eq!(
+            JailState::from_requirements(Some(lines(missing))),
+            JailState::Broken(
+                "A jail não funciona nesta máquina (sistema detectado: Linux (Debian/Ubuntu)): \
+                 [falta] ai-jail  →  cargo install --locked ai-jail"
+                    .into()
+            )
+        );
+        // An output that is not the one of jail_print_requirements is not trusted: the text of
+        // the PATH stays.
+        for text in ["", "\n", "qualquer coisa\n", "  [falta] ai-jail  →  x\n"] {
+            assert_eq!(
+                JailState::from_requirements(Some(lines(text))),
+                JailState::Unknown,
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
-    fn the_warning_lists_what_is_missing_and_what_stops_working() {
+    fn a_broken_jail_shows_the_requirements_in_the_place_of_the_generic_phrase() {
+        let broken = JailState::from_requirements(Some(lines(ARCH_BROKEN)));
+        let expected_jail = "A jail não funciona nesta máquina (sistema detectado: Linux (Arch)): \
+             [atualizar] ai-jail 2.14.0  →  yay -S ai-jail-bin · [falta] bwrap (bubblewrap)  →  \
+             sudo pacman -S bubblewrap · Veja o INSTALL.md.";
+        // bwrap out of the PATH: no "Faltam no PATH" for the jail, the requirements instead.
         assert_eq!(
-            deps(false, true, true, true).warning().as_deref(),
+            deps(true, true, true, false).warning(&broken).as_deref(),
+            Some(expected_jail)
+        );
+        // ai-jail in the PATH but out of the supported version (no warning before NS-75).
+        assert_eq!(
+            deps(true, true, true, true).warning(&broken).as_deref(),
+            Some(expected_jail)
+        );
+        // claude and envsubst keep their phrases and their order; the INSTALL.md stays at the end.
+        assert_eq!(
+            deps(false, false, false, false).warning(&broken).as_deref(),
+            Some(
+                format!(
+                    "Faltam no PATH: claude, envsubst. Sem o claude, o nick não abre agentes. Sem \
+                     o envsubst (pacote gettext), o prompt não é montado. {expected_jail}"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_working_jail_leaves_only_claude_and_envsubst() {
+        assert_eq!(
+            deps(false, true, true, true)
+                .warning(&JailState::Ok)
+                .as_deref(),
             Some(
                 "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
                  Veja o INSTALL.md."
             )
         );
         assert_eq!(
-            deps(true, false, true, true).warning().as_deref(),
+            deps(true, false, true, true)
+                .warning(&JailState::Ok)
+                .as_deref(),
+            Some(
+                "Faltam no PATH: envsubst. Sem o envsubst (pacote gettext), o prompt não é \
+                 montado. Veja o INSTALL.md."
+            )
+        );
+    }
+
+    #[test]
+    fn without_the_requirements_the_jail_warning_is_the_one_of_the_path() {
+        // The launcher did not run (or said something unexpected): the warning never goes away.
+        assert_eq!(
+            deps(true, true, false, false)
+                .warning(&JailState::Unknown)
+                .as_deref(),
+            Some(
+                "Faltam no PATH: ai-jail, bwrap. Sem a jail, só abrem agentes os projetos com \
+                 JAIL_ENABLED=\"false\". Veja o INSTALL.md."
+            )
+        );
+    }
+
+    #[test]
+    fn the_warning_lists_what_is_missing_and_what_stops_working() {
+        assert_eq!(
+            deps(false, true, true, true)
+                .warning(&JailState::Unknown)
+                .as_deref(),
+            Some(
+                "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
+                 Veja o INSTALL.md."
+            )
+        );
+        assert_eq!(
+            deps(true, false, true, true)
+                .warning(&JailState::Unknown)
+                .as_deref(),
             Some(
                 "Faltam no PATH: envsubst. Sem o envsubst (pacote gettext), o prompt não é \
                  montado. Veja o INSTALL.md."
             )
         );
         assert_eq!(
-            deps(true, true, false, true).warning().as_deref(),
+            deps(true, true, false, true)
+                .warning(&JailState::Unknown)
+                .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail. Sem a jail, só abrem agentes os projetos com \
                  JAIL_ENABLED=\"false\". Veja o INSTALL.md."
             )
         );
         assert_eq!(
-            deps(true, true, false, false).warning().as_deref(),
+            deps(true, true, false, false)
+                .warning(&JailState::Unknown)
+                .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail, bwrap. Sem a jail, só abrem agentes os projetos com \
                  JAIL_ENABLED=\"false\". Veja o INSTALL.md."
             )
         );
         assert_eq!(
-            deps(false, false, false, false).warning().as_deref(),
+            deps(false, false, false, false)
+                .warning(&JailState::Unknown)
+                .as_deref(),
             Some(
                 "Faltam no PATH: claude, envsubst, ai-jail, bwrap. Sem o claude, o nick não \
                  abre agentes. Sem o envsubst (pacote gettext), o prompt não é montado. Sem a \

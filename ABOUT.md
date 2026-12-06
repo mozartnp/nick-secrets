@@ -31,6 +31,15 @@ conteúdo voltado a ele, e trocar isso pra inglês só atrapalharia sem ganho re
 
 ## Qualidade de código bash
 
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
+> `auto_scrum/auto_scrum.sh` e o `prototype/panel/` saíram do repositório. O Rust fica só na
+> casca `nick`, em `nick/`. A cópia de sabotagem leva `Makefile`, `tests/`, `install/`,
+> `auto_scrum/prompt.sh`, `auto_scrum/templates/`, `auto_scrum/tests/` (com o `test_prompt.sh`),
+> `bin/`, `lib/`, `README.md` e `INSTALL.md` (lidos pelo teste README e INSTALL × helper de
+> `lib/tests/test_jail.sh`), `LICENSE`, `.gitignore` (lido por `tests/test_gitignore.sh`) e
+> `nick/` sem `nick/target/`, com um `git init`. Não há mais `auto_scrum/logs/` para deixar de
+> fora, e nenhuma suíte usa um `LOGS_DIR` real.
+
 As ferramentas e as bibliotecas do nick (`lib/`, `bin/nick-init`, `bin/nick-agent`, `auto_scrum`)
 e o instalador (`install/install.sh`, NS-52) são em bash. O
 Rust entra em dois lugares, com regras próprias: a casca `nick`, em `nick/` (ver a regra de
@@ -129,6 +138,11 @@ Se o agente ignorar a regra e tentar `rm -rf`, o deny recusa e a instrução do 
 parar e perguntar ("Instrução de não contornar uma recusa (NS-41)").
 
 ## Testes: `make test` e `tests/run_all.sh`
+
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): a suíte
+> `auto_scrum/tests/test_auto_scrum.sh` saiu com o script; no lugar vieram
+> `auto_scrum/tests/test_prompt.sh`, `tests/test_gitignore.sh` e `tests/test_legacy_refs.sh` (a
+> guarda de referências mortas), achadas pelo `tests/run_all.sh` sozinhas.
 
 `make test` na raiz roda todas as suítes do repositório. A lógica fica em `tests/run_all.sh`,
 e o `Makefile` só o chama. As regras:
@@ -1136,6 +1150,10 @@ checagens.
 
 ## Código compartilhado entre ferramentas (`lib/`)
 
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
+> `auto_scrum.sh` saiu; hoje quem carrega a `lib/` são o `bin/nick-agent` e o `bin/nick-init`. A
+> integração do lançamento é testada em `bin/tests/test_nick_agent.sh`.
+
 O `nick_secrets` vai ter outras ferramentas com IA além do `auto_scrum`, e elas leem o mesmo
 `.nick/nick.conf`. O que é genérico entre elas mora em `lib/`, com as suítes de teste em
 `lib/tests/` (todas lá, inclusive a de uma biblioteca em subdiretório). **Convenção de
@@ -1425,6 +1443,12 @@ retomada (NS-39), o tipo não é gravado, e quem decide é a etapa (`--stage dev
 mesma linha do launcher (`exec_claude`).
 
 ## Sandbox do agente com ai-jail (`JAIL_ENABLED`)
+
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
+> `--requisitos-jail` do script virou o modo interno `bin/nick-agent --jail-requirements` (mesma
+> saída, do `jail_print_requirements`), e o nick o roda ao abrir para mostrar na barra de baixo
+> o que falta ou precisa de atualização, com o comando. Os requisitos estão documentados na
+> seção "Requisitos da jail (opcional)" do `INSTALL.md`.
 
 > **Mudou no NS-57** (seção "Rust no projeto: liberar e prender a jail de um agente (NS-57)"): a
 > jail do projeto pode ser desligada **para um agente** pela TUI (`l` no nó dele), sempre com uma
@@ -2272,6 +2296,10 @@ mora no repositório do projeto alvo. O MCP fica restrito ao PO porque é ali qu
 do pedido acontece; o Tech Leader trabalha em cima do texto já produzido.
 
 ## Rust no projeto: protótipo do painel (NS-29)
+
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
+> `prototype/panel/` foi removido do repositório. Esta seção fica como histórico; os achados
+> dele vivem nos testes da casca (`nick/src/keys.rs`, `nick/src/agent_session.rs`).
 
 `prototype/panel/` é um **protótipo descartável** do épico NS-28 ("nick como programa"). O
 binário Rust `nick-panel` (ratatui + crossterm, portable-pty, vt100 + tui-term) mostra uma
@@ -3190,6 +3218,12 @@ Code, não roda dentro da jail do nick. O roteiro fica em `.nick/docs/NS-34/veri
 para o analista executar fora dela.
 
 ## Rust no projeto: etapas do auto_scrum na casca `nick` (NS-35)
+
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): acabou a
+> convivência com o `auto_scrum.sh`, que saiu do repositório. O diferencial (o mesmo log e o
+> mesmo argv do script) passou a comparar o log com o `render_prompt` do `prompt.sh` e o argv
+> com esqueletos literais capturados antes da remoção. O `prompt.sh` não tem mais pasta de logs
+> padrão: o `--render` exige o `NICK_PROMPT_LOGS_DIR`.
 
 > **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
 > (NS-67)"): o "Assunto para discutir" (PO Conversar), a "Descrição extra" (PO Jira e PO Sentry) e o
@@ -5480,6 +5514,10 @@ README não mudou (regra "README genérico").
 
 ## Rust no projeto: instalador local (NS-52)
 
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
+> `auto_scrum.sh` e o `auto_scrum/logs/` não existem mais (os logs antigos foram apagados); os
+> logs de prompt ficam só no state dir.
+
 A fatia F6a do épico NS-28: `make install`/`make uninstall` instalam o nick num prefixo (padrão
 `~/.local`, sem `sudo`), e o nick instalado roda sem o checkout.
 
@@ -7530,6 +7568,9 @@ comportamento:
 
 ## Licença: GPL-3.0-only e checagem das dependências (NS-74)
 
+> **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
+> `prototype/panel/` saiu do repositório; o único crate é o `nick/`.
+
 **A licença.** O nick é distribuído sob a GNU General Public License versão 3, e só essa versão
 (`GPL-3.0-only`): o `LICENSE` da raiz tem o texto integral da FSF, sem alterações (o teste
 confere o `sha256sum`), o `[package]` do `nick/Cargo.toml` tem `license = "GPL-3.0-only"`, e o
@@ -7621,3 +7662,103 @@ desenvolvimento, com a lista de licenças mantida à mão.
 **Fora do escopo:** cabeçalho de licença em cada arquivo, o `PKGBUILD` (F6b), a lista das
 licenças de terceiros distribuída junto, e a seção de licença do `man nick` (fica para o NS-58,
 que ainda não entregou o `man/nick.1`).
+
+## Remoção do `auto_scrum.sh` e do protótipo (NS-75)
+
+O NS-75 tirou do repositório o `auto_scrum/auto_scrum.sh`, a ferramenta original, desde o começo
+do projeto (`222de53`): o script de linha de comando com o menu, as perguntas com `read` e o
+lançamento do `claude` sem a TUI. Saíram junto a suíte dele (`auto_scrum/tests/test_auto_scrum.sh`)
+e a pasta `auto_scrum/logs/` (com os logs de prompt que o script gravava, apagados com o aval do
+usuário). Também saiu o que sobrou do NS-29, o protótipo descartável do painel,
+`prototype/panel/` (com o `target/` não versionado). Desde o NS-35 o nick abre as etapas
+pelo `bin/nick-agent`, com o mesmo `prompt.sh`, então o script só servia de oráculo nos testes.
+O `.gitignore` perdeu as linhas `auto_scrum/logs/*.md` e `prototype/panel/target/`.
+
+**Para rodar uma etapa sem a TUI**, faça checkout do último commit que ainda tem o script:
+`79294a46fc7e131992aeb445bf72c3bdfef6de6b` (o merge do NS-74). Não há caminho de volta no código
+atual: o `bin/nick-agent` é interno do nick.
+
+Decisões:
+
+- **D2. O `prompt.sh` não tem pasta de logs padrão.** O `PROMPT_LOGS_DIR` (que apontava para
+  `auto_scrum/logs/` quando o `NICK_PROMPT_LOGS_DIR` faltava) saiu. A função nova
+  `prompt_logs_dir` imprime o `NICK_PROMPT_LOGS_DIR` quando ele é absoluto; senão, escreve no
+  stderr "Erro: o NICK_PROMPT_LOGS_DIR, a pasta dos logs do prompt, não foi informado ou não é um
+  caminho absoluto. Quem roda o --render é o nick, que sempre informa essa variável." e retorna 1,
+  sem `exit` (a regra de biblioteca). Só o `--render` a chama, antes do `mkdir`, e sai com 1 sem
+  gravar nada. Carregar o `prompt.sh` sem a variável continua silencioso. O nick sempre a informa
+  (NS-52), então nada muda no uso; um teste que esquecesse a variável gravava no repositório, e
+  agora falha.
+- **D3. O `--requisitos-jail` virou o modo interno `bin/nick-agent --jail-requirements`.** Imprime
+  o `jail_print_requirements` (fonte única dos requisitos) e sai com 0: não lê configuração, não
+  roda o `jail_check`, não chama o `claude` (só o `ai-jail --version`), não grava nada e recusa
+  argumento a mais com o erro de uso. A saída é byte a byte a da função (teste com o mesmo `PATH`).
+- **D4. O nick mostra os requisitos da jail na barra de baixo, ao abrir.** O `main.rs` roda o
+  `--jail-requirements` uma vez (`launch::run_jail_requirements`, junto com o `Deps::check`), e o
+  `deps::JailState` lê a saída: sem resposta, ou sem o cabeçalho "Requisitos da jail" na 1ª
+  linha, `Unknown`; sem linha `[falta]`/`[atualizar]`, `Ok`; senão `Broken` com o texto "A jail não
+  funciona nesta máquina (sistema detectado: <sistema>): <linha> · <linha>". O separador entre as
+  linhas é ` · ` (a barra é uma linha só, com quebra por palavra). O `Deps::warning` recebe o
+  estado:
+  - `Unknown` (o launcher não rodou, ou a saída não era a esperada): o texto de antes, igual
+    byte a byte ("Faltam no PATH: ... Sem a jail, só abrem agentes..."). O aviso nunca some por
+    falha do launcher.
+  - `Ok` ou `Broken`: o ai-jail e o bwrap **saem** da lista "Faltam no PATH" (que fica só com o
+    claude e o envsubst, com as mesmas frases e a mesma ordem), porque a jail já foi julgada
+    pelos requisitos, que dizem o que falta com o comando. Com `Broken`, o texto dos requisitos
+    entra no lugar da frase genérica e o aviso termina em " · Veja o INSTALL.md." — com ` · ` e
+    não com ponto, para o comando da última linha não sair com um ponto colado quando for copiado.
+  - Novidade: um ai-jail no `PATH` mas fora da versão suportada (`[atualizar]`) passa a avisar
+    ao abrir; antes só avisava ao abrir um agente com a jail ligada.
+  - Prazo (review do NS-75): o nick espera o `--jail-requirements` por no máximo
+    `launch::JAIL_REQUIREMENTS_TIMEOUT` (3 s). O launcher roda num grupo de processos próprio, e
+    no estouro o grupo inteiro (o bash e o `ai-jail --version`) leva SIGKILL e a resposta vira
+    `Unknown`: um ai-jail que trava nunca prende o nick numa tela vazia. O `jail_check` não mudou.
+
+  A jail que falha no `jail_check` de um projeto (`g`, `--check`) não mudou: o erro termina com
+  os requisitos, e o alerta mostra o stderr inteiro (testes novos no bash e no Rust conferem).
+- **D5. Os testes que usavam o script como oráculo ganharam outro, sem perder cobertura.** O log
+  do `--render` é comparado byte a byte com o `render_prompt` do `prompt.sh`, rodado num bash à
+  parte com a configuração pelo `config_load` e as respostas escritas no teste (não as do
+  launcher nem as da casca), para os 8 tipos × a matriz de flags (`bin/tests/test_nick_agent.sh`)
+  e para o mapeamento campo → argumento da casca (`nick/tests/stages.rs`, com os épicos e o link do
+  Jira). O oráculo é um só, `bin/tests/fixtures/render_oracle.sh` (as respostas em
+  `ORACLE_TITLE`, `ORACLE_DESCRIPTION`, `ORACLE_JIRA_ID`, `ORACLE_JIRA_LINK`, `ORACLE_SENTRY_LINK` e
+  `ORACLE_PLAN_PATH`), chamado pelas duas suítes. O argv do `claude` e as opções do `ai-jail`
+  viraram **esqueletos literais**, capturados do script antes da remoção
+  (`.nick/docs/NS-75/literais_capturados.txt`, 41 casos), em `bin/tests/fixtures/argv/` (um
+  argumento por linha, lidos pelas duas suítes), com marcadores para os valores longos
+  (`<regras>`, `<aviso>`, `<prompt>`, `<hosts padrão>`) trocados no teste. Os
+  menus de antes (os rótulos do `choose_type` com cada par de flags) também viraram literais
+  (`nick/src/stages.rs`). O `jira_id_valid` do Rust é comparado com o do `prompt.sh`.
+- **D6. Guarda de referências mortas.** `tests/test_legacy_refs.sh` falha se `README.md`,
+  `INSTALL.md`, `Makefile`, `lib/`, `bin/`, `install/` ou `nick/src/` citarem `auto_scrum.sh` ou
+  `--requisitos-jail`, com controle positivo numa cópia. O `ABOUT.md` (histórico), a `.nick/` e o
+  `nick/target/` ficam de fora.
+
+As seções da suíte do script que ainda valiam foram migradas: a montagem do prompt para
+`auto_scrum/tests/test_prompt.sh` (com os testes novos do `prompt_logs_dir`), o leitor da
+configuração (`config_load`, a chave nova e "nenhuma chave concreta na lib") para
+`lib/tests/test_keys.sh`, e os `.gitignore` para `tests/test_gitignore.sh`. O que era do
+`main()` do script (menu, perguntas com `read`, ordem das checagens, `--init`/`--projeto`) saiu
+com ele: o equivalente do nick já tem teste no `bin/tests/test_nick_agent.sh` e na casca, e as
+lacunas achadas viraram testes novos lá (regras do `claude` ausentes, vazias ou ilegíveis pelo
+launcher, portas inválidas com a jail ligada, chaves da jail inválidas com a jail desligada, o
+plano informado no Desenvolvimento e o padrão no Review). Os textos do `nick.conf`
+(`lib/config/keys.sh`) passaram a apontar para a seção "Requisitos da jail (opcional)" do
+`INSTALL.md` e a dizer o que o nick faz ("o nick não abre o agente e mostra o erro"), no lugar de
+"o auto_scrum para"; os comandos de instalação agora aparecem também no `INSTALL.md` (o teste
+README × helper confere os dois).
+
+**Impactos negativos (aceitos):**
+
+- Não há mais como rodar uma etapa sem a TUI no código atual (só pelo checkout do hash acima).
+- Os logs de prompt antigos do `auto_scrum/logs/` foram apagados.
+- Os `.nick/nick.conf` que já existem mantêm os comentários antigos (citando o script) até
+  serem regerados pelo `bin/nick-init`: o leitor não muda comentário.
+- O nick passa a rodar um bash e um `ai-jail --version` a mais ao abrir (no máximo 3 s).
+- Os esqueletos literais do argv e os menus literais precisam ser atualizados à mão quando o
+  lançamento ou o menu mudarem de propósito (antes, o script era a referência viva).
+- Dois testes e2e do NS-52 (`nick/tests/agent.rs`, sem ai-jail e bwrap no `PATH`) conferiam o
+  texto antigo da jail na barra; passaram a conferir o texto dos requisitos. O caso do `PATH`
+  vazio (o launcher nem roda) continua com o texto antigo, e prova o fallback.

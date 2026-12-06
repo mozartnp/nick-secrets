@@ -1,13 +1,14 @@
 # shellcheck shell=bash
 #
 # prompt.sh: the prompt assembly of the auto_scrum stages (NS-35), loaded with source by
-# auto_scrum.sh and by bin/nick-agent (the launcher of the agents of the nick shell), so both
-# build the same prompt byte for byte: the answers and the blocks the templates use, the blocks
-# built from the project flags (build_*_blocks, run by build_prompt_blocks), the templates
-# expanded by envsubst and the exchange block at the end (render_prompt), plus jira_id_valid
-# and warn_legacy_plan, which the answers go through, and the notice of a resumed agent whose
-# ticket changed its ID (resume_id_notice, NS-39). The functions were moved from
-# auto_scrum.sh without changing a line of their bodies.
+# bin/nick-agent (the launcher of the agents of the nick shell): the answers and the blocks the
+# templates use, the blocks built from the project flags (build_*_blocks, run by
+# build_prompt_blocks), the templates expanded by envsubst and the exchange block at the end
+# (render_prompt), plus jira_id_valid and warn_legacy_plan, which the answers go through, the
+# notice of a resumed agent whose ticket changed its ID (resume_id_notice, NS-39) and the dir of
+# the prompt logs (prompt_logs_dir, NS-75). The functions came from the old command-line script
+# of the auto_scrum without changing a line of their bodies; that script was removed in the
+# NS-75 (ABOUT.md).
 #
 # Not a library of lib/, on purpose (ABOUT.md, "Rust no projeto: etapas do auto_scrum na casca
 # `nick` (NS-35)"): the build_*_blocks read and write the globals of the caller (the config keys
@@ -19,8 +20,7 @@
 # it reads (STACK_DESCRIPTION, SENTRY_ENABLED, PERMISSION_ENABLED, PRODUCTION_ENABLED and
 # TDD_ENABLED) are the caller's globals, written by config_load.
 
-# The answers of the stage questions (ask_questions_* in auto_scrum.sh, or the --render
-# arguments of bin/nick-agent).
+# The answers of the stage questions (the --render arguments of bin/nick-agent).
 TITLE=""
 DESCRIPTION=""
 JIRA_ID=""
@@ -54,27 +54,35 @@ EXCHANGE_DIR="$CONFIG_EXCHANGE_DIR_NAME"
 # Docs dir: plan, review and validation screenshots of each ticket, in $NICK_DOCS_DIR/<ID>/
 # (created by the agent when it writes there).
 NICK_DOCS_DIR="$CONFIG_DOCS_DIR_NAME"
-# The templates of the stages (auto_scrum/templates/<type>.md) and the dir of the prompt logs
-# (auto_scrum/logs/), next to this file, absolute (the cd runs in the subshell of $(...), and its
-# output, which exists with CDPATH set, goes to /dev/null). auto_scrum.sh keeps its own
-# TEMPLATES_DIR and LOGS_DIR (its tests override LOGS_DIR); bin/nick-agent uses these.
-# NICK_PROMPT_LOGS_DIR, when absolute, replaces the logs dir: the tests of bin/nick-agent and of
-# the nick shell point it at a temporary dir, so a test never writes in auto_scrum/logs/ (which
-# has real data). A relative or empty value is ignored.
+# The templates of the stages (auto_scrum/templates/<type>.md), next to this file, absolute (the
+# cd runs in the subshell of $(...), and its output, which exists with CDPATH set, goes to
+# /dev/null). There is no default dir for the prompt logs (NS-75): the logs go where
+# NICK_PROMPT_LOGS_DIR says (prompt_logs_dir).
 # shellcheck disable=SC2034
 # Used by bin/nick-agent, which loads this file (shellcheck checks this file alone).
 PROMPT_TEMPLATES_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" > /dev/null && pwd)/templates"
-PROMPT_LOGS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" > /dev/null && pwd)/logs"
-# shellcheck disable=SC2034
-# Used by bin/nick-agent (see above).
-case "${NICK_PROMPT_LOGS_DIR:-}" in
-  /*) PROMPT_LOGS_DIR="$NICK_PROMPT_LOGS_DIR" ;;
-esac
+
+# prompt_logs_dir: prints the dir of the prompt logs, NICK_PROMPT_LOGS_DIR, and returns 0 when it
+# is an absolute path. Otherwise (unset, empty or relative) prints nothing on stdout, a clear
+# message on stderr and returns 1, without exit (the caller decides). Read only where a log is
+# written (the --render of bin/nick-agent), never on load: the nick always sets the variable (a
+# dir outside the repository), and before NS-75 a missing one sent the logs to auto_scrum/logs/
+# (NS-75, ABOUT.md).
+prompt_logs_dir() {
+  case "${NICK_PROMPT_LOGS_DIR:-}" in
+    /*)
+      printf '%s\n' "$NICK_PROMPT_LOGS_DIR"
+      return 0
+      ;;
+  esac
+  echo "Erro: o NICK_PROMPT_LOGS_DIR, a pasta dos logs do prompt, não foi informado ou não é um caminho absoluto. Quem roda o --render é o nick, que sempre informa essa variável." >&2
+  return 1
+}
 
 # jira_id_valid <id>: returns 0 when <id> can name the ticket's docs dir ($NICK_DOCS_DIR/<id>/),
 # 1 otherwise, with no output. Refuses any /, any .., exactly ".", any whitespace and any
 # control character ([:cntrl:] and not [:print:], so an accent isn't refused under LC_ALL=C —
-# same reason as config_warn_invalid_toggle). Empty is read_required's job.
+# same reason as config_warn_invalid_toggle). Empty is the caller's job (a required answer).
 jira_id_valid() {
   case "$1" in
     "" | . | */* | *..* | *[[:space:]]* | *[[:cntrl:]]*) return 1 ;;
@@ -112,8 +120,8 @@ build_stack_blocks() {
 #   - SENTRY_BLOCK_TL tells the Tech Leader to carry that reference into the plan.
 # The instructions to fetch the issue via the Sentry MCP and the fallback when that fails
 # live as fixed text in po_sentry.md, the only template that has a Sentry link as input.
-# SENTRY_ENABLED's other effect, showing that entry point in the menu, is read directly in
-# choose_type().
+# SENTRY_ENABLED's other effect, making that entry point available, is read by the caller
+# (type_available in bin/nick-agent).
 build_sentry_blocks() {
   if [ "$SENTRY_ENABLED" = "true" ]; then
     SENTRY_BLOCK_PO='- Se o pedido tiver relação com Sentry ou outro link de erro externo, referencie-o no
@@ -270,7 +278,7 @@ As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço."
 
 
 # build_prompt_blocks: builds every block of the prompt from the project flags, in the order
-# main() of auto_scrum.sh always called them: build_po_blocks after the sentry, permission and
+# the prompt was always built: build_po_blocks after the sentry, permission and
 # production blocks it embeds, and build_tech_leader_blocks after build_tdd_blocks.
 build_prompt_blocks() {
   build_stack_blocks

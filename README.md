@@ -6,9 +6,8 @@ Ferramentas pessoais de automação do dia a dia.
 
 `nick` é a casca das ferramentas: uma TUI (como o `htop`) com uma árvore à esquerda, como o
 explorador do VS Code (módulo > projeto > ticket > agente), e à direita o painel do que está
-selecionado. Por enquanto o único módulo é o auto_scrum, e a TUI cadastra projetos e mantém a
-lista de tickets de cada um. O resto do fluxo continua no
-`auto_scrum.sh` (abaixo).
+selecionado. Por enquanto o único módulo é o auto_scrum (abaixo): a TUI cadastra projetos, mantém
+a lista de tickets de cada um e abre os agentes de cada etapa.
 
 Para instalar, rode na raiz do repositório (sem `sudo`):
 
@@ -33,9 +32,9 @@ onde ele é aberto não muda nada. As teclas de cada item da árvore aparecem no
   existem em `.nick/docs/<ID>/`; os agentes do ticket ficam abaixo dele na árvore. Os tickets ficam só no banco do nick:
   a única ação que mexe no projeto é a troca do ID, que renomeia a pasta `.nick/docs/<ID>/`
   (sem nunca sobrescrever outra).
-- **Agentes:** a partir de um ticket, a TUI oferece os mesmos tipos de conversa do menu do
-  `auto_scrum`, faz as mesmas perguntas (a descrição longa abre no seu `$EDITOR`, ou no `nano`),
-  monta o mesmo prompt do script, mostra o prompt final e pede a confirmação antes de abrir. O
+- **Agentes:** a partir de um ticket, a TUI oferece os tipos de conversa do `auto_scrum`, faz
+  as perguntas da etapa (a descrição longa abre no seu `$EDITOR`, ou no `nano`), monta o prompt
+  pelos templates, mostra o prompt final e pede a confirmação antes de abrir. O
   `claude` abre num terminal embutido, ao lado da lista, na pasta do projeto e com a configuração
   dele: o agente roda na jail ou fora dela conforme o `JAIL_ENABLED` do `.nick/nick.conf` do
   projeto, e fora dela a TUI avisa no topo do terminal. Vários agentes, de tickets e projetos
@@ -59,7 +58,7 @@ onde ele é aberto não muda nada. As teclas de cada item da árvore aparecem no
   `~/.local/state/nick/nick.db` quando `XDG_STATE_HOME` não está definida.
 - **Logs dos prompts:** os prompts que o nick monta ficam em
   `$XDG_STATE_HOME/nick/logs/<projeto>-<id>/` (ou `~/.local/state/nick/logs/...`), uma pasta por
-  projeto. O `auto_scrum.sh` continua gravando os dele em `auto_scrum/logs/`.
+  projeto.
 - **Instalação e repositório:** o `nick` instalado pelo `make install` leva junto os arquivos de
   que precisa e não depende mais da pasta do repositório (pode movê-la ou apagá-la; para
   atualizar ou desinstalar, um clone novo serve, veja o [INSTALL.md](INSTALL.md)). Rodado de
@@ -69,79 +68,52 @@ onde ele é aberto não muda nada. As teclas de cada item da árvore aparecem no
 
 ### auto_scrum
 
-Script bash que automatiza a abertura de conversas no Claude Code para as 4 etapas de
-um fluxo de trabalho: **PO** (avaliar/criar ticket), **Tech Leader** (criar plano),
-**Desenvolvimento** e **Review**. Em vez de copiar/colar manualmente um prompt de
-template e preencher os dados na mão toda vez, o script pergunta os dados daquela
-etapa, monta o prompt final e já abre o `claude` com ele.
+As etapas de um fluxo de trabalho com o Claude Code: **PO** (avaliar/criar ticket), **Tech
+Leader** (criar plano), **Desenvolvimento** e **Review**. Em vez de copiar/colar um prompt de
+template e preencher os dados na mão toda vez, o nick pergunta os dados da etapa, monta o prompt
+final e abre o `claude` com ele (veja "Agentes", acima). Os templates ficam em
+`auto_scrum/templates/` e podem ser editados livremente; a montagem do prompt fica em
+`auto_scrum/prompt.sh`.
 
 #### Requisitos
 
-- [`claude`](https://claude.ai/code) no PATH.
-- `envsubst` (pacote `gettext` — geralmente já vem instalado; em Arch: `sudo pacman -S gettext`).
-- Um editor de texto no `$EDITOR` (fallback: `nano`).
-- Opcional, só para rodar o agente dentro do sandbox (`JAIL_ENABLED="true"`): ai-jail e, no
-  Linux, bubblewrap — veja a seção [Sandbox (ai-jail)](#sandbox-ai-jail).
+Os mesmos do nick (veja o [INSTALL.md](INSTALL.md)): o [`claude`](https://claude.ai/code) e o
+`envsubst` no PATH, e um editor de texto no `$EDITOR` (fallback: `nano`). Opcional, só para rodar
+o agente dentro do sandbox (`JAIL_ENABLED="true"`): ai-jail e, no Linux, bubblewrap — veja a
+seção [Requisitos da jail (opcional)](INSTALL.md#requisitos-da-jail-opcional) do INSTALL.md.
 
-#### Uso
-
-```bash
-./auto_scrum/auto_scrum.sh [--requisitos-jail]
-```
-
-Rode da raiz do projeto alvo (o diretório atual é o projeto).
-
-1. Configuração do projeto (stack e flags): vem do `.nick/nick.conf` do diretório atual (o
-   script mostra de onde carregou); sem ele o script para, dizendo como criá-lo. Veja "Stack
-   por projeto" abaixo.
-2. Escolha o tipo de conversa no menu (PO, Tech Leader, Desenvolvimento ou Review).
-3. Responda o roteiro de perguntas daquela etapa. Campos de descrição longa abrem
-   `$EDITOR` num arquivo temporário (salve e feche para continuar) — colar texto grande
-   direto no terminal buga a exibição, por isso a descrição sempre passa pelo editor.
-4. O prompt final é mostrado na tela e salvo em `auto_scrum/logs/<tipo>_<timestamp>.md`,
-   seguido de uma linha que diz se a jail está ativa ou desligada.
-5. Confirme (`s`/`N`) para abrir o `claude` com esse prompt em uma sessão nova, ou
-   cancele — o prompt gerado continua salvo no log.
+#### Como funciona
 
 Toda sessão do `claude` aberta pelo nick recebe um conjunto fixo de regras de permissão
 (ações bloqueadas e ações que pedem confirmação), sempre ativas, com ou sem jail. Elas ficam
-em `lib/claude/permissions.json`; sem esse arquivo, o script para antes de abrir o `claude`.
+em `lib/claude/permissions.json`; sem esse arquivo, o nick não abre o agente e mostra o erro.
 Um projeto que precise de uma ação bloqueada roda o `claude` fora do nick. Toda sessão também
 recebe a instrução de não contornar uma recusa dessas regras por outro caminho: o agente para e
 pergunta.
 
-O `auto_scrum` lê `JAIL_ENABLED` da configuração do projeto: com `"true"`, o `claude` de
-todas as etapas roda dentro do sandbox ai-jail, e o script para logo depois de carregar a
-configuração (antes de qualquer pergunta) se a jail não funcionar nesta máquina. Veja a
-seção [Sandbox (ai-jail)](#sandbox-ai-jail).
+O nick lê `JAIL_ENABLED` da configuração do projeto: com `"true"`, o `claude` de todas as etapas
+roda dentro do sandbox ai-jail, e o nick não abre o agente (e mostra o erro, com o que falta e
+como instalar) se a jail não funcionar nesta máquina. Veja a seção
+[Sandbox (ai-jail)](#sandbox-ai-jail).
 
-O menu termina com a opção **Sair (q)**: o número dela, ou `q`/`Q`, encerra o script sem
-fazer nada — nenhum log gravado, nada criado no projeto e o `claude` não é aberto.
-
-Cada etapa roda de forma independente (normalmente em terminais separados); não há
-encadeamento automático entre elas — por exemplo, depois do Review, quem decide se volta
-para o Desenvolvimento é o humano, lendo o resultado.
-
-`auto_scrum/logs/*.md` é gitignorado (é um registro de trabalho pessoal, não artefato
-do projeto). Os templates ficam em `auto_scrum/templates/` e podem ser editados
-livremente sem tocar no script.
+Cada etapa roda de forma independente; não há encadeamento automático entre elas — por
+exemplo, depois do Review, quem decide se volta para o Desenvolvimento é o humano, lendo o
+resultado.
 
 #### Stack por projeto
 
 Os prompts e o menu usam a configuração do projeto: a stack técnica (ex: "Django, DRF,
 PostgreSQL" ou "Rust, Actix") e flags opt-in que ligam ou desligam partes dos prompts e do
-menu. Essa configuração fica num lugar só: **`.nick/nick.conf` no diretório atual** (o
-projeto alvo, de onde o script é rodado). O script imprime
-`Configuração do projeto carregada de: <caminho>`. Só o diretório atual é olhado, não os
-diretórios pais. Sem `.nick/nick.conf`, o script para antes de qualquer pergunta, mostrando o
-comando que o cria (abaixo). Um `.nick.conf` antigo na raiz (sem o `.nick/nick.conf`) faz o
-script parar com o comando de migração — veja "Migração (`.nick/`)" abaixo.
+menu. Essa configuração fica num lugar só: **`.nick/nick.conf` na raiz do projeto alvo**. Só
+essa pasta é olhada, não as pastas acima dela. Sem `.nick/nick.conf`, o nick não abre o agente e
+mostra o comando que o cria (abaixo). Um `.nick.conf` antigo na raiz (sem o `.nick/nick.conf`)
+faz o nick parar com o comando de migração — veja "Migração (`.nick/`)" abaixo.
 
 O exemplo completo é o arquivo gerado pelo `bin/nick-init`: ele traz todas as chaves aceitas,
 com um comentário explicando cada uma. Uma linha preenchida fica assim:
 `STACK_DESCRIPTION="Django, DRF, PostgreSQL"`.
 
-Regra de formato: o arquivo **não é executado** — o script lê só linhas `CHAVE="valor"`
+Regra de formato: o arquivo **não é executado** — o nick lê só linhas `CHAVE="valor"`
 das chaves aceitas, com aspas duplas, sem aspas duplas dentro do valor e sem comentário no
 fim da linha (comentário em linha própria, começando com `#`, pode). O valor é usado
 literalmente (`$VAR`/`$(...)` não são expandidos). Qualquer outra linha é ignorada; uma
@@ -151,7 +123,7 @@ ou `CHAVE = "valor"`) é ignorada com um aviso mostrando o arquivo e o número d
 Duas regras valem além do formato:
 
 - **Toda chave aceita precisa estar no arquivo**, mesmo as que o projeto não usa. Se faltar
-  alguma, o script avisa no stderr, com o caminho do arquivo e as linhas a adicionar, e a
+  alguma, o nick avisa, com o caminho do arquivo e as linhas a adicionar, e a
   chave ausente vale como vazia. Uma linha comentada ou com outro nome não conta.
 - **As chaves `*_ENABLED` aceitam só `"true"`, `"false"` e `""`.** Qualquer outro valor (ex:
   `"TRUE"`, `"sim"`) mantém a chave no valor padrão dela (o comentário de cada chave no
@@ -174,12 +146,6 @@ já existem passam a receber o aviso de chaves ausentes, com a linha a adicionar
   já existir, pergunta antes de sobrescrever (responder N, ou fechar a entrada com Ctrl+D,
   cancela sem alterar nada, e aí nenhuma chave é perguntada). O destino é sempre o diretório
   atual, e o comando não aceita argumento.
-- `./auto_scrum/auto_scrum.sh --requisitos-jail` mostra o que a jail precisa nesta máquina
-  (ver [Sandbox (ai-jail)](#sandbox-ai-jail)) e sai, sem carregar configuração.
-- Só `--requisitos-jail` é reconhecido — qualquer outra flag dá erro claro em vez de ser
-  ignorada silenciosamente. As flags antigas de criar a configuração e de escolher o projeto
-  saíram do `auto_scrum` (veja "Migração (`auto_scrum/projects/`)" abaixo): usadas, dão erro
-  com o caminho do `bin/nick-init`.
 
 #### Pasta `.nick/` do projeto alvo
 
@@ -233,7 +199,7 @@ todo o time, e cada host ou porta liberado amplia o acesso do agente (ver
 **Migração (`.nick/`):** a configuração do projeto saiu de `.nick.conf` pra
 `.nick/nick.conf`, e os planos saíram de `docs/plans/<ID>_<resumo>.md` pra
 `.nick/docs/<ID>/plan.md`. O `.nick.conf` antigo não é mais lido: se ele existir sem o
-`.nick/nick.conf`, o script para antes de qualquer pergunta, com o comando de migração. Há
+`.nick/nick.conf`, o nick não abre o agente e mostra o comando de migração. Há
 dois caminhos, na raiz do projeto alvo:
 
 - **mover o arquivo**, mantendo os valores; na execução seguinte, ao confirmar o envio, o nick
@@ -248,21 +214,21 @@ dois caminhos, na raiz do projeto alvo:
   os valores do antigo pro novo e apagar o antigo.
 
 Faça commit do `.nick/nick.conf`, do `.nick/.gitignore` e da remoção do `.nick.conf` antigo
-(se ele era versionado). Com os dois arquivos, vale o novo, e o script avisa que o antigo pode
+(se ele era versionado). Com os dois arquivos, vale o novo, e o nick avisa que o antigo pode
 ser apagado. Os planos de `docs/plans/` não são migrados: no Desenvolvimento e no Review,
-quando `.nick/docs/<ID>/plan.md` não existe e há um `docs/plans/<ID>_*.md`, o script avisa o
-caminho antes da pergunta do plano — é só informá-lo ali. Um `.nick/troca/.gitignore` antigo
+quando `.nick/docs/<ID>/plan.md` não existe e há um `docs/plans/<ID>_*.md`, o nick avisa o
+caminho — é só informá-lo no campo do plano. Um `.nick/troca/.gitignore` antigo
 pode continuar onde está.
 
 **Migração (`auto_scrum/projects/`):** `auto_scrum/projects/<nome>.conf` não é mais lido, e o
-`auto_scrum` não escolhe mais projeto nem cria configuração: ela vem só do `.nick/nick.conf`
-do diretório atual, criado pelo `bin/nick-init`. Pra cada projeto, copie o arquivo pra `.nick/nick.conf`
-na raiz do projeto (o formato é o mesmo — não rode o `bin/nick-init` no lugar, que criaria um
-arquivo no padrão, sem os seus valores) e, na primeira execução confirmada, o nick cria o resto
-da pasta. Os `auto_scrum/projects/<nome>.sh` mais antigos também têm o mesmo formato: copie do
-mesmo jeito. Depois, apague o `auto_scrum/projects/` **antes** de atualizar o clone deste
-repositório, porque ele deixou de ser ignorado pelo `.gitignore` e os arquivos (com dado de
-cliente) apareceriam como candidatos a commit.
+`auto_scrum` não escolhe mais projeto nem cria configuração: ela vem só do `.nick/nick.conf` da raiz
+do projeto, criado pelo `bin/nick-init`. Pra cada projeto, copie o arquivo pra `.nick/nick.conf` na
+raiz do projeto (o formato é o mesmo — não rode o `bin/nick-init` no lugar, que criaria um arquivo
+no padrão, sem os seus valores) e, na primeira execução confirmada, o nick cria o resto da pasta. Os
+`auto_scrum/projects/<nome>.sh` mais antigos também têm o mesmo formato: copie do mesmo jeito.
+Depois, apague o `auto_scrum/projects/` **antes** de atualizar o clone deste repositório, porque ele
+deixou de ser ignorado pelo `.gitignore` e os arquivos (com dado de cliente) apareceriam como
+candidatos a commit.
 
 **Migração (`PRODUCTION_ENABLED`):** a pergunta de impacto em produção no prompt do PO
 passou a depender da chave `PRODUCTION_ENABLED` e fica desligada por padrão. Configurações
@@ -276,7 +242,7 @@ com todas as chaves.
 
 ## Sandbox (ai-jail)
 
-As ferramentas do nick que abrem um agente de IA (hoje, o `auto_scrum`) podem rodá-lo dentro
+Os agentes de IA que o nick abre (hoje, os das etapas do `auto_scrum`) podem rodar dentro
 do [ai-jail](https://github.com/akitaonrails/ai-jail), um sandbox que usa bubblewrap +
 Landlock no Linux e `sandbox-exec` no macOS. Dentro da jail, o agente só escreve no
 diretório do projeto; o resto do sistema fica somente leitura, e `~/.ssh`, `~/.gnupg`,
@@ -316,7 +282,7 @@ JAIL_FORWARD_PORTS="54320 6379"
 
 Só essas portas ficam acessíveis, e cada uma dá ao agente acesso total ao serviço dela. Como
 o `.nick/nick.conf` é commitado com o projeto, o time inteiro herda a lista. Um valor fora do
-formato (vírgula, porta 0 ou acima de 65535) faz a ferramenta parar com erro.
+formato (vírgula, porta 0 ou acima de 65535) faz o nick recusar o agente com erro.
 
 A rede da jail também é filtrada: além da lista padrão do ai-jail (a API do Claude, os
 registries de pacotes e o GitHub), o nick libera sempre os MCPs ligados no projeto e a sua
@@ -333,17 +299,16 @@ JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"
 ```
 
 Cada host libera também os subdomínios dele e é mais um canal de saída pro agente. Use só o
-nome do host: com `https://`, porta, caminho ou curinga (`*.`), a ferramenta para com erro.
+nome do host: com `https://`, porta, caminho ou curinga (`*.`), o nick recusa o agente com erro.
 
 É opt-in por projeto, pela chave `JAIL_ENABLED` da configuração do projeto (`.nick/nick.conf`).
-Vazio ou `"false"` roda o agente direto, como antes. Com
-`"true"`, a ferramenta confere logo no início se a jail funciona nesta máquina e, se não
-funcionar, para com uma mensagem dizendo o que falta. Não existe fallback: com `"true"` o
-agente nunca roda sem a jail.
+Vazio ou `"false"` roda o agente direto, como antes. Com `"true"`, o nick confere, antes de abrir
+cada agente, se a jail funciona nesta máquina e, se não funcionar, não abre o agente e mostra uma
+mensagem dizendo o que falta. Não existe fallback: com `"true"` o agente nunca roda sem a jail.
 
 Com a jail ligada, a chave `JAIL_CLIPBOARD` escolhe quanto do terminal e do clipboard a jail
-libera. A cada execução, a ferramenta mostra o nível numa linha, logo no começo, assim que
-carrega a configuração (antes de qualquer pergunta), e de novo antes da confirmação — por
+libera. A cada agente, o nick mostra o nível numa linha na prévia do prompt, antes da
+confirmação, e de novo no topo do terminal do agente — por
 exemplo, `⚠️ Jail (ai-jail): ativa | Landlock: completo | modo de clipboard médio`. O brando
 aparece em vermelho no terminal (sem cor com `NO_COLOR` definida). O `Landlock` é a segunda
 camada da jail (um recurso do kernel que confere cada acesso a arquivo, além do isolamento do
@@ -360,24 +325,20 @@ ai-jail também mostra isso ao abrir, mas o `claude` limpa a tela em seguida.
 Em todos os níveis, cole com o botão direito → Colar. No médio, olhe o que vai colar antes de
 colar num shell; no brando, não copie nada sensível enquanto o agente roda. No restrito, pra
 levar um trecho pra fora, peça ao agente que o grave num arquivo do projeto, ou use o
-`/export` do `claude`, e copie pelo editor. Qualquer outro valor faz a ferramenta parar com
-erro, antes de qualquer pergunta: um erro de digitação nunca escolhe um nível sozinho.
+`/export` do `claude`, e copie pelo editor. Qualquer outro valor faz o nick recusar o agente com
+erro: um erro de digitação nunca escolhe um nível sozinho.
 
 ### Requisitos (opcionais, só para `JAIL_ENABLED="true"`)
 
-Primeiro, rode:
-
-```bash
-./auto_scrum/auto_scrum.sh --requisitos-jail
-```
-
-Ele mostra o sistema detectado, o que já está instalado (`[ok]`, com a versão do ai-jail), o
-que falta (`[falta]`), o que precisa ser atualizado (`[atualizar]`) e o comando de cada item.
-O nick não instala nada: os comandos são para você rodar.
+O passo a passo está na seção
+[Requisitos da jail (opcional)](INSTALL.md#requisitos-da-jail-opcional) do INSTALL.md. Ao abrir, o
+nick confere a jail desta máquina e, se faltar algo (`[falta]`) ou o ai-jail precisar ser
+atualizado (`[atualizar]`), mostra na barra de baixo o sistema detectado e o comando de cada
+item. O nick não instala nada: os comandos são para você rodar.
 
 - **ai-jail**, na versão 3.2.0 ou mais nova da série 3.x (o 2.x e o 4.x não são suportados: com
-  outra versão, a ferramenta para logo no início, dizendo a versão encontrada e como
-  atualizar). Confira com `ai-jail --version`. Pra instalar:
+  outra versão, o nick não abre o agente, dizendo a versão encontrada e como atualizar). Confira com
+  `ai-jail --version`. Pra instalar:
   - Arch e derivadas (AUR): `yay -S ai-jail-bin` (com outro helper do AUR, o pacote é o
     mesmo);
   - macOS: `brew tap akitaonrails/tap && brew install ai-jail`;
@@ -497,8 +458,10 @@ outro ticket.
   and --allow-host/--allow-private-host are mutually exclusive ... cannot be combined", porque o
   nick sempre filtra a rede com `--allow-host`. Tire a linha do
   `~/.config/ai-jail/config.toml`.
-- **Versão do ai-jail não suportada:** a ferramenta para com a versão encontrada e a
-  suportada (3.2.0 ou mais nova da série 3.x). Atualize com o comando do `--requisitos-jail`.
+- **Versão do ai-jail não suportada:** o nick não abre o agente e mostra a versão encontrada e
+  a suportada (3.2.0 ou mais nova da série 3.x). Atualize com o comando que ele mostra (o mesmo
+  da seção [Requisitos da jail (opcional)](INSTALL.md#requisitos-da-jail-opcional) do
+  INSTALL.md).
 - **`claude` não encontrado dentro da jail:** o `$HOME` da jail é privado, então um `claude`
   instalado dentro do home (ex: `~/.local/bin`) pode não ser visível. Instale-o num caminho
   do sistema ou libere o diretório dele com `ro_maps` na configuração global do ai-jail.

@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use crate::agent_session::{AgentEvent, AgentSession};
 use crate::agents::Stage;
@@ -231,6 +232,71 @@ pub fn run_jira_url(launcher: &Path, project: &Path) -> Option<String> {
     parse_jira_url(output.status.code(), &output.stdout)
 }
 
+/// Reads the output of `--jail-requirements` (NS-75): the lines of stdout, with code 0 and a
+/// stdout in UTF-8 with some text; None otherwise (deps.rs then keeps the warning of the PATH).
+pub fn parse_jail_requirements(code: Option<i32>, stdout: &[u8]) -> Option<Vec<String>> {
+    if code != Some(0) {
+        return None;
+    }
+    let text = std::str::from_utf8(stdout).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text.lines().map(str::to_string).collect())
+}
+
+/// How long the nick waits for `--jail-requirements` when it opens (NS-75, review): it runs
+/// `ai-jail --version`, and an ai-jail that hangs must not hold the nick on an empty screen.
+pub const JAIL_REQUIREMENTS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs `bash <launcher> --jail-requirements` with the stdin closed and the output captured, and
+/// reads it with `parse_jail_requirements` (NS-75). The launcher reads no config there and writes
+/// nothing, so the cwd does not matter. Synchronous: once, when the nick opens (main.rs), for at
+/// most `JAIL_REQUIREMENTS_TIMEOUT`.
+pub fn run_jail_requirements(launcher: &Path) -> Option<Vec<String>> {
+    run_jail_requirements_with_env(launcher, &[], JAIL_REQUIREMENTS_TIMEOUT)
+}
+
+/// `run_jail_requirements` with `env` added to the environment of the launcher (the tests put
+/// the fakes of bin/tests/fixtures/bin in front of the PATH) and a time limit. The launcher runs
+/// in a process group of its own: past `timeout` the whole group (bash and the ai-jail it runs)
+/// gets SIGKILL and the answer is None, which keeps the warning of the PATH (deps.rs). Its output
+/// is a few lines, far below the size of a pipe, so it is read only after the exit.
+pub(crate) fn run_jail_requirements_with_env(
+    launcher: &Path,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<Vec<String>> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new("bash");
+    command
+        .arg(launcher)
+        .arg("--jail-requirements")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let group = nix::unistd::Pid::from_raw(child.id() as i32);
+                let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    parse_jail_requirements(output.status.code(), &output.stdout)
+}
+
 /// Runs `bash <launcher> --check` with the cwd at `project`, the stdin closed and the output
 /// captured (outside the PTY), and reads it with `parse_check`. Synchronous: the jail check
 /// runs `ai-jail ... -- true`, and the TUI waits for it.
@@ -433,7 +499,7 @@ pub struct RenderRequest {
 /// What a successful `--render` gave: the log with the prompt, read for the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
-    /// The log of the prompt (auto_scrum/logs/<type>_<date>.md), absolute.
+    /// The log of the prompt (<NICK_PROMPT_LOGS_DIR>/<type>_<date>.md), absolute.
     pub log: PathBuf,
     /// Its content: the prompt, as bash built it.
     pub prompt: String,
@@ -494,7 +560,7 @@ pub fn run_render(
 }
 
 /// `run_render` with `env` added to the environment of the launcher (the tests point
-/// NICK_PROMPT_LOGS_DIR at a temporary dir, so no log goes to auto_scrum/logs/).
+/// NICK_PROMPT_LOGS_DIR at a temporary dir).
 pub(crate) fn run_render_with_env(
     launcher: &Path,
     project: &Path,
@@ -845,6 +911,21 @@ mod tests {
         );
     }
 
+    /// NS-75: a jail that fails in the jail_check ends its stderr with the requirements of the
+    /// jail; the error is that whole text (the alert of the `g` shows it), not just its 1st line.
+    #[test]
+    fn a_jail_failure_keeps_the_requirements_of_the_jail() {
+        let stderr = "Erro: JAIL_ENABLED=\"true\" em /p/.nick/nick.conf, mas a jail (ai-jail) não \
+             funciona nesta máquina.\n  ai-jail não encontrado no PATH.\n\nRequisitos da jail \
+             (JAIL_ENABLED=\"true\") — sistema detectado: Linux (Arch)\n  [falta] ai-jail  →  yay \
+             -S ai-jail-bin\n  [ok]    bwrap (bubblewrap)\nDepois de instalar, confira com: \
+             ai-jail --dry-run claude\n";
+        assert_eq!(
+            parse_check(Some(1), b"", stderr.as_bytes()),
+            Err(stderr.trim_end().to_string())
+        );
+    }
+
     #[test]
     fn a_failure_is_the_stderr_or_the_code() {
         assert_eq!(
@@ -1027,6 +1108,110 @@ mod tests {
     }
 
     #[test]
+    fn parse_jail_requirements_gives_the_lines_or_none() {
+        assert_eq!(
+            parse_jail_requirements(Some(0), b"Requisitos da jail\n  [ok]    ai-jail 3.2.0\n"),
+            Some(vec![
+                "Requisitos da jail".to_string(),
+                "  [ok]    ai-jail 3.2.0".to_string()
+            ])
+        );
+        assert_eq!(
+            parse_jail_requirements(Some(0), b"Requisitos da jail"),
+            Some(vec!["Requisitos da jail".to_string()]),
+            "without the final line break"
+        );
+        for (code, stdout) in [
+            (Some(1), &b"Requisitos da jail\n"[..]),
+            (None, b"Requisitos da jail\n"),
+            (Some(0), b""),
+            (Some(0), b"\n\n"),
+            (Some(0), b"Requisitos da jail \xff\n"),
+        ] {
+            assert_eq!(
+                parse_jail_requirements(code, stdout),
+                None,
+                "{code:?} {stdout:?}"
+            );
+        }
+    }
+
+    /// The PATH of the fakes of bin/tests/fixtures/bin (ai-jail 3.2.0, or FAKE_JAIL_VERSION) in
+    /// front of the one of the tests, plus a bwrap of its own (any executable), so the result
+    /// never depends on the jail of the machine.
+    fn requirements_path(bwrap_dir: &Path) -> String {
+        std::os::unix::fs::symlink("/bin/true", bwrap_dir.join("bwrap")).unwrap();
+        format!(
+            "{}:{}:{}",
+            Resources::checkout()
+                .root()
+                .join("bin/tests/fixtures/bin")
+                .display(),
+            bwrap_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    /// An ai-jail that hangs on `--version` never holds the nick on its way up (review of the
+    /// NS-75): past the time limit the launcher and its children are killed and the answer is
+    /// None (the status bar keeps the warning of the PATH).
+    #[test]
+    fn run_jail_requirements_gives_up_after_the_time_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = requirements_path(tmp.path());
+        let start = std::time::Instant::now();
+        let answer = run_jail_requirements_with_env(
+            &launcher_path(),
+            &[("PATH", path.as_str()), ("FAKE_JAIL_SLEEP", "30")],
+            Duration::from_millis(500),
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(answer, None);
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+        // The limit of the nick is a few seconds, never the 30 of the fake.
+        assert!(JAIL_REQUIREMENTS_TIMEOUT <= Duration::from_secs(5));
+        assert!(JAIL_REQUIREMENTS_TIMEOUT >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn run_jail_requirements_runs_the_real_launcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = requirements_path(tmp.path());
+        let ok = run_jail_requirements_with_env(
+            &launcher_path(),
+            &[("PATH", path.as_str())],
+            JAIL_REQUIREMENTS_TIMEOUT,
+        )
+        .expect("the requirements of the launcher");
+        assert!(ok[0].starts_with("Requisitos da jail"), "{ok:?}");
+        assert!(
+            ok.iter().any(|line| line == "  [ok]    ai-jail 3.2.0"),
+            "{ok:?}"
+        );
+        let old = run_jail_requirements_with_env(
+            &launcher_path(),
+            &[("PATH", path.as_str()), ("FAKE_JAIL_VERSION", "2.14.0")],
+            JAIL_REQUIREMENTS_TIMEOUT,
+        )
+        .expect("the requirements of the launcher");
+        assert!(
+            old.iter()
+                .any(|line| line.starts_with("  [atualizar] ai-jail 2.14.0  →  ")),
+            "{old:?}"
+        );
+        assert!(matches!(
+            crate::deps::JailState::from_requirements(Some(old)),
+            crate::deps::JailState::Broken(_)
+        ));
+        // A launcher that does not run gives None (the status bar keeps the text of the PATH).
+        assert_eq!(
+            run_jail_requirements(&tmp.path().join("nao-existe/nick-agent")),
+            None
+        );
+    }
+
+    #[test]
     fn run_jira_url_runs_the_real_launcher_without_the_jail() {
         let tmp = tempfile::tempdir().unwrap();
         let proj = fs::canonicalize(tmp.path()).unwrap();
@@ -1146,7 +1331,7 @@ mod tests {
     }
 
     /// NS-52: the dir of the request wins over a NICK_PROMPT_LOGS_DIR of the environment (the
-    /// nick installed must never write in its prefix, nor in auto_scrum/logs/).
+    /// nick installed must never write in its prefix, nor in the checkout).
     #[test]
     fn run_render_writes_the_log_in_the_dir_of_the_request() {
         let tmp = tempfile::tempdir().unwrap();

@@ -32,7 +32,8 @@ die() {
 # share_files: the files of the checkout that go to share/nick/, relative to the root, one per
 # line: every regular file directly in bin/ (not bin/tests/), in each lib/<dir>/ but lib/tests/,
 # auto_scrum/prompt.sh and auto_scrum/templates/*.md. A rule, not a list: a new lib or template
-# goes in by itself. auto_scrum/auto_scrum.sh stays out (the old tool runs from the checkout).
+# goes in by itself. Nothing else of auto_scrum/ goes in (the old command-line script of the
+# auto_scrum, which ran from the checkout, was removed in the NS-75).
 share_files() {
   local file dir
   for file in "$ROOT_DIR"/bin/*; do

@@ -2,10 +2,11 @@
 #
 # test_nick_agent: testes em bash puro (sem framework) do bin/nick-agent (NS-33, NS-35), o launcher
 # que a casca nick usa pra abrir o claude de um agente: carrega o .nick/nick.conf do cwd pelo
-# lib/config/, monta o prompt pelo auto_scrum/prompt.sh (--render) e lança pelo mesmo caminho do
-# auto_scrum.sh (jail_check, claude_settings_load, jail_agent_notice e jail_exec do lib/). Os logs
-# do --render vão pro NICK_PROMPT_LOGS_DIR de cada caso, nunca pro auto_scrum/logs/ real. O
-# ai-jail e o claude reais nunca são usados: os casos
+# lib/config/, monta o prompt pelo auto_scrum/prompt.sh (--render) e lança pelo lib/ (jail_check,
+# claude_settings_load, jail_agent_notice e jail_exec), o mesmo caminho do antigo script de linha
+# de comando do auto_scrum (removido no NS-75; ver ABOUT.md). Os logs do --render vão pro
+# NICK_PROMPT_LOGS_DIR de cada caso (sem ele, o --render recusa). O ai-jail e o claude reais
+# nunca são usados: os casos
 # põem à frente do PATH os falsos de bin/tests/fixtures/bin/ (os mesmos dos testes Rust da
 # casca), e o argv esperado sai da própria lib (jail_options, jail_mcp_hosts, jail_agent_notice
 # e o permissions.json), nunca escrito à mão. Cada caso roda com o cwd num projeto temporário:
@@ -16,8 +17,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 LAUNCHER="$ROOT_DIR/bin/nick-agent"
 NICK_INIT="$ROOT_DIR/bin/nick-init"
-AUTO_SCRUM_SH="$ROOT_DIR/auto_scrum/auto_scrum.sh"
-REAL_LOGS_DIR="$ROOT_DIR/auto_scrum/logs"
 CONFIG_SH="$ROOT_DIR/lib/config/config.sh"
 KEYS_SH="$ROOT_DIR/lib/config/keys.sh"
 JAIL_SH="$ROOT_DIR/lib/jail/jail.sh"
@@ -39,18 +38,14 @@ BASH_BIN="$(command -v bash)"
 # Um UUID e um nome de exemplo, como a casca passa.
 SESSION_ID="0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60"
 AGENT_NAME="proj · Dev · NS-1"
-USAGE="Uso: nick-agent --check | --jira-url | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid> | --link-check <uuid>"
-# Os 8 tipos do choose_type do auto_scrum.sh, na ordem do menu com tudo ligado.
+USAGE="Uso: nick-agent --check | --jira-url | --jail-requirements | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid> | --link-check <uuid>"
+# Os 8 tipos de etapa, na ordem do menu de antes com tudo ligado (a mesma do AGENT_TYPES).
 ALL_TYPES=(po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review)
-# O texto que o EDITOR falso grava (po e tech_leader) e a DESCRIPTION que sai dele ($(cat), sem
-# os \n do fim).
-EDITOR_TEXT=$'Descrição longa de teste\ncom duas linhas.\n\n'
+# A descrição longa de exemplo (po e tech_leader), com quebra de linha, como a casca a manda.
 EDITOR_DESCRIPTION=$'Descrição longa de teste\ncom duas linhas.'
 # O prompt de exemplo do lançamento: duas linhas e \n no fim, que o $(cat) tira.
 PROMPT_TEXT=$'Prompt de teste\ncom duas linhas.\n\n'
 PROMPT_ARG=$'Prompt de teste\ncom duas linhas.'
-# Retrato do auto_scrum/logs/ real: nenhum caso pode escrever lá.
-real_logs_before="$(ls -la "$REAL_LOGS_DIR" 2> /dev/null || true)"
 
 # code_lines <file>: imprime as linhas de <file> que não são comentário de linha inteira.
 code_lines() {
@@ -96,21 +91,29 @@ new_project() {
 # <case_dir> (fora do projeto) e sem as variáveis FAKE_*, PLAYWRIGHT_BROWSERS_PATH,
 # CLAUDE_CONFIG_DIR (NS-39: --has-conversation a lê) e as chaves da jail do ambiente de quem roda a suíte (dentro da jail, o próprio nick define a
 # PLAYWRIGHT_BROWSERS_PATH; mesmo racional de jail_expected_argv). Os [VAR=valor] vêm por
-# último, então vencem (ex: um PATH sem o ai-jail falso). Grava rc, out e err em <case_dir>.
+# último, então vencem (ex: um PATH sem o ai-jail falso). Um [UNSET:VAR] tira VAR do ambiente
+# do launcher (ex: UNSET:NICK_PROMPT_LOGS_DIR). Grava rc, out e err em <case_dir>.
 run_agent() {
-  local case_dir="$1" cwd="$2" rc=0 env_args=()
+  local case_dir="$1" cwd="$2" rc=0 env_args=() unset_args=()
   shift 2
   while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    env_args+=("$1")
+    case "$1" in
+      UNSET:*) unset_args+=(-u "${1#UNSET:}") ;;
+      *) env_args+=("$1") ;;
+    esac
     shift
   done
   [ "$#" -gt 0 ] && shift
+  local logs_env=(NICK_PROMPT_LOGS_DIR="$case_dir/logs")
+  case " ${unset_args[*]} " in
+    *" NICK_PROMPT_LOGS_DIR "*) logs_env=() ;;
+  esac
   mkdir -p "$case_dir/home"
-  (cd "$cwd" && timeout 10 env -u PLAYWRIGHT_BROWSERS_PATH -u FAKE_JAIL_VERSION -u FAKE_CLAUDE_MODE \
+  (cd "$cwd" && timeout 10 env "${unset_args[@]}" -u PLAYWRIGHT_BROWSERS_PATH -u FAKE_JAIL_VERSION -u FAKE_CLAUDE_MODE \
     -u JAIL_ENABLED -u JAIL_CLIPBOARD -u JAIL_ALLOW_HOSTS -u JAIL_FORWARD_PORTS -u CLAUDE_CONFIG_DIR \
     HOME="$case_dir/home" PATH="$FIXTURES_BIN:$PATH" FAKE_JAIL_LOG="$case_dir/jail.argv" \
     FAKE_CLAUDE_LOG="$case_dir/claude.argv" FAKE_CLAUDE_ENV="$case_dir/claude.env" \
-    FAKE_ORDER_LOG="$case_dir/order" NICK_PROMPT_LOGS_DIR="$case_dir/logs" "${env_args[@]}" "$BASH_BIN" "$LAUNCHER" "$@" < /dev/null \
+    FAKE_ORDER_LOG="$case_dir/order" "${logs_env[@]}" "${env_args[@]}" "$BASH_BIN" "$LAUNCHER" "$@" < /dev/null \
     > "$case_dir/out" 2> "$case_dir/err") || rc=$?
   echo "$rc" > "$case_dir/rc"
 }
@@ -147,8 +150,8 @@ permission_notice() {
   claude_lib_call "$1" claude_permission_notice
 }
 
-# hosts_of <case_dir> <jira> <sentry> <allow_hosts>: os hosts extras como o launcher (e o
-# auto_scrum.sh) os monta: os dos MCPs (jail_mcp_hosts), um espaço e os do JAIL_ALLOW_HOSTS.
+# hosts_of <case_dir> <jira> <sentry> <allow_hosts>: os hosts extras como o launcher os monta: os
+# dos MCPs (jail_mcp_hosts), um espaço e os do JAIL_ALLOW_HOSTS.
 hosts_of() {
   printf '%s %s' "$(lib_call "$1" jail_mcp_hosts "$2" "$3")" "$4"
 }
@@ -279,6 +282,68 @@ for jail_value in TRUE '' sim; do
   assert_eq "$(expected_claude_argv "$case_dir" false "" "")" "$(file_of "$case_dir/claude.argv")" "JAIL_ENABLED=\"$jail_value\": o argv da jail desligada"
 done
 
+# Com a jail desligada, um JAIL_FORWARD_PORTS ou JAIL_ALLOW_HOSTS inválido não importa (o
+# jail_check não valida o que não vai usar): o agente abre, direto.
+for off_bad in 'JAIL_FORWARD_PORTS="abc 70000"' 'JAIL_ALLOW_HOSTS="https://x.io"' 'JAIL_CLIPBOARD="xyz"'; do
+  case_dir="$TEST_TMP/jail_off_bad_$(printf '%s' "$off_bad" | md5sum | cut -c1-8)"
+  proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' "$off_bad")"
+  launch "$case_dir" "$proj"
+  assert_eq "0" "$(file_of "$case_dir/rc")" "jail desligada com $off_bad: o launcher sai com 0$(file_of "$case_dir/err")"
+  assert_eq "claude" "$(file_of "$case_dir/order")" "jail desligada com $off_bad: só o claude, direto"
+done
+
+echo
+echo "== regras do claude ausentes, vazias ou ilegíveis: sai com 1 e nada é lançado =="
+# O caminho das regras é fixo (ao lado do lib/claude/claude.sh, sem variável que o troque): os
+# casos rodam uma cópia do launcher, do lib/ e do prompt.sh, com o permissions.json da cópia
+# mexido. Nada muda no repositório.
+rules_tree="$TEST_TMP/rules_tree"
+mkdir -p "$rules_tree/bin" "$rules_tree/auto_scrum"
+cp -a "$LAUNCHER" "$NICK_INIT" "$rules_tree/bin/"
+cp -a "$ROOT_DIR/lib" "$rules_tree/"
+cp -a "$ROOT_DIR/auto_scrum/prompt.sh" "$ROOT_DIR/auto_scrum/templates" "$rules_tree/auto_scrum/"
+rules_file="$rules_tree/lib/claude/permissions.json"
+rules_launcher="$LAUNCHER"
+for rules_case in ausente vazio so_espacos ilegivel; do
+  cp -a "$PERMISSIONS_JSON" "$rules_file"
+  case "$rules_case" in
+    ausente) rm -f "$rules_file" ;;
+    vazio) : > "$rules_file" ;;
+    so_espacos) printf ' \t\n\n' > "$rules_file" ;;
+    ilegivel) chmod 000 "$rules_file" ;;
+  esac
+  if [ "$rules_case" = "ilegivel" ] && [ -r "$rules_file" ]; then
+    echo "  PULADO: regras ilegíveis (quem roda a suíte lê o arquivo mesmo sem permissão, ex: root)"
+    chmod 644 "$rules_file"
+    continue
+  fi
+  for rules_mode in launch check; do
+    case_dir="$TEST_TMP/rules_${rules_case}_$rules_mode"
+    proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+    LAUNCHER="$rules_tree/bin/nick-agent"
+    if [ "$rules_mode" = "launch" ]; then
+      launch "$case_dir" "$proj"
+    else
+      run_agent "$case_dir" "$proj" -- --check
+    fi
+    LAUNCHER="$rules_launcher"
+    label="regras $rules_case ($rules_mode)"
+    assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+    assert_eq "Erro: regras de permissão do Claude Code não encontradas ou ilegíveis: $rules_file"$'\n'"O nick não abre o claude sem essas regras." "$(file_of "$case_dir/err")" "$label: o erro do claude_settings_load, exato"
+    assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout"
+    assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
+  done
+  chmod 644 "$rules_file" 2> /dev/null || true
+done
+# Controle positivo: a cópia com as regras de verdade abre o agente.
+cp -a "$PERMISSIONS_JSON" "$rules_file"
+case_dir="$TEST_TMP/rules_control"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+LAUNCHER="$rules_tree/bin/nick-agent"
+launch "$case_dir" "$proj"
+LAUNCHER="$rules_launcher"
+assert_eq "0|claude" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/order")" "controle positivo: a cópia do launcher com as regras de verdade abre o claude"
+
 echo
 echo "== dois projetos: cada execução usa a configuração do próprio cwd =="
 case_a="$TEST_TMP/two_a"
@@ -329,7 +394,7 @@ grep -v '^STACK_DESCRIPTION=' "$proj/.nick/nick.conf" > "$case_dir/conf" && mv "
 run_agent "$case_dir" "$proj" -- --check
 assert_eq "0|jail=false"$'\n'"jira=false"$'\n'"sentry=false"$'\n'"jira_url=" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "--check com chave ausente: sai com 0 e o stdout continua só as quatro linhas"
 assert_contains "$(file_of "$case_dir/err")" "Aviso: $proj/.nick/nick.conf não tem todas as chaves" "--check com chave ausente: o aviso do config_load vai pro stderr"
-# jira=/sentry=: true só com "true" exato (a regra do choose_type e do jail_exec).
+# jira=/sentry=: true só com "true" exato (a regra do type_available e do jail_exec).
 for flag_case in "true|true|true" "TRUE|false|false" " true|false|false" "|false|false" "false|false|true"; do
   IFS='|' read -r flag_value flag_jira flag_sentry <<< "$flag_case"
   case_dir="$TEST_TMP/check_flags_${flag_value// /_}_$flag_sentry"
@@ -456,7 +521,17 @@ for mode in check launch render resume; do
   jail_fail old_version "$mode" "versão do ai-jail não suportada: encontrada 2.14.0" FAKE_JAIL_VERSION=2.14.0 -- JAIL_ENABLED='"true"'
   jail_fail bad_clipboard "$mode" "JAIL_CLIPBOARD=\"xyz\" em" -- JAIL_ENABLED='"true"' JAIL_CLIPBOARD='"xyz"'
   jail_fail bad_host "$mode" "https://x.io" -- JAIL_ENABLED='"true"' JAIL_ALLOW_HOSTS='"https://x.io"'
+  jail_fail bad_ports "$mode" "JAIL_FORWARD_PORTS=\"abc 70000\" em" -- JAIL_ENABLED='"true"' JAIL_FORWARD_PORTS='"abc 70000"'
 done
+# NS-75: a jail que falha no jail_check (ai-jail ausente ou fora da versão) termina o stderr com
+# os requisitos da jail (jail_print_requirements), o texto que a casca mostra inteiro no alerta.
+for req_fail in no_jail old_version; do
+  req_err="$(file_of "$TEST_TMP/fail_${req_fail}_check/err")"
+  assert_contains "$req_err" "Requisitos da jail (JAIL_ENABLED=\"true\") — sistema detectado:" "$req_fail (check): o stderr traz o cabeçalho dos requisitos da jail"
+  assert_contains "$req_err" "Depois de instalar, confira com: ai-jail --dry-run claude" "$req_fail (check): o stderr traz os requisitos até o fim"
+done
+assert_contains "$(file_of "$TEST_TMP/fail_no_jail_check/err")" "[falta] ai-jail  →  " "no_jail (check): a linha [falta] do ai-jail, com o comando"
+assert_contains "$(file_of "$TEST_TMP/fail_old_version_check/err")" "[atualizar] ai-jail 2.14.0  →  " "old_version (check): a linha [atualizar] do ai-jail, com o comando"
 case_dir="$TEST_TMP/no_jail_control"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
 launch "$case_dir" "$proj" PATH="$min_with_jail_bin"
@@ -600,7 +675,7 @@ for type in "${ALL_TYPES[@]}"; do
   assert_eq "0" "$(file_of "$case_dir/rc")" "$label: sai com 0$(file_of "$case_dir/err")"
   log="$(find "$case_dir/logs" -name "${type}_*.md" 2> /dev/null | head -n 1 || true)"
   assert_eq "1" "$(find "$case_dir/logs" -type f 2> /dev/null | wc -l || true)" "$label: um log só, no diretório de logs"
-  assert_eq "true" "$([[ "$(basename "$log")" =~ ^${type}_[0-9]{8}_[0-9]{6}\.md$ ]] && echo true || echo false)" "$label: o log se chama <tipo>_<AAAAmmdd_HHMMSS>.md (o nome do auto_scrum.sh)"
+  assert_eq "true" "$([[ "$(basename "$log")" =~ ^${type}_[0-9]{8}_[0-9]{6}\.md$ ]] && echo true || echo false)" "$label: o log se chama <tipo>_<AAAAmmdd_HHMMSS>.md (o nome de sempre dos logs)"
   assert_eq "log=$log"$'\n'"$off_status" "$(file_of "$case_dir/out")" "$label: o stdout é log=<caminho absoluto> e o status da jail (jail_print_status)"
   assert_eq "/" "${log:0:1}" "$label: o caminho do log é absoluto"
   assert_eq "" "$(file_of "$case_dir/err")" "$label: nada no stderr"
@@ -615,6 +690,19 @@ assert_contains "$(file_of "$(find "$TEST_TMP/render_development/logs" -type f 2
 review_log="$(file_of "$(find "$TEST_TMP/render_review/logs" -type f 2> /dev/null | head -n 1 || true)")"
 assert_contains "$review_log" "outro/plano.md" "--render review com --plan-path: o caminho informado"
 assert_contains "$review_log" ".nick/docs/SC-2/review.md" "--render review: o REVIEW_PATH ao lado do plano"
+# O outro lado de cada um: development com --plan-path usa o caminho informado, e review sem ele
+# usa o plano padrão (o REVIEW_PATH fica sempre em .nick/docs/<ID>/review.md).
+case_dir="$TEST_TMP/render_plan_paths"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+run_agent "$case_dir" "$proj" -- --render development --jira-id SC-3 --plan-path meu/plano.md
+plan_log="$(file_of "$(sed -n '1s/^log=//p' "$case_dir/out" 2> /dev/null || true)")"
+assert_contains "$plan_log" "meu/plano.md" "--render development com --plan-path: o caminho informado"
+assert_not_contains "$plan_log" ".nick/docs/SC-3/plan.md" "--render development com --plan-path: não o plano padrão"
+rm -rf "$case_dir/logs"
+run_agent "$case_dir" "$proj" -- --render review --jira-id SC-4
+plan_log="$(file_of "$(sed -n '1s/^log=//p' "$case_dir/out" 2> /dev/null || true)")"
+assert_contains "$plan_log" ".nick/docs/SC-4/plan.md" "--render review sem --plan-path: o plano padrão .nick/docs/<ID>/plan.md"
+assert_contains "$plan_log" ".nick/docs/SC-4/review.md" "--render review sem --plan-path: o REVIEW_PATH ao lado do plano"
 assert_contains "$(file_of "$(find "$TEST_TMP/render_po/logs" -type f 2> /dev/null | head -n 1 || true)")" "$EDITOR_DESCRIPTION" "--render po: a descrição longa vai inteira, com as quebras de linha"
 # A jail ligada: o status é o de jail_print_status, depois do jail_check (com o Landlock dele).
 case_dir="$TEST_TMP/render_jail_on"
@@ -659,9 +747,9 @@ render_refused "falta a resposta --description do tipo 'po'." po --title a
 render_refused "falta a resposta --title do tipo 'po'." po --title "" --description b
 render_refused "falta a resposta --jira-id do tipo 'development'." development
 render_refused "falta a resposta --jira-id do tipo 'review'." review --jira-id ""
-# Só espaço, tab e \n: vazio para o read do script, numa resposta lida por ele (review do
-# NS-35). A descrição longa vem do read_via_editor, que aceita um texto só de espaços (o arquivo
-# não é vazio): o controle positivo fica logo abaixo.
+# Só espaço, tab e \n: vazio para o read do menu de antes, numa resposta lida por ele (review do
+# NS-35). A descrição longa vinha do editor, que aceita um texto só de espaços (o arquivo não é
+# vazio): o controle positivo fica logo abaixo.
 render_refused "falta a resposta --title do tipo 'po_discussion'." po_discussion --title "   "
 render_refused "falta a resposta --jira-id do tipo 'development'." development --jira-id $'\t'
 render_refused "falta a resposta --jira-link do tipo 'po_jira'." po_jira --jira-link " "
@@ -674,7 +762,7 @@ render_refused "argumento desconhecido: 'x'" po_discussion x
 case_dir="$TEST_TMP/render_blank_description"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
 run_agent "$case_dir" "$proj" -- --render po --title a --description "   "
-assert_eq "0" "$(file_of "$case_dir/rc")" "controle positivo: a descrição longa só com espaços é aceita, como no read_via_editor"
+assert_eq "0" "$(file_of "$case_dir/rc")" "controle positivo: a descrição longa só com espaços é aceita, como no editor de antes"
 # Os tipos com Jira/Sentry, com as flags ligadas: o controle positivo da recusa acima.
 case_dir="$TEST_TMP/render_flags_on"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' JIRA_ENABLED='"true"' SENTRY_ENABLED='"true"')"
@@ -683,7 +771,7 @@ assert_eq "0" "$(file_of "$case_dir/rc")" "controle positivo: po_jira com JIRA_E
 case_dir="$TEST_TMP/render_jira_typo"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' JIRA_ENABLED='"TRUE"')"
 run_agent "$case_dir" "$proj" -- --render po_jira --jira-link x
-assert_eq "1" "$(file_of "$case_dir/rc")" "po_jira com JIRA_ENABLED=\"TRUE\" (não exato): recusado, a regra do choose_type"
+assert_eq "1" "$(file_of "$case_dir/rc")" "po_jira com JIRA_ENABLED=\"TRUE\" (não exato): recusado, a regra do type_available"
 
 echo
 echo "== --render: warn_legacy_plan no stderr para development e review =="
@@ -698,6 +786,121 @@ for type in development review; do
     "$(file_of "$case_dir/err")" "$type: o aviso do warn_legacy_plan no stderr"
   assert_contains "$(file_of "$case_dir/out")" "log=" "$type: o stdout continua log= e o status"
 done
+
+echo
+echo "== --render sem o NICK_PROMPT_LOGS_DIR, ou com um caminho relativo (NS-75): sai com 1, sem log e sem pasta de logs padrão =="
+logs_dir_message="Erro: o NICK_PROMPT_LOGS_DIR, a pasta dos logs do prompt, não foi informado ou não é um caminho absoluto. Quem roda o --render é o nick, que sempre informa essa variável."
+logs_dir_case=0
+for logs_dir_env in UNSET:NICK_PROMPT_LOGS_DIR NICK_PROMPT_LOGS_DIR= NICK_PROMPT_LOGS_DIR=logs NICK_PROMPT_LOGS_DIR=./logs; do
+  logs_dir_case=$((logs_dir_case + 1))
+  case_dir="$TEST_TMP/render_logs_dir_$logs_dir_case"
+  proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+  before="$(tree_snapshot "$proj")"
+  label="--render po_discussion com $logs_dir_env"
+  run_agent "$case_dir" "$proj" "$logs_dir_env" -- --render po_discussion --title "Assunto de teste"
+  assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+  assert_eq "$logs_dir_message" "$(file_of "$case_dir/err")" "$label: a mensagem clara no stderr, exata"
+  assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout (nem log=, nem o status da jail)"
+  assert_eq "" "$(find "$case_dir" "$proj" -name 'po_discussion_*.md' 2> /dev/null || true)" "$label: nenhum log gravado"
+  assert_eq "$before" "$(tree_snapshot "$proj")" "$label: nada muda no projeto (nem uma pasta logs/ relativa ao cwd)"
+  assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
+done
+assert_not_exists "$ROOT_DIR/auto_scrum/logs" "--render sem o NICK_PROMPT_LOGS_DIR: não existe a pasta auto_scrum/logs/ no repositório"
+# Os outros modos não gravam log, então não precisam da variável.
+case_dir="$TEST_TMP/logs_dir_other_modes"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' JIRA_URL='"https://jira.example.com"')"
+run_agent "$case_dir" "$proj" UNSET:NICK_PROMPT_LOGS_DIR -- --check
+assert_eq "0|jail=false"$'\n'"jira=false"$'\n'"sentry=false"$'\n'"jira_url=https://jira.example.com" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "--check sem o NICK_PROMPT_LOGS_DIR: funciona"
+run_agent "$case_dir" "$proj" UNSET:NICK_PROMPT_LOGS_DIR -- --jira-url
+assert_eq "0" "$(file_of "$case_dir/rc")" "--jira-url sem o NICK_PROMPT_LOGS_DIR: sai com 0$(file_of "$case_dir/err")"
+run_agent "$case_dir" "$proj" UNSET:NICK_PROMPT_LOGS_DIR -- --resume "$SESSION_ID" --name "$AGENT_NAME" --stage po --ticket-id NS-1
+assert_eq "0" "$(file_of "$case_dir/rc")" "--resume sem o NICK_PROMPT_LOGS_DIR: sai com 0$(file_of "$case_dir/err")"
+assert_contains "$(file_of "$case_dir/claude.argv")" "--resume" "--resume sem o NICK_PROMPT_LOGS_DIR: o claude é chamado com --resume"
+# Controle positivo: com o caminho absoluto do caso, o mesmo --render grava o log.
+case_dir="$TEST_TMP/render_logs_dir_ok"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+run_agent "$case_dir" "$proj" -- --render po_discussion --title "Assunto de teste"
+assert_eq "0|1" "$(file_of "$case_dir/rc")|$(find "$case_dir/logs" -name 'po_discussion_*.md' 2> /dev/null | wc -l)" "controle positivo: com o NICK_PROMPT_LOGS_DIR absoluto, sai com 0 e grava um log"
+
+echo
+echo "== --jail-requirements (NS-75): os requisitos da jail desta máquina, byte a byte os do jail_print_requirements =="
+# Os PATHs de cada caso partem do PATH mínimo (sem o ai-jail nem o bwrap reais da máquina): o
+# bwrap falso é qualquer executável (o jail_print_requirements só faz command -v nele).
+req_bin="$TEST_TMP/req_bin"
+cp -a "$min_with_jail_bin" "$req_bin"
+ln -s "$(command -v true)" "$req_bin/bwrap"
+req_no_jail_bin="$TEST_TMP/req_no_jail_bin"
+cp -a "$min_bin" "$req_no_jail_bin"
+ln -s "$(command -v true)" "$req_no_jail_bin/bwrap"
+# req_expected <case_dir> <PATH> [VAR=valor...]: o jail_print_requirements da lib, com o mesmo
+# PATH, HOME e JAIL_OS_RELEASE_FILE (o padrão da lib, nos dois lados) do launcher do caso.
+req_expected() {
+  local case_dir="$1" path="$2"
+  shift 2
+  # Aspas simples intencionais: o $1 é do bash -c, não daqui.
+  # shellcheck disable=SC2016
+  env "$@" PATH="$path" HOME="$case_dir/home" "$BASH_BIN" -c 'source "$1"; jail_print_requirements' _ "$JAIL_SH"
+}
+req_case=0
+for req in "tudo ok|$req_bin||[ok]    ai-jail 3.2.0" \
+  "sem o ai-jail|$req_no_jail_bin||[falta] ai-jail" \
+  "sem o bwrap|$min_with_jail_bin||[falta] bwrap (bubblewrap)" \
+  "ai-jail fora da versão|$req_bin|FAKE_JAIL_VERSION=2.14.0|[atualizar] ai-jail 2.14.0"; do
+  IFS='|' read -r req_label req_path req_env req_marker <<< "$req"
+  # Fora do Linux o bwrap não é requisito.
+  [ "$(uname -s)" = "Linux" ] || [ "$req_label" != "sem o bwrap" ] || continue
+  req_case=$((req_case + 1))
+  case_dir="$TEST_TMP/jail_requirements_$req_case"
+  mkdir -p "$case_dir/cwd"
+  before="$(tree_snapshot "$case_dir/cwd")"
+  req_env_args=(PATH="$req_path")
+  [ -n "$req_env" ] && req_env_args+=("$req_env")
+  run_agent "$case_dir" "$case_dir/cwd" "${req_env_args[@]}" -- --jail-requirements
+  label="--jail-requirements ($req_label)"
+  # shellcheck disable=SC2086 # o $req_env vazio some, de propósito.
+  req_oracle="$(req_expected "$case_dir" "$req_path" $req_env; printf '<FIM>')"
+  assert_eq "0" "$(file_of "$case_dir/rc")" "$label: sai com 0$(file_of "$case_dir/err")"
+  assert_eq "$req_oracle" "$(cat "$case_dir/out" 2> /dev/null; printf '<FIM>')" "$label: o stdout é byte a byte o do jail_print_requirements (mesmo PATH e JAIL_OS_RELEASE_FILE)"
+  assert_contains "$(file_of "$case_dir/out")" "Requisitos da jail" "$label: o cabeçalho dos requisitos"
+  assert_contains "$(file_of "$case_dir/out")" "$req_marker" "$label: a linha $req_marker"
+  assert_eq "" "$(file_of "$case_dir/err")" "$label: nada no stderr"
+  assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o jail_check (ai-jail -- true) nem o claude"
+  assert_not_exists "$case_dir/claude.argv" "$label: o claude não é chamado"
+  assert_eq "$before" "$(tree_snapshot "$case_dir/cwd")" "$label: nada é gravado no cwd (sem configuração, sem .nick/)"
+  assert_not_exists "$case_dir/logs" "$label: nenhum log de prompt"
+done
+# Num projeto com a jail ligada e quebrada (ai-jail antigo), a configuração não é lida: sai com 0
+# e só os requisitos, sem o aviso de chave ausente nem o erro do jail_check.
+case_dir="$TEST_TMP/jail_requirements_project"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
+before="$(tree_snapshot "$proj")"
+run_agent "$case_dir" "$proj" PATH="$req_bin" FAKE_JAIL_VERSION=2.14.0 -- --jail-requirements
+assert_eq "0" "$(file_of "$case_dir/rc")" "--jail-requirements num projeto com a jail ligada e o ai-jail antigo: sai com 0"
+assert_eq "" "$(file_of "$case_dir/err")" "--jail-requirements num projeto: nada no stderr (a configuração não é carregada)"
+assert_eq "" "$(file_of "$case_dir/order")" "--jail-requirements num projeto: o jail_check não roda"
+assert_eq "$before" "$(tree_snapshot "$proj")" "--jail-requirements num projeto: nada muda no projeto"
+# Argumentos a mais: o erro de uso.
+for req_extra in "x" "--check" "--jail-requirements"; do
+  case_dir="$TEST_TMP/jail_requirements_extra_$req_extra"
+  mkdir -p "$case_dir/cwd"
+  run_agent "$case_dir" "$case_dir/cwd" -- --jail-requirements "$req_extra"
+  assert_eq "1" "$(file_of "$case_dir/rc")" "--jail-requirements $req_extra: sai com 1"
+  assert_eq "Erro: o --jail-requirements não aceita outros argumentos."$'\n'"$USAGE" "$(file_of "$case_dir/err")" "--jail-requirements $req_extra: o erro e o uso no stderr"
+  assert_eq "" "$(file_of "$case_dir/out")" "--jail-requirements $req_extra: nada no stdout"
+done
+# Sem argumento nenhum: o erro lista todos os modos, o --jira-url e o --jail-requirements
+# inclusive, e o uso.
+case_dir="$TEST_TMP/no_args"
+mkdir -p "$case_dir/cwd"
+run_agent "$case_dir" "$case_dir/cwd" --
+assert_eq "1" "$(file_of "$case_dir/rc")" "sem argumentos: sai com 1"
+assert_eq "Erro: informe --check, --jira-url, --jail-requirements, --render <tipo>, --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo>, --resume <uuid> --name <nome> --stage <etapa> --ticket-id <id> (ou --epic-id <id>), --has-conversation <uuid> ou --link-check <uuid>."$'\n'"$USAGE" "$(file_of "$case_dir/err")" "sem argumentos: o erro lista todos os modos, e o uso"
+assert_eq "" "$(file_of "$case_dir/out")" "sem argumentos: nada no stdout"
+# O ramo do --jail-requirements no main não carrega configuração nem as regras do claude.
+req_branch="$(sed -n '/^    --jail-requirements)$/,/^      ;;$/p' "$LAUNCHER")"
+assert_contains "$req_branch" "jail_print_requirements" "o ramo do --jail-requirements chama o jail_print_requirements"
+assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|claude_settings_load|jail_check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda o jail_check nem lê as regras do claude"
+assert_contains "$(sed -n '2,/^set -euo pipefail$/p' "$LAUNCHER")" "nick-agent --jail-requirements" "o cabeçalho do launcher documenta o --jail-requirements"
 
 echo
 echo "== lançamento: o prompt é o último argumento, e só o development tem --permission-mode auto =="
@@ -718,40 +921,41 @@ done
 assert_not_exists "$TEST_TMP/launch_po/logs" "lançamento: nenhum log de prompt (quem grava é o --render)"
 
 echo
-echo "== diferencial com o auto_scrum.sh: os 8 tipos, a matriz de flags, o mesmo log byte a byte, o mesmo argv do claude e as mesmas opções do ai-jail =="
-# O EDITOR falso (po e tech_leader): grava EDITOR_TEXT no arquivo.
-fake_editor="$TEST_TMP/fake_editor"
-# Aspas simples intencionais: o "$1" é do script gerado, não daqui.
-# shellcheck disable=SC2016
-printf '#!/usr/bin/env bash\nprintf %%s %q > "$1"\n' "$EDITOR_TEXT" > "$fake_editor"
-chmod +x "$fake_editor"
-# script_answers <type>: o stdin do auto_scrum.sh depois do número do menu (as respostas cruas,
-# com os espaços que o read apara; a descrição longa vem do EDITOR falso).
-script_answers() {
+echo "== diferencial (NS-75): os 8 tipos e a matriz de flags; o log é o do render_prompt do prompt.sh, e o argv do claude e as opções do ai-jail seguem o esqueleto literal de antes =="
+# Até o NS-75, o oráculo destes casos era o antigo script de linha de comando do auto_scrum,
+# rodado lado a lado. Ele saiu do repositório, e o oráculo virou: (1) para o log, o render_prompt
+# do prompt.sh num bash à parte, com a configuração do projeto pelo config_load e as respostas
+# escritas aqui (não as do launcher), então o caminho do --render (o parse das respostas, o
+# plano padrão, a configuração e a montagem) continua conferido byte a byte; (2) para o argv, o
+# esqueleto literal que o script produzia, capturado antes da remoção
+# (.nick/docs/NS-75/literais_capturados.txt),
+# com marcadores para os valores longos: <regras> (o permissions.json), <aviso> (a instrução
+# de não contornar uma recusa e, com a jail ligada, o aviso da jail, pela lib), <prompt> (o log)
+# e <hosts padrão> (os --allow-host da lista padrão, lidos do lib/jail/allow_hosts.txt aqui).
+# O oráculo do log é o fixture único bin/tests/fixtures/render_oracle.sh (o mesmo do
+# nick/tests/stages.rs), e os esqueletos do argv são os arquivos de bin/tests/fixtures/argv/
+# (o claude.txt e o claude_development.txt também lidos pelo nick/tests/stages.rs).
+RENDER_ORACLE="$SCRIPT_DIR/fixtures/render_oracle.sh"
+ARGV_FIXTURES="$SCRIPT_DIR/fixtures/argv"
+# oracle_answers <type>: as respostas de render_args, no formato ORACLE_<VAR>=<valor> do oráculo
+# (cada uma terminada por NUL). Sem o plano no Desenvolvimento: o oráculo usa o padrão.
+oracle_answers() {
   case "$1" in
-    po) printf '%s\n' '  Título de teste  ' ;;
-    po_discussion) printf '%s\n' $'\tAssunto de teste\t' ;;
-    po_jira) printf '%s\n' 'https://jira.example.com/browse/SC-1' '  extra do jira  ' ;;
-    po_sentry) printf '%s\n' 'https://sentry.example.com/issues/1' '' ;;
-    tech_leader) printf '%s\n' 'SC-1' 'Título da tarefa' ;;
-    tech_leader_jira) printf '%s\n' 'https://jira.example.com/browse/SC-2' 'contexto extra' ;;
-    development) printf '%s\n' 'SC-1' '' ;;
-    review) printf '%s\n' ' SC-2 ' 'outro/plano.md' ;;
+    po) printf '%s\0' "ORACLE_TITLE=Título de teste" "ORACLE_DESCRIPTION=$EDITOR_DESCRIPTION" ;;
+    po_discussion) printf '%s\0' "ORACLE_TITLE=Assunto de teste" ;;
+    po_jira) printf '%s\0' "ORACLE_JIRA_LINK=https://jira.example.com/browse/SC-1" "ORACLE_DESCRIPTION=extra do jira" ;;
+    po_sentry) printf '%s\0' "ORACLE_SENTRY_LINK=https://sentry.example.com/issues/1" ;;
+    tech_leader) printf '%s\0' "ORACLE_JIRA_ID=SC-1" "ORACLE_TITLE=Título da tarefa" "ORACLE_DESCRIPTION=$EDITOR_DESCRIPTION" ;;
+    tech_leader_jira) printf '%s\0' "ORACLE_JIRA_LINK=https://jira.example.com/browse/SC-2" "ORACLE_DESCRIPTION=contexto extra" ;;
+    development) printf '%s\0' "ORACLE_JIRA_ID=SC-1" ;;
+    review) printf '%s\0' "ORACLE_JIRA_ID=SC-2" "ORACLE_PLAN_PATH=outro/plano.md" ;;
   esac
 }
-# run_auto_scrum <case_dir> <cwd> <type> <menu number>: roda main() do auto_scrum.sh de ponta a
-# ponta (o número do menu, as respostas e s), com os mesmos falsos e o mesmo ambiente do
-# run_agent, o EDITOR falso, check_requirements stubado e LOGS_DIR temporário (como o run_main de
-# auto_scrum/tests/test_auto_scrum.sh).
-run_auto_scrum() {
-  local case_dir="$1" cwd="$2" type="$3" number="$4" rc=0
-  mkdir -p "$case_dir/home"
-  (cd "$cwd" && timeout 10 env -u PLAYWRIGHT_BROWSERS_PATH -u FAKE_JAIL_VERSION -u FAKE_CLAUDE_MODE \
-    HOME="$case_dir/home" PATH="$FIXTURES_BIN:$PATH" FAKE_JAIL_LOG="$case_dir/jail.argv" \
-    FAKE_CLAUDE_LOG="$case_dir/claude.argv" FAKE_ORDER_LOG="$case_dir/order" EDITOR="$fake_editor" \
-    "$BASH_BIN" -c "source '$AUTO_SCRUM_SH'; check_requirements() { :; }; LOGS_DIR='$case_dir/logs'; main" \
-    <<< "$(printf '%s\n' "$number"; script_answers "$type"; printf 's\n')" > "$case_dir/out" 2> "$case_dir/err") || rc=$?
-  echo "$rc" > "$case_dir/rc"
+# oracle_render <proj> <type> <out>: o prompt de <type> pelo oráculo, com o cwd em <proj>.
+oracle_render() {
+  local answers
+  mapfile -t -d '' answers < <(oracle_answers "$2")
+  (cd "$1" && timeout 10 env -u NICK_PROMPT_LOGS_DIR "${answers[@]}" "$BASH_BIN" "$RENDER_ORACLE" "$2" "$3" < /dev/null)
 }
 # options_until_dashes <file>: as linhas de <file> até o "--" (as opções do ai-jail).
 options_until_dashes() {
@@ -765,6 +969,28 @@ without_session() {
       if (uuid == id && flag == "--name" && value == name) { done = 1; next }
       print; print uuid; print flag; print value; next }
     { print }' "$1" 2> /dev/null || true
+}
+# Os esqueletos literais (um argumento por linha), como o script de antes lançava.
+skeleton_claude="$(cat "$ARGV_FIXTURES/claude.txt")"
+skeleton_claude_dev="$(cat "$ARGV_FIXTURES/claude_development.txt")"
+skeleton_jail="$(cat "$ARGV_FIXTURES/ai_jail_tudo_ligado.txt")"
+assert_contains "$skeleton_claude"$'\n'"$skeleton_jail" "<prompt>" "guarda: os esqueletos de bin/tests/fixtures/argv/ foram lidos"
+# <hosts padrão>: um --allow-host por host do lib/jail/allow_hosts.txt (sem comentário nem linha
+# em branco), na ordem do arquivo.
+default_hosts_args="$(sed 's/#.*//' "$ROOT_DIR/lib/jail/allow_hosts.txt" | awk 'NF { print "--allow-host"; print $1 }')"
+assert_contains "$default_hosts_args" $'--allow-host\ndocs.claude.com' "guarda: a lista padrão de hosts foi lida (tem docs.claude.com)"
+# expand_skeleton <skeleton> <case_dir> <jail> <hosts> <log>: troca os marcadores pelos valores.
+expand_skeleton() {
+  local text="$1" case_dir="$2" jail="$3" hosts="$4" log="$5" notice
+  notice="$(permission_notice "$case_dir")"
+  if [ "$jail" = "true" ]; then
+    notice+=$'\n\n'"$(lib_call "$case_dir" jail_agent_notice "$hosts" "$ports_example")"
+  fi
+  text="${text/<regras>/"$(cat "$PERMISSIONS_JSON")"}"
+  text="${text/<aviso>/"$notice"}"
+  text="${text/<prompt>/"$(cat "$log")"}"
+  text="${text/<hosts padrão>/"$default_hosts_args"}"
+  printf '%s' "$text"
 }
 # A matriz (plano do NS-35, 4.2): nome|jail|chaves. Tudo desligado (TDD_ENABLED="false"), tudo
 # ligado (com STACK_DESCRIPTION e JIRA_URL preenchidos e a jail ligada, que cobre cada papel com
@@ -780,45 +1006,42 @@ diff_matrix=(
   'so_permission|false|PERMISSION_ENABLED="true";TDD_ENABLED="false"'
 )
 diff_types_seen=""
+diff_cases=0
 for diff_combo in "${diff_matrix[@]}"; do
   IFS='|' read -r diff_name diff_jail diff_keys <<< "$diff_combo"
   IFS=';' read -r -a diff_conf <<< "$diff_keys"
   diff_conf+=("JAIL_ENABLED=\"$diff_jail\"" JAIL_CLIPBOARD='"brando"' "JAIL_ALLOW_HOSTS=\"$hosts_example\"" "JAIL_FORWARD_PORTS=\"$ports_example\"")
-  # O menu do choose_type com estas flags (a posição dos tipos com Jira/Sentry muda).
-  diff_menu=(po po_discussion)
-  [[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && diff_menu+=(po_jira)
-  [[ " ${diff_conf[*]} " == *' SENTRY_ENABLED="true" '* ]] && diff_menu+=(po_sentry)
-  diff_menu+=(tech_leader)
-  [[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && diff_menu+=(tech_leader_jira)
-  diff_menu+=(development review)
-  for diff_index in "${!diff_menu[@]}"; do
-    type="${diff_menu[$diff_index]}"
+  # Os tipos disponíveis com estas flags (po_jira/tech_leader_jira só com Jira, po_sentry só
+  # com Sentry), na ordem de ALL_TYPES.
+  diff_types=(po po_discussion)
+  [[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && diff_types+=(po_jira)
+  [[ " ${diff_conf[*]} " == *' SENTRY_ENABLED="true" '* ]] && diff_types+=(po_sentry)
+  diff_types+=(tech_leader)
+  [[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && diff_types+=(tech_leader_jira)
+  diff_types+=(development review)
+  diff_hosts="$(lib_call "$TEST_TMP" jail_mcp_hosts "$([[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && echo true || echo false)" "$([[ " ${diff_conf[*]} " == *' SENTRY_ENABLED="true" '* ]] && echo true || echo false)") $hosts_example"
+  for type in "${diff_types[@]}"; do
     diff_types_seen="$diff_types_seen $type"
-    as_dir="$TEST_TMP/diff_${diff_name}_${type}_auto_scrum"
-    ag_dir="$TEST_TMP/diff_${diff_name}_${type}_agent"
-    as_proj="$(new_project "$as_dir" "${diff_conf[@]}")"
-    mkdir -p "$ag_dir"
-    cp -a "$as_proj" "$ag_dir/proj"
-    ag_proj="$ag_dir/proj"
+    diff_cases=$((diff_cases + 1))
+    ag_dir="$TEST_TMP/diff_${diff_name}_${type}"
+    ag_proj="$(new_project "$ag_dir" "${diff_conf[@]}")"
     label="diferencial $diff_name, $type (jail $diff_jail)"
-    run_auto_scrum "$as_dir" "$as_proj" "$type" "$((diff_index + 1))"
-    # O mesmo HOME nos dois (o aviso da jail cita as toolchains do home).
-    render "$ag_dir" "$ag_proj" "$type" HOME="$as_dir/home"
+    render "$ag_dir" "$ag_proj" "$type"
     ag_log="$(sed -n '1s/^log=//p' "$ag_dir/out" 2> /dev/null || true)"
-    as_log="$(find "$as_dir/logs" -name "${type}_*.md" 2> /dev/null | head -n 1 || true)"
-    assert_eq "0|0" "$(file_of "$as_dir/rc")|$(file_of "$ag_dir/rc")" "$label: o auto_scrum e o --render saem com 0$(file_of "$ag_dir/err")"
-    assert_eq "true" "$([ -s "$as_log" ] && cmp -s "$as_log" "$ag_log" && echo true || echo false)" "$label: o log do --render é igual ao do auto_scrum.sh, byte a byte"
+    oracle_rc=0
+    oracle_render "$ag_proj" "$type" "$ag_dir/oracle.md" || oracle_rc=$?
+    assert_eq "0|0" "$(file_of "$ag_dir/rc")|$oracle_rc" "$label: o --render e o render_prompt saem com 0$(file_of "$ag_dir/err")"
+    assert_eq "true" "$([ -s "$ag_dir/oracle.md" ] && cmp -s "$ag_dir/oracle.md" "$ag_log" && echo true || echo false)" "$label: o log do --render é igual ao do render_prompt, byte a byte"
     rm -f "$ag_dir/order"
-    run_agent "$ag_dir" "$ag_proj" HOME="$as_dir/home" -- --session-id "$SESSION_ID" --name "$AGENT_NAME" --type "$type" --prompt-file "$ag_log"
+    run_agent "$ag_dir" "$ag_proj" -- --session-id "$SESSION_ID" --name "$AGENT_NAME" --type "$type" --prompt-file "$ag_log"
     assert_eq "0" "$(file_of "$ag_dir/rc")" "$label: o lançamento sai com 0"
-    assert_contains "$(file_of "$as_dir/claude.argv")" "## Troca de arquivos com o usuário" "$label: guarda: o claude do auto_scrum recebeu o prompt"
-    assert_eq "$(file_of "$as_dir/claude.argv")" "$(without_session "$ag_dir/claude.argv")" "$label: o argv do claude é o do auto_scrum.sh, tirando --session-id <uuid> --name <nome>"
+    diff_skeleton="$skeleton_claude"
+    [ "$type" = "development" ] && diff_skeleton="$skeleton_claude_dev"
+    assert_eq "$(expand_skeleton "$diff_skeleton" "$ag_dir" "$diff_jail" "$diff_hosts" "$ag_log")" "$(without_session "$ag_dir/claude.argv")" "$label: o argv do claude é o esqueleto de antes, tirando --session-id <uuid> --name <nome>"
     assert_eq "--session-id"$'\n'"$SESSION_ID"$'\n'"--name"$'\n'"$AGENT_NAME" "$(grep -A3 -x -- '--session-id' "$ag_dir/claude.argv" 2> /dev/null || true)" "$label: guarda: o launcher passa --session-id <uuid> --name <nome>"
     if [ "$diff_jail" = "true" ]; then
-      assert_contains "$(options_until_dashes "$as_dir/jail.argv")" "--forward-port" "$label: guarda: o ai-jail do auto_scrum foi chamado com as opções"
-      assert_eq "$(options_until_dashes "$as_dir/jail.argv")" "$(options_until_dashes "$ag_dir/jail.argv")" "$label: o ai-jail recebe as mesmas opções até o --"
+      assert_eq "$(expand_skeleton "$skeleton_jail" "$ag_dir" true "$diff_hosts" "$ag_log")" "$(options_until_dashes "$ag_dir/jail.argv")" "$label: o ai-jail recebe as opções do esqueleto de antes, até o --"
     else
-      assert_not_exists "$as_dir/jail.argv" "$label: o auto_scrum não chama o ai-jail"
       assert_not_exists "$ag_dir/jail.argv" "$label: o launcher não chama o ai-jail"
     fi
   done
@@ -826,9 +1049,16 @@ done
 for type in "${ALL_TYPES[@]}"; do
   assert_contains "$diff_types_seen " " $type " "diferencial: o tipo $type entrou na matriz"
 done
-# Controle positivo do without_session: só as 4 linhas certas saem.
+assert_eq "41" "$diff_cases" "diferencial: os 41 casos de antes (os capturados em .nick/docs/NS-75/literais_capturados.txt)"
+# Controles positivos: o without_session tira só as 4 linhas certas, e o expand_skeleton troca
+# cada marcador (um esqueleto com um marcador que sobrou não passaria).
 printf '%s\n' a --session-id "$SESSION_ID" --name "$AGENT_NAME" b > "$TEST_TMP/ws_sample"
 assert_eq "a"$'\n'"b" "$(without_session "$TEST_TMP/ws_sample")" "controle positivo: without_session tira só --session-id <uuid> --name <nome>"
+printf 'P\n\n' > "$TEST_TMP/skeleton_log"
+skeleton_sample="$(expand_skeleton "$skeleton_jail"$'\n'"$skeleton_claude" "$TEST_TMP" true "x" "$TEST_TMP/skeleton_log")"
+assert_not_contains "$skeleton_sample" "<" "controle positivo: expand_skeleton troca todos os marcadores"
+assert_contains "$skeleton_sample" $'--append-system-prompt\n'"$(permission_notice "$TEST_TMP")" "controle positivo: o <aviso> começa com a instrução de não contornar uma recusa"
+assert_contains "$skeleton_sample" $'\nP' "controle positivo: o <prompt> é o log, sem os \\n do fim (o \$(cat) do launcher)"
 
 
 echo
@@ -1541,7 +1771,7 @@ assert_eq "set -euo pipefail" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:s
 assert_eq "x" "$([ -x "$LAUNCHER" ] && echo x || true)" "o launcher tem bit de execução (como o bin/nick-init)"
 # shellcheck disable=SC2016
 assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"'$'\n''source "$SCRIPT_DIR/../lib/claude/claude.sh"'$'\n''source "$SCRIPT_DIR/../auto_scrum/prompt.sh"' \
-  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as quatro do lib/, na ordem do auto_scrum.sh, e a quinta, do auto_scrum/prompt.sh"
+  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as quatro do lib/, na ordem de sempre, e a quinta, do auto_scrum/prompt.sh"
 assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'auto_scrum/prompt.sh"$' | tail -n 1)" \
   "config_register_nick_keys vem logo depois das linhas source, no topo (fora de função)"
 assert_eq "" "$(claude_command_lines "$LAUNCHER")" "nenhuma linha de código chama claude ou ai-jail fora do jail_exec \"\$JAIL_ENABLED\""
@@ -1600,15 +1830,15 @@ assert_eq "x" "$(printf '%s\n' 'CLAUDE_X=1' | grep -qE '(^|[^A-Z_])CLAUDE_[A-Z_]
 assert_contains "$launcher_code" "jail_mcp_hosts " "os hosts dos MCPs saem da lib (jail_mcp_hosts)"
 assert_not_contains "$launcher_code" "mcp.atlassian.com" "o launcher não repete os hosts dos MCPs"
 assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "envsubst|templates/|build_[a-z]+_blocks[^_]" || true)" "o launcher não monta prompt por conta própria (sem envsubst, templates/ nem build_*_blocks: tudo pelo prompt.sh)"
-# Os tipos do launcher são os do choose_type (com tudo ligado), na mesma ordem.
-choose_keys="$(timeout 5 "$BASH_BIN" -c "source '$AUTO_SCRUM_SH'; JIRA_ENABLED=true; SENTRY_ENABLED=true; for n in 1 2 3 4 5 6 7 8; do choose_type <<< \"\$n\" > /dev/null 2>&1; printf '%s\n' \"\$TYPE\"; done" 2> /dev/null || true)"
-assert_eq "$(printf '%s\n' "${ALL_TYPES[@]}")" "$choose_keys" "guarda: os 8 tipos desta suíte são os do choose_type, na ordem"
-assert_eq "$(printf '%s ' "${ALL_TYPES[@]}")" "$(sed -n 's/^AGENT_TYPES=(\(.*\))$/\1 /p' "$LAUNCHER")" "AGENT_TYPES do launcher são os 8 tipos do choose_type, na ordem"
-assert_eq "$real_logs_before" "$(ls -la "$REAL_LOGS_DIR" 2> /dev/null || true)" "nenhum caso escreveu no auto_scrum/logs/ real"
+# Os tipos do launcher são os 8 do menu de antes (com tudo ligado), na mesma ordem: a lista
+# literal, que antes era conferida contra o menu do script removido no NS-75.
+assert_eq "po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review" "${ALL_TYPES[*]}" "guarda: os 8 tipos desta suíte são os de antes, na ordem (literal)"
+assert_eq "$(printf '%s ' "${ALL_TYPES[@]}")" "$(sed -n 's/^AGENT_TYPES=(\(.*\))$/\1 /p' "$LAUNCHER")" "AGENT_TYPES do launcher são os 8 tipos, na ordem"
+assert_not_exists "$ROOT_DIR/auto_scrum/logs" "no fim da suíte, não existe a pasta auto_scrum/logs/ (NS-75: o prompt.sh não tem pasta de logs padrão)"
 echo
 echo "== shellcheck -x no launcher, nesta suíte e nos falsos =="
 if command -v shellcheck > /dev/null 2>&1; then
-  for checked in "$LAUNCHER" "$SCRIPT_DIR/test_nick_agent.sh" "$FIXTURES_BIN/ai-jail" "$FIXTURES_BIN/claude"; do
+  for checked in "$LAUNCHER" "$SCRIPT_DIR/test_nick_agent.sh" "$FIXTURES_BIN/ai-jail" "$FIXTURES_BIN/claude" "$RENDER_ORACLE"; do
     sc_rc=0
     sc_out="$(shellcheck -x "$checked" 2>&1)" || sc_rc=$?
     assert_eq "0" "$sc_rc" "shellcheck -x limpo: ${checked#"$ROOT_DIR"/}${sc_out:+ — $sc_out}"

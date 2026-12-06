@@ -12,7 +12,7 @@
 # and registers nothing. The tool decides when to register. No shebang, no executable bit,
 # no set of its own, no exit, source, . nor eval; the function is prefixed config_ and no
 # global is created. The registry never initializes the key globals: each tool owns the ones
-# it reads (auto_scrum.sh initializes them; bin/nick-init doesn't read the config at all).
+# it reads (bin/nick-agent initializes them; bin/nick-init doesn't read the config at all).
 #
 # config_register_key <name> <default> <note> <skeleton comment> [<init question>]
 # A toggle key ("true"/"false") must end in _ENABLED (config_is_toggle_key) and default to
@@ -77,23 +77,23 @@ ligada — só "false" desliga.' || return 1
 'JAIL_ENABLED: "true" roda o claude de todas as etapas dentro do sandbox ai-jail: escrita
 só no diretório do projeto, o resto do sistema somente leitura e ~/.ssh, ~/.gnupg, ~/.aws
 e dados de navegador escondidos. Precisa do ai-jail e, no Linux, do bubblewrap (bwrap),
-instalados por você — veja a seção "Sandbox (ai-jail)" do README ou rode
-auto_scrum.sh --requisitos-jail. Se ligada e a jail não funcionar nesta máquina, o
-auto_scrum para antes de qualquer pergunta. A rede da jail é filtrada, e ela libera os
-MCPs remotos: mcp.atlassian.com quando JIRA_ENABLED="true" e mcp.sentry.dev
-quando SENTRY_ENABLED="true". Padrão é opt-in: vazio ou "false" roda o claude direto, como
-antes.' || return 1
+instalados por você — veja a seção "Requisitos da jail (opcional)" do INSTALL.md (o nick
+avisa ao abrir se falta algo) e a seção "Sandbox (ai-jail)" do README. Se ligada e a jail
+não funcionar nesta máquina, o nick não abre o agente e mostra o erro. A rede da jail é
+filtrada, e ela libera os MCPs remotos: mcp.atlassian.com quando JIRA_ENABLED="true" e
+mcp.sentry.dev quando SENTRY_ENABLED="true". Padrão é opt-in: vazio ou "false" roda o
+claude direto, como antes.' || return 1
   # JAIL_CLIPBOARD is a text key (three levels), so lib/config/config.sh doesn't check its value:
   # jail_check does, and only with JAIL_ENABLED="true", where it has an effect.
   config_register_key JAIL_CLIPBOARD "" "" \
 'JAIL_CLIPBOARD: só vale com JAIL_ENABLED="true". Quanto do terminal e do clipboard a jail
-libera; o auto_scrum mostra o nível a cada execução:
+libera; o nick mostra o nível a cada execução:
   "restrito": não dá pra copiar de dentro do claude;
   "medio" (ou vazio, o padrão): copia (--terminal-passthrough do ai-jail), mas o agente
   pode escrever no seu clipboard e mandar sequências de controle ao terminal;
   "brando": copia e o Ctrl+V do claude cola (--terminal-passthrough --display), mas o
   agente pode LER o seu clipboard (senhas, tokens) e abrir janelas na sua tela.
-Nos três, cole com o botão direito → Colar. Outro valor faz o auto_scrum parar com erro.
+Nos três, cole com o botão direito → Colar. Outro valor faz o nick recusar o agente com erro.
 Veja a seção "Sandbox (ai-jail)" do README.' || return 1
   # JAIL_FORWARD_PORTS is a text key too (a list of ports), checked by jail_check.
   config_register_key JAIL_FORWARD_PORTS "" "" \
@@ -103,7 +103,7 @@ ex: o PostgreSQL do Docker que os testes usam. Exemplo:
   JAIL_FORWARD_PORTS="54320 6379"
 Cada porta liberada dá ao agente acesso total ao serviço dela. Este arquivo é commitado
 com o projeto, então o time inteiro herda a lista. Vazio: nenhuma porta (o localhost da
-máquina fica inalcançável). Outro formato faz o auto_scrum parar com erro. Veja a seção
+máquina fica inalcançável). Outro formato faz o nick recusar o agente com erro. Veja a seção
 "Sandbox (ai-jail)" do README.' || return 1
   # JAIL_ALLOW_HOSTS is a text key too (a list of hosts), checked by jail_check.
   config_register_key JAIL_ALLOW_HOSTS "" "" \
@@ -115,5 +115,5 @@ Cada host libera também os subdomínios dele. Já são liberados os hosts dos M
 acima e os da lista padrão do nick (lib/jail/allow_hosts.txt, com a documentação do
 Claude, de Python, Django etc.). Este arquivo é commitado com o projeto, então o time
 inteiro herda a lista. Vazio: nenhum host além desses. Outro formato (com https://, porta
-ou caminho) faz o auto_scrum parar com erro. Veja a seção "Sandbox (ai-jail)" do README.' || return 1
+ou caminho) faz o nick recusar o agente com erro. Veja a seção "Sandbox (ai-jail)" do README.' || return 1
 }

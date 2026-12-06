@@ -27,7 +27,7 @@ use crate::tickets::{self, jira_id_valid};
 /// The directory of the locks, inside the state directory.
 pub const AGENTS_DIR_NAME: &str = "agents";
 
-/// The stage of an agent: the same values as the `$TYPE` of auto_scrum.sh.
+/// The stage of an agent: the same values as the `$TYPE` of the stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Po,

@@ -1,7 +1,7 @@
 //! The translation of the input of the outer terminal (keys, paste, mouse) into the bytes an
 //! xterm sends to the program running in it, for the terminal of an agent (NS-33). Pure: no
 //! PTY and no I/O, so every rule is unit tested. Written from the findings of the panel
-//! prototype (NS-29, prototype/panel/src/keys.rs), whose cases are the source of the tests.
+//! prototype (NS-29, removed in the NS-75; see ABOUT.md), whose cases are the source of the tests.
 //! `encode_key` knows no reserved shortcut: every key it gets goes to the program, Ctrl+\
 //! included (0x1c). The reserved shortcut that toggles the focus between the list and the
 //! terminal (NS-34) is a `Shortcut`, tested by the app before a key reaches `encode_key`, with

@@ -3,7 +3,8 @@
 # Fake ai-jail of the bin/nick-agent tests (NS-33), used by the bash suite
 # (bin/tests/test_nick_agent.sh) and by the Rust tests of the nick shell (nick/src/agent_session.rs
 # and nick/tests/agent.rs), in front of the PATH. It never opens a sandbox.
-#   --version        prints "ai-jail ${FAKE_JAIL_VERSION:-3.2.0}" and exits with 0;
+#   --version        prints "ai-jail ${FAKE_JAIL_VERSION:-3.2.0}" and exits with 0 (after
+#                    sleeping $FAKE_JAIL_SLEEP seconds, if set: an ai-jail that hangs, NS-75);
 #   ... -- true      the check of jail_check: appends "ai-jail -- true" to $FAKE_ORDER_LOG (if
 #                    set) and exits with 0, writing nothing else;
 #   ... -- <command> the launch: writes the whole argv (one argument per line) to
@@ -12,6 +13,9 @@
 set -euo pipefail
 
 if [ "${1:-}" = "--version" ]; then
+  if [ -n "${FAKE_JAIL_SLEEP:-}" ]; then
+    sleep "$FAKE_JAIL_SLEEP"
+  fi
   printf 'ai-jail %s\n' "${FAKE_JAIL_VERSION:-3.2.0}"
   exit 0
 fi

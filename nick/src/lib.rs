@@ -9,6 +9,7 @@
 pub mod agent_session;
 pub mod agents;
 pub mod app;
+pub mod bindings;
 pub mod db;
 pub mod deps;
 pub mod docs;

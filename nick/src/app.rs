@@ -26,6 +26,7 @@ use ratatui::layout::Rect;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::agents::{self, Agent, AgentState, Holder, OpenAgent, Owner};
+use crate::bindings::{self, Command, Place, Query};
 use crate::db::{
     Db, Epic, SETTING_RESERVED_SHORTCUT, SETTING_TREE_HIDE_DONE, SETTING_TREE_SHOW_HIDDEN,
     SessionSwap, StageChangeRow,
@@ -1099,23 +1100,25 @@ impl App {
             self.dialog = None;
             return self.key_capture(key, first);
         }
-        // The reserved shortcut toggles the focus before anything else and never reaches the
-        // program; only a press counts (holding it must not blink the focus).
-        if self.shortcut.matches(&key) {
-            if key.kind == KeyEventKind::Press {
-                self.toggle_focus();
-            }
-            return Action::None;
+        // The keys of the table (NS-59, `bindings::BINDINGS`), in the order of before. The
+        // reserved shortcut toggles the focus before anything else and never reaches the
+        // program (`Command::ToggleFocus`).
+        if let Some(command) = bindings::command(Query::Always, &key, &self.shortcut) {
+            return self.run(command, key);
         }
-        // With the focus on the terminal every other key is the program's, Ctrl+C included
-        // (`key_agent` drops only the Ctrl+Z, NS-44).
+        // With the focus on the terminal every other key is the program's, Ctrl+C included,
+        // but the few the nick handles itself: the Ctrl+Z dropped (NS-44) and the history.
         if self.focus == Focus::Terminal {
-            return self.key_agent(key);
+            if let Some(command) = bindings::command(Query::Terminal, &key, &self.shortcut) {
+                return self.run(command, key);
+            }
+            return keys::encode_key(&key, self.agent_term.modes)
+                .map_or(Action::None, Action::Send);
         }
         // Ctrl+C quits from anywhere: raw mode delivers it as a key, and the operator can't
         // be stuck. With agents running, it asks first.
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return self.quit();
+        if let Some(command) = bindings::command(Query::List, &key, &self.shortcut) {
+            return self.run(command, key);
         }
         // The shortcuts don't tell a capital letter from the small one (NS-43); a text field
         // gets the key as it was typed.
@@ -1307,9 +1310,10 @@ impl App {
             Some(Dialog::ConfirmEditId { ticket, new, .. }) => {
                 self.key_confirm_edit_id(key, ticket, new)
             }
-            None => match self.screen {
-                Screen::Settings => self.key_settings(key),
-                Screen::Tree => self.key_tree(key),
+            // The keys of the place (the tree or the settings): nothing when it has none.
+            None => match bindings::command(Query::Place(self.place()), &key, &self.shortcut) {
+                Some(command) => self.run(command, key),
+                None => Action::None,
             },
         };
         // The tree is read again after every action on it (plan D9 of NS-31): not while a
@@ -1701,45 +1705,43 @@ impl App {
         }
     }
 
+    /// Where the keys are now (NS-59; the help's place since the NS-38): the settings, or the
+    /// kind of the selected node of the tree. A node of an agent by its state, and by
+    /// `jail_toggle` (NS-57), the rule of the `l` itself, so the help and the key always agree;
+    /// one without a record, or active in another nick, is `ElsewhereAgent`.
+    pub(crate) fn place(&self) -> Place {
+        if self.screen == Screen::Settings {
+            return Place::Settings;
+        }
+        match self.selected {
+            NodeId::Module(_) => Place::Module,
+            NodeId::Project(_) => Place::Project,
+            NodeId::Epic(_) => Place::Epic,
+            NodeId::Ticket(_) => Place::Ticket,
+            NodeId::Agent(id) if self.agent(id).is_some() => match self.jail_toggle(id) {
+                None => Place::LiveAgent,
+                Some(true) => Place::LiveAgentInJail,
+                Some(false) => Place::LiveAgentReleased,
+            },
+            NodeId::Agent(id) => {
+                match self
+                    .agent_record(id)
+                    .and_then(|agent| AgentState::from_key(&agent.state))
+                {
+                    Some(AgentState::Stopped) if self.jail_toggle(id).is_some() => {
+                        Place::StoppedAgentInJail
+                    }
+                    Some(AgentState::Stopped) => Place::StoppedAgent,
+                    Some(AgentState::Archived) => Place::ArchivedAgent,
+                    _ => Place::ElsewhereAgent,
+                }
+            }
+        }
+    }
+
     /// The index of the selected row.
     fn selected_row(&self) -> Option<usize> {
         self.visible.iter().position(|row| row.id == self.selected)
-    }
-
-    fn key_tree(&mut self, key: KeyEvent) -> Action {
-        let at = self.selected_row();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(at) = at.filter(|at| *at > 0) {
-                    self.select(self.visible[at - 1].id);
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(row) = at.and_then(|at| self.visible.get(at + 1)) {
-                    self.select(row.id);
-                }
-            }
-            KeyCode::Enter | KeyCode::Right => self.tree_enter(),
-            KeyCode::Esc | KeyCode::Left => self.tree_back(),
-            KeyCode::Char('f') => {
-                self.tree.show_hidden = !self.tree.show_hidden;
-                self.store_filter(SETTING_TREE_SHOW_HIDDEN, self.tree.show_hidden);
-            }
-            // The done tickets and epics (NS-54, D5); remembered, as the `f` (D6).
-            KeyCode::Char('d') => {
-                self.tree.hide_done = !self.tree.hide_done;
-                self.store_filter(SETTING_TREE_HIDE_DONE, self.tree.hide_done);
-            }
-            KeyCode::Char('v') => {
-                self.tree.only_active = !self.tree.only_active;
-                self.status = None;
-            }
-            _ if is_quit(key) => return self.quit(),
-            _ => return self.key_node(key),
-        }
-        // No relayout here: the refresh after the key computes the rows, and `reselect` needs
-        // the ones of before the key (a filter may take the selected node away).
-        Action::None
     }
 
     /// `→`/`Enter`: a live agent gets the focus on its terminal; another agent says why not; an
@@ -1824,59 +1826,299 @@ impl App {
         }
     }
 
-    /// The keys of the selected node (NS-38, the table of the plan): the same dialogs and
-    /// messages as the screens of before.
-    fn key_node(&mut self, key: KeyEvent) -> Action {
-        match (self.selected, key.code) {
-            (NodeId::Module(_), KeyCode::Char('a')) => {
+    /// Carries out the `command` of a key (NS-59): the table `bindings::BINDINGS` says which
+    /// command a key is where; the node is the selected one, and each handler keeps its
+    /// refusals by the state of the node, with their messages. A `match` with no `_`: a command
+    /// without its arm doesn't compile. `key` is for the reserved shortcut only.
+    fn run(&mut self, command: Command, key: KeyEvent) -> Action {
+        match command {
+            // Only a press counts (holding the shortcut must not blink the focus).
+            Command::ToggleFocus => {
+                if key.kind == KeyEventKind::Press {
+                    self.toggle_focus();
+                }
+            }
+            Command::Quit => return self.quit(),
+            // The Ctrl+Z on the terminal (`keys::is_suspend_key`, NS-44), with a status.
+            Command::DropSuspend => self.status = Some(CTRL_Z_IGNORED.into()),
+            Command::ScrollPageUp => return Action::ScrollPageUp,
+            Command::ScrollPageDown => return Action::ScrollPageDown,
+            // The tree. No relayout here: the refresh after the key computes the rows, and
+            // `reselect` needs the ones of before the key (a filter may take the selected node
+            // away).
+            Command::MoveUp => {
+                if let Some(at) = self.selected_row().filter(|at| *at > 0) {
+                    self.select(self.visible[at - 1].id);
+                }
+            }
+            Command::MoveDown => {
+                if let Some(row) = self.selected_row().and_then(|at| self.visible.get(at + 1)) {
+                    self.select(row.id);
+                }
+            }
+            Command::TreeEnter => self.tree_enter(),
+            Command::TreeBack => self.tree_back(),
+            Command::ToggleShowHidden => {
+                self.tree.show_hidden = !self.tree.show_hidden;
+                self.store_filter(SETTING_TREE_SHOW_HIDDEN, self.tree.show_hidden);
+            }
+            // The done tickets and epics (NS-54, D5); remembered, as the `f` (D6).
+            Command::ToggleHideDone => {
+                self.tree.hide_done = !self.tree.hide_done;
+                self.store_filter(SETTING_TREE_HIDE_DONE, self.tree.hide_done);
+            }
+            Command::ToggleOnlyActive => {
+                self.tree.only_active = !self.tree.only_active;
+                self.status = None;
+            }
+            // The keys of the nodes (NS-38): the same dialogs and messages as the screens of
+            // before.
+            Command::AddProject => {
                 self.dialog = Some(Dialog::AddPath {
                     input: String::new(),
                 });
             }
-            (NodeId::Module(_), KeyCode::Char('c')) => {
+            Command::OpenSettings => {
                 self.screen = Screen::Settings;
                 self.status = None;
             }
-            (NodeId::Project(project_id), KeyCode::Char('a')) => {
-                self.new_item(project_id, NewItem::Ticket { epic_id: None });
+            Command::NewTicketInProject => {
+                if let NodeId::Project(project_id) = self.selected {
+                    self.new_item(project_id, NewItem::Ticket { epic_id: None });
+                }
             }
-            (NodeId::Project(project_id), KeyCode::Char('n')) => {
-                self.new_item(project_id, NewItem::Epic);
+            Command::NewEpic => {
+                if let NodeId::Project(project_id) = self.selected {
+                    self.new_item(project_id, NewItem::Epic);
+                }
             }
-            (NodeId::Epic(id), code) => {
-                let Some(epic) = self.epic(id).cloned() else {
-                    return Action::None;
-                };
-                return self.key_epic_node(code, epic);
-            }
-            (NodeId::Project(id), KeyCode::Char('r')) => {
-                if let Some(project) = self.project_row(id).map(|row| row.project.clone()) {
+            Command::RemoveProject => {
+                if let NodeId::Project(id) = self.selected
+                    && let Some(project) = self.project_row(id).map(|row| row.project.clone())
+                {
                     self.ask_removal(project);
                 }
             }
-            (NodeId::Ticket(id), code) => {
-                let Some(ticket) = self.ticket(id).cloned() else {
-                    return Action::None;
-                };
-                return self.key_ticket_node(code, ticket);
+            Command::NewTicketInEpic => {
+                if let Some(epic) = self.selected_epic() {
+                    self.new_ticket_in_epic(epic);
+                }
             }
-            (NodeId::Agent(id), KeyCode::Char('x')) => {
-                if let Some(agent) = self.agent(id) {
+            Command::EditEpicTitle => {
+                if let Some(epic) = self.selected_epic() {
+                    self.dialog = Some(Dialog::EditEpicTitle {
+                        input: epic.title.clone(),
+                        epic,
+                    });
+                }
+            }
+            Command::HideOrRestoreEpic => {
+                if let Some(epic) = self.selected_epic() {
+                    self.hide_or_restore_epic(epic);
+                }
+            }
+            Command::CompleteOrReopenEpic => {
+                if let Some(epic) = self.selected_epic() {
+                    self.complete_or_reopen_epic(epic);
+                }
+            }
+            Command::OpenEpicAgent => {
+                if let Some(epic) = self.selected_epic() {
+                    return self.choose_stage(Some((&epic).into()));
+                }
+            }
+            Command::EditEpicId => {
+                if let Some(epic) = self.selected_epic() {
+                    self.status = self.edit_id_refusal(epic.project_id);
+                    if self.status.is_none() {
+                        self.dialog = Some(Dialog::EditEpicId {
+                            input: epic.key.clone(),
+                            epic,
+                        });
+                    }
+                }
+            }
+            Command::EditTicketTitle => {
+                if let Some(ticket) = self.selected_ticket() {
+                    self.dialog = Some(Dialog::EditTitle {
+                        input: ticket.title.clone(),
+                        ticket,
+                    });
+                }
+            }
+            Command::HideOrRestoreTicket => {
+                if let Some(ticket) = self.selected_ticket() {
+                    if ticket.hidden_at.is_some() {
+                        // Restoring hides nothing and is undone with `o`: no confirmation.
+                        self.status = Some(match tickets::restore(&self.db, &ticket) {
+                            Ok(message) | Err(message) => message,
+                        });
+                    } else {
+                        self.dialog = Some(Dialog::ConfirmHide { ticket });
+                    }
+                }
+            }
+            Command::OpenTicketAgent => {
+                if let Some(ticket) = self.selected_ticket() {
+                    return self.choose_stage(Some((&ticket).into()));
+                }
+            }
+            Command::ChooseTicketStage => {
+                if let Some(ticket) = self.selected_ticket() {
+                    let index = TicketStage::ALL
+                        .iter()
+                        .position(|stage| stage.key() == ticket.stage)
+                        .unwrap_or(0);
+                    self.status = None;
+                    self.dialog = Some(Dialog::ChooseTicketStage { ticket, index });
+                }
+            }
+            Command::EditTicketId => {
+                if let Some(ticket) = self.selected_ticket() {
+                    self.status = self.edit_id_refusal(ticket.project_id);
+                    if self.status.is_none() {
+                        self.dialog = Some(Dialog::EditId {
+                            input: ticket.key.clone(),
+                            ticket,
+                        });
+                    }
+                }
+            }
+            Command::MoveTicket => {
+                if let Some(ticket) = self.selected_ticket() {
+                    self.ask_move(ticket);
+                }
+            }
+            Command::EndAgent => {
+                if let NodeId::Agent(id) = self.selected
+                    && let Some(agent) = self.agent(id)
+                {
                     self.dialog = Some(Dialog::ConfirmEndAgent {
                         id,
                         name: agent.name.clone(),
                     });
                 }
             }
-            (NodeId::Agent(id), KeyCode::Char('r')) if self.agent(id).is_none() => {
-                return self.ask_resume(id);
+            Command::ResumeAgent => {
+                if let NodeId::Agent(id) = self.selected
+                    && self.agent(id).is_none()
+                {
+                    return self.ask_resume(id);
+                }
             }
-            (NodeId::Agent(id), KeyCode::Char('o')) => self.archive_key(id),
-            (NodeId::Agent(id), KeyCode::Char('l')) => self.jail_key(id),
-            (NodeId::Agent(id), KeyCode::Delete) if key.modifiers.is_empty() => self.delete_key(id),
-            _ => {}
+            Command::ArchiveAgent => {
+                if let NodeId::Agent(id) = self.selected {
+                    self.archive_key(id);
+                }
+            }
+            Command::ToggleJail => {
+                if let NodeId::Agent(id) = self.selected {
+                    self.jail_key(id);
+                }
+            }
+            Command::DeleteAgent => {
+                if let NodeId::Agent(id) = self.selected {
+                    self.delete_key(id);
+                }
+            }
+            // The settings.
+            Command::CaptureShortcut => {
+                self.status = None;
+                self.dialog = Some(Dialog::CaptureShortcut { first: None });
+            }
+            Command::ResetShortcut => match self.db.delete_setting(SETTING_RESERVED_SHORTCUT) {
+                Ok(()) => {
+                    self.shortcut = Shortcut::DEFAULT;
+                    self.shortcut_stored = false;
+                    self.status = Some(format!(
+                        "Atalho de volta ao padrão: {}.",
+                        Shortcut::DEFAULT.label()
+                    ));
+                }
+                Err(err) => self.status = Some(projects::db_error_message(&err)),
+            },
+            Command::CloseSettings => {
+                self.screen = Screen::Tree;
+                self.status = None;
+            }
         }
         Action::None
+    }
+
+    /// The ticket of the selected node, for its keys: `e` the title, `o` hide (asking) or
+    /// restore, `g` an agent, `m` the stage, `i` the ID, `p` the epic. None on another node or
+    /// when it is gone.
+    fn selected_ticket(&self) -> Option<Ticket> {
+        match self.selected {
+            NodeId::Ticket(id) => self.ticket(id).cloned(),
+            _ => None,
+        }
+    }
+
+    /// The epic of the selected node, for its keys (NS-40): `a` a ticket in it (not in a hidden
+    /// one), `e` the title, `o` hide its branch (asking, and refused with an active agent in it)
+    /// or restore it, `c` complete or reopen it (NS-54), `g` an agent of PO or Tech Leader, `i`
+    /// the ID. No `m`, `p` nor `r`: an epic has no stage. None on another node or when it is
+    /// gone.
+    fn selected_epic(&self) -> Option<Epic> {
+        match self.selected {
+            NodeId::Epic(id) => self.epic(id).cloned(),
+            _ => None,
+        }
+    }
+
+    /// `a` on an epic: a ticket in it, not in a hidden one.
+    fn new_ticket_in_epic(&mut self, epic: Epic) {
+        if epic.hidden_at.is_some() {
+            self.status = Some(format!(
+                "O épico {} está oculto. Restaure-o (o) para criar um ticket.",
+                epic.key
+            ));
+        } else {
+            self.status = None;
+            self.new_item(
+                epic.project_id,
+                NewItem::Ticket {
+                    epic_id: Some(epic.id),
+                },
+            );
+        }
+    }
+
+    /// `o` on an epic: restores a hidden one; hides a visible one asking, refused with an
+    /// active agent in its branch.
+    fn hide_or_restore_epic(&mut self, epic: Epic) {
+        if epic.hidden_at.is_some() {
+            // Restoring hides nothing and is undone with `o`: no confirmation.
+            self.status = Some(match epics::restore(&self.db, &epic) {
+                Ok(message) | Err(message) => message,
+            });
+            return;
+        }
+        // The refusal with the count right at the key, with no dialog; the confirmation
+        // runs the conditioned UPDATE again.
+        match self.db.count_active_agents_of_epic_branch(epic.id) {
+            Ok(0) => {
+                self.status = None;
+                let tickets = self.epic_tickets(epic.id).len();
+                self.dialog = Some(Dialog::ConfirmHideEpic { epic, tickets });
+            }
+            Ok(active) => self.status = Some(epics::active_message(&epic, active)),
+            Err(err) => self.status = Some(projects::db_error_message(&err)),
+        }
+    }
+
+    /// `c` on an epic: complete or reopen it (NS-54, D4), with no confirmation: the same key
+    /// undoes it.
+    fn complete_or_reopen_epic(&mut self, epic: Epic) {
+        let done = if epic.done_at.is_none() {
+            epics::complete(&self.db, &epic, self.tree.hides_done())
+        } else {
+            epics::reopen(&self.db, &epic)
+        };
+        self.status = Some(match done {
+            Ok(message) | Err(message) => message,
+        });
     }
 
     /// `r` on the node of an agent not live (NS-39): refused when archived, when another live
@@ -2112,50 +2354,6 @@ impl App {
         self.select(now.owner.into());
     }
 
-    /// The keys of a ticket node: `e` the title, `o` hide (asking) or restore, `g` an agent,
-    /// `m` the stage, `i` the ID.
-    fn key_ticket_node(&mut self, code: KeyCode, ticket: Ticket) -> Action {
-        match code {
-            KeyCode::Char('e') => {
-                self.dialog = Some(Dialog::EditTitle {
-                    input: ticket.title.clone(),
-                    ticket,
-                });
-            }
-            KeyCode::Char('o') => {
-                if ticket.hidden_at.is_some() {
-                    // Restoring hides nothing and is undone with `o`: no confirmation.
-                    self.status = Some(match tickets::restore(&self.db, &ticket) {
-                        Ok(message) | Err(message) => message,
-                    });
-                } else {
-                    self.dialog = Some(Dialog::ConfirmHide { ticket });
-                }
-            }
-            KeyCode::Char('g') => return self.choose_stage(Some((&ticket).into())),
-            KeyCode::Char('p') => self.ask_move(ticket),
-            KeyCode::Char('m') => {
-                let index = TicketStage::ALL
-                    .iter()
-                    .position(|stage| stage.key() == ticket.stage)
-                    .unwrap_or(0);
-                self.status = None;
-                self.dialog = Some(Dialog::ChooseTicketStage { ticket, index });
-            }
-            KeyCode::Char('i') => {
-                self.status = self.edit_id_refusal(ticket.project_id);
-                if self.status.is_none() {
-                    self.dialog = Some(Dialog::EditId {
-                        input: ticket.key.clone(),
-                        ticket,
-                    });
-                }
-            }
-            _ => {}
-        }
-        Action::None
-    }
-
     /// Opens the dialog "Novo ticket" of the project for `item` (a ticket, in an epic or not, or
     /// an epic: NS-40).
     fn new_item(&mut self, project_id: i64, item: NewItem) {
@@ -2166,79 +2364,6 @@ impl App {
             jira_id: String::new(),
             focus: TicketField::Title,
         });
-    }
-
-    /// The keys of the node of an epic (NS-40): `a` a ticket in it (not in a hidden one), `e` the
-    /// title, `o` hide its branch (asking, and refused with an active agent in it) or restore it,
-    /// `g` an agent of PO or Tech Leader, `i` the ID. No `m`, `p` nor `r`: an epic has no stage.
-    fn key_epic_node(&mut self, code: KeyCode, epic: Epic) -> Action {
-        match code {
-            KeyCode::Char('a') => {
-                if epic.hidden_at.is_some() {
-                    self.status = Some(format!(
-                        "O épico {} está oculto. Restaure-o (o) para criar um ticket.",
-                        epic.key
-                    ));
-                } else {
-                    self.status = None;
-                    self.new_item(
-                        epic.project_id,
-                        NewItem::Ticket {
-                            epic_id: Some(epic.id),
-                        },
-                    );
-                }
-            }
-            KeyCode::Char('e') => {
-                self.dialog = Some(Dialog::EditEpicTitle {
-                    input: epic.title.clone(),
-                    epic,
-                });
-            }
-            KeyCode::Char('o') => {
-                if epic.hidden_at.is_some() {
-                    // Restoring hides nothing and is undone with `o`: no confirmation.
-                    self.status = Some(match epics::restore(&self.db, &epic) {
-                        Ok(message) | Err(message) => message,
-                    });
-                    return Action::None;
-                }
-                // The refusal with the count right at the key, with no dialog; the confirmation
-                // runs the conditioned UPDATE again.
-                match self.db.count_active_agents_of_epic_branch(epic.id) {
-                    Ok(0) => {
-                        self.status = None;
-                        let tickets = self.epic_tickets(epic.id).len();
-                        self.dialog = Some(Dialog::ConfirmHideEpic { epic, tickets });
-                    }
-                    Ok(active) => self.status = Some(epics::active_message(&epic, active)),
-                    Err(err) => self.status = Some(projects::db_error_message(&err)),
-                }
-            }
-            KeyCode::Char('g') => return self.choose_stage(Some((&epic).into())),
-            // Complete or reopen (NS-54, D4), with no confirmation: the same key undoes it.
-            KeyCode::Char('c') => {
-                let done = if epic.done_at.is_none() {
-                    epics::complete(&self.db, &epic, self.tree.hides_done())
-                } else {
-                    epics::reopen(&self.db, &epic)
-                };
-                self.status = Some(match done {
-                    Ok(message) | Err(message) => message,
-                });
-            }
-            KeyCode::Char('i') => {
-                self.status = self.edit_id_refusal(epic.project_id);
-                if self.status.is_none() {
-                    self.dialog = Some(Dialog::EditEpicId {
-                        input: epic.key.clone(),
-                        epic,
-                    });
-                }
-            }
-            _ => {}
-        }
-        Action::None
     }
 
     /// `p` on a ticket (NS-40): the list `Sem épico` and the visible epics of its project, the
@@ -2500,33 +2625,6 @@ impl App {
         // The mark goes up to the closed ancestors on the tree right away (NS-38).
         self.relayout();
         true
-    }
-
-    fn key_settings(&mut self, key: KeyEvent) -> Action {
-        match key.code {
-            KeyCode::Char('t') => {
-                self.status = None;
-                self.dialog = Some(Dialog::CaptureShortcut { first: None });
-            }
-            KeyCode::Char('p') => match self.db.delete_setting(SETTING_RESERVED_SHORTCUT) {
-                Ok(()) => {
-                    self.shortcut = Shortcut::DEFAULT;
-                    self.shortcut_stored = false;
-                    self.status = Some(format!(
-                        "Atalho de volta ao padrão: {}.",
-                        Shortcut::DEFAULT.label()
-                    ));
-                }
-                Err(err) => self.status = Some(projects::db_error_message(&err)),
-            },
-            KeyCode::Esc | KeyCode::Left => {
-                self.screen = Screen::Tree;
-                self.status = None;
-            }
-            _ if is_quit(key) => return self.quit(),
-            _ => {}
-        }
-        Action::None
     }
 
     /// A key in the capture of a new shortcut: Esc cancels; a refused key says why and starts
@@ -3739,24 +3837,6 @@ impl App {
         first
     }
 
-    /// A key with the focus on the terminal: the Ctrl+Z is dropped, with a status
-    /// (`keys::is_suspend_key`, NS-44); Shift+PageUp/PageDown scroll the history; everything
-    /// else is encoded as an xterm would and sent to the program.
-    fn key_agent(&mut self, key: KeyEvent) -> Action {
-        if keys::is_suspend_key(&key) {
-            self.status = Some(CTRL_Z_IGNORED.into());
-            return Action::None;
-        }
-        if key.modifiers.contains(KeyModifiers::SHIFT) {
-            match key.code {
-                KeyCode::PageUp => return Action::ScrollPageUp,
-                KeyCode::PageDown => return Action::ScrollPageDown,
-                _ => {}
-            }
-        }
-        keys::encode_key(&key, self.agent_term.modes).map_or(Action::None, Action::Send)
-    }
-
     /// Whether the input goes to the shown agent's program: the focus is on its terminal. The
     /// one rule of the focus: the help and the borders of the panels (NS-37) follow it too.
     pub fn on_terminal(&self) -> bool {
@@ -4392,12 +4472,6 @@ fn is_yes(key: KeyEvent) -> bool {
 /// The answer of an `(s/N)` confirmation: only s/S give `action`; any other key cancels.
 fn confirmed(key: KeyEvent, action: Action) -> Action {
     if is_yes(key) { action } else { Action::None }
-}
-
-/// `q` without modifiers: the "Sair (q)" rule of the lists. The key comes through
-/// `keys::shortcut_key`, so `Q` (Caps Lock or Shift) is `q`, and Ctrl+Q and Alt+Q don't quit.
-fn is_quit(key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('q') && key.modifiers.is_empty()
 }
 
 #[cfg(test)]
@@ -14523,5 +14597,215 @@ pub(crate) mod tests {
         assert_eq!(f.app.db.get_agent(id).unwrap(), None);
         assert!(!f.rows().contains(&NodeId::Ticket(ticket.id)), "hidden now");
         assert_eq!(f.app.selected, f.tnode("NS-1"), "the next sibling");
+    }
+
+    // ---- NS-59: the snapshot of every key on every place ----
+
+    /// A place of the snapshot: its name and how to build it.
+    type SnapshotPlace = (&'static str, fn() -> Fixture);
+
+    /// The places of the snapshot (NS-59, D10): a name and a fixture built fresh for each key,
+    /// on each kind of node of the tree, the settings, the terminal of an agent and two dialogs.
+    fn snapshot_places() -> Vec<SnapshotPlace> {
+        vec![
+            ("modulo", fixture),
+            ("projeto", || {
+                let (mut f, _) = with_agents();
+                f.on_project();
+                f
+            }),
+            ("epico", || with_epic().0),
+            ("ticket", || {
+                let (mut f, _) = with_epic();
+                f.select_key("NS-1");
+                f
+            }),
+            ("agente_vivo_na_jail", || {
+                let f = live_agent();
+                let id = f.app.agents[0].id;
+                assert_eq!(f.app.jail_toggle(id), Some(true));
+                f
+            }),
+            ("agente_vivo_liberado", || {
+                let mut f = live_agent();
+                f.app.agents[0].jail = false;
+                let id = f.app.agents[0].id;
+                assert_eq!(f.app.jail_toggle(id), Some(false));
+                f
+            }),
+            ("agente_vivo_sem_jail", || {
+                let mut f = live_agent();
+                f.app.agents[0].project_jail = false;
+                let id = f.app.agents[0].id;
+                assert_eq!(f.app.jail_toggle(id), None);
+                f
+            }),
+            ("agente_parado", || {
+                let (mut f, _, id) = stopped_agent();
+                f.app.rows[0].jail = None;
+                assert_eq!(f.app.jail_toggle(id), None);
+                f
+            }),
+            ("agente_parado_na_jail", || {
+                let (f, _, id) = stopped_agent();
+                assert_eq!(f.app.jail_toggle(id), Some(true));
+                f
+            }),
+            ("agente_arquivado", || {
+                let (mut f, _, id) = stopped_agent();
+                let agent = f.app.agent_record(id).unwrap().clone();
+                agents::archive(&f.app.db, &agent).unwrap();
+                // The archived ones are on the tree with the hidden ones (`f`).
+                f.ch('f');
+                f.select(Fixture::anode(id));
+                assert_eq!(f.state_of(id), "archived");
+                f
+            }),
+            ("agente_de_outro_nick", || with_every_node().0),
+            ("configuracoes", || {
+                let mut f = fixture();
+                f.ch('c');
+                assert_eq!(f.app.screen, Screen::Settings);
+                f
+            }),
+            ("terminal", || {
+                let (f, _) = running();
+                assert!(f.app.on_terminal());
+                f
+            }),
+            ("dialogo_texto", || {
+                let mut f = fixture();
+                f.ch('a');
+                assert!(matches!(f.app.dialog, Some(Dialog::AddPath { .. })));
+                f
+            }),
+            ("dialogo_confirmacao", || {
+                let (mut f, _) = with_agents();
+                f.select_key("NS-1");
+                f.ch('o');
+                assert!(matches!(f.app.dialog, Some(Dialog::ConfirmHide { .. })));
+                f
+            }),
+        ]
+    }
+
+    /// The keys of the snapshot (NS-59, D10): the letters, the arrows and the named keys, each
+    /// with no modifier, Ctrl, Alt and Shift; the capitals with Shift (as the terminal sends
+    /// them); Ctrl+\ (the reserved shortcut) and Ctrl+Z.
+    fn snapshot_keys() -> Vec<KeyEvent> {
+        let mut codes: Vec<KeyCode> = ('a'..='z').map(KeyCode::Char).collect();
+        codes.extend([
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Insert,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::F(1),
+            KeyCode::F(12),
+        ]);
+        let mut keys = Vec::new();
+        for code in codes {
+            for modifiers in [
+                KeyModifiers::NONE,
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+                KeyModifiers::SHIFT,
+            ] {
+                keys.push(KeyEvent::new(code, modifiers));
+            }
+        }
+        keys.extend(('A'..='Z').map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT)));
+        keys.push(KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        keys.push(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::CONTROL));
+        keys
+    }
+
+    /// Every row of every table of the database as text, for the snapshot: `db_dump` shows a
+    /// text as its bytes, which `Fixture::scrub` can't reach (the temporary folder, the ids),
+    /// and a moment (`*_at`) as `<t>`.
+    fn snapshot_db(f: &Fixture) -> String {
+        use rusqlite::types::ValueRef;
+        let conn = f.app.db.connection();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut dump = Vec::new();
+        for table in tables {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))
+                .unwrap();
+            // The moments (`*_at`, RFC 3339) differ from one run to another.
+            let moments: Vec<bool> = stmt
+                .column_names()
+                .map(|name| name.ends_with("_at"))
+                .collect();
+            let rows: Vec<String> = stmt
+                .query_map([], |row| {
+                    Ok((0..moments.len())
+                        .map(|i| match row.get_ref(i).unwrap() {
+                            ValueRef::Null => "NULL".to_string(),
+                            _ if moments[i] => "<t>".to_string(),
+                            ValueRef::Integer(n) => n.to_string(),
+                            ValueRef::Real(x) => x.to_string(),
+                            ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                            ValueRef::Blob(b) => format!("{b:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            dump.extend(rows.into_iter().map(|row| format!("{table}: {row}")));
+        }
+        dump.join(" ; ")
+    }
+
+    /// NS-59, D10: what every key does on every place, written to the file of the variable
+    /// `NICK_KEYS_SNAPSHOT`, one line per case: the place, the key, the action and the state
+    /// after it (`Fixture::outcome`), the filter of the done ones and the whole database
+    /// (`snapshot_db`), all `scrub`bed. Run before and after a change of the keys, the two files
+    /// must be the same (ABOUT.md, "Rust no projeto: tabela única de teclas (NS-59)").
+    #[test]
+    #[ignore = "NS-59: retrato das teclas; rode com --ignored"]
+    fn snapshot_of_every_key_on_every_place() {
+        let Some(path) = std::env::var_os("NICK_KEYS_SNAPSHOT") else {
+            panic!(
+                "defina NICK_KEYS_SNAPSHOT com o arquivo do retrato: \
+                 NICK_KEYS_SNAPSHOT=/caminho/teclas.txt cargo test --lib \
+                 snapshot_of_every_key_on_every_place -- --ignored"
+            );
+        };
+        let mut lines = Vec::new();
+        for (place, setup) in snapshot_places() {
+            for key in snapshot_keys() {
+                let mut f = setup();
+                let outcome = f.outcome(key);
+                let dump = f.scrub(snapshot_db(&f));
+                lines.push(format!(
+                    "{place} | {:?} {:?} | {outcome} | hide_done {} | {dump}",
+                    key.code, key.modifiers, f.app.tree.hide_done
+                ));
+            }
+        }
+        lines.push(String::new());
+        fs::write(path, lines.join("\n")).unwrap();
     }
 }

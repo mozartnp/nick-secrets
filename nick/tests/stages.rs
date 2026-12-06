@@ -1,17 +1,17 @@
 //! The differential of the stages (NS-35): for the 8 types, the answers built the way the App
 //! builds them (stages.rs, from raw values with spaces around them) and sent by the real
-//! `launch::run_render` give the same log as `main()` of auto_scrum.sh with the same answers,
-//! byte for byte, and the real `AgentSession::spawn` with that log gives the argv of claude of
-//! the script, but for `--session-id <uuid> --name <name>`. It covers the mapping field →
-//! argument that the bash differential (bin/tests/test_nick_agent.sh) does not see. The fake
-//! claude of bin/tests/fixtures/bin records the argv; nothing real is launched, and no log goes
-//! to auto_scrum/logs/ (NICK_PROMPT_LOGS_DIR). Since the NS-40 it covers the epic too: the 6
-//! types of PO and Tech Leader with the ID of an epic, as the App fills it; since the NS-53, the
-//! two types with the Jira link filled by the App.
+//! `launch::run_render` give the same log as `render_prompt` of auto_scrum/prompt.sh with the
+//! answers as the read of the old menu left them, byte for byte, and the real `AgentSession::spawn`
+//! with that log gives the argv of claude of before (a literal skeleton), but for `--session-id
+//! <uuid> --name <name>`. Until the NS-75 the oracle was the old command-line script of the
+//! auto_scrum, run side by side; it left the repository (ABOUT.md). It covers the mapping field →
+//! argument that the bash differential (bin/tests/test_nick_agent.sh) does not see. The fake claude
+//! of bin/tests/fixtures/bin records the argv; nothing real is launched, and the logs go to a
+//! temporary dir (NICK_PROMPT_LOGS_DIR). Since the NS-40 it covers the epic too: the 6 types of PO
+//! and Tech Leader with the ID of an epic, as the App fills it; since the NS-53, the two types with
+//! the Jira link filled by the App.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
@@ -26,9 +26,8 @@ static ENV: Mutex<()> = Mutex::new(());
 
 const SESSION_ID: &str = "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60";
 const NAME: &str = "proj · Etapa · NS-1";
-/// What the fake editor of the script writes, and the text the App keeps from the editor (the
-/// file without the final line breaks, as `$(cat ...)` and editor.rs take it).
-const EDITOR_TEXT: &str = "  Descrição longa de teste\ncom duas linhas.  \n\n";
+/// The text the App keeps from the editor (the file without the final line breaks, as
+/// `$(cat ...)` and editor.rs take it), with spaces at the ends that nobody trims.
 const EDITOR_VALUE: &str = "  Descrição longa de teste\ncom duas linhas.  ";
 
 fn repo(rel: &str) -> PathBuf {
@@ -89,72 +88,89 @@ fn raw_values(kind: StageType) -> Vec<String> {
         .collect()
 }
 
-/// Runs `main()` of auto_scrum.sh in `project` with `kind` chosen on its menu (Jira and Sentry
-/// on), the answers of `values` it reads with `read` on the stdin (`script_reads`), the fake
-/// editor, and `s`; its log in `logs` and the argv of claude in `argv`.
-fn run_script(
-    project: &Path,
-    kind: StageType,
-    values: &[String],
-    root: &Path,
-) -> (PathBuf, String) {
-    let logs = root.join(format!("script_logs_{}", kind.key()));
-    let argv = root.join(format!("script_{}.argv", kind.key()));
-    let editor = root.join("script_editor");
-    fs::write(
-        &editor,
-        format!("#!/usr/bin/env bash\nprintf '%s' '{EDITOR_TEXT}' > \"$1\"\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
-    let number = StageType::menu(true, true)
-        .iter()
-        .position(|k| *k == kind)
-        .unwrap()
-        + 1;
-    let mut stdin = format!("{number}\n");
-    for (field, value) in kind.fields().iter().zip(values) {
-        if script_reads(kind, field) {
-            stdin.push_str(value);
-            stdin.push('\n');
-        }
+/// The variable of prompt.sh each flag of the answers fills.
+fn variable_of(flag: &str) -> &'static str {
+    match flag {
+        "--title" => "TITLE",
+        "--description" => "DESCRIPTION",
+        "--jira-id" => "JIRA_ID",
+        "--jira-link" => "JIRA_LINK",
+        "--sentry-link" => "SENTRY_LINK",
+        "--plan-path" => "PLAN_PATH",
+        other => panic!("a flag with no variable: {other}"),
     }
-    stdin.push_str("s\n");
-    let mut child = Command::new("bash")
-        .arg("-c")
-        .arg(format!(
-            "source '{}'; check_requirements() {{ :; }}; LOGS_DIR='{}'; main",
-            repo("auto_scrum/auto_scrum.sh").display(),
-            logs.display()
-        ))
+}
+
+/// The oracle of the log (NS-75, in the place of `main()` of the removed script): the fixture
+/// bin/tests/fixtures/render_oracle.sh, the same of bin/tests/test_nick_agent.sh, with the cwd at
+/// `project` and the answers of `values` as the read of the old menu left them (a line answer
+/// without the spaces, tabs and line breaks at its ends; the editor text as it is), writing the
+/// prompt into `root`. It loads the config by `config_load`, fills the default plan of before and
+/// runs `render_prompt` of prompt.sh: never the code of the App nor the one of the launcher.
+fn oracle_log(project: &Path, kind: StageType, values: &[String], root: &Path) -> PathBuf {
+    let log = root.join(format!("oracle_{}.md", kind.key()));
+    let mut command = Command::new("bash");
+    command
+        .arg(repo("bin/tests/fixtures/render_oracle.sh"))
+        .arg(kind.key())
+        .arg(&log)
         .current_dir(project)
-        .env("EDITOR", &editor)
-        .env("FAKE_CLAUDE_LOG", &argv)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+        .env_remove("NICK_PROMPT_LOGS_DIR")
+        .stdin(Stdio::null());
+    for (field, value) in kind.fields().iter().zip(values) {
+        let answer = if script_reads(kind, field) {
+            value.trim_matches([' ', '\t', '\n'])
+        } else {
+            value.as_str()
+        };
+        command.env(format!("ORACLE_{}", variable_of(field.flag)), answer);
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
-        "{}: the script failed: {}",
+        "{}: the oracle failed: {}",
         kind.key(),
         String::from_utf8_lossy(&output.stderr)
     );
-    let log = fs::read_dir(&logs)
-        .unwrap()
-        .next()
-        .expect("the log of the script")
-        .unwrap()
-        .path();
-    (log, fs::read_to_string(&argv).unwrap())
+    log
+}
+
+/// The argv of claude of before, but for `--session-id <uuid> --name <name>`, with the jail off:
+/// the literal skeleton (captured from the removed script,
+/// .nick/docs/NS-75/literais_capturados.txt) of bin/tests/fixtures/argv/, the same files of
+/// bin/tests/test_nick_agent.sh, one argument per line, with its markers replaced — `<regras>`
+/// (lib/claude/permissions.json), `<aviso>` (`claude_permission_notice` of lib/claude/) and
+/// `<prompt>` (the log, without its final line breaks, as the `$(cat)` of the launcher).
+fn expected_argv(kind: StageType, log: &Path) -> String {
+    let file = if kind == StageType::Development {
+        "bin/tests/fixtures/argv/claude_development.txt"
+    } else {
+        "bin/tests/fixtures/argv/claude.txt"
+    };
+    let skeleton = fs::read_to_string(repo(file)).unwrap();
+    assert!(skeleton.contains("<prompt>"), "{file}: {skeleton:?}");
+    let rules = fs::read_to_string(repo("lib/claude/permissions.json")).unwrap();
+    let notice = Command::new("bash")
+        .arg("-c")
+        .arg("source \"$1\"; claude_permission_notice")
+        .arg("notice")
+        .arg(repo("lib/claude/claude.sh"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(notice.status.success());
+    let notice = String::from_utf8(notice.stdout).unwrap();
+    let prompt = fs::read_to_string(log).unwrap();
+    skeleton
+        .lines()
+        .map(|arg| match arg {
+            "<regras>" => rules.trim_end_matches('\n').to_string(),
+            "<aviso>" => notice.trim_end_matches('\n').to_string(),
+            "<prompt>" => prompt.trim_end_matches('\n').to_string(),
+            literal => literal.to_string(),
+        })
+        .map(|arg| arg + "\n")
+        .collect()
 }
 
 /// `argv` without the 4 lines `--session-id <uuid> --name <name>`.
@@ -217,11 +233,11 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             },
         )
         .unwrap_or_else(|err| panic!("{}: {err}", kind.key()));
-        let (script_log, script_argv) = run_script(&project, kind, &values, &root);
+        let oracle = oracle_log(&project, kind, &values, &root);
         assert_eq!(
             fs::read(&rendered.log).unwrap(),
-            fs::read(&script_log).unwrap(),
-            "{}: the log of the shell is the log of the script, byte for byte",
+            fs::read(&oracle).unwrap(),
+            "{}: the log of the shell is the one of render_prompt, byte for byte",
             kind.key()
         );
         // A guard of the sample: the answers reached the prompt, trimmed (and the editor text
@@ -281,8 +297,8 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         );
         assert_eq!(
             without_session(&agent),
-            script_argv,
-            "{}: the argv of claude is the one of the script, but for --session-id/--name",
+            expected_argv(kind, &rendered.log),
+            "{}: the argv of claude is the one of before, but for --session-id/--name",
             kind.key()
         );
         let auto = "--permission-mode\nauto\n";
@@ -300,7 +316,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     );
     // The epic (NS-40): for the 6 types of PO and Tech Leader, the answers the App builds from
     // `initial_values("EPIC-1")` (the ID of the epic in the field of the Jira ID, as the App fills
-    // it) give the log of `main()` of the script with `EPIC-1` typed, byte for byte.
+    // it) give the log of render_prompt with `EPIC-1` typed, byte for byte.
     let epic_root = root.join("epic");
     fs::create_dir_all(&epic_root).unwrap();
     for kind in StageType::epic_menu(true, true) {
@@ -325,11 +341,11 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             },
         )
         .unwrap_or_else(|err| panic!("{} of an epic: {err}", kind.key()));
-        let (script_log, _) = run_script(&project, kind, &values, &epic_root);
+        let oracle = oracle_log(&project, kind, &values, &epic_root);
         assert_eq!(
             fs::read(&rendered.log).unwrap(),
-            fs::read(&script_log).unwrap(),
-            "{} of an epic: the log of the shell is the log of the script, byte for byte",
+            fs::read(&oracle).unwrap(),
+            "{} of an epic: the log of the shell is the one of render_prompt, byte for byte",
             kind.key()
         );
         if kind == StageType::TechLeader {
@@ -342,8 +358,8 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     }
     // The Jira link (NS-53): with a JIRA_URL in the config (which no template uses), for the two
     // types with the link, the answers the App builds from `initial_values` with the link of
-    // `tickets::jira_link`, not edited, give the log of `main()` of the script with the same link
-    // typed, byte for byte.
+    // `tickets::jira_link`, not edited, give the log of render_prompt with the same link typed,
+    // byte for byte.
     let base = "https://empresa.atlassian.net/jira/browse/";
     let conf = fs::read_to_string(project.join(".nick/nick.conf")).unwrap();
     fs::write(
@@ -384,11 +400,11 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             },
         )
         .unwrap_or_else(|err| panic!("{} with the link: {err}", kind.key()));
-        let (script_log, _) = run_script(&project, kind, &values, &link_root);
+        let oracle = oracle_log(&project, kind, &values, &link_root);
         assert_eq!(
             fs::read(&rendered.log).unwrap(),
-            fs::read(&script_log).unwrap(),
-            "{} with the link: the log of the shell is the log of the script, byte for byte",
+            fs::read(&oracle).unwrap(),
+            "{} with the link: the log of the shell is the one of render_prompt, byte for byte",
             kind.key()
         );
         assert!(
@@ -401,32 +417,30 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     }
 }
 
-/// The menu of an epic is only of the nick (NS-40): the script has no epic, and its menu with
-/// Jira and Sentry on has the 8 types (`choose_type`, run for real), while `epic_menu` has only
-/// the 6 of PO and Tech Leader.
+/// The menu of an epic is only of the nick (NS-40): the menu of the stages with Jira and Sentry
+/// on has the 8 types (the literal list of the old menu, the `ALL_TYPES` of
+/// bin/tests/test_nick_agent.sh; until the NS-75 its `choose_type` ran for real here), while
+/// `epic_menu` has only the 6 of PO and Tech Leader.
 #[test]
 fn the_menu_of_an_epic_is_only_of_the_nick() {
-    let _env = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(format!(
-            "source '{}'; JIRA_ENABLED=true; SENTRY_ENABLED=true; \
-             for n in 1 2 3 4 5 6 7 8 9; do choose_type <<< \"$n\" > /dev/null 2>&1 && \
-             printf '%s\\n' \"$TYPE\"; done",
-            repo("auto_scrum/auto_scrum.sh").display()
-        ))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let script: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect();
+    let script: Vec<String> = [
+        "po",
+        "po_discussion",
+        "po_jira",
+        "po_sentry",
+        "tech_leader",
+        "tech_leader_jira",
+        "development",
+        "review",
+    ]
+    .iter()
+    .map(|key| key.to_string())
+    .collect();
     let all: Vec<String> = StageType::menu(true, true)
         .iter()
         .map(|kind| kind.key().to_string())
         .collect();
-    assert_eq!(script, all, "the 8 types of the script, in its order");
+    assert_eq!(script, all, "the 8 types of before, in their order");
     assert_eq!(script.len(), 8);
     let epic: Vec<&str> = StageType::epic_menu(true, true)
         .iter()

@@ -4,15 +4,18 @@
 # arquivo de regras lib/claude/permissions.json. Cada caso roda num bash -c separado, que dá
 # source só em lib/claude/claude.sh — nunca em lib/config/config.sh nem em lib/jail/jail.sh, o
 # que prova que as bibliotecas são independentes. A validação do JSON usa jq e/ou python3 (só
-# aqui, nos testes: a biblioteca não depende de nenhum dos dois). A integração com o auto_scrum
-# (o argv do claude) fica em auto_scrum/tests/test_auto_scrum.sh.
+# aqui, nos testes: a biblioteca não depende de nenhum dos dois). A integração com o launcher
+# dos agentes (o argv do claude) fica em bin/tests/test_nick_agent.sh.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLAUDE_SH="$LIB_DIR/claude/claude.sh"
 PERMISSIONS_JSON="$LIB_DIR/claude/permissions.json"
-AUTO_SCRUM_SH="$LIB_DIR/../auto_scrum/auto_scrum.sh"
+# As ferramentas que carregam esta biblioteca (o antigo script de linha de comando do auto_scrum,
+# que também a carregava, saiu no NS-75).
+NICK_AGENT="$LIB_DIR/../bin/nick-agent"
+PROMPT_SH="$LIB_DIR/../auto_scrum/prompt.sh"
 
 failures=0
 
@@ -627,12 +630,10 @@ NICK_ROOT="$(cd "$LIB_DIR/.." && pwd)"
 notice_opening="Regras de permissão: esta sessão foi aberta pelo nick"
 # Controle positivo: a frase está na lib, então o teste morde.
 assert_eq "1" "$(grep -cF -- "$notice_opening" "$CLAUDE_SH" || true)" "controle: a frase de abertura está em lib/claude/claude.sh (uma vez)"
-notice_copies="$(grep -rlF -- "$notice_opening" "$NICK_ROOT/auto_scrum/auto_scrum.sh" "$NICK_ROOT/auto_scrum/prompt.sh" \
+notice_copies="$(grep -rlF -- "$notice_opening" "$NICK_ROOT/auto_scrum/prompt.sh" \
   "$NICK_ROOT/auto_scrum/templates" "$NICK_ROOT/bin/nick-agent" "$NICK_ROOT/nick/src" 2>/dev/null || true)"
-assert_eq "" "$notice_copies" "a frase não está copiada no auto_scrum.sh, no prompt.sh, nos templates, no bin/nick-agent nem em nick/src/"
-for notice_tool in auto_scrum/auto_scrum.sh bin/nick-agent; do
-  assert_contains "$(code_lines "$NICK_ROOT/$notice_tool" 2>/dev/null | grep -wF claude_permission_notice || true)" "claude_permission_notice" "$notice_tool chama claude_permission_notice"
-done
+assert_eq "" "$notice_copies" "a frase não está copiada no prompt.sh, nos templates, no bin/nick-agent nem em nick/src/"
+assert_contains "$(code_lines "$NICK_AGENT" 2>/dev/null | grep -wF claude_permission_notice || true)" "claude_permission_notice" "bin/nick-agent chama claude_permission_notice"
 
 echo
 echo "== carga limpa: source só define nomes claude_/NICK_CLAUDE_, sem imprimir nada =="
@@ -692,9 +693,10 @@ assert_eq "" "$(grep -nE 'config\.sh|jail\.sh' <<< "$claude_code" || true)" "lib
 assert_eq "" "$(grep -nE 'source[^;]*(config|jail)' <<< "$(code_lines "$0")" || true)" "esta suíte nunca carrega as outras bibliotecas"
 
 echo
-echo "== fonte única: nenhuma regra (Bash(/Read() no código de claude.sh nem do auto_scrum.sh =="
+echo "== fonte única: nenhuma regra (Bash(/Read() no código de claude.sh, do bin/nick-agent nem do prompt.sh =="
 assert_eq "" "$(grep -nE '(Bash|Read)\(' <<< "$claude_code" || true)" "lib/claude/claude.sh não tem regra fora de comentário"
-assert_eq "" "$(grep -nE '(Bash|Read)\(' <<< "$(code_lines "$AUTO_SCRUM_SH")" || true)" "auto_scrum/auto_scrum.sh não tem regra fora de comentário"
+assert_eq "" "$(grep -nE '(Bash|Read)\(' <<< "$(code_lines "$NICK_AGENT")" || true)" "bin/nick-agent não tem regra fora de comentário"
+assert_eq "" "$(grep -nE '(Bash|Read)\(' <<< "$(code_lines "$PROMPT_SH")" || true)" "auto_scrum/prompt.sh não tem regra fora de comentário"
 # jq/python só contam em posição de comando (começo da linha, depois de ; & | ( ou $(, ou de uma
 # palavra-chave): o texto da claude_permission_notice (NS-41) cita "python -c" como exemplo de
 # contorno, dentro de um echo, e isso não é dependência em runtime.

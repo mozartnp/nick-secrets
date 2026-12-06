@@ -1,8 +1,7 @@
 # shellcheck shell=bash
 #
 # jail.sh: runs the agent of a nick tool inside the ai-jail sandbox (akitaonrails/ai-jail:
-# bubblewrap + Landlock on Linux, sandbox-exec on macOS) — today auto_scrum and bin/nick-agent
-# use it. It is
+# bubblewrap + Landlock on Linux, sandbox-exec on macOS) — today bin/nick-agent uses it. It is
 # opt-in per project through the JAIL_ENABLED key, a convention of the whole nick: each tool
 # registers that key in its own config (config_register_key, lib/config/config.sh) and passes
 # the value here; only "true" exactly turns the jail on. JAIL_CLIPBOARD, the same kind of
@@ -236,7 +235,7 @@ jail_playwright_browsers() {
 # documentation, which ai-jail's default allowlist lacks). One host per line; blank lines,
 # everything after a # and the spaces around are ignored. A missing file is an empty list.
 # The list is kept by the nick, not the user's ~/.ai-jail; a project's own hosts are the
-# project's choice (auto_scrum: JAIL_ALLOW_HOSTS). jail_check validates each one.
+# project's choice (the nick: JAIL_ALLOW_HOSTS). jail_check validates each one.
 jail_nick_hosts() {
   local line hosts=""
   if [ -r "$JAIL_HOSTS_FILE" ]; then
@@ -259,7 +258,7 @@ jail_nick_hosts() {
 # servers; a self-hosted one is a project's own extra host), in that order. The values come by
 # parameter (a tool passes its JIRA_ENABLED and SENTRY_ENABLED), never read from the caller's
 # globals. Every nick tool that launches an
-# agent calls it, so the hosts can't diverge between them (auto_scrum.sh, bin/nick-agent).
+# agent calls it (today bin/nick-agent), so the hosts can't diverge between them.
 jail_mcp_hosts() {
   local mcp_hosts=()
   if [ "$1" = "true" ]; then
@@ -359,7 +358,7 @@ jail_options() {
 }
 
 # jail_agent_notice <hosts> [ports]: prints (stdout) the text that tells the agent it runs
-# inside the jail — for the tool to hand it over (auto_scrum: claude's --append-system-prompt),
+# inside the jail — for the tool to hand it over (bin/nick-agent: claude's --append-system-prompt),
 # only with the jail on. Without it, an agent that hits something the jail hides (a toolchain,
 # a home dir, a localhost service, a host) spends tokens diagnosing the machine and reaches
 # wrong conclusions ("~/.pyenv was removed"). It lists what is visible (the mounted
@@ -649,8 +648,9 @@ jail_os_release_ids() {
 # command>" otherwise (the install command, but brew upgrade on macOS). A line with the
 # supported range (JAIL_VERSION_MIN) always follows. The platform comes from uname -s
 # and, on Linux, from the ID/ID_LIKE of JAIL_OS_RELEASE_FILE. This is the single source of
-# "what to install and how": jail_check's error ends with it, each tool exposes it through a
-# flag, and the README repeats the commands (a test checks they match). It only shows the
+# "what to install and how": jail_check's error ends with it, bin/nick-agent --jail-requirements
+# exposes it (the nick shows it on its status bar, NS-75), and the README and the INSTALL.md
+# repeat the commands (a test checks they match). It only shows the
 # commands — it never runs an installer, never downloads anything.
 jail_print_requirements() {
   local system ids label jail_cmd upgrade_cmd="" bwrap_cmd="" linux=0 version_output version

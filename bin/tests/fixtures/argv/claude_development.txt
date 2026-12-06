@@ -1,0 +1,7 @@
+--settings
+<regras>
+--permission-mode
+auto
+--append-system-prompt
+<aviso>
+<prompt>

@@ -5,14 +5,14 @@
 //! in tree.rs): Module > Project > Ticket > Agent, the keys of the selected node and its panel on
 //! the right; "Configurações" is the only other screen. The rules of the tickets are in tickets.rs,
 //! and none of them touches a file of the project. From a ticket, `g` opens an agent (NS-33) by the
-//! flow of auto_scrum.sh (NS-35): the check of the launcher (`Action::CheckAgent`), the menu of the
-//! stage types its flags offer, the form of the type (stages.rs; the long text in `$EDITOR`,
-//! `Action::EditDescription`), the prompt built by bash (`Action::RenderPrompt`), its preview with
-//! the `(s/N)` confirmation, and `Action::OpenAgent`, which the loop hands to `open_agent` with the
-//! real `AgentLauncher` (launch.rs). Several agents run at once (NS-34): the tree stays on the
-//! left, and the agent selected on it is shown on the right (NS-38); the reserved shortcut
-//! (`keys::Shortcut`, kept in the database) toggles the focus between them; with the focus on the
-//! terminal every other key goes to the program (`Action::Send`). A stopped agent (NS-39) is
+//! flow of the auto_scrum stages (NS-35): the check of the launcher (`Action::CheckAgent`), the
+//! menu of the stage types its flags offer, the form of the type (stages.rs; the long text in
+//! `$EDITOR`, `Action::EditDescription`), the prompt built by bash (`Action::RenderPrompt`), its
+//! preview with the `(s/N)` confirmation, and `Action::OpenAgent`, which the loop hands to
+//! `open_agent` with the real `AgentLauncher` (launch.rs). Several agents run at once (NS-34): the
+//! tree stays on the left, and the agent selected on it is shown on the right (NS-38); the reserved
+//! shortcut (`keys::Shortcut`, kept in the database) toggles the focus between them; with the focus
+//! on the terminal every other key goes to the program (`Action::Send`). A stopped agent (NS-39) is
 //! resumed in its own conversation by `r` on its node (`Action::CheckResume`: the check, whether
 //! claude still keeps the conversation, then `resume_agent`), and archived or unarchived by `o`.
 //! The screen texts are in PT-BR, and drawing is ui.rs's job.
@@ -911,7 +911,7 @@ impl App {
     }
 
     /// The prompt logs (NS-52): under `<state_dir>/logs/<name>-<id>` of the project of the
-    /// ticket or the epic, never in auto_scrum/logs/ nor in the prefix of an installation.
+    /// ticket or the epic, never in the checkout nor in the prefix of an installation.
     pub fn with_prompt_logs(mut self, state_dir: PathBuf) -> App {
         self.prompt_logs = Some(state_dir);
         self
@@ -3412,7 +3412,7 @@ impl App {
             };
         }
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('n')) {
-            // The text of auto_scrum.sh: the log stays where --render wrote it.
+            // The text of the old menu: the log stays where --render wrote it.
             self.status = Some(format!(
                 "Cancelado. O prompt gerado continua salvo em: {}",
                 rendered.log.display()

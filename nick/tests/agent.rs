@@ -2,7 +2,7 @@
 //! the real bin/nick-agent and the fake claude and ai-jail of bin/tests/fixtures/bin first in the
 //! PATH, the fake EDITOR of tests/fixtures/bin, a temporary HOME and XDG_STATE_HOME (never the
 //! operator's database), the logs of the prompts in the world (since the NS-52 in
-//! `<XDG_STATE_HOME>/nick/logs/<name>-<id>/`, never auto_scrum/logs/; a NICK_PROMPT_LOGS_DIR of
+//! `<XDG_STATE_HOME>/nick/logs/<name>-<id>/`, never in the checkout; a NICK_PROMPT_LOGS_DIR of
 //! the environment is ignored) and a clean environment. Nothing real is launched. Since the NS-35
 //! every agent opens through the menu of the types (tests/common/menu.rs), the form and the
 //! preview of the prompt (`open_agent`). Rule of the NS-32: after an ESC, wait for a text that
@@ -1652,7 +1652,8 @@ fn the_only_process_in_a_pty_is_bash_with_the_launcher() {
         let (count, violations) = launch_violations(&source);
         pty += count;
         assert_eq!(violations, Vec::<String>::new(), "{name}");
-        // The prototype is a reference only (comments may cite it); no code depends on it.
+        // The prototype of the NS-29 was removed in the NS-75 (comments may cite it); no code
+        // depends on it.
         let code: Vec<&str> = source
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -3970,15 +3971,16 @@ fn the_fast_marquee_sends_no_sigwinch_to_claude() {
 }
 
 /// NS-52: the log of the prompt goes to `<XDG_STATE_HOME>/nick/logs/<name>-<id>/`, not to the
-/// NICK_PROMPT_LOGS_DIR of the environment nor to auto_scrum/logs/ of the checkout (a snapshot
-/// before and after, as the bash suite does).
+/// NICK_PROMPT_LOGS_DIR of the environment nor to the checkout (NS-75: prompt.sh has no default
+/// dir of logs, and auto_scrum/logs/ no longer exists, before nor after).
 #[test]
 fn the_log_of_the_prompt_goes_to_the_state_dir_of_the_project() {
     let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
     let checkout_logs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../auto_scrum/logs");
-    let before = checkout_logs
-        .is_dir()
-        .then(|| common::snapshot(&checkout_logs));
+    assert!(
+        !checkout_logs.exists(),
+        "no auto_scrum/logs/ in the checkout"
+    );
     let mut nick = spawn(&world, "exit", &[]);
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
@@ -3997,12 +3999,9 @@ fn the_log_of_the_prompt_goes_to_the_state_dir_of_the_project() {
         !inherited_prompt_logs(&world).exists(),
         "the NICK_PROMPT_LOGS_DIR of the environment is not used"
     );
-    let after = checkout_logs
-        .is_dir()
-        .then(|| common::snapshot(&checkout_logs));
     assert!(
-        before == after,
-        "auto_scrum/logs/ of the checkout did not change"
+        !checkout_logs.exists(),
+        "no auto_scrum/logs/ in the checkout after the agent"
     );
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -4081,8 +4080,15 @@ fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
     let path = path_without(&world, &["ai-jail", "bwrap"], true);
     let mut nick = spawn(&world, "exit", &[("PATH", &path)]);
-    nick.wait_for_flat("Faltam no PATH: ai-jail, bwrap.");
-    assert!(!nick.flat_screen().contains("Sem o claude"));
+    // NS-75: the requirements of the jail (bin/nick-agent --jail-requirements) in the place of
+    // the generic phrase of the PATH.
+    nick.wait_for_flat("A jail não funciona nesta máquina (sistema detectado:");
+    let flat = nick.flat_screen();
+    assert!(flat.contains("[falta] ai-jail"), "{flat}");
+    assert!(flat.contains("[falta] bwrap (bubblewrap)"), "{flat}");
+    assert!(flat.contains("· Veja o INSTALL.md."), "{flat}");
+    assert!(!flat.contains("Sem o claude"));
+    nick.keep_screen("NS-75: sem ai-jail e bwrap, os requisitos da jail na barra de status");
     open_tickets(&mut nick, "proj");
     assert!(open_menu(&mut nick), "{}", nick.screen());
     choose_type(&mut nick, TYPE_OF_STAGE[0]);
@@ -4109,12 +4115,22 @@ fn without_the_jail_a_project_with_the_jail_on_keeps_the_error() {
     let path = path_without(&world, &["ai-jail", "bwrap"], true);
     let before = common::snapshot(&proj);
     let mut nick = spawn(&world, "exit", &[("PATH", &path)]);
-    nick.wait_for_flat("Faltam no PATH: ai-jail, bwrap.");
+    nick.wait_for_flat("A jail não funciona nesta máquina (sistema detectado:");
     open_tickets(&mut nick, "proj");
     assert!(!open_menu(&mut nick), "the alert, not the menu");
     let flat = nick.flat_screen();
     assert!(flat.contains("ai-jail não encontrado no PATH."), "{flat}");
     assert!(flat.contains("Nada foi aberto."), "{flat}");
+    // NS-75: the alert shows the whole stderr of the --check, which ends with the requirements
+    // of the jail (jail_print_requirements): what to install, and how.
+    for text in [
+        "Requisitos da jail (JAIL_ENABLED=\"true\") — sistema detectado:",
+        "[falta] ai-jail  →",
+        "[falta] bwrap (bubblewrap)  →",
+        "Depois de instalar, confira com: ai-jail --dry-run claude",
+    ] {
+        assert!(flat.contains(text), "{text}: {flat}");
+    }
     nick.keep_screen("NS-52: sem ai-jail e bwrap, jail ligada recusa");
     assert_eq!(world.agents(), []);
     assert!(!logs(&world).claude.exists(), "claude never ran");

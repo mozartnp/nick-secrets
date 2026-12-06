@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
 # nick-agent: opens the claude of one agent of the nick shell (NS-33, NS-35) in the project of the
-# cwd, with the prompt of an auto_scrum stage, by the same path as auto_scrum.sh: the project
-# config (.nick/nick.conf of the cwd, through lib/config/), jail_check, claude_settings_load,
-# claude_permission_notice, jail_agent_notice and jail_exec of lib/, and the prompt assembly of
-# auto_scrum/prompt.sh. The nick shell runs it as `bash <absolute path of this script> ...` with
-# the cwd at the project: --check and --render outside the PTY, then the launch in it.
+# cwd, with the prompt of an auto_scrum stage, by the same path as the old command-line script of
+# the auto_scrum (removed in the NS-75; see ABOUT.md): the project config (.nick/nick.conf of the
+# cwd, through lib/config/), jail_check, claude_settings_load, claude_permission_notice,
+# jail_agent_notice and jail_exec of lib/, and the prompt assembly of auto_scrum/prompt.sh. The nick
+# shell runs it as `bash <absolute path of this script> ...` with the cwd at the project: --check
+# and --render outside the PTY, then the launch in it.
 #   nick-agent --check
 #       only validates (the config and the jail), launching nothing and writing nothing. On
 #       success prints exactly four lines on stdout, jail=, jira= and sentry=, each true or
@@ -20,20 +21,29 @@
 #       project (the shell never reads the config itself), so a broken jail must not hide them:
 #       the jail error shows up when an agent is opened. Writes nothing. On failure (no config,
 #       or only the old one), the message of the lib on stderr and exit 1.
+#   nick-agent --jail-requirements
+#       (NS-75) prints on stdout what the jail needs on this machine (jail_print_requirements of
+#       lib/jail/: ai-jail, its version and, on Linux, bwrap, each [ok], [falta] or [atualizar],
+#       with the install command of the detected system) and exits with 0. It needs no config
+#       (it runs in any folder, and a project config is not read), runs no jail_check, never
+#       calls claude nor ai-jail but `ai-jail --version`, and writes nothing. The nick shell runs
+#       it once when it opens, for the status bar (deps.rs). Any other argument is a usage error.
 #   nick-agent --render <type> [--title <v>] [--description <v>] [--jira-id <v>]
 #              [--jira-link <v>] [--sentry-link <v>] [--plan-path <v>]
 #       the same checks, then the answers of <type> (one of the 8 types of choose_type, available
 #       by the same flags) with the rules of its ask_questions_<type> (required, optional,
-#       jira_id_valid), the default plan path, and the prompt
-#       built by prompt.sh into auto_scrum/logs/<type>_<date>.md (the log of auto_scrum.sh). Prints
+#       jira_id_valid), the default plan path, and the prompt built by prompt.sh into
+#       <NICK_PROMPT_LOGS_DIR>/<type>_<date>.md. NICK_PROMPT_LOGS_DIR is required and must be
+#       absolute (prompt_logs_dir; the nick always sets it, NS-52): without it, the message on
+#       stderr and exit 1, with no log (NS-75: there is no default dir). Prints
 #       log=<absolute path of the log> and then the jail status (jail_print_status). Writes
 #       nothing in the project and launches nothing. The answers come trimmed as read does: the
 #       nick shell trims them (stages::trim_read); here an answer that read takes, made only of
 #       spaces, tabs and line breaks, counts as empty (read would leave it empty), and the long
 #       description (read_via_editor, which takes the text as it is) only has to be non-empty.
 #   nick-agent --session-id <uuid> --name <name> --type <type> --prompt-file <file>
-#       the same checks, then config_dir_prepare (as auto_scrum does before launching),
-#       jail_print_status and jail_exec of claude with the argv of auto_scrum.sh plus --session-id
+#       the same checks, then config_dir_prepare (as the old script did before launching),
+#       jail_print_status and jail_exec of claude with the argv of the old script plus --session-id
 #       and --name: the deny/ask rules, --permission-mode auto only with --type development, one
 #       --append-system-prompt, always (NS-41), with the instruction not to work around a refused
 #       command (claude_permission_notice) and, only with the jail on, a blank line and the jail
@@ -88,7 +98,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The command that creates the project config in the cwd, absolute so the user can paste it from
-# the error message (the same message as auto_scrum's resolve_stack).
+# the error message (the same message as the old menu gave).
 AGENT_INIT_BIN="$SCRIPT_DIR/nick-init"
 # shellcheck source=SCRIPTDIR/../lib/config/config.sh
 source "$SCRIPT_DIR/../lib/config/config.sh"
@@ -98,8 +108,8 @@ source "$SCRIPT_DIR/../lib/config/keys.sh"
 source "$SCRIPT_DIR/../lib/jail/jail.sh"
 # shellcheck source=SCRIPTDIR/../lib/claude/claude.sh
 source "$SCRIPT_DIR/../lib/claude/claude.sh"
-# The prompt assembly of the auto_scrum stages, the same auto_scrum.sh loads (NS-35): the
-# answers, the blocks, render_prompt, jira_id_valid and warn_legacy_plan.
+# The prompt assembly of the auto_scrum stages (NS-35): the answers, the blocks, render_prompt,
+# jira_id_valid and warn_legacy_plan.
 # shellcheck source=SCRIPTDIR/../auto_scrum/prompt.sh
 source "$SCRIPT_DIR/../auto_scrum/prompt.sh"
 
@@ -124,11 +134,10 @@ JAIL_ALLOW_HOSTS=""
 # The content of lib/claude/permissions.json (claude_settings_load). Never CLAUDE_*: Claude Code
 # reads CLAUDE_* from the environment.
 NICK_CLAUDE_SETTINGS=""
-# The extra hosts of the jail: the MCPs (jail_mcp_hosts) and then JAIL_ALLOW_HOSTS, the same
-# string auto_scrum.sh builds.
+# The extra hosts of the jail: the MCPs (jail_mcp_hosts) and then JAIL_ALLOW_HOSTS.
 AGENT_JAIL_HOSTS=""
-# The types of the stages: the $TYPE values of choose_type (auto_scrum.sh), in its order
-# (bin/tests/test_nick_agent.sh compares both).
+# The types of the stages: the $TYPE values of the templates (auto_scrum/templates/<type>.md), in
+# the order of the old menu (bin/tests/test_nick_agent.sh holds the list literally).
 AGENT_TYPES=(po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review)
 # The stages of an agent (the agents.stage column of the nick shell, NS-39: --resume).
 AGENT_STAGES=(po tech_leader development review)
@@ -136,12 +145,12 @@ AGENT_STAGES=(po tech_leader development review)
 # usage_error <message>: the error and the usage on stderr, exit 1 (the pattern of bin/nick-init).
 usage_error() {
   echo "Erro: $1" >&2
-  echo "Uso: nick-agent --check | --jira-url | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid> | --link-check <uuid>" >&2
+  echo "Uso: nick-agent --check | --jira-url | --jail-requirements | --render <tipo> [respostas] | --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo> | --resume <uuid> --name <nome> --stage <etapa> [--opened-id <id>] (--ticket-id <id> | --epic-id <id>) [--no-jail] | --has-conversation <uuid> | --link-check <uuid>" >&2
   exit 1
 }
 
 # load_config: the start of load_and_check, alone in --jira-url (NS-53) — the old .nick.conf, the
-# cwd config (the message of auto_scrum's resolve_stack when it is missing) and config_load. Any
+# cwd config (the message of the old menu when it is missing) and config_load. Any
 # failure exits with 1, with the message of the lib on stderr. Never the jail nor the claude rules.
 load_config() {
   local cwd_config
@@ -175,8 +184,8 @@ type_known() {
   return 1
 }
 
-# type_available <type>: the rule of choose_type — po_jira and tech_leader_jira only with
-# JIRA_ENABLED="true", po_sentry only with SENTRY_ENABLED="true".
+# type_available <type>: the rule of the old menu (choose_type) — po_jira and tech_leader_jira
+# only with JIRA_ENABLED="true", po_sentry only with SENTRY_ENABLED="true".
 type_available() {
   case "$1" in
     po_jira | tech_leader_jira) [ "$JIRA_ENABLED" = "true" ] ;;
@@ -201,7 +210,7 @@ type_answers() {
 
 # render_mode <type> [answers...]: the --render mode (see the header).
 render_mode() {
-  local type="${1:-}" answers flag rule value seen=" " log_file rules blank
+  local type="${1:-}" answers flag rule value seen=" " log_file logs_dir rules blank
   [ "$#" -ge 1 ] || usage_error "informe o tipo depois do --render."
   shift
   type_known "$type" || usage_error "o tipo '$type' não existe."
@@ -248,7 +257,7 @@ render_mode() {
       required | id) [ -n "$blank" ] || usage_error "falta a resposta $flag do tipo '$type'." ;;
       text) [ -n "$value" ] || usage_error "falta a resposta $flag do tipo '$type'." ;;
     esac
-    # The message of read_jira_id (auto_scrum.sh), without its "Tente de novo.".
+    # The message of an invalid ID of the old menu, without its "Tente de novo.".
     if [ "$rule" = "id" ] && ! jira_id_valid "$value"; then
       usage_error "ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta $NICK_DOCS_DIR/<ID>/)."
     fi
@@ -256,8 +265,8 @@ render_mode() {
 
   load_and_check
   type_available "$type" || usage_error "o tipo '$type' não está disponível neste projeto."
-  # The plan and the review paths, with the same lines as ask_questions_development and
-  # ask_questions_review (auto_scrum.sh), after the warning of a plan in the old place.
+  # The plan and the review paths, as the questions of Development and Review of the old menu
+  # filled them, after the warning of a plan in the old place.
   case "$type" in
     development)
       warn_legacy_plan
@@ -270,8 +279,9 @@ render_mode() {
       ;;
   esac
   build_prompt_blocks
-  mkdir -p "$PROMPT_LOGS_DIR"
-  log_file="$PROMPT_LOGS_DIR/${type}_$(date +%Y%m%d_%H%M%S).md"
+  logs_dir="$(prompt_logs_dir)" || exit 1
+  mkdir -p "$logs_dir"
+  log_file="$logs_dir/${type}_$(date +%Y%m%d_%H%M%S).md"
   render_prompt "$PROMPT_TEMPLATES_DIR" "$type" "$log_file"
   echo "log=$log_file"
   jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
@@ -308,9 +318,9 @@ launch_mode() {
   load_and_check
   config_dir_prepare || exit 1
   jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
-  # The argv of auto_scrum.sh plus --session-id and --name (bin/tests/test_nick_agent.sh compares
-  # both): the session id and the name the nick chose, and the prompt last, read as the script
-  # reads it ($(cat), without the final line breaks).
+  # The argv of the old script plus --session-id and --name (bin/tests/test_nick_agent.sh holds it
+  # as a literal skeleton): the session id and the name the nick chose, and the prompt last, read as
+  # the script reads it ($(cat), without the final line breaks).
   exec_claude "$type" "" --session-id "$session_id" --name "$name" "$(cat "$prompt_file")"
 }
 
@@ -390,7 +400,7 @@ resume_mode() {
   stage_known "$stage" || usage_error "a etapa '$stage' não existe."
   [ -n "$holder" ] || usage_error "informe o --ticket-id <id> ou o --epic-id <id>."
   [ -n "$holder_id" ] || usage_error "informe o --$holder-id <id>."
-  # The message of read_jira_id (auto_scrum.sh), without its "Tente de novo."; an --opened-id
+  # The message of an invalid ID of the old menu, without its "Tente de novo."; an --opened-id
   # given goes through it too (empty included).
   jira_id_valid "$holder_id" || usage_error "ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta $NICK_DOCS_DIR/<ID>/)."
   case "$seen" in
@@ -499,7 +509,7 @@ launch_kind() {
 
 main() {
   if [ "$#" -eq 0 ]; then
-    usage_error "informe --check, --render <tipo>, --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo>, --resume <uuid> --name <nome> --stage <etapa> --ticket-id <id> (ou --epic-id <id>), --has-conversation <uuid> ou --link-check <uuid>."
+    usage_error "informe --check, --jira-url, --jail-requirements, --render <tipo>, --session-id <uuid> --name <nome> --type <tipo> --prompt-file <arquivo>, --resume <uuid> --name <nome> --stage <etapa> --ticket-id <id> (ou --epic-id <id>), --has-conversation <uuid> ou --link-check <uuid>."
   fi
   case "$1" in
     --check)
@@ -517,6 +527,11 @@ main() {
       [ "$#" -eq 1 ] || usage_error "o --jira-url não aceita outros argumentos."
       load_config
       printf 'jira_url=%s\n' "$JIRA_URL"
+      exit 0
+      ;;
+    --jail-requirements)
+      [ "$#" -eq 1 ] || usage_error "o --jail-requirements não aceita outros argumentos."
+      jail_print_requirements
       exit 0
       ;;
     --render)

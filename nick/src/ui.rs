@@ -2354,7 +2354,7 @@ fn prompt_top(precheck: &Precheck, rendered: &Rendered, width: u16) -> Vec<Line<
     lines
 }
 
-/// The bottom of the preview: where the window is, the question of auto_scrum.sh and where the
+/// The bottom of the preview: where the window is, the question of the old menu and where the
 /// log is (the keys are on the help line).
 fn prompt_bottom(rendered: &Rendered, scroll: usize, shown: usize, total: usize) -> Vec<String> {
     let last = (scroll + shown).min(total);
@@ -3499,7 +3499,7 @@ mod tests {
             precheck: precheck(jail),
             kind: StageType::PoDiscussion,
             rendered: Rendered {
-                log: PathBuf::from("/repo/auto_scrum/logs/po_discussion_20261119_120000.md"),
+                log: PathBuf::from("/estado/logs/proj-1/po_discussion_20261119_120000.md"),
                 prompt: (1..=rows).map(|i| format!("linha {i}\n")).collect(),
                 status: if jail {
                     "⚠️ Jail (ai-jail): ativa | modo de clipboard médio".into()
@@ -3539,7 +3539,7 @@ mod tests {
         assert_has(&buffer, "Confirma o envio para o claude? (s/N)");
         assert_has(
             &buffer,
-            "Salvo em /repo/auto_scrum/logs/po_discussion_20261119_120000.md",
+            "Salvo em /estado/logs/proj-1/po_discussion_20261119_120000.md",
         );
         assert_has(&buffer, PROMPT_KEYS);
         // In the jail: no warning in red.

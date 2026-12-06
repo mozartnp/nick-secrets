@@ -1,5 +1,5 @@
 //! The rules of the tickets of a project, with no screen (in the mold of projects.rs): the
-//! title, the Jira ID (the same rules as `jira_id_valid` of auto_scrum.sh), the provisional
+//! title, the Jira ID (the same rules as `jira_id_valid` of auto_scrum/prompt.sh), the provisional
 //! short UUID when there is no ID, renaming, hiding and restoring, the stage of the ticket and
 //! its history (NS-36), and editing the ID. Everything lives only in the database, with one
 //! exception: `edit_id` renames `.nick/docs/<old ID>/` to `.nick/docs/<new ID>/` (docs.rs), the
@@ -22,8 +22,9 @@ use crate::projects::db_error_message;
 /// How many provisional IDs are tried before giving up (plan D2).
 pub const MAX_ID_ATTEMPTS: usize = 5;
 
-/// The refusal of an invalid Jira ID: the text of auto_scrum.sh without "Tente de novo.", and
-/// without the value (it may carry control characters).
+/// The refusal of an invalid Jira ID: the text of the old menu (the script removed in the NS-75)
+/// without "Tente de novo.", and without the value (it may carry control characters); the same
+/// text as the usage error of bin/nick-agent.
 pub const INVALID_ID_MESSAGE: &str = "ID do Jira inválido: não pode ter /, .., espaço nem \
      caractere de controle (ele vira o nome da pasta .nick/docs/<ID>/).";
 
@@ -31,7 +32,7 @@ pub const INVALID_ID_MESSAGE: &str = "ID do Jira inválido: não pode ter /, ..,
 pub const NO_UNIQUE_ID_MESSAGE: &str =
     "Não consegui gerar um ID provisório único para o ticket. Tente de novo.";
 
-/// The mirror of `jira_id_valid` of auto_scrum/auto_scrum.sh: the ID becomes the name of the
+/// The mirror of `jira_id_valid` of auto_scrum/prompt.sh: the ID becomes the name of the
 /// docs dir (`.nick/docs/<ID>/`), so it refuses the empty one, exactly ".", any "/", any "..",
 /// any whitespace and any control character. Any change goes to both sides, with the same test
 /// cases (ABOUT.md). Known difference: these are the Unicode classes, so a no-break space or a
@@ -701,9 +702,9 @@ mod tests {
     use crate::projects::snapshot::snapshot;
     use std::path::{Path, PathBuf};
 
-    // The same cases as auto_scrum/tests/test_auto_scrum.sh (section "jira_id_valid"): keep
-    // both lists equal. The empty one is read_required's job in bash, and SÃO-1 is the
-    // LC_ALL=C case there.
+    // The same cases as auto_scrum/tests/test_prompt.sh (section "jira_id_valid"): keep both
+    // lists equal. The empty one is the caller's job in bash (a required answer), and SÃO-1 is
+    // the LC_ALL=C case there.
     const ACCEPTED: &[&str] = &["SC-123", "24", "ABC_1", "v1.2", "SÃO-1"];
     const REFUSED: &[&str] = &[
         ".", "..", "a/b", "../x", "a..b", "a b", "a\tb", "a\x01b", "a\x7fb", "/abs", "",
@@ -748,13 +749,23 @@ mod tests {
         }
     }
 
-    /// The verdict of the real `jira_id_valid` of auto_scrum.sh for `id`, under `lc_all`.
+    /// The verdict of the real `jira_id_valid` of auto_scrum/prompt.sh for `id`, under `lc_all`.
+    /// prompt.sh needs lib/config/config.sh loaded first (the names of the tree, CONFIG_*_NAME).
     fn bash_verdict(id: &str, lc_all: Option<&str>) -> bool {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../auto_scrum/auto_scrum.sh");
+        let config = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/config/config.sh");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../auto_scrum/prompt.sh");
+        assert!(Path::new(config).is_file(), "{config}");
         assert!(Path::new(script).is_file(), "{script}");
         let mut command = std::process::Command::new("bash");
         command
-            .args(["-c", r#"source "$1"; jira_id_valid "$2""#, "_", script, id])
+            .args([
+                "-c",
+                r#"source "$1"; source "$2"; jira_id_valid "$3""#,
+                "_",
+                config,
+                script,
+                id,
+            ])
             .stdin(std::process::Stdio::null());
         if let Some(lc) = lc_all {
             command.env("LC_ALL", lc);

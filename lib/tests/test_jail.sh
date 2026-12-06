@@ -5,13 +5,14 @@
 # que prova que as duas bibliotecas são independentes. O ai-jail real nunca é usado: os casos
 # põem à frente do PATH stubs de ai-jail, claude, bwrap e uname, criados no TEST_TMP desta
 # suíte, e o caso "ai-jail ausente" sobrescreve JAIL_BIN com um nome que não existe. A
-# integração com o auto_scrum fica em auto_scrum/tests/test_auto_scrum.sh.
+# integração com o launcher dos agentes fica em bin/tests/test_nick_agent.sh.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JAIL_SH="$SCRIPT_DIR/../jail/jail.sh"
 JAIL_HOSTS_TXT="$SCRIPT_DIR/../jail/allow_hosts.txt"
 README_MD="$SCRIPT_DIR/../../README.md"
+INSTALL_MD="$SCRIPT_DIR/../../INSTALL.md"
 
 failures=0
 
@@ -155,7 +156,7 @@ printf '%s\n' 'NAME="Alpine Linux"' 'ID=alpine' > "$OS_DIR/alpine"
 printf '%s\n' 'ID=arch' "touch '$OS_DIR/executed'" > "$OS_DIR/with_command"
 
 # Comandos de instalação (fonte: tabela da decisão 8 do plano do ticket 13). O teste README
-# × helper confere cada um no README.md.
+# × helper confere cada um no README.md e, desde o NS-75, no INSTALL.md.
 CMD_JAIL_ARCH="yay -S ai-jail-bin"
 CMD_JAIL_CARGO="cargo install --locked ai-jail"
 CMD_JAIL_RELEASES="https://github.com/akitaonrails/ai-jail/releases"
@@ -613,8 +614,8 @@ assert_not_contains "$(file_of "$docs_dir/err")" "JAIL_ALLOW_HOSTS em" "host inv
 
 echo
 echo "== jail_mcp_hosts: os hosts dos MCPs remotos, por parâmetro (Jira, depois Sentry) =="
-# A mesma tabela do teste de mcp_jail_hosts em auto_scrum/tests/test_auto_scrum.sh (NS-33: a
-# função saiu do auto_scrum.sh pra cá, e o nome antigo virou chamada fina): só "true" exato
+# A mesma tabela do antigo teste de mcp_jail_hosts do script de linha de comando do auto_scrum
+# (NS-33: a função saiu do script pra cá; o script foi removido no NS-75): só "true" exato
 # liga cada host. Com o Jira, também o auth.atlassian.com (o servidor OAuth do endpoint v2 do
 # MCP, onde o claude renova o token: sem ele, o MCP cai dentro da jail quando o token vence) e o
 # api.media.atlassian.com (os anexos e as mídias do Jira).
@@ -841,10 +842,12 @@ req_body="$(awk '/^jail_print_requirements\(\) \{/{found=1} found{print} found &
 assert_contains "$req_body" "$CMD_JAIL_ARCH" "o comando do Arch fica no corpo de jail_print_requirements (fonte única)"
 
 echo
-echo "== README × helper: cada comando de instalação do helper aparece literal no README.md =="
+echo "== README e INSTALL × helper: cada comando de instalação do helper aparece literal no README.md e no INSTALL.md =="
 readme_text="$(cat "$README_MD" 2>/dev/null || true)"
+install_text="$(cat "$INSTALL_MD" 2>/dev/null || true)"
 for readme_cmd in "$CMD_JAIL_ARCH" "$CMD_JAIL_CARGO" "$CMD_JAIL_RELEASES" "$CMD_JAIL_MAC" "$CMD_JAIL_MAC_UPGRADE" "$CMD_BWRAP_ARCH" "$CMD_BWRAP_DEBIAN" "$CMD_BWRAP_FEDORA"; do
   assert_contains "$readme_text" "$readme_cmd" "README.md cita '$readme_cmd'"
+  assert_contains "$install_text" "$readme_cmd" "INSTALL.md cita '$readme_cmd'"
   assert_contains "$req_body" "$readme_cmd" "jail_print_requirements cita '$readme_cmd'"
 done
 

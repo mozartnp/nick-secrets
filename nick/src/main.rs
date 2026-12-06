@@ -28,7 +28,7 @@ use nick::agent_session::{self, AgentEvent, AgentSession, SessionEvent};
 use nick::agents;
 use nick::app::{Action, AgentTerm, App, Focus, Opening};
 use nick::db::Db;
-use nick::deps::Deps;
+use nick::deps::{Deps, JailState};
 use nick::editor::TerminalEditorRunner;
 use nick::init::{self, TerminalInitRunner};
 use nick::keys::TermModes;
@@ -99,8 +99,11 @@ fn main() -> ExitCode {
     // The files of the nick (NS-52): in the prefix of an installation, or in the checkout, by
     // where this binary is (never by a variable).
     let resources = resources::locate(std::env::current_exe().ok().as_deref());
-    // The programs of the PATH (NS-52), checked once: a missing one never stops the nick.
+    // The programs of the PATH (NS-52), checked once: a missing one never stops the nick. The
+    // jail is also judged by its requirements (NS-75, bin/nick-agent --jail-requirements, once):
+    // the status bar then says what to install or update, and how.
     let deps = Deps::check(std::env::var_os("PATH").as_deref());
+    let jail = JailState::from_requirements(launch::run_jail_requirements(&resources.launcher()));
     let cleanup = agents::cleanup(&db, &agents_dir);
     let mut app = App::new(
         db,
@@ -128,7 +131,7 @@ fn main() -> ExitCode {
         .into_iter()
         .chain(shortcut)
         .chain(filters)
-        .chain(deps.warning())
+        .chain(deps.warning(&jail))
         .collect();
     if !messages.is_empty() {
         app.set_status(messages.join(" "));

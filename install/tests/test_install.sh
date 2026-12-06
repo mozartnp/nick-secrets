@@ -160,7 +160,7 @@ assert_eq "$expected" "$(tree_of "$prefix")" "install: a árvore instalada é ex
 assert_contains "$expected" "share/nick/bin/nick-agent" "a regra do teste inclui o bin/nick-agent"
 assert_contains "$expected" "share/nick/lib/jail/allow_hosts.txt" "a regra do teste inclui dados da lib"
 assert_not_contains "$expected" "tests" "a regra do teste não leva testes"
-assert_not_contains "$expected" "auto_scrum.sh" "a regra do teste não leva o auto_scrum.sh"
+assert_not_contains "$expected" "auto_scrum/logs" "a regra do teste não leva o auto_scrum/logs (NS-75: a pasta saiu; os logs ficam no estado do nick)"
 assert_eq "755" "$(mode_of "$prefix/bin/nick")" "bin/nick com 0755"
 assert_eq "755" "$(mode_of "$prefix/share/nick/bin/nick-agent")" "bin/nick-agent com 0755"
 assert_eq "755" "$(mode_of "$prefix/share/nick/bin/nick-init")" "bin/nick-init com 0755"

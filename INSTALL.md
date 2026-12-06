@@ -16,7 +16,7 @@ Instale antes:
   `sudo pacman -S gettext`). Ele monta os prompts.
 - Opcional: **ai-jail** e **bubblewrap** (`bwrap`), só para rodar o agente dentro do sandbox
   (`JAIL_ENABLED="true"` no projeto). Os comandos de instalação de cada sistema estão na seção
-  [Sandbox (ai-jail)](README.md#sandbox-ai-jail) do README.
+  [Requisitos da jail (opcional)](#requisitos-da-jail-opcional), abaixo.
 
 Se faltar algum deles, o nick abre do mesmo jeito e avisa na barra de baixo o que falta e o que
 deixa de funcionar.
@@ -95,6 +95,43 @@ make uninstall
 - o banco e os logs (seção 5): apague `~/.local/state/nick/` à mão se não quiser mais;
 - qualquer arquivo que você mesmo tenha posto dentro de `~/.local/share/nick/` (o
   `make uninstall` avisa quais pastas manteve por isso).
+
+## Requisitos da jail (opcional)
+
+Só para os projetos com `JAIL_ENABLED="true"` no `.nick/nick.conf`, que rodam o agente dentro
+do sandbox [ai-jail](https://github.com/akitaonrails/ai-jail). A jail precisa do **ai-jail** e,
+no Linux, do **bubblewrap** (`bwrap`). O nick não instala nada: rode você mesmo o comando do
+seu sistema.
+
+| Sistema | ai-jail | bubblewrap |
+| --- | --- | --- |
+| Arch | `yay -S ai-jail-bin` (AUR; com outro helper do AUR, o pacote é o mesmo) | `sudo pacman -S bubblewrap` |
+| Debian/Ubuntu | `cargo install --locked ai-jail` | `sudo apt install bubblewrap` |
+| Fedora/RHEL | `cargo install --locked ai-jail` | `sudo dnf install bubblewrap` |
+| Outra distribuição Linux | `cargo install --locked ai-jail` | o pacote `bubblewrap` da sua distribuição |
+| macOS | `brew tap akitaonrails/tap && brew install ai-jail` | não precisa |
+| Outro sistema (Windows) | não suportado: use o WSL 2 e rode o nick dentro dele | — |
+
+No Linux, em vez do `cargo install`, dá para baixar o binário pronto dos Releases:
+<https://github.com/akitaonrails/ai-jail/releases>.
+
+**Versão suportada do ai-jail:** 3.2.0 ou mais nova da série 3.x. Para atualizar, rode de novo o
+comando de instalação do seu sistema (no macOS, `brew upgrade ai-jail`).
+
+**AppArmor:** o Ubuntu 24.04+ e o Debian 13+ podem bloquear os user namespaces sem privilégio
+de que o bubblewrap precisa. Os problemas comuns e a saída estão na seção
+[Sandbox (ai-jail)](README.md#sandbox-ai-jail) do README.
+
+**Para conferir**, depois de instalar, rode na raiz do projeto alvo (não grava nada):
+
+```bash
+ai-jail --dry-run claude
+```
+
+**O nick avisa:** ao abrir, ele confere a jail desta máquina. Se faltar o ai-jail ou o bwrap,
+ou se o ai-jail estiver fora da versão suportada, a barra de baixo mostra o sistema detectado, o
+que falta e o comando para instalar. Num projeto com a jail ligada e quebrada, o nick também não
+abre o agente e mostra o erro, com a mesma lista.
 
 ## Para desenvolver
 

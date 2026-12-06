@@ -2,8 +2,8 @@
 #
 # test_config: testes em bash puro (sem framework) da biblioteca lib/config/config.sh. Cada caso roda
 # num bash -c separado, que dá source na biblioteca e registra só chaves de mentira (FAKE_*):
-# nenhuma chave de ferramenta real aparece aqui. A integração com o auto_scrum fica em
-# auto_scrum/tests/test_auto_scrum.sh.
+# nenhuma chave de ferramenta real aparece aqui. As chaves do nick ficam em
+# lib/tests/test_keys.sh.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -41,12 +41,13 @@ CREATE TABLE tickets (
 );
 ";
 
-/// Migration 3 (NS-33): the agents opened from each ticket. `stage` takes the same values as
-/// the `$TYPE` of auto_scrum.sh; `session_id` is the `claude --session-id`, chosen by the nick
-/// (a UUID v4, `Db::random_session_id`). `state` has no CHECK on purpose: the F5 adds states
-/// ("stopped", "archived"), and SQLite can't alter a CHECK without rebuilding the table, so the
-/// source of the states is the `AgentState` enum (agents.rs), the only writer of the column.
-/// The agents go with their ticket (ON DELETE CASCADE), which goes with its project.
+/// Migration 3 (NS-33): the agents opened from each ticket. `stage` takes the same values as the
+/// `$TYPE` of the stages (the names of auto_scrum/templates/); `session_id` is the
+/// `claude --session-id`, chosen by the nick (a UUID v4, `Db::random_session_id`). `state` has no
+/// CHECK on purpose: the F5 adds states ("stopped", "archived"), and SQLite can't alter a CHECK
+/// without rebuilding the table, so the source of the states is the `AgentState` enum (agents.rs),
+/// the only writer of the column. The agents go with their ticket (ON DELETE CASCADE), which goes
+/// with its project.
 pub const MIGRATION_3: &str = "\
 CREATE TABLE agents (
     id         INTEGER PRIMARY KEY,

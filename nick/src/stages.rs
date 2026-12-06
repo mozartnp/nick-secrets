@@ -1,10 +1,11 @@
-//! The types of the auto_scrum stages and their forms (NS-35), with no screen: the 8 types of
-//! `choose_type` (auto_scrum/auto_scrum.sh), each with its menu label, its `Stage` (the database
-//! keeps the stage, not the type) and the questions of its `ask_questions_<type>`, in the same
-//! order, with the same labels and rules. The labels are duplicated here until the cleanup of the
-//! script: tests compare the menu with the real `choose_type` and look for every label in the
-//! script. The form only collects the answers: the prompt is built by bash (`bin/nick-agent
-//! --render`), and nothing here reads a template or the project config.
+//! The types of the auto_scrum stages and their forms (NS-35), with no screen: the 8 types of the
+//! menu of the old command-line script of the auto_scrum (`choose_type`), each with its menu label,
+//! its `Stage` (the database keeps the stage, not the type) and the questions of its
+//! `ask_questions_<type>`, in the same order, with the same labels and rules. The script was
+//! removed in the NS-75 (ABOUT.md): the labels live only here, and the tests hold them literally
+//! (the menu as it was captured before the removal). The form only collects the answers: the prompt
+//! is built by bash (`bin/nick-agent --render`), and nothing here reads a template or the project
+//! config.
 
 use crate::agents::Stage;
 use crate::docs;
@@ -16,7 +17,7 @@ use crate::tickets::{INVALID_ID_MESSAGE, jira_id_valid};
 /// migration 7.
 pub const EPIC_STAGES: [Stage; 2] = [Stage::Po, Stage::TechLeader];
 
-/// A type of conversation of the auto_scrum menu (`$TYPE` of the script).
+/// A type of conversation of the auto_scrum menu (the `$TYPE` of the stages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageType {
     Po,
@@ -207,7 +208,7 @@ impl StageType {
     }
 
     /// The menu of an epic (NS-40): `menu` with only the types of `EPIC_STAGES` (PO and Tech
-    /// Leader). Only of the nick: auto_scrum.sh has no epic.
+    /// Leader). Only of the nick: the old script had no epic.
     pub fn epic_menu(jira: bool, sentry: bool) -> Vec<StageType> {
         StageType::menu(jira, sentry)
             .into_iter()
@@ -325,12 +326,6 @@ pub fn render_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-    use std::process::Command;
-
-    fn auto_scrum_sh() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../auto_scrum/auto_scrum.sh")
-    }
 
     #[test]
     fn the_menu_follows_the_flags_in_the_order_of_choose_type() {
@@ -669,74 +664,81 @@ mod tests {
         );
     }
 
-    /// The numbered items of the menu of the real `choose_type` with the flags (its `select`,
-    /// one per line with COLUMNS=1), without "Sair (q)".
-    fn script_menu(jira: bool, sentry: bool) -> Vec<String> {
-        let output = Command::new("bash")
-            .arg("-c")
-            .arg(format!(
-                "source '{}'; JIRA_ENABLED={jira}; SENTRY_ENABLED={sentry}; choose_type",
-                auto_scrum_sh().display()
-            ))
-            .env("COLUMNS", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                child.stdin.take().unwrap().write_all(b"q\n")?;
-                child.wait_with_output()
-            })
-            .expect("run choose_type");
-        String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .filter_map(|line| {
-                let (number, item) = line.split_once(") ")?;
-                number.parse::<u32>().ok()?;
-                (item != "Sair (q)").then(|| item.to_string())
-            })
-            .collect()
-    }
-
+    /// The labels of the menu with each pair of flags, literally: the items of the `select` of
+    /// `choose_type` of the old command-line script of the auto_scrum, captured before it was
+    /// removed in the NS-75 (.nick/docs/NS-75/menu_choose_type_capturado.txt), where this test ran
+    /// it.
     #[test]
-    fn the_menu_is_the_menu_of_the_real_choose_type() {
-        for (jira, sentry) in [(false, false), (true, false), (false, true), (true, true)] {
-            let script = script_menu(jira, sentry);
-            assert!(script.len() >= 5, "the script menu was read: {script:?}");
+    fn the_menu_is_the_menu_of_before() {
+        let menus: [(bool, bool, &[&str]); 4] = [
+            (
+                false,
+                false,
+                &[
+                    "PO - Criar ticket",
+                    "PO - Conversar para definir ticket",
+                    "Tech Leader - Criar plano",
+                    "Desenvolvimento",
+                    "Review",
+                ],
+            ),
+            (
+                true,
+                false,
+                &[
+                    "PO - Criar ticket",
+                    "PO - Conversar para definir ticket",
+                    "PO - Criar ticket a partir do Jira",
+                    "Tech Leader - Criar plano",
+                    "Tech Leader - Criar plano a partir do Jira",
+                    "Desenvolvimento",
+                    "Review",
+                ],
+            ),
+            (
+                false,
+                true,
+                &[
+                    "PO - Criar ticket",
+                    "PO - Conversar para definir ticket",
+                    "PO - Criar ticket a partir do Sentry",
+                    "Tech Leader - Criar plano",
+                    "Desenvolvimento",
+                    "Review",
+                ],
+            ),
+            (
+                true,
+                true,
+                &[
+                    "PO - Criar ticket",
+                    "PO - Conversar para definir ticket",
+                    "PO - Criar ticket a partir do Jira",
+                    "PO - Criar ticket a partir do Sentry",
+                    "Tech Leader - Criar plano",
+                    "Tech Leader - Criar plano a partir do Jira",
+                    "Desenvolvimento",
+                    "Review",
+                ],
+            ),
+        ];
+        for (jira, sentry, expected) in menus {
             let ours: Vec<&str> = StageType::menu(jira, sentry)
                 .into_iter()
                 .map(StageType::label)
                 .collect();
-            assert_eq!(ours, script, "jira={jira} sentry={sentry}");
+            assert_eq!(ours, expected, "jira={jira} sentry={sentry}");
         }
     }
 
+    /// The start of the label of the plan, literally (the other labels are literal in the test of
+    /// the fields above; until the NS-75 they were also looked up in the removed script).
     #[test]
-    fn every_field_label_is_in_the_script() {
-        let script = std::fs::read_to_string(auto_scrum_sh()).unwrap();
-        for kind in StageType::ALL {
-            for field in kind.fields() {
-                let label = match (field.rule, field.input) {
-                    // The default path of the plan is dynamic in both: only its start is fixed.
-                    (Rule::Plan, _) => PLAN_LABEL_START,
-                    // NS-67: the optional fields of the editor say how to skip them in their own
-                    // words (the script still reads them with `read`): only the name is common.
-                    (Rule::Optional, Input::Editor) => field
-                        .label
-                        .split_once(" (opcional")
-                        .map_or(field.label, |(name, _)| name),
-                    _ => field.label,
-                };
-                assert!(
-                    script.contains(&format!("\"{label}")),
-                    "{}: {label:?} is in auto_scrum.sh",
-                    kind.key()
-                );
-            }
-        }
-        // Positive control: a made-up label is not found.
-        assert!(!script.contains("\"Título inventado"));
+    fn the_label_of_the_plan_starts_as_before() {
+        assert_eq!(
+            PLAN_LABEL_START,
+            "Arquivo do plano (opcional, Enter para usar "
+        );
     }
 
     // ---- the menu of an epic (NS-40) ----

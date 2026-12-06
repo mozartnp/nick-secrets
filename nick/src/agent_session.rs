@@ -2,8 +2,8 @@
 //! --name <name> --type <type> --prompt-file <log>` (the launcher runs claude with the prompt
 //! of the log, inside the jail when the project asks for it, through lib/; NS-35), a vt100 parser that emulates its screen, a reader thread that drains the PTY
 //! all the time (an unread PTY fills up and blocks the child on write) and a waiter thread that
-//! reaps the child. Written from the findings of the panel prototype (NS-29,
-//! prototype/panel/src/session.rs), whose cases are the source of the tests.
+//! reaps the child. Written from the findings of the panel prototype (NS-29, removed in the
+//! NS-75; see ABOUT.md), whose cases are the source of the tests.
 //!
 //! The only command ever started here is bash with the launcher: the API takes no other
 //! command, so there is no second launch path (tests/agent.rs checks the sources for that).

@@ -1,0 +1,1264 @@
+//! The project config of the nick (`.nick/nick.conf` in the cwd of the project), read in Rust
+//! (NS-77).
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+/// One key of the nick config: its name, the default the skeleton writes and the missing-key
+/// warning suggests, and the key-specific text of the warnings (empty when it has none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    pub name: &'static str,
+    pub default: &'static str,
+    pub note: &'static str,
+}
+
+/// Every key of the nick config, in the order of the skeleton (lib/config/keys.sh, which keeps
+/// the skeleton comments and the init question until the R6; nick/tests/config_registry.rs
+/// guards that both have the same names, defaults and notes, in the same order). A toggle key
+/// ends in _ENABLED (`is_toggle`) and defaults to "false" ("true" only TDD_ENABLED); a text key
+/// defaults to "". Only two keys have a note, each because the generic text would mislead:
+/// PRODUCTION_ENABLED (its off default removes a PO question) and TDD_ENABLED (on by default).
+pub const NICK_KEYS: &[Key] = &[
+    Key {
+        name: "STACK_DESCRIPTION",
+        default: "",
+        note: "",
+    },
+    Key {
+        name: "SENTRY_ENABLED",
+        default: "false",
+        note: "",
+    },
+    Key {
+        name: "PERMISSION_ENABLED",
+        default: "false",
+        note: "",
+    },
+    Key {
+        name: "JIRA_ENABLED",
+        default: "false",
+        note: "",
+    },
+    Key {
+        name: "JIRA_URL",
+        default: "",
+        note: "",
+    },
+    Key {
+        name: "PRODUCTION_ENABLED",
+        default: "false",
+        note: "a pergunta de impacto em produção está desligada no prompt do PO. Use \"true\" \
+               para ligá-la ou \"false\" para mantê-la desligada.",
+    },
+    Key {
+        name: "TDD_ENABLED",
+        default: "true",
+        note: "a metodologia TDD continua ligada nos prompts de Tech Leader, Desenvolvimento e \
+               Review. Use \"false\" só em projeto sem testes automatizados.",
+    },
+    Key {
+        name: "JAIL_ENABLED",
+        default: "false",
+        note: "",
+    },
+    Key {
+        name: "JAIL_CLIPBOARD",
+        default: "",
+        note: "",
+    },
+    Key {
+        name: "JAIL_FORWARD_PORTS",
+        default: "",
+        note: "",
+    },
+    Key {
+        name: "JAIL_ALLOW_HOSTS",
+        default: "",
+        note: "",
+    },
+];
+
+/// Whether `name` is a toggle ("true"/"false") key: its name ends in _ENABLED. The only place
+/// with that rule (config_is_toggle_key in bash).
+pub fn is_toggle(name: &str) -> bool {
+    name.ends_with("_ENABLED")
+}
+
+/// The config file in the cwd of the project (CONFIG_CWD_FILE_NAME in bash).
+pub const CWD_FILE_NAME: &str = ".nick/nick.conf";
+/// The config file of before the ticket 24, never read (CONFIG_CWD_LEGACY_FILE_NAME).
+pub const CWD_LEGACY_FILE_NAME: &str = ".nick.conf";
+
+/// What `load` read from a config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    /// Each key that got a value (an accepted line), in the order of the registry, with the
+    /// value of its last accepted line, as raw bytes.
+    pub values: Vec<(&'static str, Vec<u8>)>,
+    /// The warnings, exactly as bash wrote them on stderr (format, invalid value, missing keys).
+    pub warnings: Vec<u8>,
+}
+
+/// Reads the bytes of a config file (`path` only names it in the warnings) as config_load of
+/// lib/config/config.sh did, without source, eval nor any expansion: the file may be edited by
+/// another team, so it must never run code. Pure: the caller reads the file and writes the
+/// warnings. The algorithm is the one of bash, literally:
+/// - the lines are the ones `while IFS= read -r line || [ -n "$line" ]` sees: split at \n, the
+///   NUL bytes dropped, and the last piece read only when something is left of it;
+/// - each line is trimmed of the spaces at both ends ([[:space:]], which also takes the \r of
+///   CRLF);
+/// - for each key, in the order of the registry: `KEY="value"` with no `"` inside the value is
+///   accepted (the last accepted line wins) and ends the line, with the invalid-value warning
+///   for a toggle key whose value is not "true", "false" nor ""; `KEY=` in any other shape gets
+///   the format warning and the line goes on to the next keys (bash has no `continue 2` there);
+///   the near forms (`export KEY=`, `export KEY<space>`, `KEY<space>...=`) get the format warning
+///   and end the line. Anything else is ignored in silence;
+/// - a key never seen (no accepted line, no malformed one) goes into the missing-key warning,
+///   after the loop.
+///
+/// The character classes are those of bash under a UTF-8 locale (glibc's C.UTF-8 and
+/// pt_BR.UTF-8 have the same ones), with its fallback: a line that is not valid multibyte text
+/// is matched byte by byte, where only ASCII spaces and controls count.
+pub fn load(path: &[u8], bytes: &[u8]) -> Loaded {
+    let mut values: Vec<Option<Vec<u8>>> = vec![None; NICK_KEYS.len()];
+    let mut seen = vec![false; NICK_KEYS.len()];
+    let mut warnings = Vec::new();
+    for (index, raw) in read_lines(bytes).iter().enumerate() {
+        let location = [path, b":", (index + 1).to_string().as_bytes()].concat();
+        let text = Text::new(raw);
+        let line = text.trim(raw);
+        'keys: for (i, key) in NICK_KEYS.iter().enumerate() {
+            let name = key.name.as_bytes();
+            if let Some(rest) = line.strip_prefix(name).and_then(|r| r.strip_prefix(b"=")) {
+                seen[i] = true;
+                if let Some(value) = quoted(rest) {
+                    if is_toggle(key.name) && !matches!(value, b"true" | b"false" | b"") {
+                        warn_invalid_toggle(&mut warnings, &location, key, &text.sanitize(value));
+                    }
+                    values[i] = Some(value.to_vec());
+                    break 'keys;
+                }
+                warn_malformed_line(&mut warnings, &location, key.name);
+            } else if text.near_form(line, name) {
+                seen[i] = true;
+                warn_malformed_line(&mut warnings, &location, key.name);
+                break 'keys;
+            }
+        }
+    }
+    let missing: Vec<&Key> = NICK_KEYS
+        .iter()
+        .zip(&seen)
+        .filter(|(_, seen)| !**seen)
+        .map(|(key, _)| key)
+        .collect();
+    if !missing.is_empty() {
+        warn_missing_keys(&mut warnings, path, &missing);
+    }
+    Loaded {
+        values: NICK_KEYS
+            .iter()
+            .zip(values)
+            .filter_map(|(key, value)| Some((key.name, value?)))
+            .collect(),
+        warnings,
+    }
+}
+
+/// The lines of `bytes` as `read -r` gives them (see `load`).
+fn read_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = bytes
+        .split(|b| *b == b'\n')
+        .map(|line| line.iter().copied().filter(|b| *b != 0).collect())
+        .collect();
+    // The piece after the last \n (all of it without one) counts only when something is left.
+    if lines.last().is_some_and(Vec::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+/// The value of `"value"` with no `"` inside (bash: `\"*\"`, then `*\"*` refused).
+fn quoted(rest: &[u8]) -> Option<&[u8]> {
+    let inner = rest.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    (!inner.contains(&b'"')).then_some(inner)
+}
+
+/// A line of the config with the way bash matches it: by characters when it is valid multibyte
+/// text, byte by byte otherwise.
+struct Text {
+    multibyte: bool,
+}
+
+impl Text {
+    fn new(line: &[u8]) -> Text {
+        Text {
+            multibyte: decode(line).is_some(),
+        }
+    }
+
+    /// The character (or byte) at the start of `bytes`: its length and its code point.
+    fn first(&self, bytes: &[u8]) -> Option<(usize, u32)> {
+        if self.multibyte {
+            decode_one(bytes)
+        } else {
+            bytes.first().map(|b| (1, u32::from(*b)))
+        }
+    }
+
+    fn is_space(&self, code: u32) -> bool {
+        if self.multibyte {
+            is_utf8_space(code)
+        } else {
+            matches!(code, 0x09..=0x0d | 0x20)
+        }
+    }
+
+    fn is_cntrl(&self, code: u32) -> bool {
+        if self.multibyte {
+            is_utf8_cntrl(code)
+        } else {
+            matches!(code, 0x00..=0x1f | 0x7f)
+        }
+    }
+
+    /// The units (characters or bytes) of `bytes`: (start, end, code point).
+    fn units(&self, bytes: &[u8]) -> Vec<(usize, usize, u32)> {
+        let mut units = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let (len, code) = self
+                .first(&bytes[at..])
+                .unwrap_or((1, u32::from(bytes[at])));
+            units.push((at, at + len, code));
+            at += len;
+        }
+        units
+    }
+
+    /// `line` without the spaces at both ends.
+    fn trim<'a>(&self, line: &'a [u8]) -> &'a [u8] {
+        let units = self.units(line);
+        let start = units
+            .iter()
+            .find(|(_, _, code)| !self.is_space(*code))
+            .map_or(line.len(), |(start, _, _)| *start);
+        let end = units
+            .iter()
+            .rev()
+            .find(|(_, _, code)| !self.is_space(*code))
+            .map_or(start, |(_, end, _)| *end);
+        &line[start..end.max(start)]
+    }
+
+    /// Whether `rest` starts with a space character.
+    fn starts_with_space(&self, rest: &[u8]) -> Option<usize> {
+        let (len, code) = self.first(rest)?;
+        self.is_space(code).then_some(len)
+    }
+
+    /// The near forms of `name` (bash: `"export $key"=* | "export $key"[[:space:]]* |
+    /// "$key"[[:space:]]*=*`).
+    fn near_form(&self, line: &[u8], name: &[u8]) -> bool {
+        if let Some(rest) = line
+            .strip_prefix(b"export ")
+            .and_then(|r| r.strip_prefix(name))
+            && (rest.starts_with(b"=") || self.starts_with_space(rest).is_some())
+        {
+            return true;
+        }
+        line.strip_prefix(name)
+            .and_then(|rest| Some(&rest[self.starts_with_space(rest)?..]))
+            .is_some_and(|after| after.contains(&b'='))
+    }
+
+    /// `value` with each control character as `?` (bash: `${value//[[:cntrl:]]/?}`).
+    fn sanitize(&self, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(value.len());
+        for (start, end, code) in self.units(value) {
+            if self.is_cntrl(code) {
+                out.push(b'?');
+            } else {
+                out.extend_from_slice(&value[start..end]);
+            }
+        }
+        out
+    }
+}
+
+/// [[:space:]] of glibc in a UTF-8 locale (iswspace).
+fn is_utf8_space(code: u32) -> bool {
+    matches!(
+        code,
+        0x09..=0x0d
+            | 0x20
+            | 0x1680
+            | 0x2000..=0x2006
+            | 0x2008..=0x200a
+            | 0x2028
+            | 0x2029
+            | 0x205f
+            | 0x3000
+    )
+}
+
+/// [[:cntrl:]] of glibc in a UTF-8 locale (iswcntrl).
+fn is_utf8_cntrl(code: u32) -> bool {
+    matches!(code, 0x00..=0x1f | 0x7f..=0x9f | 0x2028 | 0x2029)
+}
+
+/// One character at the start of `bytes` as glibc's mbrtowc decodes UTF-8: sequences of up to 6
+/// bytes (code points up to 0x7FFFFFFF), never an overlong form nor a surrogate. Its length and
+/// code point, or None when the bytes are not a character.
+fn decode_one(bytes: &[u8]) -> Option<(usize, u32)> {
+    let lead = *bytes.first()?;
+    let (len, initial, min) = match lead {
+        0x00..=0x7f => return Some((1, u32::from(lead))),
+        0xc2..=0xdf => (2, u32::from(lead & 0x1f), 0x80),
+        0xe0..=0xef => (3, u32::from(lead & 0x0f), 0x800),
+        0xf0..=0xf7 => (4, u32::from(lead & 0x07), 0x1_0000),
+        0xf8..=0xfb => (5, u32::from(lead & 0x03), 0x20_0000),
+        0xfc..=0xfd => (6, u32::from(lead & 0x01), 0x400_0000),
+        _ => return None,
+    };
+    let tail = bytes.get(1..len)?;
+    let mut code = initial;
+    for byte in tail {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        code = (code << 6) | u32::from(byte & 0x3f);
+    }
+    if code < min || (0xd800..=0xdfff).contains(&code) {
+        return None;
+    }
+    Some((len, code))
+}
+
+/// The code points of `bytes`, or None when they are not valid multibyte text for glibc.
+fn decode(bytes: &[u8]) -> Option<Vec<u32>> {
+    let mut codes = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let (len, code) = decode_one(&bytes[at..])?;
+        codes.push(code);
+        at += len;
+    }
+    Some(codes)
+}
+
+/// The format warning (config_warn_malformed_line).
+fn warn_malformed_line(out: &mut Vec<u8>, location: &[u8], key: &str) {
+    out.extend_from_slice(b"Aviso: ");
+    out.extend_from_slice(location);
+    out.extend_from_slice(
+        format!(
+            ": linha de {key} ignorada (formato esperado: {key}=\"valor\", sem aspas duplas \
+             dentro do valor)\n"
+        )
+        .as_bytes(),
+    );
+}
+
+/// The invalid-value warning (config_warn_invalid_toggle), with `value` already sanitized. It
+/// ends with the note of the key, or with "a opção está desligada." when it has none.
+fn warn_invalid_toggle(out: &mut Vec<u8>, location: &[u8], key: &Key, value: &[u8]) {
+    let end = if key.note.is_empty() {
+        "a opção está desligada."
+    } else {
+        key.note
+    };
+    out.extend_from_slice(b"Aviso: ");
+    out.extend_from_slice(location);
+    out.extend_from_slice(b": valor \"");
+    out.extend_from_slice(value);
+    out.extend_from_slice(
+        format!(
+            "\" inválido para {} (valores aceitos: \"true\", \"false\" ou \"\") — {end}\n",
+            key.name
+        )
+        .as_bytes(),
+    );
+}
+
+/// The missing-key warning (config_warn_missing_keys): one block, only its first line starts
+/// with "Aviso:", each key with the line to add and its note on a comment line before it.
+fn warn_missing_keys(out: &mut Vec<u8>, path: &[u8], missing: &[&Key]) {
+    out.extend_from_slice(b"Aviso: ");
+    out.extend_from_slice(path);
+    out.extend_from_slice(
+        " não tem todas as chaves da configuração — cada chave ausente funciona como o valor \
+         sugerido abaixo. Adicione ao arquivo:\n"
+            .as_bytes(),
+    );
+    for key in missing {
+        if !key.note.is_empty() {
+            out.extend_from_slice(format!("  # {}: {}\n", key.name, key.note).as_bytes());
+        }
+        out.extend_from_slice(format!("  {}=\"{}\"\n", key.name, key.default).as_bytes());
+    }
+}
+
+/// What `legacy_check` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Legacy {
+    /// No old file: nothing to say.
+    Silent,
+    /// Both files: the new one wins, with this warning (exit 0).
+    Warning(Vec<u8>),
+    /// Only the old file: this error, with the mv that migrates it (exit 1).
+    Error(Vec<u8>),
+}
+
+/// The check of the old config file in `dir` (`dir/.nick.conf`, never read), as
+/// config_cwd_legacy_check of lib/config/config.sh: `dir` is the $PWD of bash, used as it comes
+/// (the logical path), and `exists` tells whether a path exists (`[ -e ]`). Pure: the caller
+/// writes the message.
+pub fn legacy_check(dir: &OsStr, exists: impl Fn(&Path) -> bool) -> Legacy {
+    let join = |name: &str| [dir.as_bytes(), b"/", name.as_bytes()].concat();
+    let legacy = join(CWD_LEGACY_FILE_NAME);
+    let current = join(CWD_FILE_NAME);
+    if !exists(Path::new(OsStr::from_bytes(&legacy))) {
+        return Legacy::Silent;
+    }
+    if exists(Path::new(OsStr::from_bytes(&current))) {
+        return Legacy::Warning(
+            [
+                b"Aviso: ".as_slice(),
+                &legacy,
+                " não é mais lido — a configuração vem de ".as_bytes(),
+                &current,
+                b". Apague o arquivo antigo.\n",
+            ]
+            .concat(),
+        );
+    }
+    let nick_dir = CWD_FILE_NAME.rsplit_once('/').map_or(".", |(dir, _)| dir);
+    Legacy::Error(
+        [
+            format!("Erro: a configuração do projeto agora fica em {CWD_FILE_NAME}, e ").as_bytes(),
+            &legacy,
+            format!(
+                " não é mais lido.\nMova o arquivo e rode de novo (na raiz do projeto):\n  \
+                 mkdir -p {nick_dir} && mv {CWD_LEGACY_FILE_NAME} {CWD_FILE_NAME}\nDepois, \
+                 versione {CWD_FILE_NAME} e o {nick_dir}/.gitignore que o nick cria na próxima \
+                 execução.\n"
+            )
+            .as_bytes(),
+        ]
+        .concat(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys of lib/config/keys.sh, in its order (the order of the skeleton, of the
+    /// missing-key warning and of the bridge output).
+    #[test]
+    fn the_registry_has_the_eleven_keys_in_the_order_of_keys_sh() {
+        let names: Vec<&str> = NICK_KEYS.iter().map(|key| key.name).collect();
+        assert_eq!(
+            names,
+            [
+                "STACK_DESCRIPTION",
+                "SENTRY_ENABLED",
+                "PERMISSION_ENABLED",
+                "JIRA_ENABLED",
+                "JIRA_URL",
+                "PRODUCTION_ENABLED",
+                "TDD_ENABLED",
+                "JAIL_ENABLED",
+                "JAIL_CLIPBOARD",
+                "JAIL_FORWARD_PORTS",
+                "JAIL_ALLOW_HOSTS",
+            ]
+        );
+    }
+
+    /// "true" only in TDD_ENABLED, "false" in the other toggles, "" in the text keys.
+    #[test]
+    fn the_defaults_follow_the_toggle_rule() {
+        for key in NICK_KEYS {
+            let expected = match key.name {
+                "TDD_ENABLED" => "true",
+                name if is_toggle(name) => "false",
+                _ => "",
+            };
+            assert_eq!(key.default, expected, "{}", key.name);
+        }
+        let toggles: Vec<&str> = NICK_KEYS
+            .iter()
+            .filter(|key| is_toggle(key.name))
+            .map(|key| key.name)
+            .collect();
+        assert_eq!(
+            toggles,
+            [
+                "SENTRY_ENABLED",
+                "PERMISSION_ENABLED",
+                "JIRA_ENABLED",
+                "PRODUCTION_ENABLED",
+                "TDD_ENABLED",
+                "JAIL_ENABLED",
+            ]
+        );
+    }
+
+    /// The toggle rule is the suffix _ENABLED, and only it (config_is_toggle_key).
+    #[test]
+    fn a_toggle_key_ends_in_enabled() {
+        for name in ["FAKE_ENABLED", "FAKE_ON_ENABLED", "X_ENABLED"] {
+            assert!(is_toggle(name), "{name}");
+        }
+        for name in ["FAKE_TEXT", "FAKE_ENABLED_OLD", "FAKE_ENABLE", "ENABLED"] {
+            assert!(!is_toggle(name), "{name}");
+        }
+    }
+
+    /// The two notes, literally; the other keys have none.
+    #[test]
+    fn only_production_and_tdd_have_a_note() {
+        for key in NICK_KEYS {
+            let expected = match key.name {
+                "PRODUCTION_ENABLED" => {
+                    "a pergunta de impacto em produção está desligada no prompt do PO. Use \
+                     \"true\" para ligá-la ou \"false\" para mantê-la desligada."
+                }
+                "TDD_ENABLED" => {
+                    "a metodologia TDD continua ligada nos prompts de Tech Leader, \
+                     Desenvolvimento e Review. Use \"false\" só em projeto sem testes \
+                     automatizados."
+                }
+                _ => "",
+            };
+            assert_eq!(key.note, expected, "{}", key.name);
+        }
+    }
+
+    /// Every name in ^[A-Z][A-Z0-9_]*$ (the rule of config_register_key), without repeats.
+    #[test]
+    fn every_name_is_uppercase_and_unique() {
+        for (i, key) in NICK_KEYS.iter().enumerate() {
+            let bytes = key.name.as_bytes();
+            assert!(bytes[0].is_ascii_uppercase(), "{}", key.name);
+            assert!(
+                bytes
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'),
+                "{}",
+                key.name
+            );
+            assert!(
+                NICK_KEYS[..i].iter().all(|other| other.name != key.name),
+                "{} repeated",
+                key.name
+            );
+        }
+    }
+}
+
+/// The reader and its warnings, ported from lib/tests/test_config.sh (with the fake keys
+/// translated to a real key of the same nature: FAKE_TEXT → STACK_DESCRIPTION, FAKE_ENABLED →
+/// SENTRY_ENABLED, FAKE_NOTE_ENABLED → PRODUCTION_ENABLED, FAKE_ON_ENABLED → TDD_ENABLED) and from
+/// lib/tests/test_keys.sh, with the expected texts literal.
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const FILE: &str = "/proj/.nick/nick.conf";
+    const OFF: &str = "a opção está desligada.";
+    const PRODUCTION_NOTE: &str = "a pergunta de impacto em produção está desligada no prompt \
+        do PO. Use \"true\" para ligá-la ou \"false\" para mantê-la desligada.";
+    const TDD_NOTE: &str = "a metodologia TDD continua ligada nos prompts de Tech Leader, \
+        Desenvolvimento e Review. Use \"false\" só em projeto sem testes automatizados.";
+
+    /// A line KEY="" for each key but `except`: a complete fixture, with no missing key.
+    fn blank_except(except: &[&str]) -> Vec<String> {
+        NICK_KEYS
+            .iter()
+            .filter(|key| !except.contains(&key.name))
+            .map(|key| format!("{}=\"\"", key.name))
+            .collect()
+    }
+
+    /// `lines` joined, each with its \n.
+    fn text(lines: &[String]) -> Vec<u8> {
+        lines
+            .iter()
+            .flat_map(|l| format!("{l}\n").into_bytes())
+            .collect()
+    }
+
+    /// A complete fixture with `extra` lines after the blank ones of the other keys.
+    fn with(except: &[&str], extra: &[&str]) -> Vec<u8> {
+        let mut lines = blank_except(except);
+        lines.extend(extra.iter().map(|l| l.to_string()));
+        text(&lines)
+    }
+
+    /// The result of `load` on FILE as text: (key, value) pairs and the warnings.
+    fn run(bytes: &[u8]) -> (Vec<(String, Vec<u8>)>, String) {
+        let loaded = load(FILE.as_bytes(), bytes);
+        let values = loaded
+            .values
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect();
+        (values, String::from_utf8(loaded.warnings).expect("UTF-8"))
+    }
+
+    /// The value `key` got, if any.
+    fn value_of(bytes: &[u8], key: &str) -> Option<Vec<u8>> {
+        run(bytes)
+            .0
+            .into_iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn malformed(line: usize, key: &str) -> String {
+        format!(
+            "Aviso: {FILE}:{line}: linha de {key} ignorada (formato esperado: {key}=\"valor\", \
+             sem aspas duplas dentro do valor)\n"
+        )
+    }
+
+    fn invalid(line: usize, key: &str, value: &str, end: &str) -> String {
+        format!(
+            "Aviso: {FILE}:{line}: valor \"{value}\" inválido para {key} (valores aceitos: \
+             \"true\", \"false\" ou \"\") — {end}\n"
+        )
+    }
+
+    fn missing(lines: &[&str]) -> String {
+        let mut out = format!(
+            "Aviso: {FILE} não tem todas as chaves da configuração — cada chave ausente funciona \
+             como o valor sugerido abaixo. Adicione ao arquivo:\n"
+        );
+        for line in lines {
+            out.push_str(&format!("  {line}\n"));
+        }
+        out
+    }
+
+    fn production_note_line() -> String {
+        format!("# PRODUCTION_ENABLED: {PRODUCTION_NOTE}")
+    }
+
+    fn tdd_note_line() -> String {
+        format!("# TDD_ENABLED: {TDD_NOTE}")
+    }
+
+    /// Every line the missing-key warning suggests for a file without any key.
+    fn all_missing() -> Vec<String> {
+        vec![
+            "STACK_DESCRIPTION=\"\"".into(),
+            "SENTRY_ENABLED=\"false\"".into(),
+            "PERMISSION_ENABLED=\"false\"".into(),
+            "JIRA_ENABLED=\"false\"".into(),
+            "JIRA_URL=\"\"".into(),
+            production_note_line(),
+            "PRODUCTION_ENABLED=\"false\"".into(),
+            tdd_note_line(),
+            "TDD_ENABLED=\"true\"".into(),
+            "JAIL_ENABLED=\"false\"".into(),
+            "JAIL_CLIPBOARD=\"\"".into(),
+            "JAIL_FORWARD_PORTS=\"\"".into(),
+            "JAIL_ALLOW_HOSTS=\"\"".into(),
+        ]
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+            .collect()
+    }
+
+    // ---- grammar: only KEY="value" of the registered keys, nothing executed ----
+
+    #[test]
+    fn a_complete_file_gives_every_value_in_the_order_of_the_registry() {
+        let mut lines = blank_except(&[
+            "STACK_DESCRIPTION",
+            "SENTRY_ENABLED",
+            "PRODUCTION_ENABLED",
+            "TDD_ENABLED",
+        ]);
+        lines.splice(
+            0..0,
+            [
+                "# comentário".to_string(),
+                "TDD_ENABLED=\"\"".into(),
+                "STACK_DESCRIPTION=\"texto (com [ ], vírgula)\"".into(),
+                "".into(),
+                "SENTRY_ENABLED=\"true\"".into(),
+                "PRODUCTION_ENABLED=\"false\"".into(),
+            ],
+        );
+        let (values, warnings) = run(&text(&lines));
+        assert_eq!(warnings, "");
+        assert_eq!(values.len(), 11, "every key, once");
+        let names: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
+        let registry: Vec<&str> = NICK_KEYS.iter().map(|k| k.name).collect();
+        assert_eq!(names, registry, "in the order of the registry");
+        assert_eq!(values[0].1, "texto (com [ ], vírgula)".as_bytes());
+        assert_eq!(values[1].1, b"true");
+        assert_eq!(values[5].1, b"false");
+        assert_eq!(values[6].1, b"");
+    }
+
+    #[test]
+    fn dollar_command_substitution_and_backticks_stay_literal() {
+        let line = "STACK_DESCRIPTION=\"$HOME $(touch /x/m) `touch /x/b` \\n\"";
+        assert_eq!(
+            value_of(&with(&["STACK_DESCRIPTION"], &[line]), "STACK_DESCRIPTION"),
+            Some(b"$HOME $(touch /x/m) `touch /x/b` \\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn command_lines_are_ignored_in_silence() {
+        let (values, warnings) = run(&with(&[], &["echo executou", "touch /x/marker"]));
+        assert_eq!(warnings, "");
+        assert_eq!(values.len(), 11);
+    }
+
+    #[test]
+    fn spaces_tabs_and_the_cr_of_crlf_around_the_line_are_trimmed() {
+        let mut bytes =
+            b"  \tSTACK_DESCRIPTION=\"aparado\" \t\r\nSENTRY_ENABLED=\"true\"\r\n".to_vec();
+        for line in blank_except(&["STACK_DESCRIPTION", "SENTRY_ENABLED"]) {
+            bytes.extend_from_slice(format!("{line}\r\n").as_bytes());
+        }
+        let (values, warnings) = run(&bytes);
+        assert_eq!(warnings, "");
+        assert_eq!(values[0], ("STACK_DESCRIPTION".into(), b"aparado".to_vec()));
+        assert_eq!(values[1], ("SENTRY_ENABLED".into(), b"true".to_vec()));
+    }
+
+    #[test]
+    fn a_quote_inside_the_value_or_a_trailing_comment_is_not_applied() {
+        let file = with(&["STACK_DESCRIPTION"], &["STACK_DESCRIPTION=\"a\"b\""]);
+        let (values, warnings) = run(&file);
+        assert!(!values.iter().any(|(k, _)| k == "STACK_DESCRIPTION"));
+        assert_eq!(warnings, malformed(11, "STACK_DESCRIPTION"));
+        let file = with(
+            &["SENTRY_ENABLED"],
+            &["SENTRY_ENABLED=\"true\" # comentário"],
+        );
+        assert_eq!(value_of(&file, "SENTRY_ENABLED"), None);
+    }
+
+    #[test]
+    fn the_last_line_without_a_line_break_is_read() {
+        let mut file = with(&["TDD_ENABLED"], &[]);
+        file.extend_from_slice(b"TDD_ENABLED=\"false\"");
+        assert_eq!(value_of(&file, "TDD_ENABLED"), Some(b"false".to_vec()));
+        // test_keys.sh: the last line with CRLF and no final \n, without the \r in the value.
+        assert_eq!(
+            value_of(b"JIRA_ENABLED=\"true\"\r", "JIRA_ENABLED"),
+            Some(b"true".to_vec())
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_in_silence() {
+        let file = with(
+            &[],
+            &[
+                "PATH=\"/x\"",
+                "CONFIG_KEYS=\"x\"",
+                "OTHER=\"x\"",
+                "TYPE=\"review\"",
+                "STACK_DESCRIPTION_EXTRA = \"x\"",
+                "STACK_DESCRIPTION_EXTRA=\"x\"",
+                "stack_description=\"x\"",
+            ],
+        );
+        let (values, warnings) = run(&file);
+        assert_eq!(warnings, "");
+        assert!(values.iter().all(|(_, v)| v.is_empty()), "{values:?}");
+        assert_eq!(values.len(), 11);
+    }
+
+    #[test]
+    fn an_indented_line_and_an_empty_value_are_accepted() {
+        let file = with(&["PERMISSION_ENABLED"], &["  PERMISSION_ENABLED=\"true\""]);
+        assert_eq!(
+            value_of(&file, "PERMISSION_ENABLED"),
+            Some(b"true".to_vec())
+        );
+        let (values, warnings) = run(&with(&[], &[]));
+        assert_eq!(warnings, "");
+        assert_eq!(values[0], ("STACK_DESCRIPTION".into(), Vec::new()));
+    }
+
+    // ---- the format warning ----
+
+    #[test]
+    fn a_line_of_a_key_out_of_the_format_gets_one_warning_and_is_not_applied() {
+        for line in [
+            "SENTRY_ENABLED=true",
+            "export SENTRY_ENABLED=\"true\"",
+            "SENTRY_ENABLED = \"true\"",
+            "SENTRY_ENABLED =\"true\"",
+            "SENTRY_ENABLED=\"true\" && touch /x/marker",
+            "SENTRY_ENABLED=TRUE",
+            "export SENTRY_ENABLED \"true\"",
+        ] {
+            let (values, warnings) = run(&with(&["SENTRY_ENABLED"], &[line]));
+            assert_eq!(warnings, malformed(11, "SENTRY_ENABLED"), "{line}");
+            assert!(!values.iter().any(|(k, _)| k == "SENTRY_ENABLED"), "{line}");
+        }
+    }
+
+    /// test_keys.sh: the near forms of other keys, with the line number of the file.
+    #[test]
+    fn near_forms_warn_once_with_the_file_and_the_line() {
+        for (line, key) in [
+            ("export JIRA_ENABLED=\"true\"", "JIRA_ENABLED"),
+            ("SENTRY_ENABLED = \"true\"", "SENTRY_ENABLED"),
+            ("PERMISSION_ENABLED =\"true\"", "PERMISSION_ENABLED"),
+            ("JIRA_ENABLED=\"true\" && touch /x/m", "JIRA_ENABLED"),
+            ("SENTRY_ENABLED=true", "SENTRY_ENABLED"),
+        ] {
+            let mut lines = vec!["# linha 1".to_string(), line.to_string()];
+            lines.extend(blank_except(&[key]));
+            let (values, warnings) = run(&text(&lines));
+            assert_eq!(warnings, malformed(2, key), "{line}");
+            assert!(!values.iter().any(|(k, _)| k == key), "{line}");
+        }
+    }
+
+    // ---- the invalid-value warning ----
+
+    #[test]
+    fn invalid_toggle_values_stay_assigned_with_one_warning_per_line() {
+        let file = text(&[
+            "STACK_DESCRIPTION=\"sim\"".into(),
+            "SENTRY_ENABLED=\"sim\"".into(),
+            "PRODUCTION_ENABLED=\"TRUE\"".into(),
+            "TDD_ENABLED=\"False\"".into(),
+        ]);
+        let (values, warnings) = run(&file);
+        assert_eq!(
+            values,
+            pairs(&[
+                ("STACK_DESCRIPTION", "sim"),
+                ("SENTRY_ENABLED", "sim"),
+                ("PRODUCTION_ENABLED", "TRUE"),
+                ("TDD_ENABLED", "False"),
+            ])
+        );
+        let mut expected = invalid(2, "SENTRY_ENABLED", "sim", OFF)
+            + &invalid(3, "PRODUCTION_ENABLED", "TRUE", PRODUCTION_NOTE)
+            + &invalid(4, "TDD_ENABLED", "False", TDD_NOTE);
+        expected.push_str(&missing(&[
+            "PERMISSION_ENABLED=\"false\"",
+            "JIRA_ENABLED=\"false\"",
+            "JIRA_URL=\"\"",
+            "JAIL_ENABLED=\"false\"",
+            "JAIL_CLIPBOARD=\"\"",
+            "JAIL_FORWARD_PORTS=\"\"",
+            "JAIL_ALLOW_HOSTS=\"\"",
+        ]));
+        assert_eq!(warnings, expected);
+    }
+
+    #[test]
+    fn each_toggle_with_an_invalid_value_gets_the_exact_warning() {
+        for key in [
+            "SENTRY_ENABLED",
+            "PERMISSION_ENABLED",
+            "JIRA_ENABLED",
+            "PRODUCTION_ENABLED",
+            "TDD_ENABLED",
+            "JAIL_ENABLED",
+        ] {
+            let end = match key {
+                "PRODUCTION_ENABLED" => PRODUCTION_NOTE,
+                "TDD_ENABLED" => TDD_NOTE,
+                _ => OFF,
+            };
+            for value in ["TRUE", "True", "sim"] {
+                let line = format!("{key}=\"{value}\"");
+                let (values, warnings) = run(&with(&[key], &[&line]));
+                assert_eq!(warnings, invalid(11, key, value, end), "{line}");
+                assert!(!warnings.contains("Existe impacto em produção?"));
+                assert!(!warnings.contains("--init"));
+                assert!(values.contains(&(key.to_string(), value.as_bytes().to_vec())));
+            }
+            for value in ["true", "false", ""] {
+                let line = format!("{key}=\"{value}\"");
+                let (values, warnings) = run(&with(&[key], &[&line]));
+                assert_eq!(warnings, "", "{line}");
+                assert!(values.contains(&(key.to_string(), value.as_bytes().to_vec())));
+            }
+        }
+    }
+
+    #[test]
+    fn text_keys_are_never_checked() {
+        for key in [
+            "STACK_DESCRIPTION",
+            "JIRA_URL",
+            "JAIL_CLIPBOARD",
+            "JAIL_FORWARD_PORTS",
+            "JAIL_ALLOW_HOSTS",
+        ] {
+            for value in ["", "TRUE", "sim", "Django, DRF"] {
+                let line = format!("{key}=\"{value}\"");
+                assert_eq!(run(&with(&[key], &[&line])).1, "", "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_out_of_the_format_gets_no_value_warning() {
+        let (_, warnings) = run(&with(&["JIRA_ENABLED"], &["JIRA_ENABLED=TRUE"]));
+        assert_eq!(warnings, malformed(11, "JIRA_ENABLED"));
+    }
+
+    #[test]
+    fn two_invalid_lines_give_two_warnings_in_the_order_of_the_file() {
+        let file = with(
+            &[],
+            &["SENTRY_ENABLED=\"TRUE\"", "PERMISSION_ENABLED=\"sim\""],
+        );
+        assert_eq!(
+            run(&file).1,
+            invalid(12, "SENTRY_ENABLED", "TRUE", OFF)
+                + &invalid(13, "PERMISSION_ENABLED", "sim", OFF)
+        );
+    }
+
+    /// The TDD stays on unless a valid TDD_ENABLED="false" line: the hybrid line is not applied,
+    /// and the commented one is not seen.
+    #[test]
+    fn only_a_valid_false_line_turns_the_tdd_off() {
+        let (values, warnings) = run(&with(
+            &["TDD_ENABLED"],
+            &["TDD_ENABLED=\"false\" && touch /x/tdd"],
+        ));
+        assert!(!values.iter().any(|(k, _)| k == "TDD_ENABLED"));
+        assert_eq!(warnings, malformed(11, "TDD_ENABLED"));
+        let (values, warnings) = run(&with(&["TDD_ENABLED"], &["# TDD_ENABLED=\"false\""]));
+        assert!(!values.iter().any(|(k, _)| k == "TDD_ENABLED"));
+        let tdd = tdd_note_line();
+        assert_eq!(warnings, missing(&[&tdd, "TDD_ENABLED=\"true\""]));
+        let (_, warnings) = run(&with(&["TDD_ENABLED"], &["TDD_ENABLED=\"sim\""]));
+        assert!(!warnings.contains("a opção está desligada"));
+        assert!(warnings.contains("continua ligada"));
+    }
+
+    // ---- control characters ----
+
+    #[test]
+    fn control_characters_become_a_question_mark_only_in_the_warning() {
+        let raw = "a\u{1b}[31mb";
+        let line = format!("SENTRY_ENABLED=\"{raw}\"");
+        let (values, warnings) = run(&with(&["SENTRY_ENABLED"], &[&line]));
+        assert_eq!(warnings, invalid(11, "SENTRY_ENABLED", "a?[31mb", OFF));
+        assert!(!warnings.contains('\u{1b}'));
+        assert!(values.contains(&("SENTRY_ENABLED".into(), raw.as_bytes().to_vec())));
+    }
+
+    #[test]
+    fn an_accented_value_is_intact_in_the_warning() {
+        let (_, warnings) = run(&with(&["JIRA_ENABLED"], &["JIRA_ENABLED=\"não\""]));
+        assert_eq!(warnings, invalid(11, "JIRA_ENABLED", "não", OFF));
+    }
+
+    // ---- the missing-key warning ----
+
+    #[test]
+    fn the_missing_keys_are_one_block_in_the_order_of_the_registry() {
+        let (values, warnings) = run(b"STACK_DESCRIPTION=\"x\"\n");
+        assert_eq!(values, pairs(&[("STACK_DESCRIPTION", "x")]));
+        let lines = all_missing();
+        let lines: Vec<&str> = lines[1..].iter().map(String::as_str).collect();
+        assert_eq!(warnings, missing(&lines));
+        assert_eq!(warnings.matches("Aviso:").count(), 1);
+        assert!(warnings.lines().skip(1).all(|l| !l.starts_with("Aviso:")));
+        // The empty file: every key.
+        let (values, warnings) = run(b"");
+        assert!(values.is_empty());
+        let lines = all_missing();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(warnings, missing(&lines));
+        assert!(!warnings.contains("--init"));
+        assert!(!warnings.contains("ficam desligadas"));
+    }
+
+    #[test]
+    fn a_commented_line_and_lookalike_keys_count_as_missing() {
+        for (key, line, suggested) in [
+            (
+                "SENTRY_ENABLED",
+                "# SENTRY_ENABLED=\"false\"",
+                vec!["SENTRY_ENABLED=\"false\"".to_string()],
+            ),
+            (
+                "SENTRY_ENABLED",
+                "SENTRY_ENABLED_OLD=\"false\"",
+                vec!["SENTRY_ENABLED=\"false\"".into()],
+            ),
+            (
+                "JIRA_ENABLED",
+                "JIRA_ENABLE=\"true\"",
+                vec!["JIRA_ENABLED=\"false\"".into()],
+            ),
+            (
+                "PRODUCTION_ENABLED",
+                "PRODUCTION_ENABLED_OLD=\"true\"",
+                vec![
+                    production_note_line(),
+                    "PRODUCTION_ENABLED=\"false\"".into(),
+                ],
+            ),
+            (
+                "STACK_DESCRIPTION",
+                "# STACK_DESCRIPTION=\"x\"",
+                vec!["STACK_DESCRIPTION=\"\"".into()],
+            ),
+        ] {
+            let suggested: Vec<&str> = suggested.iter().map(String::as_str).collect();
+            let (values, warnings) = run(&with(&[key], &[line]));
+            assert_eq!(warnings, missing(&suggested), "{line}");
+            assert!(!values.iter().any(|(k, _)| k == key), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_invalid_line_counts_as_present() {
+        for line in [
+            "PRODUCTION_ENABLED=true",
+            "PRODUCTION_ENABLED=\"true\" # comentário",
+            "export PRODUCTION_ENABLED=\"true\"",
+            "PRODUCTION_ENABLED = \"true\"",
+        ] {
+            let mut lines = vec!["# linha 1".to_string(), line.to_string()];
+            lines.extend(blank_except(&["PRODUCTION_ENABLED"]));
+            assert_eq!(
+                run(&text(&lines)).1,
+                malformed(2, "PRODUCTION_ENABLED"),
+                "{line}"
+            );
+        }
+        // The value warning first, then the missing keys (without the key of the line).
+        let (_, warnings) = run(b"JIRA_ENABLED=\"sim\"\n");
+        let lines = all_missing();
+        let lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !l.starts_with("JIRA_ENABLED="))
+            .collect();
+        assert_eq!(
+            warnings,
+            invalid(1, "JIRA_ENABLED", "sim", OFF) + &missing(&lines)
+        );
+    }
+
+    #[test]
+    fn the_missing_key_warning_never_shows_the_stack_description() {
+        let (values, warnings) =
+            run(b"STACK_DESCRIPTION=\"stack-secreta-19\"\nJIRA_ENABLED=\"true\"\n");
+        assert_eq!(
+            values,
+            pairs(&[
+                ("STACK_DESCRIPTION", "stack-secreta-19"),
+                ("JIRA_ENABLED", "true")
+            ])
+        );
+        assert!(!warnings.contains("stack-secreta-19"));
+        let lines = all_missing();
+        let lines: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !l.starts_with("STACK_DESCRIPTION=") && !l.starts_with("JIRA_ENABLED="))
+            .collect();
+        assert_eq!(warnings, missing(&lines));
+    }
+
+    /// The suggested block pasted as it is in a file loads without any warning (its notes are
+    /// comments, and the reader trims the two spaces).
+    #[test]
+    fn the_suggested_block_pasted_in_a_file_loads_without_warnings() {
+        let (_, warnings) = run(b"");
+        let pasted: String = warnings.lines().skip(1).map(|l| format!("{l}\n")).collect();
+        let (values, warnings) = run(pasted.as_bytes());
+        assert_eq!(warnings, "");
+        let expected: Vec<(String, Vec<u8>)> = NICK_KEYS
+            .iter()
+            .map(|k| (k.name.to_string(), k.default.as_bytes().to_vec()))
+            .collect();
+        assert_eq!(values, expected);
+    }
+
+    // ---- the last line wins, bytes, NUL and the classes of the UTF-8 locale ----
+
+    #[test]
+    fn a_repeated_key_takes_the_last_accepted_line() {
+        let file = with(
+            &["JIRA_URL"],
+            &["JIRA_URL=\"a\"", "JIRA_URL=\"b\"", "JIRA_URL=c"],
+        );
+        assert_eq!(value_of(&file, "JIRA_URL"), Some(b"b".to_vec()));
+    }
+
+    #[test]
+    fn values_and_paths_are_bytes() {
+        let mut file = with(&["STACK_DESCRIPTION"], &[]);
+        file.extend_from_slice(b"STACK_DESCRIPTION=\"\xff\xfe x\"\n");
+        assert_eq!(
+            value_of(&file, "STACK_DESCRIPTION"),
+            Some(b"\xff\xfe x".to_vec())
+        );
+        let loaded = load(b"/p\xff/nick.conf", b"");
+        assert!(loaded.warnings.starts_with(b"Aviso: /p\xff/nick.conf n"));
+    }
+
+    /// `read` drops the NUL bytes of a line (bash can't hold them).
+    #[test]
+    fn nul_bytes_are_dropped() {
+        let file = b"STACK_DESCRIPTION=\"a\0b\"\nJIRA_URL\0=\"x\"\n\0";
+        let (values, _) = run(file);
+        assert_eq!(
+            values,
+            pairs(&[("STACK_DESCRIPTION", "ab"), ("JIRA_URL", "x")])
+        );
+    }
+
+    /// The classes [[:space:]] and [[:cntrl:]] of bash under a UTF-8 locale (glibc): U+3000 and
+    /// U+2003 are spaces, U+00A0 and U+0085 are not; U+009B and U+2028 are controls.
+    #[test]
+    fn the_classes_are_those_of_a_utf8_locale() {
+        let file = with(
+            &["STACK_DESCRIPTION", "JIRA_URL"],
+            &[
+                "\u{3000}\u{2003}STACK_DESCRIPTION=\"x\"\u{3000}",
+                "\u{a0}JIRA_URL=\"y\"",
+            ],
+        );
+        let (values, warnings) = run(&file);
+        assert_eq!(values[0], ("STACK_DESCRIPTION".into(), b"x".to_vec()));
+        assert!(!values.iter().any(|(k, _)| k == "JIRA_URL"));
+        assert_eq!(
+            warnings,
+            missing(&["JIRA_URL=\"\""]),
+            "U+00A0 is not trimmed"
+        );
+        let file = with(
+            &["SENTRY_ENABLED"],
+            &["SENTRY_ENABLED=\"a\u{9b}b\u{85}c\u{2028}\""],
+        );
+        assert_eq!(run(&file).1, invalid(11, "SENTRY_ENABLED", "a?b?c?", OFF));
+        // U+3000 right after the name: a near form.
+        let file = with(&["SENTRY_ENABLED"], &["SENTRY_ENABLED\u{3000}=\"true\""]);
+        assert_eq!(run(&file).1, malformed(11, "SENTRY_ENABLED"));
+    }
+
+    /// A line that is not valid multibyte text makes bash match it byte by byte: then only the
+    /// ASCII spaces and controls count.
+    #[test]
+    fn an_invalid_line_is_matched_byte_by_byte() {
+        let mut file = with(&["STACK_DESCRIPTION", "SENTRY_ENABLED"], &[]);
+        file.extend_from_slice("\u{3000}STACK_DESCRIPTION=\"\u{ff}x\"\n".as_bytes());
+        file.extend_from_slice(b"\xe3\x80\x80STACK_DESCRIPTION=\"\xff\"\n");
+        file.extend_from_slice(b"SENTRY_ENABLED=\"\xc2\x9b\x1b\xff\"\n");
+        let loaded = load(FILE.as_bytes(), &file);
+        assert_eq!(
+            loaded.values[0],
+            ("STACK_DESCRIPTION", "\u{ff}x".as_bytes().to_vec()),
+            "the valid line is trimmed; the invalid one is not, so it is no key line"
+        );
+        let expected = [
+            format!("Aviso: {FILE}:12: valor \"").into_bytes(),
+            b"\xc2\x9b?\xff".to_vec(),
+            format!(
+                "\" inválido para SENTRY_ENABLED (valores aceitos: \"true\", \"false\" ou \"\") \
+                 — {OFF}\n"
+            )
+            .into_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            String::from_utf8_lossy(&loaded.warnings),
+            String::from_utf8_lossy(&expected)
+        );
+        assert_eq!(loaded.warnings, expected);
+    }
+
+    // ---- the old .nick.conf in the cwd ----
+
+    fn legacy(dir: &str, existing: &[&str]) -> Legacy {
+        legacy_check(OsStr::new(dir), |path: &Path| {
+            existing.iter().any(|e| Path::new(e) == path)
+        })
+    }
+
+    #[test]
+    fn without_the_old_file_the_check_is_silent() {
+        assert_eq!(legacy("/p", &[]), Legacy::Silent);
+        assert_eq!(legacy("/p", &["/p/.nick/nick.conf"]), Legacy::Silent);
+    }
+
+    #[test]
+    fn both_files_warn_that_the_new_one_wins() {
+        assert_eq!(
+            legacy("/p", &["/p/.nick.conf", "/p/.nick/nick.conf"]),
+            Legacy::Warning(
+                "Aviso: /p/.nick.conf não é mais lido — a configuração vem de \
+                 /p/.nick/nick.conf. Apague o arquivo antigo.\n"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn only_the_old_file_is_an_error_with_the_mv() {
+        assert_eq!(
+            legacy("/p q", &["/p q/.nick.conf"]),
+            Legacy::Error(
+                "Erro: a configuração do projeto agora fica em .nick/nick.conf, e \
+                 /p q/.nick.conf não é mais lido.\n\
+                 Mova o arquivo e rode de novo (na raiz do projeto):\n  \
+                 mkdir -p .nick && mv .nick.conf .nick/nick.conf\n\
+                 Depois, versione .nick/nick.conf e o .nick/.gitignore que o nick cria na \
+                 próxima execução.\n"
+                    .into()
+            )
+        );
+    }
+
+    /// The dir is used as it comes (the $PWD of bash): "/" gives "//.nick.conf", and bytes that
+    /// are not UTF-8 stay.
+    #[test]
+    fn the_dir_is_joined_literally() {
+        let Legacy::Error(message) = legacy("/", &["//.nick.conf"]) else {
+            panic!("an error");
+        };
+        assert!(message.starts_with(b"Erro: a configura"));
+        assert!(
+            message
+                .windows(b", e //.nick.conf".len())
+                .any(|w| w == b", e //.nick.conf")
+        );
+        let dir = OsStr::from_bytes(b"/p\xff");
+        let result = legacy_check(dir, |path: &Path| {
+            path.as_os_str().as_bytes() == b"/p\xff/.nick.conf"
+        });
+        let Legacy::Error(message) = result else {
+            panic!("an error");
+        };
+        assert!(message.windows(4).any(|w| w == b"/p\xff/"));
+    }
+}

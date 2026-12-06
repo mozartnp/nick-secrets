@@ -11,6 +11,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NICK_INIT="$ROOT_DIR/bin/nick-init"
 CONFIG_SH="$ROOT_DIR/lib/config/config.sh"
 KEYS_SH="$ROOT_DIR/lib/config/keys.sh"
+BRIDGE_SH="$ROOT_DIR/lib/config/bridge.sh"
 
 failures=0
 
@@ -21,6 +22,11 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 
 # shellcheck source=SCRIPTDIR/../../lib/tests/assert.sh
 source "$ROOT_DIR/lib/tests/assert.sh"
+# shellcheck source=SCRIPTDIR/../../tests/nick_bin.sh
+source "$ROOT_DIR/tests/nick_bin.sh"
+# O nick deste checkout, que lê o nick.conf gerado (`nick __bridge config load`, NS-77), como o
+# bin/nick-agent.
+NICK_BIN_PATH="$(nick_test_bin)"
 
 # code_lines <file>: imprime as linhas de <file> que não são comentário de linha inteira.
 code_lines() {
@@ -109,7 +115,7 @@ done
 init_code="$(code_lines "$NICK_INIT" 2>/dev/null || true)"
 assert_eq "" "$(grep -n 'auto_scrum' <<< "$init_code" || true)" "bin/nick-init não cita auto_scrum fora de comentário"
 assert_eq "" "$(grep -nE 'lib/jail|lib/claude|jail\.sh|claude\.sh' <<< "$init_code" || true)" "bin/nick-init não carrega lib/jail/ nem lib/claude/"
-assert_eq "" "$(grep -nwE 'claude|config_load' <<< "$init_code" || true)" "bin/nick-init não chama o claude nem o leitor da configuração"
+assert_eq "" "$(grep -nwE 'claude|config_load|config_bridge_load' <<< "$init_code" || true)" "bin/nick-init não chama o claude nem o leitor da configuração"
 assert_eq "1" "$(grep -cx 'config_register_nick_keys' "$NICK_INIT" 2>/dev/null || true)" "bin/nick-init registra as chaves do nick (config_register_nick_keys), uma vez, na coluna 0"
 assert_eq "1" "$(grep -c 'config_init "nick"' <<< "$init_code" || true)" "bin/nick-init chama config_init \"nick\""
 assert_eq "0" "$(timeout 2 bash -c "source '$NICK_INIT' < /dev/null; declare -F main >/dev/null" < /dev/null > "$TEST_TMP/source_guard.out" 2>&1; echo $?)" "source do bin/nick-init não roda main() (guard BASH_SOURCE[0] = \$0)"
@@ -135,13 +141,13 @@ assert_eq "true" "$([ "$(wc -l < "$skeleton_expected")" -gt 10 ] && echo true ||
 assert_eq "0" "$(grep -c 'auto_scrum' <(head -n3 "$TEST_TMP/happy_bash/cwd/.nick/nick.conf" 2>/dev/null) || true)" "o cabeçalho do nick.conf não cita mais o auto_scrum"
 
 echo
-echo "== esqueleto do nick-init: carrega com config_load sem nenhum aviso =="
+echo "== esqueleto do nick-init: lido pela ponte (o leitor do nick-agent), sem nenhum aviso =="
 load_file="$TEST_TMP/happy_bash/cwd/.nick/nick.conf"
 load_rc=0
-load_out="$(timeout 2 bash -c "set -euo pipefail; source '$CONFIG_SH'; source '$KEYS_SH'; config_register_nick_keys; config_load '$load_file'; printf '%s|%s|%s' \"\$TDD_ENABLED\" \"\$JAIL_ENABLED\" \"\$STACK_DESCRIPTION\"" 2> "$TEST_TMP/load.err")" || load_rc=$?
-assert_eq "0" "$load_rc" "config_load do nick.conf gerado retorna 0"
-assert_eq "true|false|" "$load_out" "config_load do nick.conf gerado: as chaves ficam com o padrão (TDD_ENABLED \"true\", JAIL_ENABLED \"false\", STACK_DESCRIPTION vazio)"
-assert_eq "" "$(cat "$TEST_TMP/load.err" 2>/dev/null || echo 'sem stderr gravado')" "config_load do nick.conf gerado: nenhum aviso"
+load_out="$(timeout 2 bash -c "set -euo pipefail; source '$CONFIG_SH'; source '$KEYS_SH'; source '$BRIDGE_SH'; config_register_nick_keys; config_bridge_load '$NICK_BIN_PATH' '$load_file'; printf '%s|%s|%s' \"\$TDD_ENABLED\" \"\$JAIL_ENABLED\" \"\$STACK_DESCRIPTION\"" 2> "$TEST_TMP/load.err")" || load_rc=$?
+assert_eq "0" "$load_rc" "a leitura do nick.conf gerado retorna 0"
+assert_eq "true|false|" "$load_out" "a leitura do nick.conf gerado: as chaves ficam com o padrão (TDD_ENABLED \"true\", JAIL_ENABLED \"false\", STACK_DESCRIPTION vazio)"
+assert_eq "" "$(cat "$TEST_TMP/load.err" 2>/dev/null || echo 'sem stderr gravado')" "a leitura do nick.conf gerado: nenhum aviso"
 
 echo
 echo "== não depende do auto_scrum: numa cópia só com bin/ e lib/, funciona igual =="
@@ -193,7 +199,7 @@ assert_eq "igual" "$(cmp -s "$ju_dir/fresh.expected" "$ju_dir/fresh/.nick/nick.c
 assert_eq "$(init_expected_output "$(cd "$ju_dir/fresh" && pwd)")" "$(cat "$ju_dir/fresh_run.out" 2>/dev/null || true)" "cwd vazio, URL no stdin: stdout de sempre"
 assert_eq "" "$(cat "$ju_dir/fresh_run.err" 2>/dev/null || echo 'sem stderr gravado')" "cwd vazio, URL no stdin: nada no stderr"
 ju_load_rc=0
-ju_load_out="$(timeout 2 bash -c "set -euo pipefail; source '$CONFIG_SH'; source '$KEYS_SH'; config_register_nick_keys; config_load '$ju_dir/fresh/.nick/nick.conf'; printf '%s' \"\$JIRA_URL\"" 2> "$ju_dir/load.err")" || ju_load_rc=$?
+ju_load_out="$(timeout 2 bash -c "set -euo pipefail; source '$CONFIG_SH'; source '$KEYS_SH'; source '$BRIDGE_SH'; config_register_nick_keys; config_bridge_load '$NICK_BIN_PATH' '$ju_dir/fresh/.nick/nick.conf'; printf '%s' \"\$JIRA_URL\"" 2> "$ju_dir/load.err")" || ju_load_rc=$?
 assert_eq "0|https://j/browse/" "$ju_load_rc|$ju_load_out" "o nick.conf com a URL carrega com o valor"
 assert_eq "" "$(cat "$ju_dir/load.err" 2>/dev/null || echo 'sem stderr gravado')" "o nick.conf com a URL carrega sem aviso"
 mkdir -p "$ju_dir/over/.nick"

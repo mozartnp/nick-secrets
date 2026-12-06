@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{MasterPty, PtySize, native_pty_system};
 
-use crate::launch::Launch;
+use crate::launch::{self, Launch};
 
 /// Lines of scrollback kept by the parser.
 pub const SCROLLBACK_LINES: usize = 10_000;
@@ -169,8 +169,8 @@ impl AgentSession {
     ) -> Result<AgentSession, Error> {
         let (rows, cols) = screen_size(rows, cols);
         let pair = native_pty_system().openpty(pty_size(rows, cols))?;
-        let mut command = CommandBuilder::new("bash");
-        command.arg(launcher);
+        // NS-77: the builder of launch.rs, with NICK_BIN.
+        let mut command = launch::launcher_pty_command(launcher);
         command.args(launch.args(session_id, name));
         command.cwd(project);
         command.env("TERM", "xterm-256color");

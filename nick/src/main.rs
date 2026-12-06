@@ -3,7 +3,9 @@
 //! dead nick, the panic hook, and the loop of the TUI. Only this file reads the environment
 //! (HOME, XDG_STATE_HOME, NICK_INIT_BIN, EDITOR, COLORTERM, PATH and the test hooks
 //! NICK_TEST_PANIC, NICK_TEST_MASCOT and NICK_TEST_MARQUEE) and asks where the binary is
-//! (`current_exe`, NS-52).
+//! (`current_exe`, NS-52) — the path also goes to bin/nick-agent as NICK_BIN (NS-77,
+//! `launch::set_nick_bin`). The hidden `nick __bridge ...` (bridge.rs, NS-77) reads no environment:
+//! everything comes in its arguments.
 //!
 //! The loop is driven by a channel (finding of NS-29): an input thread reads the terminal
 //! (paused by its gate while bin/nick-init runs), a signal thread turns SIGTERM and SIGHUP into
@@ -98,7 +100,12 @@ fn main() -> ExitCode {
     let agents_dir = agents::agents_dir(&state_dir);
     // The files of the nick (NS-52): in the prefix of an installation, or in the checkout, by
     // where this binary is (never by a variable).
-    let resources = resources::locate(std::env::current_exe().ok().as_deref());
+    let exe = std::env::current_exe().ok();
+    let resources = resources::locate(exe.as_deref());
+    // NS-77: bin/nick-agent reads the config through this same binary (NICK_BIN, launch.rs).
+    if let Some(exe) = exe {
+        launch::set_nick_bin(exe);
+    }
     // The programs of the PATH (NS-52), checked once: a missing one never stops the nick. The
     // jail is also judged by its requirements (NS-75, bin/nick-agent --jail-requirements, once):
     // the status bar then says what to install or update, and how.
@@ -115,8 +122,9 @@ fn main() -> ExitCode {
         ),
     )
     .with_agents(resources.launcher(), agents_dir)
-    // The JIRA_URL of each project (NS-53), by `bin/nick-agent --jira-url`: the shell never
-    // reads the config itself.
+    // The JIRA_URL of each project (NS-53), by `bin/nick-agent --jira-url`: the TUI never reads
+    // the config itself (the reader in Rust, config.rs, runs only behind the bridge the launcher
+    // calls, NS-77).
     .with_jira_url_reader(Box::new(launch::run_jira_url))
     .with_prompt_logs(state_dir.clone())
     .with_deps(deps);
@@ -158,11 +166,13 @@ fn main() -> ExitCode {
 }
 
 /// `--version` alone prints the version and the commit (NS-52); any other argument is refused
-/// with the usage, in the pattern of bin/nick-init. Returns the exit code when the program must
-/// end here.
+/// with the usage, in the pattern of bin/nick-init. `__bridge` as the first argument is the hidden
+/// subcommand of bin/nick-agent (NS-77, bridge.rs), left out of the usage. Returns the exit code
+/// when the program must end here.
 fn handle_args(args: &[OsString]) -> Option<ExitCode> {
     match args {
         [] => None,
+        [first, rest @ ..] if first == "__bridge" => Some(nick::bridge::run(rest)),
         [only] if only == "--version" => {
             println!("nick {}", nick::version::long());
             Some(ExitCode::SUCCESS)

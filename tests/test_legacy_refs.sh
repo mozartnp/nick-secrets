@@ -39,9 +39,9 @@ LEGACY_REFS=(auto_scrum.sh --requisitos-jail)
 # O escopo, relativo à raiz: arquivos e pastas (as pastas com tudo o que há dentro).
 LEGACY_SCOPE=(README.md INSTALL.md Makefile lib bin install nick/src)
 
-# As strings proibidas só nos documentos (NS-78, NS-79 com a lib/claude e NS-80 com a lib/jail) e o
-# escopo delas.
-DOC_REFS=(prompt.sh envsubst lib/claude claude.sh lib/jail jail.sh)
+# As strings proibidas só nos documentos (NS-78, NS-79 com a lib/claude, NS-80 com a lib/jail e
+# NS-81 com o bin/nick-agent e a ponte) e o escopo delas.
+DOC_REFS=(prompt.sh envsubst lib/claude claude.sh lib/jail jail.sh nick-agent __bridge)
 DOC_SCOPE=(README.md INSTALL.md Makefile)
 
 # refs_scan <root> <refs...> -- <scope...>: imprime, uma por linha (<caminho relativo>:<linha>:
@@ -120,16 +120,16 @@ assert_eq "" "$(doc_refs_scan "$ROOT_DIR")" "nenhuma citação de ${DOC_REFS[*]}
 doc_copy="$TEST_TMP/doc_copy"
 mkdir -p "$doc_copy/nick/src" "$doc_copy/bin/tests"
 : > "$doc_copy/Makefile"
-printf '%s\n' 'Requer o envsubst.' > "$doc_copy/INSTALL.md"
-printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' 'as regras ficam em lib/claude/permissions.json' 'a lista padrão fica em lib/jail/allow_hosts.txt' > "$doc_copy/README.md"
+printf '%s\n' 'Requer o envsubst.' 'o nick chama o nick __bridge' > "$doc_copy/INSTALL.md"
+printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' 'as regras ficam em lib/claude/permissions.json' 'a lista padrão fica em lib/jail/allow_hosts.txt' 'o launcher é o bin/nick-agent' > "$doc_copy/README.md"
 printf '%s\n' 'test: bash auto_scrum/prompt.sh' > "$doc_copy/Makefile"
 printf '%s\n' '// repete o envsubst' > "$doc_copy/nick/src/prompt.rs"
-printf '%s\n' 'echo auto_scrum/prompt.sh' 'source lib/claude/claude.sh' 'source lib/jail/jail.sh' > "$doc_copy/bin/tests/test_x.sh"
+printf '%s\n' 'echo auto_scrum/prompt.sh' 'source lib/claude/claude.sh' 'source lib/jail/jail.sh' 'bin/nick-agent __bridge' > "$doc_copy/bin/tests/test_x.sh"
 doc_planted="$(doc_refs_scan "$doc_copy")"
-for planted_line in "INSTALL.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
+for planted_line in "INSTALL.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "README.md:5:o launcher é o bin/nick-agent" "INSTALL.md:2:o nick chama o nick __bridge" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
   assert_contains "$doc_planted" "$planted_line" "controle: a guarda dos documentos acusa $planted_line"
 done
-assert_eq "5" "$(grep -c . <<< "$doc_planted" || true)" "controle: cinco citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
+assert_eq "7" "$(grep -c . <<< "$doc_planted" || true)" "controle: sete citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
 
 echo
 echo "== shellcheck -x nesta suíte =="

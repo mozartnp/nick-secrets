@@ -338,8 +338,8 @@ pub enum Holder {
     Epic,
 }
 
-/// The notice a resumed agent gets (NS-39, by the `--append-system-prompt` of
-/// `bin/nick-agent --resume`) when the ID of its ticket or epic changed after its conversation
+/// The notice a resumed agent gets (NS-39, in the `--append-system-prompt` of the resume,
+/// `launcher::prepare`) when the ID of its ticket or epic changed after its conversation
 /// started ("Editar ID", NS-36): the folder is now `.nick/docs/<new>/`. No line break at the end.
 pub fn resume_id_notice(old: &[u8], new: &[u8], holder: Holder) -> Vec<u8> {
     let docs = format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}/");
@@ -368,12 +368,15 @@ pub fn resume_id_notice(old: &[u8], new: &[u8], holder: Holder) -> Vec<u8> {
     .concat()
 }
 
-/// The error of `logs_dir`, the text of the old `prompt_logs_dir`.
+/// The error of `logs_dir`, the text of the old `prompt_logs_dir` (kept as it was in the NS-81,
+/// though the dir now comes in the request of `launcher::render`, never from the environment: the
+/// TUI always gives one, so this is never shown in practice).
 pub const LOGS_DIR_ERROR: &str = "Erro: o NICK_PROMPT_LOGS_DIR, a pasta dos logs do prompt, não foi informado ou não é um caminho absoluto. Quem roda o --render é o nick, que sempre informa essa variável.";
 
-/// The dir of the prompt logs, from `NICK_PROMPT_LOGS_DIR` (`value`): only an absolute path
-/// (starting with `/`) is taken; unset, empty or relative is `LOGS_DIR_ERROR` (NS-75: there is no
-/// default dir, and the nick always sets it).
+/// The dir of the prompt logs (`value`, the `logs_dir` of the request of `launcher::render`;
+/// before the NS-81, NICK_PROMPT_LOGS_DIR): only an absolute path (starting with `/`) is taken;
+/// missing, empty or relative is `LOGS_DIR_ERROR` (NS-75: there is no default dir, and the nick
+/// always gives one).
 pub fn logs_dir(value: Option<&OsStr>) -> Result<PathBuf, &'static str> {
     match value {
         Some(value) if value.as_bytes().first() == Some(&b'/') => Ok(PathBuf::from(value)),
@@ -381,27 +384,58 @@ pub fn logs_dir(value: Option<&OsStr>) -> Result<PathBuf, &'static str> {
     }
 }
 
-/// Sets the collation of the process from its environment (`setlocale(LC_COLLATE, "")`: LC_ALL,
-/// LC_COLLATE or LANG, as bash reads them), for `legacy_plan_warnings` to order its warnings as
-/// the glob of bash did (decision of the analyst in the NS-78, paridade.md). Only the bridge
-/// calls it, before any thread: `setlocale` is not thread-safe, and the TUI never changes its
-/// locale. An unknown locale leaves the one of before ("C").
-pub fn use_collation_of_the_environment() {
-    // SAFETY: called by the bridge (bridge.rs) at its start, with no other thread running; the
-    // argument is a valid C string, and the result (a pointer to the name) is not used.
-    unsafe {
-        nix::libc::setlocale(nix::libc::LC_COLLATE, c"".as_ptr());
+unsafe extern "C" {
+    /// `strcoll` under the collation of `locale`, not the one of the process (POSIX 2008, in the
+    /// glibc; the libc crate does not declare it).
+    fn strcoll_l(
+        a: *const nix::libc::c_char,
+        b: *const nix::libc::c_char,
+        locale: nix::libc::locale_t,
+    ) -> nix::libc::c_int;
+}
+
+/// The collation of the environment (LC_ALL, LC_COLLATE or LANG, as bash read them), in a locale
+/// object of its own (NS-81: `newlocale`, never `setlocale`, which changes the locale of the whole
+/// process and is not safe with the threads of the TUI). Freed when dropped.
+struct Collation(nix::libc::locale_t);
+
+impl Collation {
+    /// `None` when the locale of the environment does not exist (the order of the bytes, as the
+    /// "C" that `setlocale` left before).
+    fn of_environment() -> Option<Collation> {
+        // SAFETY: the name is a valid C string; a null base asks for a new object, owned here and
+        // freed by `drop`.
+        let locale = unsafe {
+            nix::libc::newlocale(
+                nix::libc::LC_COLLATE_MASK,
+                c"".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!locale.is_null()).then_some(Collation(locale))
     }
 }
 
-/// The order of `strcoll` under the collation of the process, with the bytes as the tie-break
-/// (and for a name with a NUL, which no file name has).
-fn collate(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    let (Ok(ca), Ok(cb)) = (std::ffi::CString::new(a), std::ffi::CString::new(b)) else {
+impl Drop for Collation {
+    fn drop(&mut self) {
+        // SAFETY: the object came from `newlocale` and is freed once.
+        unsafe { nix::libc::freelocale(self.0) }
+    }
+}
+
+/// The order of `strcoll` under `collation` (the bytes without one), with the bytes as the
+/// tie-break (and for a name with a NUL, which no file name has).
+fn collate(collation: Option<&Collation>, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let (Some(collation), Ok(ca), Ok(cb)) = (
+        collation,
+        std::ffi::CString::new(a),
+        std::ffi::CString::new(b),
+    ) else {
         return a.cmp(b);
     };
-    // SAFETY: both are valid NUL-terminated C strings, alive for the call.
-    let order = unsafe { nix::libc::strcoll(ca.as_ptr(), cb.as_ptr()) };
+    // SAFETY: both are valid NUL-terminated C strings and the locale object is alive, all for the
+    // whole call.
+    let order = unsafe { strcoll_l(ca.as_ptr(), cb.as_ptr(), collation.0) };
     order.cmp(&0).then_with(|| a.cmp(b))
 }
 
@@ -411,9 +445,15 @@ fn collate(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// followed), one line for each `docs/plans/<ID>_*.md` that exists (a broken link is skipped, a
 /// directory counts) but `<ID>_review.md`, so the user can type that path in the plan question.
 /// The ID is literal, never a pattern. The order is the one of the glob of bash: `strcoll` of the
-/// paths, under the collation the process has (`use_collation_of_the_environment`; without it,
-/// the "C" of every Rust program, the order of the bytes). Nothing is migrated.
+/// paths under the collation of the environment (LC_ALL, LC_COLLATE or LANG; NS-81: read with
+/// `newlocale`, in a locale object of its own, so the process never changes its locale), the
+/// order of the bytes when that locale does not exist. Nothing is migrated.
 pub fn legacy_plan_warnings(cwd: &Path, jira_id: &[u8]) -> Vec<u8> {
+    legacy_plan_warnings_in(cwd, jira_id, Collation::of_environment().as_ref())
+}
+
+/// `legacy_plan_warnings` under `collation` (`None`: the order of the bytes).
+fn legacy_plan_warnings_in(cwd: &Path, jira_id: &[u8], collation: Option<&Collation>) -> Vec<u8> {
     let new_plan = [
         format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}/").as_bytes(),
         jira_id,
@@ -443,6 +483,7 @@ pub fn legacy_plan_warnings(cwd: &Path, jira_id: &[u8]) -> Vec<u8> {
         .collect();
     names.sort_by(|a, b| {
         collate(
+            collation,
             &[b"docs/plans/", a.as_slice()].concat(),
             &[b"docs/plans/", b.as_slice()].concat(),
         )
@@ -1149,8 +1190,11 @@ ali, menos a configuração).
         assert!(root.join("old/docs/plans/SC-1_algo.md").exists());
         assert!(!root.join("old/.nick").exists());
 
-        // Several, in byte order; a directory that matches counts (-e), a broken link doesn't,
-        // and "SC-1_.md" matches (the * may be empty), "SC-1.md" doesn't.
+        // Several, in byte order (NS-81: without a collation; since the collation is read from the
+        // environment with newlocale, and no longer stays "C" without a setlocale, the order of a
+        // locale is checked in launcher.rs, in a child with LC_ALL of its own); a directory that
+        // matches counts (-e), a broken link doesn't, and "SC-1_.md" matches (the * may be
+        // empty), "SC-1.md" doesn't.
         touch("many/docs/plans/SC-1_b.md");
         touch("many/docs/plans/SC-1_B.md");
         touch("many/docs/plans/SC-1_á.md");
@@ -1170,7 +1214,7 @@ ali, menos a configuração).
         .map(|name| legacy_warning(&format!("docs/plans/{name}")))
         .collect();
         assert_eq!(
-            text(&legacy_plan_warnings(&root.join("many"), b"SC-1")),
+            text(&legacy_plan_warnings_in(&root.join("many"), b"SC-1", None)),
             expected
         );
 

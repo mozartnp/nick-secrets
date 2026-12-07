@@ -4,8 +4,8 @@
 //! `ask_questions_<type>`, in the same order, with the same labels and rules. The script was
 //! removed in the NS-75 (ABOUT.md): the labels live only here, and the tests hold them literally
 //! (the menu as it was captured before the removal). The form only collects the answers: the prompt
-//! is built through `bin/nick-agent --render` (by prompt.rs, through the bridge, since the NS-78;
-//! by bash before), and nothing here reads a template or the project config.
+//! is built by `launcher::render` (by prompt.rs; through bin/nick-agent and its bridge from the
+//! NS-78 to the NS-81, by bash before), and nothing here reads a template or the project config.
 
 use crate::agents::Stage;
 use crate::docs;
@@ -40,7 +40,7 @@ pub enum Input {
     Editor,
 }
 
-/// The rule of a field, the same words as `type_answers` of `bin/nick-agent` (NS-67, D4). What
+/// The rule of a field, the same words as `type_answers` of the old bin/nick-agent (NS-67, D4). What
 /// counts as empty for `Required` and `Optional` is what `read` leaves of the answer: a line is
 /// trimmed (`trim_read`), and an editor text made only of spaces, tabs and line breaks is empty
 /// too, though a text that is not is sent as it is.
@@ -65,7 +65,8 @@ pub struct Field {
     /// The text of the question in the script, without the `: ` (for `Rule::Plan`, the start of
     /// it: see `field_label`).
     pub label: &'static str,
-    /// The argument of `bin/nick-agent --render` that carries the answer.
+    /// The flag of the answer in the request of `launcher::render` (the argument of the old
+    /// `bin/nick-agent --render`, kept as the name of the answer).
     pub flag: &'static str,
     pub rule: Rule,
     pub input: Input,
@@ -253,7 +254,7 @@ pub fn trim_read(text: &str) -> &str {
 
 /// The label of `field` on the screen and in its messages: the label of the script, and for the
 /// plan the default path with the ID typed now (`.nick/docs/<ID>/plan.md`; only shown: the path
-/// sent to the prompt is computed by bin/nick-agent).
+/// sent to the prompt is computed by the launcher).
 pub fn field_label(field: &Field, jira_id: &str) -> String {
     match field.rule {
         Rule::Plan => format!("{PLAN_LABEL_START}{})", docs::plan_path(trim_read(jira_id))),
@@ -273,8 +274,9 @@ pub struct Refusal {
     pub message: String,
 }
 
-/// The arguments of `bin/nick-agent --render` for the answers `values` of `kind` (one per field,
-/// in order), with the rules of `type_answers` (`bin/nick-agent`, NS-67): a line trimmed as `read`
+/// The answers of the request of `launcher::render` for the answers `values` of `kind` (one per
+/// field, in order), with the rules of `type_answers` (the old bin/nick-agent, NS-67): a line
+/// trimmed as `read`
 /// does, an editor text as it is; an empty required one (or Jira ID) refused, an empty optional
 /// one left out, where empty is what `read` would leave (an editor text of only spaces, tabs and
 /// line breaks too), but for `Rule::Text`, refused only when really empty; a Jira ID that
@@ -561,7 +563,7 @@ mod tests {
         );
     }
 
-    /// NS-67, D4: the rules of an editor field are the ones of `type_answers` (bin/nick-agent):
+    /// NS-67, D4: the rules of an editor field are the ones of `type_answers` (old bin/nick-agent):
     /// `Required` refuses what `read` leaves empty (only spaces, tabs and line breaks), `Optional`
     /// does not send it, `Text` refuses only the real empty; what is sent goes as it is.
     #[test]

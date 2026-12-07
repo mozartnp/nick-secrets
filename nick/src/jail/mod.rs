@@ -723,7 +723,7 @@ pub fn system_name() -> Vec<u8> {
 
 /// The output of a command as the `$(...)` of bash gives it: without the NULs (bash drops them,
 /// with a warning) and without every final line break.
-fn command_substitution(mut output: Vec<u8>) -> Vec<u8> {
+pub(crate) fn command_substitution(mut output: Vec<u8>) -> Vec<u8> {
     output.retain(|byte| *byte != 0);
     while output.last() == Some(&b'\n') {
         output.pop();
@@ -773,32 +773,40 @@ impl Probe {
     }
 
     /// ai-jail: missing, or found and asked its version (`--version`, by the path found, with the
-    /// stdin of this process and the stderr dropped, as the old jail_version_output). Cheap and
-    /// outside any sandbox.
+    /// stdin at /dev/null and the stderr dropped, as the old jail_version_output; NS-81: never the
+    /// terminal of the TUI). Cheap and outside any sandbox. Run by `run_version`, with no time
+    /// limit.
     pub fn ai_jail(&self) -> AiJail {
+        self.ai_jail_with(&run_version)
+            .expect("run_version always answers")
+    }
+
+    /// `ai_jail`, with the `--version` run by `run` (NS-81, C4): `None` when it gave no answer.
+    pub fn ai_jail_with(&self, run: &RunVersion) -> Option<AiJail> {
         match self.find("ai-jail") {
             Some(path) => {
-                let (code, stdout) = self.version(&path);
-                AiJail::Found { code, stdout }
+                let (code, stdout) = self.version(&path, run)?;
+                Some(AiJail::Found { code, stdout })
             }
-            None => AiJail::Missing,
+            None => Some(AiJail::Missing),
         }
     }
 
-    /// The `--version` of the ai-jail at `path` (`ai_jail`): the exit code and the stdout.
-    fn version(&self, path: &Path) -> (i32, Vec<u8>) {
-        let output = std::process::Command::new(path)
+    /// The `--version` of the ai-jail at `path` (`ai_jail`), run by `run`: the exit code and the
+    /// stdout, or `None` when it gave no answer.
+    fn version(&self, path: &Path, run: &RunVersion) -> Option<(i32, Vec<u8>)> {
+        let mut command = std::process::Command::new(path);
+        command
             .arg("--version")
-            .stdin(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::null())
-            .output();
-        match output {
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        Some(match run(command)? {
             Ok(output) => (
                 exit_code(output.status),
                 command_substitution(output.stdout),
             ),
             Err(err) => (spawn_error_code(&err), Vec::new()),
-        }
+        })
     }
 
     /// The os-release, when it is a regular file that can be read (`[ -f ] && [ -r ]`).
@@ -809,16 +817,38 @@ impl Probe {
         std::fs::read(&self.os_release).ok()
     }
 
-    /// The requirements of this machine (`requirements`).
+    /// The requirements of this machine (`requirements`), the `--version` run by `run_version`.
     pub fn requirements(&self) -> Vec<u8> {
+        self.requirements_with(&run_version)
+            .expect("run_version always answers")
+    }
+
+    /// The requirements of this machine with the `--version` of ai-jail run by `run` (NS-81,
+    /// decision C4: the launcher gives the runner with the time limit, `launcher::jail_requirements`,
+    /// so this module never changes the process group of a child); `None` when it gave no answer.
+    pub fn requirements_with(&self, run: &RunVersion) -> Option<Vec<u8>> {
+        let ai_jail = self.ai_jail_with(run)?;
         let os_release = self.os_release();
-        requirements(
+        Some(requirements(
             &system_name(),
             os_release.as_deref(),
-            &self.ai_jail(),
+            &ai_jail,
             self.find("bwrap").is_some(),
-        )
+        ))
     }
+}
+
+/// Who runs the `--version` of ai-jail (NS-81, decision C4): it gets the command ready (the path
+/// found, the argument, the stdin at /dev/null and the stderr dropped) and gives its output, the
+/// error of its start, or `None` when it gave no answer (the time limit of the launcher).
+pub type RunVersion<'a> =
+    dyn Fn(std::process::Command) -> Option<std::io::Result<std::process::Output>> + 'a;
+
+/// The runner of before: waits for the `--version`, with no time limit (the check of the jail).
+pub fn run_version(
+    mut command: std::process::Command,
+) -> Option<std::io::Result<std::process::Output>> {
+    Some(command.output())
 }
 
 /// What `check` judges: the keys of the project (`JAIL_ENABLED`, `JAIL_CLIPBOARD`, the hosts —
@@ -890,7 +920,9 @@ pub fn check(input: &CheckInput, env: &Env, probe: &Probe) -> Result<String, Vec
             "ai-jail não encontrado no PATH.".as_bytes().to_vec(),
         ));
     };
-    let (code, stdout) = probe.version(&ai_jail);
+    let (code, stdout) = probe
+        .version(&ai_jail, &run_version)
+        .expect("run_version always answers");
     if code != 0 || !version_supported(&stdout) {
         let version = version_of(&stdout).unwrap_or_default();
         let found: Vec<u8> = if code != 0 {
@@ -1038,7 +1070,8 @@ fn temp_root(env: &Env) -> PathBuf {
     }
 }
 
-/// Runs `command` with the stdin of this process and its stdout and stderr in a single pipe (the
+/// Runs `command` with the stdin at /dev/null (NS-81: in the process of the nick, inheriting it would
+/// hand the terminal of the TUI to ai-jail) and its stdout and stderr in a single pipe (the
 /// `2>&1` of bash, keeping their order), until it ends: its code (`exit_code`) and its output as
 /// `$(...)` gives it. A command that can't start gives 127 or 126 and no output.
 fn run_merged(mut command: std::process::Command) -> (i32, Vec<u8>) {
@@ -1050,7 +1083,7 @@ fn run_merged(mut command: std::process::Command) -> (i32, Vec<u8>) {
         return (126, Vec::new());
     };
     command
-        .stdin(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::null())
         .stdout(writer)
         .stderr(writer_err);
     let child = command.spawn();
@@ -2249,6 +2282,16 @@ mod tests {
         fn requirements(&self) -> String {
             text(&self.probe.requirements())
         }
+
+        /// The requirements of this machine with `ai_jail` as what the probe found.
+        fn requirements_of(&self, ai_jail: &AiJail) -> String {
+            text(&requirements(
+                &system_name(),
+                None,
+                ai_jail,
+                self.probe.find("bwrap").is_some(),
+            ))
+        }
     }
 
     const OK_VERSION: &str = "echo 'ai-jail 3.2.0'";
@@ -2574,5 +2617,127 @@ mod tests {
         {
             assert!(host_valid(host.as_bytes()), "{host}");
         }
+    }
+
+    // ---- NS-81 (C4): who runs the --version of the requirements, and the stdin of the children ----
+
+    /// The requirements with an executor given from outside: it gets the command of the
+    /// `--version`, ready (the path found and the argument), and its answer is the one used; no
+    /// answer (`None`: the time limit of the launcher) is no requirements at all.
+    #[test]
+    fn the_requirements_take_the_runner_of_the_version_from_outside() {
+        let machine = Machine::new().with_jail(OK_VERSION, "");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let answered = machine
+            .probe
+            .requirements_with(&|command: std::process::Command| {
+                seen.borrow_mut().push((
+                    command.get_program().to_owned(),
+                    command.get_args().map(OsStr::to_owned).collect::<Vec<_>>(),
+                ));
+                Some(
+                    std::process::Command::new("/bin/sh")
+                        .args(["-c", "echo 'ai-jail 2.14.0'"])
+                        .output(),
+                )
+            });
+        assert_eq!(
+            seen.into_inner(),
+            [(
+                machine.root.join("bin/ai-jail").into_os_string(),
+                vec![std::ffi::OsString::from("--version")]
+            )]
+        );
+        let answered = text(&answered.expect("an answer"));
+        assert!(
+            answered.contains("[atualizar] ai-jail 2.14.0"),
+            "{answered}"
+        );
+        // No answer (a hung ai-jail, past the limit): no requirements.
+        assert_eq!(machine.probe.requirements_with(&|_| None), None);
+        // A command that could not start: the code of bash, as before.
+        let failed = machine
+            .probe
+            .requirements_with(&|_| Some(Err(std::io::Error::from(std::io::ErrorKind::NotFound))));
+        assert_eq!(
+            failed.map(|r| text(&r)),
+            Some(machine.requirements_of(&AiJail::Found {
+                code: 127,
+                stdout: Vec::new()
+            }))
+        );
+        // Without an ai-jail in the PATH the executor is never called.
+        let empty = Machine::new();
+        assert_eq!(
+            empty
+                .probe
+                .requirements_with(&|_| panic!("never called"))
+                .map(|r| text(&r)),
+            Some(empty.requirements())
+        );
+        // The default runner is the one of before: the same text as `requirements`.
+        assert_eq!(
+            machine
+                .probe
+                .requirements_with(&run_version)
+                .map(|r| text(&r)),
+            Some(machine.requirements())
+        );
+    }
+
+    /// NS-81: in the process of the nick, inheriting the stdin would hand the terminal of the TUI
+    /// (in raw mode) to the ai-jail of the check and of the requirements; they run with the stdin
+    /// at /dev/null, which is what they had through the bridge (the `run_check` of launch.rs ran
+    /// it with the stdin closed). Proved in a child run of this test whose stdin is a pipe (the
+    /// positive control: a child that inherits it sees the pipe).
+    #[test]
+    fn the_children_of_the_jail_never_get_the_stdin_of_the_nick() {
+        const CHILD: &str = "NICK_TEST_JAIL_STDIN_CHILD";
+        if let Some(log) = std::env::var_os(CHILD) {
+            let log = PathBuf::from(log);
+            let machine = Machine::new().with_jail(
+                &format!(
+                    "readlink /proc/$$/fd/0 >> '{}'; echo 'ai-jail 3.2.0'",
+                    log.display()
+                ),
+                &format!("readlink /proc/$$/fd/0 >> '{}'", log.display()),
+            );
+            assert_eq!(
+                machine.check("", "", "", "false"),
+                Ok("inativo".to_string())
+            );
+            let _ = machine.probe.requirements();
+            let inherited = std::process::Command::new("/bin/sh")
+                .args(["-c", "readlink /proc/$$/fd/0"])
+                .stdin(std::process::Stdio::inherit())
+                .output()
+                .unwrap();
+            std::fs::write(log.with_extension("control"), inherited.stdout).unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("stdin.log");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jail::tests::the_children_of_the_jail_never_get_the_stdin_of_the_nick",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &log)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        let control = std::fs::read_to_string(log.with_extension("control")).unwrap();
+        assert!(
+            control.starts_with("pipe:"),
+            "the control sees the pipe: {control}"
+        );
+        let seen = std::fs::read_to_string(&log).unwrap();
+        // The --version and the -- true of the check, then the --version of the requirements
+        // (twice in the check: its own and none more, since it passed).
+        assert_eq!(seen, "/dev/null\n/dev/null\n/dev/null\n", "{seen}");
     }
 }

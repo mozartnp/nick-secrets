@@ -147,7 +147,7 @@ reg_refuse "comentário com tab no fim da última linha" FAKE_X "" "" $'primeira
 reg_refuse "comentário com \\r (CRLF)" FAKE_X "" "" $'primeira\r\nsegunda'
 # Variáveis especiais do shell: um .nick.conf editado por outro time não pode mudar o PATH, o
 # IFS, o BASH_ENV etc. de quem roda a ferramenta, e um printf -v numa readonly derrubaria o
-# chamador (a ponte, lib/config/bridge.sh, nunca sai).
+# chamador (a ponte, lib/config/bridge.sh, que fazia isso até o NS-81, nunca saía).
 for reg_special in PATH IFS BASH_ENV BASHOPTS ENV HOME CDPATH PS1 PS4 SHELLOPTS LD_PRELOAD LC_ALL LANG TERM EDITOR SHELL GLOBIGNORE PROMPT_COMMAND; do
   reg_refuse "variável especial do shell ($reg_special)" "$reg_special" "" "" "c"
 done

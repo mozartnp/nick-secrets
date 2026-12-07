@@ -1,12 +1,12 @@
 //! Integration tests of the agents (NS-33): the real `nick` binary in a PTY (tests/common), with
-//! the real bin/nick-agent and the fake claude and ai-jail of bin/tests/fixtures/bin first in the
-//! PATH, the fake EDITOR of tests/fixtures/bin, a temporary HOME and XDG_STATE_HOME (never the
-//! operator's database), the logs of the prompts in the world (since the NS-52 in
-//! `<XDG_STATE_HOME>/nick/logs/<name>-<id>/`, never in the checkout; a NICK_PROMPT_LOGS_DIR of
-//! the environment is ignored) and a clean environment. Nothing real is launched. Since the NS-35
-//! every agent opens through the menu of the types (tests/common/menu.rs), the form and the
-//! preview of the prompt (`open_agent`). Rule of the NS-32: after an ESC, wait for a text that
-//! only exists in the next state.
+//! its real launcher (in the process since the NS-81) and the fake claude and ai-jail of
+//! bin/tests/fixtures/bin first in the PATH, the fake EDITOR of tests/fixtures/bin, a temporary
+//! HOME and XDG_STATE_HOME (never the operator's database), the logs of the prompts in the world
+//! (since the NS-52 in `<XDG_STATE_HOME>/nick/logs/<name>-<id>/`, never in the checkout; a
+//! NICK_PROMPT_LOGS_DIR of the environment is ignored) and a clean environment. Nothing real is
+//! launched. Since the NS-35 every agent opens through the menu of the types
+//! (tests/common/menu.rs), the form and the preview of the prompt (`open_agent`). Rule of the
+//! NS-32: after an ESC, wait for a text that only exists in the next state.
 
 mod common;
 
@@ -285,6 +285,68 @@ fn an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends() {
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
     assert_restored_at_the_end(&nick.raw());
+}
+
+/// NS-81, D5 (decision of the analyst), end to end: the agent gets the environment of the nick
+/// with `PWD=<physical project>`, never the PWD of the nick (the folder where it was opened, which
+/// the TUI passes on); nothing in between adds or changes anything else: the SHLVL of the nick
+/// arrives as it is (the bash in between changed it) and no NICK_BIN is added (the old nick gave
+/// one to the bash). Read in the environment of the `exec` of claude (`FAKE_CLAUDE_EXEC_ENV`, /proc of the
+/// fake before its own bash sets PWD and SHLVL: the `FAKE_CLAUDE_ENV` of the other tests would
+/// show the PWD of the project even without the launcher setting it), with the jail off and on.
+#[test]
+fn the_agent_gets_the_pwd_of_the_project_and_nothing_of_the_shell_of_the_nick() {
+    for jail in ["false", "true"] {
+        let (world, proj) = world_with(&[&format!("JAIL_ENABLED=\"{jail}\"")]);
+        let exec_env = world.root.join("claude.exec_env");
+        let exec = exec_env.display().to_string();
+        let elsewhere = world.dir("outro-lugar", false);
+        let nick_pwd = elsewhere.display().to_string();
+        let mut nick = spawn(
+            &world,
+            "exit",
+            &[
+                ("FAKE_CLAUDE_EXEC_ENV", exec.as_str()),
+                ("PWD", nick_pwd.as_str()),
+                ("SHLVL", "3"),
+                ("NICK_TESTE_HERDADO", "sim"),
+            ],
+        );
+        open_tickets(&mut nick, "proj");
+        open_agent(&mut nick, 0);
+        nick.wait_for("O agente proj · PO · NS-1 terminou.");
+        let env = read(&exec_env);
+        let vars: Vec<&str> = env.lines().collect();
+        let physical = fs::canonicalize(&proj).unwrap();
+        assert!(
+            vars.contains(&format!("PWD={}", physical.display()).as_str()),
+            "jail {jail}: {env}"
+        );
+        assert!(
+            !vars
+                .iter()
+                .any(|v| v.starts_with("PWD=") && v.contains("outro-lugar")),
+            "jail {jail}: {env}"
+        );
+        assert_eq!(
+            vars.iter()
+                .filter(|v| v.starts_with("SHLVL="))
+                .collect::<Vec<_>>(),
+            [&"SHLVL=3"],
+            "jail {jail}: the SHLVL of the nick, as it is"
+        );
+        assert!(
+            !vars.iter().any(|v| v.starts_with("NICK_BIN=")),
+            "jail {jail}: {env}"
+        );
+        // Positive control: the environment of the nick does reach the agent.
+        assert!(
+            vars.contains(&"NICK_TESTE_HERDADO=sim"),
+            "jail {jail}: {env}"
+        );
+        nick.send("q");
+        assert_eq!(nick.wait_exit(), Some(0));
+    }
 }
 
 /// NS-44: the Ctrl+Z (0x1a in raw mode) never reaches claude, which would suspend itself
@@ -1598,7 +1660,7 @@ fn a_hidden_agent_that_floods_does_not_block_the_shown_one() {
     assert_eq!(nick.wait_exit(), Some(0));
 }
 
-// ---- structure: the only launch is bash with the launcher ----
+// ---- structure: only the launcher runs the command of an agent (NS-81) ----
 
 /// Every .rs file under src/, with its text.
 fn sources() -> Vec<(String, String)> {
@@ -1620,76 +1682,270 @@ fn sources() -> Vec<(String, String)> {
     out
 }
 
-/// The violations of the launch rule in `source`: a command named claude or ai-jail, a
-/// --permission-mode, a PTY command other than bash. Returns (PTY commands, violations).
-fn launch_violations(source: &str) -> (usize, Vec<String>) {
+/// Whether `name` is a file of src/claude/ (NS-81: the only place of the flags of claude).
+fn in_claude(name: &str) -> bool {
+    Path::new(name)
+        .parent()
+        .is_some_and(|dir| dir.ends_with("src/claude"))
+}
+
+/// The path of `name` under src/ (`launcher/mod.rs`, `init.rs`).
+fn src_file(name: &str) -> &str {
+    name.rsplit("src/").next().unwrap_or(name)
+}
+
+/// `source` without its `#[cfg(test)]` modules other than `tests` (the `test_support` of
+/// agents.rs and db/mod.rs, run by the tests only), by their braces.
+fn without_test_modules(source: &str) -> String {
+    let mut out = String::new();
+    let mut rest = source;
+    while let Some(at) = rest.find("#[cfg(test)]\npub(crate) mod test_support {") {
+        out.push_str(&rest[..at]);
+        let body = &rest[at..];
+        let open = body.find('{').unwrap();
+        let mut depth = 0;
+        let mut end = body.len();
+        for (i, c) in body[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &body[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The only programs the nick runs with bash, one call each (NS-81, plan 3.9): bin/nick-init
+/// (init.rs, until the R6) and the editor of the prompt (editor.rs, until the R7). A third call
+/// is a violation.
+const BASH_RUNS: [&str; 2] = ["init.rs", "editor.rs"];
+
+/// What a file of src/ (its path under src/, `file`, and its production code, `code`) does
+/// against the rule of the NS-81 (plan 3.9): only src/launcher/ builds the command of an agent,
+/// with a single `CommandBuilder::new`, of the program of the prepared command
+/// (`command.program`: never named in the code, and with no default); no `Command::new`/`CommandBuilder::new` of claude or ai-jail; no `bash` but the two of
+/// `BASH_RUNS`; no other `Command::new` (src/jail/ has its own rule, `jail_launch_violations`) and
+/// no `.exec(`. Returns (the `CommandBuilder::new`, the `Command::new("bash")`, the violations).
+fn agent_command_violations(file: &str, code: &str) -> (usize, usize, Vec<String>) {
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let mut violations = Vec::new();
-    let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
-    for builder in ["Command::new(", "CommandBuilder::new("] {
-        for (i, _) in compact.match_indices(builder) {
-            let arg = &compact[i + builder.len()..];
-            if arg.starts_with("\"claude\"") || arg.starts_with("\"ai-jail\"") {
-                violations.push(format!("{builder} launches {}", &arg[..9]));
-            }
-            if builder == "Command::new(" && !arg.starts_with("\"bash\"") {
-                violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
-            }
+    let builders: Vec<&str> = compact
+        .match_indices("CommandBuilder::new(")
+        .map(|(at, _)| &compact[at + "CommandBuilder::new(".len()..])
+        .collect();
+    for arg in &builders {
+        if file != "launcher/mod.rs" {
+            violations.push("CommandBuilder::new out of src/launcher/".to_string());
+        } else if !arg.starts_with("command.program)") {
+            violations.push("a CommandBuilder::new not of the prepared argv".to_string());
         }
     }
-    let pty = compact.matches("CommandBuilder::new(").count();
-    for (i, _) in compact.match_indices("CommandBuilder::new(") {
-        if !compact[i..].starts_with("CommandBuilder::new(\"bash\");command.arg(launcher);") {
-            violations.push("a PTY command other than bash <launcher>".into());
+    let mut bash = 0;
+    let runs = compact.replace("CommandBuilder::new(", "");
+    for (at, _) in runs.match_indices("Command::new(") {
+        let arg = &runs[at + "Command::new(".len()..];
+        if arg.starts_with("\"bash\"") && BASH_RUNS.contains(&file) {
+            bash += 1;
+        } else {
+            violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
         }
     }
-    if source.contains("--permission-mode") {
-        violations.push("--permission-mode".into());
+    if compact.contains(".exec(") {
+        violations.push(".exec(".to_string());
     }
-    (pty, violations)
+    (builders.len(), bash, violations)
+}
+
+/// The flags of claude (NS-81, plan 3.9): as literals, only in src/claude/ (`claude::args`).
+const CLAUDE_FLAGS: [&str; 6] = [
+    "--settings",
+    "--permission-mode",
+    "--append-system-prompt",
+    "--session-id",
+    "--resume",
+    "--name",
+];
+
+/// The flags of claude written as a literal (`"--resume"`) in `code`, the production code of a
+/// file out of src/claude/ (a SQL comment that cites one is not a literal).
+fn claude_flag_violations(code: &str) -> Vec<&'static str> {
+    CLAUDE_FLAGS
+        .into_iter()
+        .filter(|flag| code.contains(&format!("\"{flag}\"")))
+        .collect()
+}
+
+/// What the production code of src/launcher/ does with the cwd of the process: reads it
+/// (`current_dir()`) or changes it (`set_current_dir`). The cwd of the child (`cwd(&dir)`) is the
+/// project given, never the one of the nick.
+fn launcher_cwd_violations(code: &str) -> Vec<&'static str> {
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    ["current_dir()", "set_current_dir("]
+        .into_iter()
+        .filter(|needle| compact.contains(needle))
+        .collect()
+}
+
+/// What of the old bridge is in `code` (production code): `__bridge`, `NICK_BIN` or `nick-agent`
+/// (comments of history may cite them).
+fn bridge_violations(code: &str) -> Vec<&'static str> {
+    ["__bridge", "NICK_BIN", "nick-agent"]
+        .into_iter()
+        .filter(|needle| code.contains(needle))
+        .collect()
+}
+
+/// `source` without its whole-line comments (tests included).
+fn uncommented(source: &str) -> String {
+    source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
-fn the_only_process_in_a_pty_is_bash_with_the_launcher() {
-    let mut pty = 0;
+fn only_the_launcher_runs_the_command_of_an_agent() {
+    let (mut builders, mut bash) = (0, Vec::new());
     for (name, source) in sources() {
+        let file = src_file(&name);
+        let code = production(&without_test_modules(&source));
         // NS-80 (decision of the analyst): the jail checks the machine itself, running ai-jail by
         // the path found in the PATH; its own rule, narrower (`jail_launch_violations`).
-        let (count, violations) = if Path::new(&name).ends_with("src/jail/mod.rs") {
-            (0, jail_launch_violations(&source))
+        let (count, runs, violations) = if file == "jail/mod.rs" {
+            (0, 0, jail_launch_violations(&source))
         } else {
-            launch_violations(&source)
+            agent_command_violations(file, &code)
         };
-        pty += count;
+        builders += count;
+        bash.extend(std::iter::repeat_n(file.to_string(), runs));
         assert_eq!(violations, Vec::<String>::new(), "{name}");
+        if !in_claude(&name) {
+            assert_eq!(claude_flag_violations(&code), Vec::<&str>::new(), "{name}");
+        }
+        if file.starts_with("launcher/") {
+            assert_eq!(launcher_cwd_violations(&code), Vec::<&str>::new(), "{name}");
+        }
+        assert_eq!(bridge_violations(&code), Vec::<&str>::new(), "{name}");
+        // Plan 3.5: the collation is an object of its own (`newlocale`), never the one of the
+        // process.
+        assert!(!uncommented(&source).contains("setlocale"), "{name}");
         // The prototype of the NS-29 was removed in the NS-75 (comments may cite it); no code
         // depends on it.
-        let code: Vec<&str> = source
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
         assert!(
-            !code.iter().any(|l| l.contains("prototype/")),
+            !uncommented(&source).contains("prototype/"),
             "{name} depends on the prototype"
         );
     }
-    assert_eq!(pty, 1, "a single CommandBuilder::new(\"bash\") in src/");
-    // Positive control: the filter sees each kind of violation.
-    for bad in [
-        "let c = CommandBuilder::new(\"claude\");",
-        "std::process::Command::new(\"ai-jail\")",
-        "Command::new(\"sh\")",
-        "let mut c = CommandBuilder::new(\"bash\"); c.arg(other);",
-        "args([\"--permission-mode\", \"auto\"])",
+    assert_eq!(builders, 1, "a single CommandBuilder::new in src/");
+    bash.sort();
+    assert_eq!(bash, ["editor.rs", "init.rs"], "the two runs of bash");
+}
+
+/// The positive controls of the rules above: each one sees what it forbids, and only where it
+/// forbids it.
+#[test]
+fn the_rules_of_the_launcher_see_what_they_forbid() {
+    let launcher = "let mut builder = CommandBuilder::new(command.program);";
+    assert_eq!(
+        agent_command_violations("launcher/mod.rs", launcher),
+        (1, 0, Vec::new())
+    );
+    // The same builder out of src/launcher/.
+    assert_eq!(agent_command_violations("app.rs", launcher).2.len(), 1);
+    for (file, bad) in [
+        ("launcher/mod.rs", "CommandBuilder::new(\"claude\");"),
+        // NS-81 review: a default program when the argv is empty (claude, out of the jail).
+        (
+            "launcher/mod.rs",
+            "CommandBuilder::new(argv.next().unwrap_or_else(|| \"claude\".into()));",
+        ),
+        ("launcher/mod.rs", "CommandBuilder::new(\"ai-jail\");"),
+        (
+            "launcher/mod.rs",
+            "Command::new(\"claude\").arg(\"--version\");",
+        ),
+        ("launcher/mod.rs", "c.exec();"),
+        ("app.rs", "std::process::Command::new(\"ai-jail\")"),
+        ("app.rs", "Command::new(\"sh\")"),
+        ("app.rs", "Command::new(\"bash\")"),
+        ("launcher/mod.rs", "Command::new(\"bash\")"),
     ] {
-        assert!(!launch_violations(bad).1.is_empty(), "{bad}");
+        assert!(
+            !agent_command_violations(file, bad).2.is_empty(),
+            "{file}: {bad}"
+        );
     }
-    let good = "let mut command = CommandBuilder::new(\"bash\");\n        command.arg(launcher);";
-    assert_eq!(launch_violations(good), (1, Vec::new()));
+    // The two runs of bash, only in their files.
+    for file in BASH_RUNS {
+        assert_eq!(
+            agent_command_violations(file, "Command::new(\"bash\").arg(x);"),
+            (0, 1, Vec::new())
+        );
+    }
+    // A test module is cut, not production code with test in its name.
+    let support = "fn a() {}\n#[cfg(test)]\npub(crate) mod test_support {\n    fn b() { Command::new(\"bash\"); { } }\n}\nfn c() {}";
+    assert_eq!(without_test_modules(support), "fn a() {}\n\nfn c() {}");
+    // The flags of claude.
+    for flag in CLAUDE_FLAGS {
+        assert_eq!(
+            claude_flag_violations(&format!("args([\"{flag}\", x])")),
+            [flag]
+        );
+    }
+    assert_eq!(
+        claude_flag_violations("session_id TEXT, -- the claude --session-id, --name"),
+        Vec::<&str>::new()
+    );
+    assert!(in_claude("/x/nick/src/claude/mod.rs"));
+    for elsewhere in [
+        "/x/nick/src/launch.rs",
+        "/x/nick/src/claude.rs",
+        "/x/src/claude/x/a.rs",
+    ] {
+        assert!(!in_claude(elsewhere), "{elsewhere}");
+    }
+    // The cwd of the launcher.
+    assert_eq!(
+        launcher_cwd_violations("let d = std::env::current_dir();"),
+        ["current_dir()"]
+    );
+    assert_eq!(
+        launcher_cwd_violations("std::env::set_current_dir(&p)"),
+        ["set_current_dir("]
+    );
+    assert_eq!(
+        launcher_cwd_violations("builder.cwd(&command.dir);"),
+        Vec::<&str>::new()
+    );
+    // The bridge.
+    assert_eq!(
+        bridge_violations(
+            "[a, ..] if a == \"__bridge\" => x, env(\"NICK_BIN\"), \"bin/nick-agent\""
+        ),
+        ["__bridge", "NICK_BIN", "nick-agent"]
+    );
+    assert_eq!(
+        production("// the old bin/nick-agent and its __bridge\nfn a() {}"),
+        "fn a() {}"
+    );
+    // setlocale.
+    assert!(uncommented("unsafe { setlocale(LC_COLLATE, p) }").contains("setlocale"));
+    assert!(!uncommented("// never setlocale").contains("setlocale"));
     // The exception of src/jail/ is only there: the same code anywhere else is still caught.
     let jail = "let o = Command::new(path).arg(\"--version\").output();\n\
                 let mut c = Command::new(&ai_jail);\nc.args(options).args([\"--\", \"true\"]);";
     assert_eq!(jail_launch_violations(jail), Vec::<String>::new());
-    assert!(!launch_violations(jail).1.is_empty());
+    assert!(!agent_command_violations("app.rs", jail).2.is_empty());
     // Positive control of the rule of src/jail/.
     for bad in [
         // A third run.
@@ -2357,8 +2613,17 @@ const PROJECT_WRITES: [&str; 8] = [
 /// state dir of the nick (agents.rs, NS-33), is opened with `OpenOptions` and removed with
 /// `remove_file` when it is released. (The temporary file of the editor, NS-35, is a
 /// `tempfile::NamedTempFile` in the temporary dir, not one of these calls.)
-const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 2] =
-    [("agents.rs", "OpenOptions"), ("agents.rs", "remove_file")];
+/// NS-81: the log of the prompt of `launcher::render` (`mkdir -p` of its dir and the write of the
+/// log), in the dir of the request (the state dir of the nick), never in a project: only in
+/// launcher/prompt_log.rs, which gets the dir of the logs and never the one of a project. The
+/// launcher itself (launcher/mod.rs), which gets the project in every function, writes nothing;
+/// the `.nick/` tree of a project is created by docs.rs (`prepare_nick_dir`).
+const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 4] = [
+    ("agents.rs", "OpenOptions"),
+    ("agents.rs", "remove_file"),
+    ("launcher/prompt_log.rs", "create_dir"),
+    ("launcher/prompt_log.rs", "fs::write"),
+];
 
 fn project_write_violations(name: &str, code: &str) -> Vec<String> {
     let file = name.rsplit("src/").next().unwrap_or(name);
@@ -2388,7 +2653,8 @@ fn no_source_but_docs_rs_writes_in_a_project() {
         }
     }
     assert!(docs_renames, "docs.rs renames with renameat2");
-    // Positive control: each call is seen outside docs.rs, the exceptions only in agents.rs.
+    // Positive control: each call is seen outside docs.rs, the exceptions only in agents.rs and
+    // in launcher/prompt_log.rs.
     for needle in PROJECT_WRITES {
         let bad = format!("let _ = std::{needle}(dir);");
         assert!(
@@ -2405,6 +2671,35 @@ fn no_source_but_docs_rs_writes_in_a_project() {
         project_write_violations("src/docs.rs", "std::fs::rename(a, b)"),
         Vec::<String>::new()
     );
+    // NS-81: launcher/prompt_log.rs writes the log only; any other write there is still caught,
+    // and the launcher itself (mod.rs, which gets the project) writes nothing, the log included.
+    assert_eq!(
+        project_write_violations(
+            "src/launcher/prompt_log.rs",
+            "std::fs::create_dir_all(logs_dir); std::fs::write(&log, prompt);"
+        ),
+        Vec::<String>::new()
+    );
+    for bad in [
+        "std::fs::remove_file(p)",
+        "std::fs::rename(a, b)",
+        "OpenOptions::new()",
+    ] {
+        assert!(
+            !project_write_violations("src/launcher/prompt_log.rs", bad).is_empty(),
+            "{bad}"
+        );
+    }
+    for bad in [
+        "std::fs::write(dir.join(\"x\"), b)",
+        "std::fs::create_dir_all(&dir)",
+        "std::fs::write(&log, &prompt)",
+    ] {
+        assert!(
+            !project_write_violations("src/launcher/mod.rs", bad).is_empty(),
+            "{bad}"
+        );
+    }
 }
 
 // ---- the ticket screen with agents (NS-36) ----
@@ -4392,11 +4687,16 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
     let empty = empty.display().to_string();
     let before = common::snapshot(&proj);
     let mut nick = spawn(&world, "exit", &[("PATH", &empty)]);
-    nick.wait_for_flat("Faltam no PATH: claude, ai-jail, bwrap.");
+    // NS-81: the requirements of the jail no longer need a bash in the PATH (they ran by bash
+    // bin/nick-agent before, and an empty PATH left them unknown, with the general warning of
+    // ai-jail and bwrap); now they say what is missing, with the command to install it.
+    nick.wait_for_flat("Faltam no PATH: claude.");
     let flat = nick.flat_screen();
     for text in [
         "Sem o claude, o nick não abre agentes.",
-        "Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\".",
+        "A jail não funciona nesta máquina",
+        "[falta] ai-jail",
+        "[falta] bwrap (bubblewrap)",
         "Veja o INSTALL.md.",
     ] {
         assert!(flat.contains(text), "{text}: {flat}");
@@ -4429,7 +4729,7 @@ fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
     let path = path_without(&world, &["ai-jail", "bwrap"], true);
     let mut nick = spawn(&world, "exit", &[("PATH", &path)]);
-    // NS-75: the requirements of the jail (bin/nick-agent --jail-requirements) in the place of
+    // NS-75: the requirements of the jail (`launcher::jail_requirements`) in the place of
     // the generic phrase of the PATH.
     nick.wait_for_flat("A jail não funciona nesta máquina (sistema detectado:");
     let flat = nick.flat_screen();
@@ -4492,10 +4792,10 @@ fn without_the_jail_a_project_with_the_jail_on_keeps_the_error() {
 }
 
 /// An ai-jail that hangs on `--version` never holds the nick on its way up (NS-75, NS-80): the
-/// requirements of the jail (nick → bash nick-agent --jail-requirements → `nick __bridge jail
-/// requirements` → `ai-jail --version`) give up at the time limit, and the bar falls back to the
-/// warning of the PATH (`JailState::Unknown`), never the text of a broken jail. Here only bwrap is
-/// missing, so that warning is visible.
+/// requirements of the jail (`launcher::jail_requirements` → `ai-jail --version`; before the
+/// NS-81, through bash bin/nick-agent and the bridge) give up at the time limit, and the bar falls
+/// back to the warning of the PATH (`JailState::Unknown`), never the text of a broken jail. Here
+/// only bwrap is missing, so that warning is visible.
 #[test]
 fn an_ai_jail_that_hangs_never_holds_the_nick_on_its_way_up() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
@@ -4531,7 +4831,7 @@ fn an_ai_jail_that_hangs_never_holds_the_nick_on_its_way_up() {
 const JIRA_BASE: &str = "https://empresa.atlassian.net/jira/browse/";
 
 /// NS-53, end to end: with a JIRA_URL in the config, the panel of the ticket shows its link (read
-/// by `bin/nick-agent --jira-url`), and the form of "Tech Leader - Criar plano a partir do Jira"
+/// by `launcher::jira_url`), and the form of "Tech Leader - Criar plano a partir do Jira"
 /// starts with it (from the `--check` of the `g`), so the preview has it without typing.
 #[test]
 fn the_jira_url_of_the_project_gives_the_link_of_the_panel_and_of_the_form() {
@@ -5340,14 +5640,6 @@ fn has_rule(text: &str) -> bool {
     })
 }
 
-/// The lines of a bash file that are not whole-line comments.
-fn bash_code(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn repo_file(path: &str) -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)).unwrap()
 }
@@ -5426,7 +5718,10 @@ fn the_guard_of_src_claude_finds_each_piece() {
 fn the_notice_of_the_ns_41_is_not_in_the_launcher_the_templates_nor_prompt_rs() {
     let mut texts = templates();
     assert_eq!(texts.len(), 8, "the 8 templates were read");
-    texts.push(("bin/nick-agent".into(), repo_file("bin/nick-agent")));
+    texts.push((
+        "nick/src/launcher/mod.rs".into(),
+        repo_file("nick/src/launcher/mod.rs"),
+    ));
     texts.push(("nick/src/prompt.rs".into(), repo_file("nick/src/prompt.rs")));
     for (name, text) in texts {
         assert!(!text.contains(NOTICE_OPENING), "{name}");
@@ -5435,17 +5730,14 @@ fn the_notice_of_the_ns_41_is_not_in_the_launcher_the_templates_nor_prompt_rs() 
     assert!(repo_file("bin/tests/fixtures/argv/aviso_permissao.txt").starts_with(NOTICE_OPENING));
 }
 
-/// No permission rule (`Bash(`/`Read(`) in the production code of src/, in the code of the launcher
-/// nor in the templates: the single source of the rules is src/claude/permissions.json.
+/// No permission rule (`Bash(`/`Read(`) in the production code of src/ (the launcher included, in
+/// src/launcher/ since the NS-81) nor in the templates: the single source of the rules is
+/// src/claude/permissions.json.
 #[test]
 fn no_rule_out_of_the_rules_file() {
     for (name, source) in sources() {
         assert!(!has_rule(&production(&source)), "{name}");
     }
-    assert!(
-        !has_rule(&bash_code(&repo_file("bin/nick-agent"))),
-        "bin/nick-agent"
-    );
     for (name, text) in templates() {
         assert!(!has_rule(&text), "{name}");
     }
@@ -5454,5 +5746,4 @@ fn no_rule_out_of_the_rules_file() {
     assert!(has_rule("x = \"Read(~/.ssh/**)\""));
     assert!(has_rule("Bash(sudo *)"));
     assert!(!has_rule("let r = BufRead(x); MyBash(y);"));
-    assert!(!has_rule(&bash_code("# Bash(sudo *) in a comment")));
 }

@@ -3600,41 +3600,30 @@ mod tests {
     struct NoSpawn;
 
     impl AgentLauncher for NoSpawn {
-        fn check(&mut self, _: &Path, _: &Path) -> Result<Precheck, String> {
+        fn check(&mut self, _: &Path) -> Result<Precheck, String> {
             unreachable!("open_agent does not check again")
         }
 
-        fn render(&mut self, _: &Path, _: &Path, _: &RenderRequest) -> Result<Rendered, String> {
+        fn render(&mut self, _: &Path, _: &RenderRequest) -> Result<Rendered, String> {
             unreachable!("open_agent does not render")
         }
 
-        fn has_conversation(
-            &mut self,
-            _: &Path,
-            _: &Path,
-            _: &str,
-        ) -> Result<Option<String>, String> {
+        fn has_conversation(&mut self, _: &Path, _: &str) -> Result<Option<String>, String> {
             unreachable!("open_agent does not check the conversation")
         }
 
-        fn link_check(
-            &mut self,
-            _: &Path,
-            _: &Path,
-            _: &str,
-        ) -> Result<crate::launch::LinkCheck, String> {
+        fn link_check(&mut self, _: &Path, _: &str) -> Result<crate::launch::LinkCheck, String> {
             unreachable!("open_agent does not check a link")
         }
 
         fn spawn(
             &mut self,
             _: &Path,
-            _: &Path,
             _: i64,
             _: &str,
             _: &str,
             _: crate::launch::Launch,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::launch::SpawnError> {
             Ok(())
         }
     }
@@ -3645,15 +3634,13 @@ mod tests {
     fn with_running(names: &[&str]) -> (Fixture, PathBuf) {
         let mut f = fixture();
         let root = std::fs::canonicalize(f._tmp.path()).unwrap();
-        let launcher = root.join("nick-agent");
-        std::fs::write(&launcher, "").unwrap();
         f.app = App::new(
             Db::open(&root.join("nick.db")).unwrap(),
             None,
             None,
             PathBuf::from("/repo/bin/nick-init"),
         )
-        .with_agents(launcher, root.join("agents"));
+        .with_agents(root.join("agents"));
         // A second connection to the same database, to store the projects and tickets.
         let db = Db::open(&root.join("nick.db")).unwrap();
         for name in names {

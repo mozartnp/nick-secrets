@@ -5,16 +5,15 @@
 # uma peça do nick no mesmo caso e compara stdout, stderr e código de saída byte a byte. É a
 # suíte-guarda da ferramenta: cada diferença que ela precisa pegar tem um controle negativo
 # (stdout, stderr, código, um \r no fim, um byte NUL, um tempo esgotado), e dois comandos
-# idênticos têm o controle positivo. Sem isso, uma ferramenta quebrada "aprovaria" tudo. Também
-# guarda o tests/nick_bin.sh, o helper que compila o nick para as suítes em bash. Cada caso
+# idênticos têm o controle positivo. Sem isso, uma ferramenta quebrada "aprovaria" tudo. Cada caso
 # roda num bash -c separado, que dá source na ferramenta; nada é escrito no repositório. Achada
-# pelo tests/run_all.sh (make test) sozinha.
+# pelo tests/run_all.sh (make test) sozinha. (Até o NS-81 também guardava o tests/nick_bin.sh, o
+# helper que compilava o nick para as suítes em bash da ponte; saiu com ela.)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PARITY_SH="$SCRIPT_DIR/parity/parity.sh"
-NICK_BIN_SH="$SCRIPT_DIR/nick_bin.sh"
 
 failures=0
 
@@ -154,35 +153,9 @@ assert_contains "$rep_text" "dif_1" "o relatório cita o caso diferente"
 assert_contains "$rep_text" "| igual_1 | igual |" "o relatório lista cada caso com o resultado"
 
 echo
-echo "== helper do binário (tests/nick_bin.sh): nick_test_bin compila e imprime o caminho do nick =="
-assert_eq "# shellcheck shell=bash" "$(head -n1 "$NICK_BIN_SH" 2> /dev/null || true)" "a 1ª linha de tests/nick_bin.sh é a diretiva '# shellcheck shell=bash' (sem shebang)"
-assert_eq "sem bit de execução" "$([ -e "$NICK_BIN_SH" ] && [ ! -x "$NICK_BIN_SH" ] && echo 'sem bit de execução' || echo 'executável ou inexistente')" "tests/nick_bin.sh existe e não tem bit de execução"
-bin_dir="$TEST_TMP/nick_bin"
-mkdir -p "$bin_dir/min_bin"
-# PATH mínimo, sem nenhum cargo: só o que o helper usa antes de procurar o cargo.
-for tool in bash dirname; do
-  ln -s "$(command -v "$tool")" "$bin_dir/min_bin/$tool"
-done
-bin_rc=0
-env PATH="$bin_dir/min_bin" bash -c "source '$NICK_BIN_SH'; nick_test_bin" > "$bin_dir/no_cargo.out" 2> "$bin_dir/no_cargo.err" < /dev/null || bin_rc=$?
-assert_eq "1" "$bin_rc" "sem cargo no PATH: retorna 1"
-assert_eq "Erro: o cargo não foi encontrado no PATH. A suíte Rust do nick (nick/) precisa dele: instale o Rust (rustup) e rode de novo." "$(file_of "$bin_dir/no_cargo.err")" "sem cargo no PATH: a mesma mensagem do nick/tests/test_cargo.sh"
-assert_eq "" "$(file_of "$bin_dir/no_cargo.out")" "sem cargo no PATH: nada no stdout"
-if command -v cargo > /dev/null 2>&1; then
-  bin_rc=0
-  bin_path="$(cd "$TEST_TMP" && bash -c "source '$NICK_BIN_SH'; nick_test_bin" < /dev/null)" || bin_rc=$?
-  assert_eq "0" "$bin_rc" "com cargo: retorna 0"
-  assert_eq "absoluto" "$(case "$bin_path" in /*) echo absoluto ;; *) echo "relativo: $bin_path" ;; esac)" "com cargo (de outro cwd): imprime um caminho absoluto"
-  assert_eq "nick" "$(basename "$bin_path")" "com cargo: o caminho é o do binário nick"
-  assert_eq "nick $(cd "$ROOT_DIR/nick" && cargo pkgid 2> /dev/null | sed 's/.*[#@]//')" "$("$bin_path" --version 2> /dev/null | cut -d' ' -f1-2 || true)" "com cargo: o binário roda (nick --version) e é o deste checkout"
-else
-  echo "  PULADO: sem cargo no PATH (o make test exige o cargo)"
-fi
-
-echo
 echo "== shellcheck -x na ferramenta e nesta suíte =="
 if command -v shellcheck > /dev/null 2>&1; then
-  for checked in "$PARITY_SH" "$NICK_BIN_SH" "$SCRIPT_DIR/test_parity_tool.sh"; do
+  for checked in "$PARITY_SH" "$SCRIPT_DIR/test_parity_tool.sh"; do
     sc_rc=0
     sc_out="$(shellcheck -x "$checked" 2>&1)" || sc_rc=$?
     assert_eq "0" "$sc_rc" "shellcheck -x limpo: $(basename "$checked")${sc_out:+ — $sc_out}"

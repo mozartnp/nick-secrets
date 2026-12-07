@@ -40,13 +40,13 @@ use crate::init::{InitOutcome, InitRunner};
 use crate::keys::{self, Shortcut, TermModes};
 use crate::launch::{
     self, AgentLauncher, HolderKey, Launch, LinkCheck, Precheck, RenderRequest, Rendered,
+    SpawnError,
 };
 use crate::marquee::Marquee;
 use crate::mascot::{Mascot, Palette, SystemDice};
 use crate::modules::ModuleKind;
 use crate::paths::{self, printable};
 use crate::projects::{self, Availability, Check, Project};
-use crate::resources::Resources;
 use crate::stages::{self, Input, Rule, StageType};
 use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{LiveAgent, NodeId, Tree, TreeData, Visible};
@@ -661,7 +661,7 @@ pub struct EpicDetail {
 pub struct Row {
     pub project: Project,
     pub availability: Availability,
-    /// The JIRA_URL of its config (NS-53), from `bin/nick-agent --jira-url` (the reader of
+    /// The JIRA_URL of its config (NS-53), from `launcher::jira_url` (the reader of
     /// `with_jira_url_reader`) or from the last `--check` of a `g`; None when empty, unknown or
     /// when the project is not available. Read only when the project enters the list or becomes
     /// available (decision of the user in the NS-53: the refresh runs after every key, and a
@@ -674,8 +674,8 @@ pub struct Row {
     pub jail: Option<bool>,
 }
 
-/// Reads the JIRA_URL of a project (NS-53): `(launcher, project dir)`, as `launch::run_jira_url`.
-pub type JiraUrlReader = Box<dyn FnMut(&Path, &Path) -> Option<String>>;
+/// Reads the JIRA_URL of a project (NS-53): the project dir, as `launcher::jira_url`.
+pub type JiraUrlReader = Box<dyn FnMut(&Path) -> Option<String>>;
 
 /// The state of the TUI.
 pub struct App {
@@ -688,8 +688,6 @@ pub struct App {
     pub(crate) status: Option<String>,
     /// The projects of the module, with their availability.
     pub(crate) rows: Vec<Row>,
-    /// bin/nick-agent (launch.rs).
-    pub(crate) launcher: PathBuf,
     /// Reads the JIRA_URL of a project (NS-53); the one of `new` reads nothing (None).
     jira_url_reader: JiraUrlReader,
     /// Where the locks of the agents live (agents.rs); None until `with_agents`.
@@ -758,8 +756,7 @@ impl App {
             dialog: None,
             status: None,
             rows: Vec::new(),
-            launcher: Resources::checkout().launcher(),
-            jira_url_reader: Box::new(|_, _| None),
+            jira_url_reader: Box::new(|_| None),
             agents_dir: None,
             prompt_logs: None,
             deps: Deps::default(),
@@ -868,10 +865,9 @@ impl App {
         }
     }
 
-    /// The agents: `launcher` is the bin/nick-agent to run, and `agents_dir` the directory of
+    /// The agents: `agents_dir` is the directory of
     /// their locks (in the state directory).
-    pub fn with_agents(mut self, launcher: PathBuf, agents_dir: PathBuf) -> App {
-        self.launcher = launcher;
+    pub fn with_agents(mut self, agents_dir: PathBuf) -> App {
         self.agents_dir = Some(agents_dir);
         self.read_all_jira_urls();
         self
@@ -886,13 +882,9 @@ impl App {
         self
     }
 
-    /// The JIRA_URL of the project at `path` by the reader (NS-53), only when the launcher is a
-    /// file: None otherwise.
+    /// The JIRA_URL of the project at `path` by the reader (NS-53).
     fn read_jira_url(&mut self, path: &Path) -> Option<String> {
-        if !self.launcher.is_file() {
-            return None;
-        }
-        (self.jira_url_reader)(&self.launcher, path)
+        (self.jira_url_reader)(path)
     }
 
     /// Reads again the JIRA_URL of every available project (when the reader or the launcher
@@ -2824,10 +2816,10 @@ impl App {
         holder: &Holder,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.claude_found() || !self.launcher_found() {
+        if !self.claude_found() {
             return;
         }
-        match launcher.check(&self.launcher, project) {
+        match launcher.check(project) {
             Ok(precheck) => {
                 // The JIRA_URL of now (NS-53): the panels follow it from here.
                 if let Some(row) = self
@@ -2865,21 +2857,6 @@ impl App {
         false
     }
 
-    /// Whether the launcher is a file; when not, the alert with its path (the check of `g` and of
-    /// the resume, NS-39).
-    fn launcher_found(&mut self) -> bool {
-        if self.launcher.is_file() {
-            return true;
-        }
-        self.dialog = Some(Dialog::AgentError {
-            message: format!(
-                "Não encontrei o bin/nick-agent em {}. Nada foi aberto.",
-                self.launcher.display()
-            ),
-        });
-        false
-    }
-
     /// `Action::CheckResume` (NS-39): the `--check` (a failure is the alert "Agente não aberto",
     /// as for `g`), then whether claude still keeps the conversation (`--has-conversation`, out of
     /// the PTY): a missing one opens the warning of the lost conversation and nothing is opened;
@@ -2894,10 +2871,10 @@ impl App {
         jail: ResumeJail,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.claude_found() || !self.launcher_found() {
+        if !self.claude_found() {
             return;
         }
-        let precheck = match launcher.check(&self.launcher, project) {
+        let precheck = match launcher.check(project) {
             Ok(precheck) => precheck,
             Err(message) => return self.agent_failed(&message),
         };
@@ -2906,7 +2883,7 @@ impl App {
         {
             row.jail = Some(precheck.jail);
         }
-        match launcher.has_conversation(&self.launcher, project, agent.effective_session()) {
+        match launcher.has_conversation(project, agent.effective_session()) {
             Err(message) => self.agent_failed(&message),
             Ok(Some(latest)) => {
                 self.resume_agent(project, agent, &latest, precheck, jail, launcher);
@@ -3008,12 +2985,8 @@ impl App {
         let id = record.agent.id;
         let name = record.agent.name.clone();
         let session_id = record.agent.effective_session().to_string();
-        if let Err(err) = launcher.spawn(&self.launcher, project, id, &session_id, &name, launch) {
-            let mut message = format!("Não consegui abrir o agente: {err}.");
-            if let Err(db) = agents::end(&self.db, record) {
-                message = format!("{message} {db}");
-            }
-            self.status = Some(message);
+        if let Err(err) = launcher.spawn(project, id, &session_id, &name, launch) {
+            self.spawn_failed(record, err);
             return;
         }
         // Review NS-57, P2: the message of the jail it runs in now (the check of this resume),
@@ -3115,9 +3088,33 @@ impl App {
         Action::None
     }
 
-    /// The alert of an agent not opened (a failing `--check` or `--render`), with `Nada foi
-    /// aberto.` first: the error of the jail is long, and a short terminal cuts the end of the
-    /// alert.
+    /// The launch of `record` failed: its row is ended and its lock released (`agents::end`).
+    /// NS-81, C3: a refusal of the launcher (`SpawnError::Refused`, after the check) is the alert
+    /// "Agente não aberto", as a failed check; a failure of the PTY stays on the bar. An error of
+    /// the database follows the message, in either.
+    fn spawn_failed(&mut self, record: agents::OpenAgent, err: SpawnError) {
+        let ended = agents::end(&self.db, record).err();
+        match err {
+            SpawnError::Refused(message) => {
+                let message = match ended {
+                    Some(db) => format!("{message}\n\n{db}"),
+                    None => message,
+                };
+                self.agent_failed(&message);
+            }
+            SpawnError::Pty(err) => {
+                let mut message = format!("Não consegui abrir o agente: {err}.");
+                if let Some(db) = ended {
+                    message = format!("{message} {db}");
+                }
+                self.status = Some(message);
+            }
+        }
+    }
+
+    /// The alert of an agent not opened (a failing check, render or launch: NS-81, C3), with
+    /// `Nada foi aberto.` first: the error of the jail is long, and a short terminal cuts the end
+    /// of the alert.
     fn agent_failed(&mut self, message: &str) {
         self.dialog = Some(Dialog::AgentError {
             message: format!("Nada foi aberto.\n\n{message}"),
@@ -3294,11 +3291,11 @@ impl App {
         precheck: Precheck,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.claude_found() || !self.launcher_found() {
+        if !self.claude_found() {
             return;
         }
         let shown = || printable(&project.display().to_string());
-        let refusal = match launcher.link_check(&self.launcher, project, session) {
+        let refusal = match launcher.link_check(project, session) {
             Err(message) => return self.agent_failed(&message),
             Ok(LinkCheck::Missing) => format!(
                 "Não achei a conversa {} na pasta do claude deste projeto. Confira o ID e se a \
@@ -3448,8 +3445,8 @@ impl App {
         Action::None
     }
 
-    /// `Action::RenderPrompt`: `bin/nick-agent --render` with the answers of the form (the prompt
-    /// is built by the launcher, into its log: by prompt.rs through the bridge, NS-78). A failure
+    /// `Action::RenderPrompt`: `launcher::render` with the answers of the form (the prompt is
+    /// built by the launcher, into its log: by prompt.rs). A failure
     /// becomes the alert, with `Nada foi aberto.` on top; a success opens the preview.
     pub fn render_prompt(&mut self, launcher: &mut dyn AgentLauncher) {
         let Some(Dialog::StageForm {
@@ -3475,7 +3472,7 @@ impl App {
             answers,
             logs_dir: self.prompt_logs_of(&holder),
         };
-        match launcher.render(&self.launcher, &project, &request) {
+        match launcher.render(&project, &request) {
             Ok(rendered) => {
                 self.dialog = Some(Dialog::ConfirmPrompt {
                     project,
@@ -3641,12 +3638,8 @@ impl App {
                 jail_off: false,
             },
         };
-        if let Err(err) = launcher.spawn(&self.launcher, project, id, &session_id, &name, launch) {
-            let mut message = format!("Não consegui abrir o agente: {err}.");
-            if let Err(db) = agents::end(&self.db, record) {
-                message = format!("{message} {db}");
-            }
-            self.status = Some(message);
+        if let Err(err) = launcher.spawn(project, id, &session_id, &name, launch) {
+            self.spawn_failed(record, err);
             return;
         }
         // A new agent of a later stage moves its ticket to it (NS-45, plan D4), before the
@@ -5583,16 +5576,18 @@ pub(crate) mod tests {
     use crate::agents::{self, Stage};
     use crate::deps::{Deps, NO_CLAUDE_MESSAGE};
     use crate::editor::{EditorOutcome, EditorRunner};
-    use crate::launch::{AgentLauncher, LinkCheck, Precheck, RenderRequest, Rendered};
+    use crate::launch::{AgentLauncher, LinkCheck, Precheck, RenderRequest, Rendered, SpawnError};
     use crate::stages::StageType;
 
     /// A fake launcher: records the calls and returns the scripted results. `ids` are the
     /// agent ids of the spawns (NS-34), and `kinds` the type and the prompt file of each spawn
     /// (NS-35), apart so `spawns` keeps the shape of the NS-33.
     struct FakeLauncher {
-        checks: Vec<(PathBuf, PathBuf)>,
-        renders: Vec<(PathBuf, PathBuf, RenderRequest)>,
-        spawns: Vec<(PathBuf, PathBuf, String, String)>,
+        /// The projects checked.
+        checks: Vec<PathBuf>,
+        renders: Vec<(PathBuf, RenderRequest)>,
+        /// The project, the session and the name of each spawn.
+        spawns: Vec<(PathBuf, String, String)>,
         ids: Vec<i64>,
         kinds: Vec<(StageType, PathBuf)>,
         /// The resumes (NS-39): the stage, the key at the opening and the key of now.
@@ -5612,7 +5607,7 @@ pub(crate) mod tests {
         link_checks: Vec<String>,
         /// The answer of `link_check` (NS-62).
         link: Result<LinkCheck, String>,
-        spawn: Result<(), String>,
+        spawn: Result<(), SpawnError>,
     }
 
     /// The log of the fake render.
@@ -5658,29 +5653,18 @@ pub(crate) mod tests {
     }
 
     impl AgentLauncher for FakeLauncher {
-        fn check(&mut self, launcher: &Path, project: &Path) -> Result<Precheck, String> {
-            self.checks
-                .push((launcher.to_path_buf(), project.to_path_buf()));
+        fn check(&mut self, project: &Path) -> Result<Precheck, String> {
+            self.checks.push(project.to_path_buf());
             self.check.clone()
         }
 
-        fn render(
-            &mut self,
-            launcher: &Path,
-            project: &Path,
-            request: &RenderRequest,
-        ) -> Result<Rendered, String> {
-            self.renders.push((
-                launcher.to_path_buf(),
-                project.to_path_buf(),
-                request.clone(),
-            ));
+        fn render(&mut self, project: &Path, request: &RenderRequest) -> Result<Rendered, String> {
+            self.renders.push((project.to_path_buf(), request.clone()));
             self.render.clone()
         }
 
         fn has_conversation(
             &mut self,
-            _: &Path,
             _: &Path,
             session_id: &str,
         ) -> Result<Option<String>, String> {
@@ -5693,25 +5677,19 @@ pub(crate) mod tests {
             }))
         }
 
-        fn link_check(
-            &mut self,
-            _: &Path,
-            _: &Path,
-            session_id: &str,
-        ) -> Result<LinkCheck, String> {
+        fn link_check(&mut self, _: &Path, session_id: &str) -> Result<LinkCheck, String> {
             self.link_checks.push(session_id.to_string());
             self.link.clone()
         }
 
         fn spawn(
             &mut self,
-            launcher: &Path,
             project: &Path,
             agent_id: i64,
             session_id: &str,
             name: &str,
             launch: Launch,
-        ) -> Result<(), String> {
+        ) -> Result<(), SpawnError> {
             self.ids.push(agent_id);
             match launch {
                 Launch::New { kind, prompt_file } => {
@@ -5734,7 +5712,6 @@ pub(crate) mod tests {
                 }
             }
             self.spawns.push((
-                launcher.to_path_buf(),
                 project.to_path_buf(),
                 session_id.to_string(),
                 name.to_string(),
@@ -5765,15 +5742,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A project `proj` with the tickets NS-1 and NS-2 open, and the agents wired: the
-    /// launcher at <root>/bin/nick-agent (a file) and the locks under <root>/state/agents.
+    /// A project `proj` with the tickets NS-1 and NS-2 open, and the agents wired: the locks
+    /// under <root>/state/agents.
     fn with_agents() -> (Fixture, PathBuf) {
         let (mut f, p) = with_tickets("proj");
         f.new_ticket("Primeiro", "NS-1");
         f.new_ticket("Segundo", "NS-2");
-        let launcher = f.root.join("bin/nick-agent");
-        fs::write(&launcher, "#!/usr/bin/env bash\n").unwrap();
-        f.app.launcher = launcher;
         f.app.agents_dir = Some(f.root.join("state/agents"));
         f.app.prompt_logs = Some(f.root.join("state"));
         f.select(f.tnode("NS-1"));
@@ -5967,10 +5941,7 @@ pub(crate) mod tests {
         assert_eq!(f.app.dialog, None, "no menu before the check");
         let mut launcher = FakeLauncher::new(false);
         f.app.check_agent(&p, &(&ticket).into(), &mut launcher);
-        assert_eq!(
-            launcher.checks,
-            [(f.root.join("bin/nick-agent"), p.clone())]
-        );
+        assert_eq!(launcher.checks, std::slice::from_ref(&p));
         assert_eq!(f.menu().1, 0);
         assert_eq!(f.agent_rows(), [], "nothing stored");
     }
@@ -6237,7 +6208,6 @@ pub(crate) mod tests {
             assert_eq!(
                 launcher.renders,
                 [(
-                    f.root.join("bin/nick-agent"),
                     p.clone(),
                     RenderRequest {
                         kind,
@@ -6263,7 +6233,7 @@ pub(crate) mod tests {
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         assert_eq!(launcher.renders.len(), 1);
-        assert_eq!(launcher.renders[0].2.logs_dir, expected, "of a ticket");
+        assert_eq!(launcher.renders[0].1.logs_dir, expected, "of a ticket");
 
         let (mut f, _) = with_epic();
         let expected = Some(f.root.join(format!("state/logs/proj-{}", f.pid("proj"))));
@@ -6279,7 +6249,7 @@ pub(crate) mod tests {
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         assert_eq!(launcher.renders.len(), 1);
-        assert_eq!(launcher.renders[0].2.logs_dir, expected, "of an epic");
+        assert_eq!(launcher.renders[0].1.logs_dir, expected, "of an epic");
     }
 
     #[test]
@@ -6294,7 +6264,7 @@ pub(crate) mod tests {
         assert_eq!(f.key(KeyCode::Enter), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         assert_eq!(
-            launcher.renders[0].2.answers,
+            launcher.renders[0].1.answers,
             [
                 ("--jira-id", "NS-1".to_string()),
                 ("--plan-path", "outro.md".to_string())
@@ -6369,7 +6339,7 @@ pub(crate) mod tests {
         assert_eq!(f.key(KeyCode::Enter), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         assert_eq!(
-            launcher.renders[0].2.answers[0],
+            launcher.renders[0].1.answers[0],
             ("--jira-id", "NS-7".to_string())
         );
         let Action::OpenAgent {
@@ -6518,11 +6488,10 @@ pub(crate) mod tests {
         let (mut f, p) = with_agents();
         let mut launcher = FakeLauncher::new(false);
         f.open_agent(2, &mut launcher);
-        let bin = f.root.join("bin/nick-agent");
-        assert_eq!(launcher.checks, [(bin.clone(), p.clone())]);
+        assert_eq!(launcher.checks, std::slice::from_ref(&p));
         assert_eq!(launcher.spawns.len(), 1);
-        let (spawned, project, session_id, name) = launcher.spawns[0].clone();
-        assert_eq!((spawned, project), (bin, p));
+        let (project, session_id, name) = launcher.spawns[0].clone();
+        assert_eq!(project, p);
         assert_eq!(name, "proj · Dev · NS-1");
         assert_eq!(
             f.agent_rows(),
@@ -6575,31 +6544,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_missing_launcher_shows_its_path_and_runs_nothing() {
-        let (mut f, _) = with_agents();
-        let bin = f.root.join("bin/nick-agent");
-        fs::remove_file(&bin).unwrap();
-        let mut launcher = FakeLauncher::new(false);
-        f.g(&mut launcher);
-        assert_eq!(
-            f.alert(),
-            format!(
-                "Não encontrei o bin/nick-agent em {}. Nada foi aberto.",
-                bin.display()
-            )
-        );
-        assert_eq!(launcher.checks, []);
-        assert_eq!(launcher.spawns, []);
-        assert_eq!(f.agent_rows(), []);
-        assert_eq!(f.key(KeyCode::Esc), Action::None);
-        assert_eq!(f.app.dialog, None);
-    }
-
-    #[test]
     fn a_failing_spawn_ends_the_row_and_releases_the_lock() {
         let (mut f, _) = with_agents();
         let mut launcher = FakeLauncher::new(false);
-        launcher.spawn = Err("sem PTY".into());
+        launcher.spawn = Err(SpawnError::Pty("sem PTY".into()));
         f.open_agent(1, &mut launcher);
         assert_eq!(f.status(), Some("Não consegui abrir o agente: sem PTY."));
         assert_eq!(f.app.screen, Screen::Tree);
@@ -6615,6 +6563,36 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].3, "stopped");
         assert!(!agents::lock_path(&f.agents_dir(), &rows[0].0).exists());
+    }
+
+    /// NS-81, C3: the launcher refuses the launch after the check (the config or the jail changed
+    /// in between, the prompt or the `.nick/` tree): the alert "Agente não aberto" with its
+    /// message, as a failed check, and the row ended with its lock released; nothing runs.
+    #[test]
+    fn a_launch_the_launcher_refuses_shows_the_alert_and_ends_the_row() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.spawn = Err(SpawnError::Refused(
+            "Erro: a jail (ai-jail) não funciona nesta máquina.\nDetalhe".into(),
+        ));
+        f.open_agent(1, &mut launcher);
+        assert_eq!(
+            f.alert(),
+            "Nada foi aberto.\n\nErro: a jail (ai-jail) não funciona nesta máquina.\nDetalhe"
+        );
+        assert_eq!(
+            f.status(),
+            None,
+            "the message is in the alert, not on the bar"
+        );
+        assert!(f.app.agents.is_empty());
+        assert_eq!(f.app.shown, None);
+        let rows = f.agent_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].3, "stopped");
+        assert!(!agents::lock_path(&f.agents_dir(), &rows[0].0).exists());
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.app.dialog, None);
     }
 
     fn running() -> (Fixture, FakeLauncher) {
@@ -7006,7 +6984,7 @@ pub(crate) mod tests {
             ),
         ] {
             let (mut f, launcher) = running();
-            let session_id = launcher.spawns[0].2.clone();
+            let session_id = launcher.spawns[0].1.clone();
             f.app.agent_ended(launcher.ids[0], code);
             // Decision 10 of NS-38: the selection stays on the node of the agent, now ended.
             assert_eq!(f.app.screen, Screen::Tree);
@@ -7106,8 +7084,8 @@ pub(crate) mod tests {
             "the node of the last one is selected (NS-38)"
         );
         assert_eq!(f.app.agents[1].owner, Owner::Ticket(f.tnode_id("B-1")));
-        assert_eq!(launcher.spawns[0].1, f.root.join("proj"));
-        assert_eq!(launcher.spawns[1].1, f.root.join("beta"));
+        assert_eq!(launcher.spawns[0].0, f.root.join("proj"));
+        assert_eq!(launcher.spawns[1].0, f.root.join("beta"));
         let rows = f.agent_rows();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r.3 == "active"));
@@ -8088,7 +8066,7 @@ pub(crate) mod tests {
         // A failing spawn: the agent did not open, the stage stays.
         f.shortcut();
         f.select(f.tnode("NS-2"));
-        launcher.spawn = Err("sem PTY".into());
+        launcher.spawn = Err(SpawnError::Pty("sem PTY".into()));
         f.open_kind(StageType::Review, &mut launcher);
         assert_eq!(f.status(), Some("Não consegui abrir o agente: sem PTY."));
         assert_eq!(f.stage_of("NS-2"), "open");
@@ -8804,7 +8782,7 @@ pub(crate) mod tests {
             "the live one opened most recently"
         );
         assert_eq!(f.agent_rows()[1].3, "stopped");
-        assert!(!agents::lock_path(&f.agents_dir(), &launcher.spawns[1].2).exists());
+        assert!(!agents::lock_path(&f.agents_dir(), &launcher.spawns[1].1).exists());
         assert_eq!(f.agent_rows()[0].3, "active");
         // The last one: nothing to go to.
         f.app.agent_ended(first, 0);
@@ -9010,7 +8988,7 @@ pub(crate) mod tests {
         assert_eq!(f.app.shown, None);
         assert_eq!(f.app.focus, Focus::List);
         assert_eq!(f.app.last_shown, None);
-        assert!(!agents::lock_path(&f.agents_dir(), &launcher.spawns[0].2).exists());
+        assert!(!agents::lock_path(&f.agents_dir(), &launcher.spawns[0].1).exists());
         assert_eq!(f.stored(), Vec::<PathBuf>::new());
         assert_eq!(f.agent_rows(), [], "its agents left the database with it");
         assert_eq!(f.app.selected, MODULE);
@@ -9213,8 +9191,8 @@ pub(crate) mod tests {
             )]
         );
         assert_eq!(launcher.ids, [id, id], "the same row, the same session");
-        assert_eq!(launcher.spawns[1].2, agent.session_id);
-        assert_eq!(launcher.spawns[1].3, TL_NAME, "the name stored");
+        assert_eq!(launcher.spawns[1].1, agent.session_id);
+        assert_eq!(launcher.spawns[1].2, TL_NAME, "the name stored");
         assert_eq!(f.state_of(id), "active");
         assert!(f.app.agent(id).is_some(), "running again");
         assert_eq!(f.app.selected, Fixture::anode(id));
@@ -9617,7 +9595,7 @@ pub(crate) mod tests {
             std::slice::from_ref(&opening),
             "the effective session is asked: the one of the opening"
         );
-        assert_eq!(launcher.spawns[1].2, SESSION_B, "--resume <B>");
+        assert_eq!(launcher.spawns[1].1, SESSION_B, "--resume <B>");
         assert_eq!(resume_session_of(&f, id).as_deref(), Some(SESSION_B));
         assert_eq!(
             f.session_of(id),
@@ -9646,7 +9624,7 @@ pub(crate) mod tests {
         launcher.latest = None;
         assert!(f.r(&mut launcher));
         assert_eq!(launcher.conversations[1], SESSION_B);
-        assert_eq!(launcher.spawns[2].2, SESSION_B);
+        assert_eq!(launcher.spawns[2].1, SESSION_B);
         assert_eq!(
             f.status(),
             Some("O agente proj · Tech Leader · NS-2 foi retomado.")
@@ -9668,7 +9646,7 @@ pub(crate) mod tests {
         launcher.latest = Some(SESSION_B.to_string());
         assert!(f.r(&mut launcher));
         assert_eq!(
-            launcher.spawns[1].2, opening,
+            launcher.spawns[1].1, opening,
             "--resume <the session stored>"
         );
         assert_eq!(resume_session_of(&f, id), None);
@@ -9738,20 +9716,6 @@ pub(crate) mod tests {
         assert!(f.r(&mut launcher));
         assert_eq!(f.alert(), "Nada foi aberto.\n\nErro: x");
         assert_eq!(launcher.resumes, []);
-        assert_eq!(f.state_of(id), "stopped");
-    }
-
-    #[test]
-    fn a_missing_launcher_on_resume_shows_its_path() {
-        let (mut f, mut launcher, id) = stopped_agent();
-        fs::remove_file(f.root.join("bin/nick-agent")).unwrap();
-        assert!(f.r(&mut launcher));
-        assert!(
-            f.alert().starts_with("Não encontrei o bin/nick-agent em "),
-            "{}",
-            f.alert()
-        );
-        assert_eq!(launcher.checks.len(), 1);
         assert_eq!(f.state_of(id), "stopped");
     }
 
@@ -9996,7 +9960,7 @@ pub(crate) mod tests {
                 "NS-9".to_string()
             )]
         );
-        assert_eq!(launcher.spawns[1].3, TL_NAME, "the name does not change");
+        assert_eq!(launcher.spawns[1].2, TL_NAME, "the name does not change");
         assert_eq!(
             f.status(),
             Some(
@@ -10033,9 +9997,22 @@ pub(crate) mod tests {
     #[test]
     fn a_failing_spawn_on_resume_stops_the_agent_again_and_releases_the_lock() {
         let (mut f, mut launcher, id) = stopped_agent();
-        launcher.spawn = Err("sem pty".into());
+        launcher.spawn = Err(SpawnError::Pty("sem pty".into()));
         assert!(f.r(&mut launcher));
         assert_eq!(f.status(), Some("Não consegui abrir o agente: sem pty."));
+        assert_eq!(f.state_of(id), "stopped");
+        assert!(f.app.agent(id).is_none());
+        let session = f.session_of(id);
+        assert!(!f.agents_dir().join(format!("{session}.lock")).exists());
+    }
+
+    /// NS-81, C3: the same in a resume.
+    #[test]
+    fn a_resume_the_launcher_refuses_shows_the_alert_and_stops_the_agent_again() {
+        let (mut f, mut launcher, id) = stopped_agent();
+        launcher.spawn = Err(SpawnError::Refused("Erro: o ID mudou.".into()));
+        assert!(f.r(&mut launcher));
+        assert_eq!(f.alert(), "Nada foi aberto.\n\nErro: o ID mudou.");
         assert_eq!(f.state_of(id), "stopped");
         assert!(f.app.agent(id).is_none());
         let session = f.session_of(id);
@@ -10160,8 +10137,7 @@ pub(crate) mod tests {
         drop(app);
         let db = Db::open(&root.join("nick.db")).unwrap();
         assert_eq!(agents::cleanup(&db, &agents_dir), Ok(0));
-        let mut app = App::new(db, None, None, root.join("bin/nick-init"))
-            .with_agents(root.join("bin/nick-agent"), agents_dir);
+        let mut app = App::new(db, None, None, root.join("bin/nick-init")).with_agents(agents_dir);
         assert!(app.agents().is_empty());
         // Every node of the tree, opened and walked: no action asks for a launch.
         for _ in 0..12 {
@@ -10633,7 +10609,7 @@ pub(crate) mod tests {
         assert_eq!(launcher.renders.len(), 0);
         f.app.render_prompt(&mut launcher);
         assert_eq!(
-            launcher.renders[0].2.answers[0],
+            launcher.renders[0].1.answers[0],
             ("--jira-id", "EPIC-1".to_string())
         );
         let Action::OpenAgent {
@@ -10660,7 +10636,7 @@ pub(crate) mod tests {
         assert_eq!(row.owner, Owner::Epic(epic.id));
         assert_eq!(row.name, "proj · Tech Leader · EPIC-1");
         assert_eq!(row.opened_key.as_deref(), Some("EPIC-1"));
-        assert_eq!(launcher.spawns[0].3, "proj · Tech Leader · EPIC-1");
+        assert_eq!(launcher.spawns[0].2, "proj · Tech Leader · EPIC-1");
         assert_eq!(f.app.selected, NodeId::Agent(id));
         assert_eq!(f.app.focus, Focus::Terminal);
         let at = |id: NodeId| f.app.visible().iter().find(|r| r.id == id).unwrap().depth;
@@ -11755,7 +11731,7 @@ pub(crate) mod tests {
         url: Option<&'static str>,
     ) -> JiraUrlReader {
         let calls = Rc::clone(calls);
-        Box::new(move |_, project| {
+        Box::new(move |project| {
             calls.borrow_mut().push(project.to_path_buf());
             url.map(str::to_string)
         })
@@ -11814,14 +11790,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_reader_of_new_reads_nothing() {
-        // The launcher of `new` is the real one, and the config has a JIRA_URL: the real reader
-        // would find it, the one of `new` gives None without running anything.
+        // The config has a JIRA_URL: the real reader would find it, the one of `new` gives None
+        // without reading anything.
         let mut f = fixture();
         let p = f.dir("proj", true);
         fs::write(projects::config_file(&p), "JIRA_URL=\"https://real/\"\n").unwrap();
         f.add(p.to_str().unwrap());
         f.key(KeyCode::Down);
-        assert!(f.app.launcher.is_file());
         assert_eq!(f.jira_url_of("proj"), None);
     }
 
@@ -11862,33 +11837,23 @@ pub(crate) mod tests {
         fs::write(projects::config_file(&a), "").unwrap();
         f.key(KeyCode::Up);
         assert_eq!(*calls.borrow(), [a.clone(), b.clone(), a.clone()]);
-        // Without the launcher (not a file), the reader is never called.
-        f.app.launcher = f.root.join("nao-existe");
-        fs::remove_file(projects::config_file(&b)).unwrap();
-        f.key(KeyCode::Down);
-        fs::write(projects::config_file(&b), "").unwrap();
-        f.key(KeyCode::Up);
-        assert_eq!(calls.borrow().len(), 3);
-        assert_eq!(f.jira_url_of("b"), None);
     }
 
     #[test]
-    fn the_reader_gets_the_launcher_and_the_dir_of_the_project() {
+    fn the_reader_gets_the_dir_of_the_project() {
         let mut f = fixture();
         let p = f.dir("proj", true);
         f.add(p.to_str().unwrap());
         let seen = Rc::new(RefCell::new(Vec::new()));
         let record = Rc::clone(&seen);
-        let f = with_reader(
+        let _f = with_reader(
             f,
-            Box::new(move |launcher, project| {
-                record
-                    .borrow_mut()
-                    .push((launcher.to_path_buf(), project.to_path_buf()));
+            Box::new(move |project| {
+                record.borrow_mut().push(project.to_path_buf());
                 None
             }),
         );
-        assert_eq!(*seen.borrow(), [(f.app.launcher.clone(), p)]);
+        assert_eq!(*seen.borrow(), [p]);
     }
 
     #[test]
@@ -12066,7 +12031,7 @@ pub(crate) mod tests {
         f.pick(StageType::TechLeaderJira);
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
-        let answers = &launcher.renders.last().unwrap().2.answers;
+        let answers = &launcher.renders.last().unwrap().1.answers;
         assert_eq!(answers[0], ("--jira-link", "https://j/browse/NS-1".into()));
         // Erased and typed again.
         let (mut f, _) = with_agents();
@@ -12088,7 +12053,7 @@ pub(crate) mod tests {
         f.type_text("https://outro/X-9");
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
-        let answers = &launcher.renders.last().unwrap().2.answers;
+        let answers = &launcher.renders.last().unwrap().1.answers;
         assert_eq!(answers[0], ("--jira-link", "https://outro/X-9".into()));
     }
 
@@ -13399,7 +13364,6 @@ pub(crate) mod tests {
         assert_eq!(
             launcher.spawns,
             [(
-                f.root.join("bin/nick-agent"),
                 p.clone(),
                 LINK_ID.to_string(),
                 "proj · Dev · NS-1".to_string()
@@ -13451,7 +13415,7 @@ pub(crate) mod tests {
         let rows = crate::db::test_support::all_agents(&f.app.db);
         assert_eq!(rows[1].session_id, other);
         assert_eq!(rows[1].resume_session_id.as_deref(), Some(LINK_LATEST));
-        assert_eq!(launcher.spawns[0].2, LINK_LATEST);
+        assert_eq!(launcher.spawns[0].1, LINK_LATEST);
         assert!(
             agents::lock_path(&f.agents_dir(), other).exists(),
             "the lock of the id"
@@ -13549,7 +13513,7 @@ pub(crate) mod tests {
         let (mut f, _) = with_agents();
         let mut launcher = FakeLauncher::new(false);
         launcher.link = ready(LINK_ID, 600);
-        launcher.spawn = Err("sem pty".into());
+        launcher.spawn = Err(SpawnError::Pty("sem pty".into()));
         f.link(StageType::Development, LINK_ID, &mut launcher);
         assert_eq!(f.status(), Some("Não consegui abrir o agente: sem pty."));
         let rows = crate::db::test_support::all_agents(&f.app.db);
@@ -14128,7 +14092,7 @@ pub(crate) mod tests {
         f.app.render_prompt(&mut launcher);
         assert!(matches!(f.app.dialog, Some(Dialog::ConfirmPrompt { .. })));
         assert_eq!(
-            launcher.renders[0].2.answers,
+            launcher.renders[0].1.answers,
             [("--title", "a\nb".to_string())]
         );
     }

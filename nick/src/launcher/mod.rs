@@ -1,0 +1,2312 @@
+//! The launcher of the agents (NS-81, the R5 of the epic NS-76, in the place of the old
+//! bin/nick-agent of bash): the only place of the crate that builds and runs the command of an
+//! agent. It joins the pieces in the order of the old script — the config of the project
+//! (config.rs), the jail (src/jail/), the prompt (prompt.rs) and the rules of claude
+//! (src/claude/) — and gives typed values, in the process of the nick: no text protocol, no
+//! bridge.
+//!
+//! Nothing here reads nor changes the cwd of the process: the nick has several projects open, so
+//! every function gets the project as a parameter. Where the bash used `$PWD` or `pwd -P`, this
+//! module uses the physical path of the project (`std::fs::canonicalize`): the nick started the
+//! bash with the cwd at the project and no matching PWD, so its `$PWD` was the `getcwd()`.
+//!
+//! What it reads from the environment of the nick (the jail's HOME, PLAYWRIGHT_BROWSERS_PATH,
+//! TMPDIR and PATH, the folder of claude) comes in a `Host`, so the tests never depend on the
+//! machine.
+
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+
+use portable_pty::CommandBuilder;
+
+mod prompt_log;
+
+use crate::claude;
+use crate::config::{self, Legacy};
+use crate::docs;
+use crate::jail;
+use crate::launch::{
+    HolderKey, Launch, LinkCheck, Precheck, RenderRequest, Rendered, is_session_id,
+};
+use crate::prompt;
+use crate::stages::{Rule, StageType};
+use crate::tickets;
+
+/// What the launcher reads from the environment of the nick (the bash inherited it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    /// HOME, PLAYWRIGHT_BROWSERS_PATH and TMPDIR, for the options and the check of the jail.
+    pub jail: jail::Env,
+    /// The PATH where ai-jail is looked for, and the os-release of the requirements.
+    pub probe: jail::Probe,
+    /// CLAUDE_CONFIG_DIR (empty counts as missing, `${CLAUDE_CONFIG_DIR:-...}`).
+    pub claude_config_dir: Option<OsString>,
+    /// HOME, for the folder of claude when CLAUDE_CONFIG_DIR is missing.
+    pub home: Option<OsString>,
+    /// bin/nick-init, named by the error of a project without config.
+    pub init: PathBuf,
+}
+
+impl Host {
+    /// The environment of this process, and the bin/nick-init of `init`.
+    pub fn from_process(init: PathBuf) -> Host {
+        Host {
+            jail: jail::Env::from_process(),
+            probe: jail::Probe::from_process(),
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
+            home: std::env::var_os("HOME"),
+            init,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Host {
+    /// The host of this process with the PATH where the jail is looked for (ai-jail and bwrap)
+    /// set to `path`: the tests of other modules point it at the fakes, as the PATH of the
+    /// command of the agent.
+    pub(crate) fn with_probe_path(mut self, path: impl Into<OsString>) -> Host {
+        self.probe.path = Some(path.into());
+        self
+    }
+}
+
+/// The physical path of `project` (the `pwd -P`, and the `$PWD`, of the old bash).
+fn physical(project: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(project).map_err(|err| {
+        format!(
+            "Erro: não consegui abrir o projeto {}: {err}.",
+            project.display()
+        )
+    })
+}
+
+/// What the bash wrote on stderr until it stopped: the text of an error (the whole stderr, with
+/// the final line breaks and spaces trimmed, as `launch::parse_check` read it).
+fn failure(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr).trim_end().to_string()
+}
+
+/// The values of the keys of a config (an absent key is empty, as the globals the old script
+/// started empty).
+#[derive(Debug, Clone, Default)]
+struct Values(Vec<(&'static str, Vec<u8>)>);
+
+impl Values {
+    fn get(&self, key: &str) -> &[u8] {
+        self.0
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == key)
+            .map_or(&[], |(_, value)| value.as_slice())
+    }
+
+    fn is_true(&self, key: &str) -> bool {
+        self.get(key) == b"true"
+    }
+}
+
+/// The config of `dir` (physical), as `load_config` of the old script: the old .nick.conf, the
+/// config of the project (the message of the old menu when it is missing) and its reading. The
+/// warnings go to `stderr`; an error too, and then `Err` with the whole stderr.
+fn load_config(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Values, String> {
+    match config::legacy_check(dir.as_os_str(), Path::exists) {
+        Legacy::Silent => {}
+        Legacy::Warning(message) => stderr.extend_from_slice(&message),
+        Legacy::Error(message) => {
+            stderr.extend_from_slice(&message);
+            return Err(failure(stderr));
+        }
+    }
+    let file = config_file(dir);
+    if !file.is_file() {
+        stderr.extend_from_slice(
+            b"Erro: n\xc3\xa3o h\xc3\xa1 configura\xc3\xa7\xc3\xa3o do projeto em ",
+        );
+        stderr.extend_from_slice(file.as_os_str().as_bytes());
+        stderr.extend_from_slice(b". Rode na raiz do projeto: ");
+        stderr.extend_from_slice(host.init.as_os_str().as_bytes());
+        stderr.push(b'\n');
+        return Err(failure(stderr));
+    }
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            stderr.extend_from_slice(b"Erro: n\xc3\xa3o consegui ler ");
+            stderr.extend_from_slice(file.as_os_str().as_bytes());
+            stderr.extend_from_slice(format!(": {err}.\n").as_bytes());
+            return Err(failure(stderr));
+        }
+    };
+    let loaded = config::load(file.as_os_str().as_bytes(), &bytes);
+    stderr.extend_from_slice(&loaded.warnings);
+    Ok(Values(loaded.values))
+}
+
+/// `<dir>/.nick/nick.conf` (the `config_cwd_file` of bash).
+fn config_file(dir: &Path) -> PathBuf {
+    dir.join(config::CWD_FILE_NAME)
+}
+
+/// What `load_and_check` of the old script left: the config, the extra hosts of the jail (the
+/// MCPs and `JAIL_ALLOW_HOSTS`) and the Landlock state of the check.
+struct Checked {
+    values: Values,
+    hosts: Vec<u8>,
+    landlock: String,
+}
+
+/// `load_and_check` of the old script: `load_config`, the hosts of the jail and its check (the
+/// config of the project is always the team's shared one). Any failure is `Err` with the whole
+/// stderr (the warnings before it included).
+fn load_and_check(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Checked, String> {
+    let values = load_config(dir, host, stderr)?;
+    let mut hosts = jail::mcp_hosts(values.get("JIRA_ENABLED"), values.get("SENTRY_ENABLED"));
+    hosts.push(b' ');
+    hosts.extend_from_slice(values.get("JAIL_ALLOW_HOSTS"));
+    let conf = config_file(dir);
+    let input = jail::CheckInput {
+        enabled: values.get("JAIL_ENABLED"),
+        clipboard: values.get("JAIL_CLIPBOARD"),
+        hosts: &hosts,
+        ports: values.get("JAIL_FORWARD_PORTS"),
+        conf_path: conf.as_os_str().as_bytes(),
+        shared: b"true",
+    };
+    match jail::check(&input, &host.jail, &host.probe) {
+        Ok(landlock) => Ok(Checked {
+            values,
+            hosts,
+            landlock,
+        }),
+        Err(message) => {
+            stderr.extend_from_slice(&message);
+            Err(failure(stderr))
+        }
+    }
+}
+
+/// How long the nick waits for the requirements of the jail when it opens (NS-75, review): they
+/// run `ai-jail --version`, and an ai-jail that hangs must not hold the nick on an empty screen.
+pub const JAIL_REQUIREMENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the jail needs on this machine (the `--jail-requirements` of the old script, NS-75), line
+/// by line, for the status bar (deps.rs), with the `--version` of ai-jail run by
+/// `run_with_time_limit`: `None` past `JAIL_REQUIREMENTS_TIMEOUT` (the bar keeps the text of the
+/// `Unknown`). Needs no project, reads no config and writes nothing.
+pub fn jail_requirements() -> Option<Vec<String>> {
+    requirements_lines(
+        jail::Probe::from_process()
+            .requirements_with(&|command| run_with_time_limit(command, JAIL_REQUIREMENTS_TIMEOUT)),
+    )
+}
+
+/// The lines of the requirements: UTF-8 with some text, otherwise `None` (as the
+/// `parse_jail_requirements` of launch.rs read the old script).
+fn requirements_lines(text: Option<Vec<u8>>) -> Option<Vec<String>> {
+    let text = String::from_utf8(text?).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text.lines().map(str::to_string).collect())
+}
+
+/// The runner of the `--version` of the requirements (NS-81, decision C4: given to
+/// `jail::Probe::requirements_with`, so src/jail/ never changes the process group of a child):
+/// `command` runs in a process group of its own, with its stdout captured; past `timeout` the
+/// whole group gets SIGKILL, is reaped, and the answer is `None`. Its output is a line or two, far
+/// below the size of a pipe, so it is read only after the exit (the loop of the old
+/// `run_jail_requirements_with_env` of launch.rs).
+fn run_with_time_limit(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::io::Result<std::process::Output>> {
+    use std::os::unix::process::CommandExt;
+    command
+        .process_group(0)
+        .stdout(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => return Some(Err(err)),
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Some(child.wait_with_output()),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let group = nix::unistd::Pid::from_raw(child.id() as i32);
+                let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// The JIRA_URL of a config, when it is UTF-8 and not empty (the links of the panel).
+fn jira_url_of(values: &Values) -> Option<String> {
+    String::from_utf8(values.get("JIRA_URL").to_vec())
+        .ok()
+        .filter(|url| !url.is_empty())
+}
+
+/// The check before an agent opens (the `--check` of the old script): the config and the jail of
+/// `project`, writing nothing. `Ok` with the effective values (`true` only with `"true"`
+/// exactly), the JIRA_URL and the warnings of the config; `Err` with the message (the warnings
+/// before it included).
+pub fn check(project: &Path, host: &Host) -> Result<Precheck, String> {
+    let dir = physical(project)?;
+    let mut stderr = Vec::new();
+    let checked = load_and_check(&dir, host, &mut stderr)?;
+    let warning = failure(&stderr);
+    Ok(Precheck {
+        jail: checked.values.is_true("JAIL_ENABLED"),
+        jira: checked.values.is_true("JIRA_ENABLED"),
+        sentry: checked.values.is_true("SENTRY_ENABLED"),
+        jira_url: jira_url_of(&checked.values),
+        warning: (!warning.trim().is_empty()).then_some(warning),
+    })
+}
+
+/// The JIRA_URL of `project` (the `--jira-url` of the old script, NS-53): only the config,
+/// without the jail, so a broken jail never hides the links. Any failure, an empty value or one
+/// that is not UTF-8 is `None`: the real error shows up in the check of the `g`.
+pub fn jira_url(project: &Path, host: &Host) -> Option<String> {
+    let dir = physical(project).ok()?;
+    let values = load_config(&dir, host, &mut Vec::new()).ok()?;
+    jira_url_of(&values)
+}
+
+/// The folder of claude: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` (an empty value counts as missing;
+/// an empty HOME gives `/.claude`, as in bash). Without both, the old script stopped on its
+/// `set -u`; here, an error.
+fn claude_config_dir(host: &Host) -> Result<OsString, String> {
+    if let Some(dir) = host
+        .claude_config_dir
+        .as_ref()
+        .filter(|dir| !dir.is_empty())
+    {
+        return Ok(dir.clone());
+    }
+    match &host.home {
+        Some(home) => {
+            let mut dir = home.clone();
+            dir.push("/.claude");
+            Ok(dir)
+        }
+        None => Err(
+            "Erro: não sei onde fica a pasta do claude: nem o CLAUDE_CONFIG_DIR nem o HOME estão \
+             definidos."
+                .to_string(),
+        ),
+    }
+}
+
+/// Whether claude keeps the conversation `session` of a session run with the cwd at `project`
+/// (the `--has-conversation` of the old script, NS-39): `None` when its file is gone, or the last
+/// session of its chain (NS-50: the `continued-in` records). Needs no config and writes nothing.
+pub fn has_conversation(
+    project: &Path,
+    session: &str,
+    host: &Host,
+) -> Result<Option<String>, String> {
+    if session.is_empty() {
+        return Err(
+            "Erro: informe o --has-conversation <uuid> (não vazio), sem outros argumentos."
+                .to_string(),
+        );
+    }
+    let config_dir = claude_config_dir(host)?;
+    let dir = physical(project)?;
+    let session = OsStr::new(session);
+    if !claude::conversation_file(&config_dir, dir.as_os_str(), session).is_file() {
+        return Ok(None);
+    }
+    let latest = claude::conversation_latest(&config_dir, dir.as_os_str(), session);
+    Ok(Some(latest.to_string_lossy().into_owned()))
+}
+
+/// Whether the conversation `session` of a claude opened out of the nick can be linked to an
+/// agent of `project` (the `--link-check` of the old script, NS-62): its file in the folder of
+/// claude of the project, the cwd written in it compared byte by byte with the physical path,
+/// and, when it is this project, the last session of its chain and how long ago its file changed
+/// (the `stat` of the link itself, as `stat -c %Y`; 0 when in the future). `session` must be a
+/// lowercase UUID (it becomes a file name). Needs no config and writes nothing.
+pub fn link_check(project: &Path, session: &str, host: &Host) -> Result<LinkCheck, String> {
+    if !is_session_id(session.as_bytes()) {
+        return Err(
+            "Erro: informe o --link-check <uuid> (um UUID minúsculo), sem outros argumentos."
+                .to_string(),
+        );
+    }
+    let config_dir = claude_config_dir(host)?;
+    let dir = physical(project)?;
+    let session = OsStr::new(session);
+    let file = claude::conversation_file(&config_dir, dir.as_os_str(), session);
+    if !file.is_file() {
+        return Ok(LinkCheck::Missing);
+    }
+    let cwd = match claude::conversation_cwd(&file) {
+        Some(cwd) if !cwd.is_empty() => cwd,
+        _ => return Ok(LinkCheck::UnknownCwd),
+    };
+    if cwd.as_bytes() != dir.as_os_str().as_bytes() {
+        return Ok(LinkCheck::OtherCwd(cwd.to_string_lossy().into_owned()));
+    }
+    let latest = claude::conversation_latest(&config_dir, dir.as_os_str(), session);
+    let latest_file = claude::conversation_file(&config_dir, dir.as_os_str(), &latest);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    let mtime = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(&latest_file).map(|meta| meta.mtime())
+    };
+    let Ok(mtime) = mtime else {
+        return Err(format!(
+            "Erro: não consegui ler a data da conversa {}.",
+            latest_file.display()
+        ));
+    };
+    Ok(LinkCheck::Ready {
+        latest: latest.to_string_lossy().into_owned(),
+        age: (now - mtime).max(0) as u64,
+    })
+}
+
+/// The six answers the old script took (`--render <type> <answers>`), whatever the type.
+const ANSWER_FLAGS: [&str; 6] = [
+    "--title",
+    "--description",
+    "--jira-id",
+    "--jira-link",
+    "--sentry-link",
+    "--plan-path",
+];
+
+/// What `read` leaves of an answer of only spaces, tabs and line breaks: nothing.
+fn blank(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n'))
+}
+
+/// The answers of `request`, by flag, checked as `render_mode` of the old script did, before
+/// anything of the project: each flag one of the six, of the type and given once; then, in the
+/// order of the questions of the type (`StageType::fields`, the `type_answers` of bash), a
+/// required one or the ID not blank, a long text not empty and the ID by the rule of the nick
+/// (`tickets::jira_id_valid`). The first refusal, with the first line of the message of before.
+fn render_answers(request: &RenderRequest) -> Result<Vec<(&'static str, &str)>, String> {
+    let kind = request.kind;
+    let fields = kind.fields();
+    let mut given: Vec<(&'static str, &str)> = Vec::new();
+    for (flag, value) in &request.answers {
+        if !ANSWER_FLAGS.contains(flag) {
+            return Err(format!("Erro: argumento desconhecido: '{flag}'"));
+        }
+        if !fields.iter().any(|field| field.flag == *flag) {
+            return Err(format!(
+                "Erro: a resposta {flag} não pertence ao tipo '{}'.",
+                kind.key()
+            ));
+        }
+        if given.iter().any(|(seen, _)| seen == flag) {
+            return Err(format!("Erro: a resposta {flag} foi repetida."));
+        }
+        given.push((flag, value.as_str()));
+    }
+    for field in fields {
+        let value = given
+            .iter()
+            .find(|(flag, _)| *flag == field.flag)
+            .map_or("", |(_, value)| value);
+        let missing = match field.rule {
+            Rule::Required | Rule::JiraId => blank(value),
+            Rule::Text => value.is_empty(),
+            Rule::Optional | Rule::Plan => false,
+        };
+        if missing {
+            return Err(format!(
+                "Erro: falta a resposta {} do tipo '{}'.",
+                field.flag,
+                kind.key()
+            ));
+        }
+        if field.rule == Rule::JiraId && !tickets::jira_id_valid(value) {
+            return Err(format!("Erro: {}", tickets::INVALID_ID_MESSAGE));
+        }
+    }
+    Ok(given)
+}
+
+/// Whether the project offers `kind` (`type_available` of the old script, the menu of
+/// `choose_type`): the types of Jira only with `JIRA_ENABLED="true"`, the one of Sentry only with
+/// `SENTRY_ENABLED="true"`.
+fn type_available(kind: StageType, values: &Values) -> bool {
+    StageType::menu(
+        values.is_true("JIRA_ENABLED"),
+        values.is_true("SENTRY_ENABLED"),
+    )
+    .contains(&kind)
+}
+
+/// The prompt of a form (the `--render` of the old script, NS-35): the answers checked first
+/// (`render_answers`: an invalid ID never reads the config), then the config and the jail of
+/// `project` (`load_and_check`), the type offered by the project, the plan and the review of
+/// Development and Review (`.nick/docs/<ID>/plan.md` when none is given, with the warnings of a
+/// plan in the old place, `prompt::legacy_plan_warnings` of the physical project), and the prompt
+/// of `prompt::render` written, as bytes, into `<logs_dir>/<type>_<AAAAMMDD_HHMMSS>.md` (the dir
+/// of the request, absolute, created when missing; the local time). Nothing is written in the
+/// project. `Ok` with the log and its content (read back for the preview), the status line of the
+/// jail (no color) and the warnings (of the config and of the old plans); `Err` with the message.
+pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Rendered, String> {
+    let kind = request.kind;
+    let given = render_answers(request)?;
+    let answer = |flag: &str| -> Vec<u8> {
+        given
+            .iter()
+            .find(|(seen, _)| *seen == flag)
+            .map_or(Vec::new(), |(_, value)| value.as_bytes().to_vec())
+    };
+    let dir = physical(project)?;
+    let mut stderr = Vec::new();
+    let checked = load_and_check(&dir, host, &mut stderr)?;
+    if !type_available(kind, &checked.values) {
+        stderr.extend_from_slice(
+            format!(
+                "Erro: o tipo '{}' não está disponível neste projeto.\n",
+                kind.key()
+            )
+            .as_bytes(),
+        );
+        return Err(failure(&stderr));
+    }
+    let jira_id = answer("--jira-id");
+    let mut plan_path = answer("--plan-path");
+    let mut review_path = Vec::new();
+    if matches!(kind, StageType::Development | StageType::Review) {
+        stderr.extend_from_slice(&prompt::legacy_plan_warnings(&dir, &jira_id));
+        let id = String::from_utf8_lossy(&jira_id);
+        if plan_path.is_empty() {
+            plan_path = docs::plan_path(&id).into_bytes();
+        }
+        if kind == StageType::Review {
+            review_path = docs::review_path(&id).into_bytes();
+        }
+    }
+    let logs_dir = prompt::logs_dir(request.logs_dir.as_deref().map(Path::as_os_str))?;
+    let values = &checked.values;
+    let prompt = prompt::render(
+        kind,
+        &prompt::Answers {
+            title: answer("--title"),
+            description: answer("--description"),
+            jira_id,
+            jira_link: answer("--jira-link"),
+            sentry_link: answer("--sentry-link"),
+            plan_path,
+            review_path,
+        },
+        &prompt::Flags {
+            stack_description: values.get("STACK_DESCRIPTION").to_vec(),
+            sentry_enabled: values.get("SENTRY_ENABLED").to_vec(),
+            permission_enabled: values.get("PERMISSION_ENABLED").to_vec(),
+            production_enabled: values.get("PRODUCTION_ENABLED").to_vec(),
+            tdd_enabled: values.get("TDD_ENABLED").to_vec(),
+        },
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    let log = prompt_log::write(&logs_dir, kind.key(), now, &prompt).map_err(|message| {
+        stderr.extend_from_slice(message.as_bytes());
+        stderr.push(b'\n');
+        failure(&stderr)
+    })?;
+    let status = jail::status_line(
+        values.get("JAIL_ENABLED"),
+        values.get("JAIL_CLIPBOARD"),
+        checked.landlock.as_bytes(),
+        false,
+    );
+    let prompt = std::fs::read_to_string(&log).map_err(|err| {
+        format!(
+            "Não consegui ler o prompt gerado em {}: {err}.",
+            log.display()
+        )
+    })?;
+    let warning = failure(&stderr);
+    Ok(Rendered {
+        log,
+        prompt,
+        status: String::from_utf8_lossy(&status).trim_end().to_string(),
+        warning: (!warning.trim().is_empty()).then_some(warning),
+    })
+}
+
+/// The command of an agent, ready for its PTY (`pty_command`): only `prepare` builds one, so the
+/// argv of claude and of ai-jail never comes from anywhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCommand {
+    /// The program, `ai-jail` or `claude` (looked up in the PATH as the `exec` of bash did): a
+    /// field of its own, so the PTY never needs a default one (NS-81 review: no path may fall back
+    /// to claude, which would run it out of the jail).
+    program: OsString,
+    /// Its arguments.
+    args: Vec<OsString>,
+    /// The physical project: the cwd and the PWD of the agent.
+    dir: PathBuf,
+}
+
+impl AgentCommand {
+    /// The program and its arguments.
+    pub fn argv(&self) -> Vec<OsString> {
+        std::iter::once(self.program.clone())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+}
+
+/// The checks of a resume before anything of the project (`resume_mode` of the old script): the
+/// key of now (`--ticket-id` or `--epic-id`) not empty, then it and the key the agent was opened
+/// with, when there is one (an empty one included), by the rule of the nick.
+fn resume_ids(opened_key: Option<&str>, holder_key: HolderKey) -> Result<(), String> {
+    let (holder, key) = match holder_key {
+        HolderKey::Ticket(key) => ("ticket", key),
+        HolderKey::Epic(key) => ("epic", key),
+    };
+    if key.is_empty() {
+        return Err(format!("Erro: informe o --{holder}-id <id>."));
+    }
+    let invalid = || Err(format!("Erro: {}", tickets::INVALID_ID_MESSAGE));
+    if !tickets::jira_id_valid(key) {
+        return invalid();
+    }
+    if opened_key.is_some_and(|opened| !tickets::jira_id_valid(opened)) {
+        return invalid();
+    }
+    Ok(())
+}
+
+/// The prompt of a launch, read as the `$(cat <file>)` of the old script: the NULs dropped and
+/// every final line break; the file must be a regular file that can be read and is not empty.
+fn read_prompt(file: &Path) -> Result<Vec<u8>, String> {
+    let refused = || {
+        format!(
+            "Erro: o --prompt-file {} não é um arquivo legível e não vazio.",
+            file.display()
+        )
+    };
+    if !file.is_file() {
+        return Err(refused());
+    }
+    match std::fs::read(file) {
+        Ok(bytes) if !bytes.is_empty() => Ok(jail::command_substitution(bytes)),
+        _ => Err(refused()),
+    }
+}
+
+/// The launch or the resume of an agent (the old script with `--session-id ... --type
+/// ... --prompt-file ...` or `--resume ...`, NS-33, NS-35, NS-39): the arguments checked first
+/// (the session and the name not empty; the prompt file of a launch; the IDs of a resume), then
+/// the config and the jail of `project` (`load_and_check`, with the JAIL_ENABLED of the project:
+/// NS-57, `jail_off` turns the jail off only after its check, so a broken jail still fails), the
+/// `.nick/` tree (C1, `docs::prepare_nick_dir`) and the argv:
+/// - the notice (`--append-system-prompt`): the instruction of the NS-41, then, each after a blank
+///   line, the notice of the jail (only with the jail on for this opening) and, in a resume whose
+///   key changed (`opened_key` other than the key of now), the notice of the new folder;
+/// - the arguments of claude (`claude::args`: the auto mode only in Development), with the session,
+///   the name and the prompt last in a launch, the session and the name in a resume;
+/// - with `JAIL_ENABLED="true"` exactly (and no `jail_off`), `ai-jail <jail::options> -- claude
+///   ...` (the `--` ends the options of ai-jail, so no argument is ever read as one); otherwise
+///   `claude ...`.
+///
+/// Nothing is run: the command goes to `pty_command`. `Err` with the message (the warnings of the
+/// config before it included).
+pub fn prepare(
+    project: &Path,
+    launch: Launch,
+    session_id: &str,
+    name: &str,
+    host: &Host,
+) -> Result<AgentCommand, String> {
+    if session_id.is_empty() {
+        let flag = claude::session_flag(matches!(launch, Launch::Resume { .. }));
+        return Err(format!("Erro: informe o {flag} <uuid> (não vazio)."));
+    }
+    if name.is_empty() {
+        let flag = claude::NAME_FLAG;
+        return Err(format!("Erro: informe o {flag} <nome> (não vazio)."));
+    }
+    let prompt = match launch {
+        Launch::New { prompt_file, .. } => Some(read_prompt(prompt_file)?),
+        Launch::Resume {
+            opened_key,
+            holder_key,
+            ..
+        } => {
+            resume_ids(opened_key, holder_key)?;
+            None
+        }
+    };
+    let dir = physical(project)?;
+    let mut stderr = Vec::new();
+    let checked = load_and_check(&dir, host, &mut stderr)?;
+    let values = &checked.values;
+    let jail_off = matches!(launch, Launch::Resume { jail_off: true, .. });
+    let jail_on = values.is_true("JAIL_ENABLED") && !jail_off;
+    docs::prepare_nick_dir(&dir).map_err(|message| {
+        stderr.extend_from_slice(message.as_bytes());
+        failure(&stderr)
+    })?;
+    let mut notice = claude::permission_notice()
+        .trim_end_matches('\n')
+        .as_bytes()
+        .to_vec();
+    if jail_on {
+        let jail_notice =
+            jail::agent_notice(&checked.hosts, values.get("JAIL_FORWARD_PORTS"), &host.jail);
+        notice.extend_from_slice(b"\n\n");
+        notice.extend_from_slice(&jail::command_substitution(jail_notice));
+    }
+    let stage = match launch {
+        Launch::New { kind, .. } => kind.stage(),
+        Launch::Resume { stage, .. } => stage,
+    };
+    let session = match prompt {
+        Some(prompt) => claude::Session::New {
+            id: session_id,
+            prompt: OsString::from_vec(prompt),
+        },
+        None => claude::Session::Resume { id: session_id },
+    };
+    if let Launch::Resume {
+        opened_key: Some(opened),
+        holder_key,
+        ..
+    } = launch
+    {
+        let (key, holder) = match holder_key {
+            HolderKey::Ticket(key) => (key, prompt::Holder::Ticket),
+            HolderKey::Epic(key) => (key, prompt::Holder::Epic),
+        };
+        if !opened.is_empty() && opened != key {
+            notice.extend_from_slice(b"\n\n");
+            notice.extend_from_slice(&prompt::resume_id_notice(
+                opened.as_bytes(),
+                key.as_bytes(),
+                holder,
+            ));
+        }
+    }
+    let claude_args = claude::args(stage, OsStr::from_bytes(&notice), session, name);
+    let command = if jail_on {
+        let mut args = jail::options(
+            values.get("JAIL_CLIPBOARD"),
+            &checked.hosts,
+            values.get("JAIL_FORWARD_PORTS"),
+            &host.jail,
+        );
+        args.extend(["--".into(), "claude".into()]);
+        args.extend(claude_args);
+        AgentCommand {
+            program: "ai-jail".into(),
+            args,
+            dir,
+        }
+    } else {
+        AgentCommand {
+            program: "claude".into(),
+            args: claude_args,
+            dir,
+        }
+    };
+    Ok(command)
+}
+
+/// The only command of the PTY of an agent (agent_session.rs): the argv of `command` (the program
+/// looked up in the PATH of the environment, as the `exec` of bash), with the cwd at the physical
+/// project, the environment of the nick, TERM=xterm-256color and COLORTERM=truecolor, and
+/// PWD=<the physical project> (decision of the analyst, NS-81: the bash in between gave the agent
+/// that PWD, and without it the agent would get the PWD of the nick, another dir).
+pub fn pty_command(command: AgentCommand) -> CommandBuilder {
+    let mut builder = CommandBuilder::new(command.program);
+    builder.args(command.args);
+    builder.cwd(&command.dir);
+    builder.env("PWD", &command.dir);
+    builder.env("TERM", "xterm-256color");
+    builder.env("COLORTERM", "truecolor");
+    builder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::Stage;
+    use crate::projects::snapshot::snapshot;
+    use std::fs;
+
+    /// A file of the repository.
+    fn repo(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
+    }
+
+    /// A world for the launcher: a physical root with a home, a folder of claude, a TMPDIR, a dir
+    /// for a bwrap of its own, and the fakes of bin/tests/fixtures/bin first in the PATH of the
+    /// probe (the ai-jail 3.2.0 that never opens a sandbox).
+    struct World {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        host: Host,
+    }
+
+    impl World {
+        fn new() -> World {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            for dir in ["home", "claude", "tmp", "bwrap"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::os::unix::fs::symlink("/bin/true", root.join("bwrap/bwrap")).unwrap();
+            let path = format!(
+                "{}:{}",
+                repo("bin/tests/fixtures/bin").display(),
+                root.join("bwrap").display()
+            );
+            let host = Host {
+                jail: jail::Env {
+                    home: Some(root.join("home").into_os_string()),
+                    playwright_browsers_path: None,
+                    tmpdir: Some(root.join("tmp").into_os_string()),
+                },
+                probe: jail::Probe {
+                    path: Some(path.into()),
+                    os_release: root.join("os-release"),
+                },
+                claude_config_dir: Some(root.join("claude").into_os_string()),
+                home: Some(root.join("home").into_os_string()),
+                init: PathBuf::from("/x/share/nick/bin/nick-init"),
+            };
+            World {
+                _tmp: tmp,
+                root,
+                host,
+            }
+        }
+
+        /// A project `name` with `conf` as its config (None: no config).
+        fn project(&self, name: &str, conf: Option<&str>) -> PathBuf {
+            let dir = self.root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(conf) = conf {
+                fs::create_dir_all(dir.join(".nick")).unwrap();
+                fs::write(dir.join(".nick/nick.conf"), conf).unwrap();
+            }
+            dir
+        }
+
+        /// The PATH of the probe without an ai-jail (only the bwrap).
+        fn without_ai_jail(mut self) -> World {
+            self.host.probe.path = Some(self.root.join("bwrap").into_os_string());
+            self
+        }
+    }
+
+    /// Every key, with the jail as given: no warning of a missing key.
+    fn full_conf(jail: &str, extra: &str) -> String {
+        let mut conf = String::new();
+        for key in config::NICK_KEYS {
+            let value = match key.name {
+                "JAIL_ENABLED" => jail,
+                _ => "",
+            };
+            conf.push_str(&format!("{}=\"{value}\"\n", key.name));
+        }
+        conf.push_str(extra);
+        conf
+    }
+
+    // ---- the requirements of the jail, with the time limit (C4) ----
+
+    /// An ai-jail that hangs on `--version` never holds the nick: past the limit the whole group
+    /// of the `--version` gets SIGKILL and the answer is None (the status bar keeps the text of
+    /// the `Unknown`). The fake writes its pid, which leads its own group (`process_group(0)`),
+    /// and its parent, which is this process now (no bash, no bridge in between).
+    #[test]
+    fn the_runner_of_the_requirements_gives_up_after_the_time_limit() {
+        let world = World::new();
+        let pid_file = world.root.join("ai-jail.pids");
+        let start = std::time::Instant::now();
+        let answer = requirements_lines(world.host.probe.requirements_with(&|mut command| {
+            command
+                .env("FAKE_JAIL_SLEEP", "30")
+                .env("FAKE_JAIL_PID_FILE", &pid_file);
+            run_with_time_limit(command, std::time::Duration::from_millis(500))
+        }));
+        let elapsed = start.elapsed();
+        assert_eq!(answer, None);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        let written = fs::read_to_string(&pid_file).expect("the fake ai-jail ran");
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let group: i32 = lines[0].parse().unwrap();
+        assert_eq!(
+            lines[1],
+            std::process::id().to_string(),
+            "the parent is the nick"
+        );
+        // No process of the group survives (its sleep included): a short wait for the reaper of
+        // the orphans, since a zombie still answers.
+        let gone = || {
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), None)
+                == Err(nix::errno::Errno::ESRCH)
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !gone() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            gone(),
+            "a process of the group {group} survived the time limit"
+        );
+        assert!(JAIL_REQUIREMENTS_TIMEOUT <= std::time::Duration::from_secs(5));
+        assert!(JAIL_REQUIREMENTS_TIMEOUT >= std::time::Duration::from_secs(1));
+    }
+
+    /// In time, the requirements of the machine, line by line, as the status bar reads them
+    /// (deps.rs); an old ai-jail is broken.
+    #[test]
+    fn the_requirements_in_time_are_the_lines_of_the_jail() {
+        let world = World::new();
+        let run = |version: &'static str| {
+            requirements_lines(world.host.probe.requirements_with(&move |mut command| {
+                command.env("FAKE_JAIL_VERSION", version);
+                run_with_time_limit(command, JAIL_REQUIREMENTS_TIMEOUT)
+            }))
+        };
+        let ok = run("3.2.0").expect("the requirements");
+        assert!(ok[0].starts_with("Requisitos da jail"), "{ok:?}");
+        assert!(
+            ok.iter().any(|line| line == "  [ok]    ai-jail 3.2.0"),
+            "{ok:?}"
+        );
+        let old = run("2.14.0").expect("the requirements");
+        assert!(
+            old.iter()
+                .any(|line| line.starts_with("  [atualizar] ai-jail 2.14.0  →  ")),
+            "{old:?}"
+        );
+        assert!(matches!(
+            crate::deps::JailState::from_requirements(Some(old)),
+            crate::deps::JailState::Broken(_)
+        ));
+        // Without an ai-jail: the requirements say so (it is not a failure of the runner).
+        let world = World::new().without_ai_jail();
+        let missing =
+            requirements_lines(world.host.probe.requirements_with(&|command| {
+                run_with_time_limit(command, JAIL_REQUIREMENTS_TIMEOUT)
+            }))
+            .expect("the requirements");
+        assert!(
+            missing
+                .iter()
+                .any(|line| line.starts_with("  [falta] ai-jail")),
+            "{missing:?}"
+        );
+    }
+
+    /// The lines as `launch::parse_jail_requirements` read them: UTF-8 with some text, or None.
+    #[test]
+    fn the_lines_of_the_requirements_are_utf8_with_some_text() {
+        assert_eq!(
+            requirements_lines(Some(
+                b"Requisitos da jail\n  [ok]    ai-jail 3.2.0\n".to_vec()
+            )),
+            Some(vec![
+                "Requisitos da jail".to_string(),
+                "  [ok]    ai-jail 3.2.0".to_string()
+            ])
+        );
+        assert_eq!(
+            requirements_lines(Some(b"Requisitos da jail".to_vec())),
+            Some(vec!["Requisitos da jail".to_string()])
+        );
+        for bad in [
+            None,
+            Some(Vec::new()),
+            Some(b"\n\n".to_vec()),
+            Some(b"x \xff\n".to_vec()),
+        ] {
+            assert_eq!(requirements_lines(bad.clone()), None, "{bad:?}");
+        }
+    }
+
+    /// A command that does not start is its error, in time.
+    #[test]
+    fn a_runner_that_cannot_start_gives_the_error() {
+        let command = std::process::Command::new("/nao-existe/ai-jail");
+        let answer = run_with_time_limit(command, JAIL_REQUIREMENTS_TIMEOUT);
+        assert!(matches!(answer, Some(Err(_))), "{answer:?}");
+    }
+
+    // ---- check (the --check of the old script) ----
+
+    #[test]
+    fn check_without_a_config_points_at_bin_nick_init() {
+        let world = World::new();
+        let proj = world.project("p", None);
+        assert_eq!(
+            check(&proj, &world.host),
+            Err(format!(
+                "Erro: não há configuração do projeto em {}/.nick/nick.conf. Rode na raiz do \
+                 projeto: /x/share/nick/bin/nick-init",
+                proj.display()
+            ))
+        );
+        assert!(snapshot(&proj).is_empty(), "nothing created");
+    }
+
+    /// The project opened through a link: the messages show the physical path, as the `$PWD` of
+    /// the bash (started with the cwd at the project and no PWD).
+    #[test]
+    fn the_messages_show_the_physical_path_of_the_project() {
+        let world = World::new();
+        let proj = world.project("real", None);
+        let link = world.root.join("atalho");
+        std::os::unix::fs::symlink(&proj, &link).unwrap();
+        let err = check(&link, &world.host).unwrap_err();
+        assert!(
+            err.starts_with(&format!(
+                "Erro: não há configuração do projeto em {}/.nick/nick.conf.",
+                proj.display()
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("atalho"), "{err}");
+    }
+
+    #[test]
+    fn check_refuses_the_old_config_alone_and_warns_with_both() {
+        let world = World::new();
+        let proj = world.project("p", None);
+        fs::write(proj.join(".nick.conf"), "JAIL_ENABLED=\"false\"\n").unwrap();
+        let Legacy::Error(expected) = config::legacy_check(proj.as_os_str(), Path::exists) else {
+            panic!("the old file alone");
+        };
+        assert_eq!(check(&proj, &world.host), Err(failure(&expected)));
+        fs::create_dir_all(proj.join(".nick")).unwrap();
+        fs::write(proj.join(".nick/nick.conf"), "JAIL_ENABLED=\"false\"\n").unwrap();
+        let Legacy::Warning(legacy) = config::legacy_check(proj.as_os_str(), Path::exists) else {
+            panic!("both files");
+        };
+        let loaded = config::load(
+            proj.join(".nick/nick.conf").as_os_str().as_bytes(),
+            b"JAIL_ENABLED=\"false\"\n",
+        );
+        // The warning of the old file first, then the ones of the reading.
+        let warning = check(&proj, &world.host).unwrap().warning.unwrap();
+        assert_eq!(warning, failure(&[legacy, loaded.warnings].concat()));
+    }
+
+    #[test]
+    fn check_gives_the_effective_flags_the_url_and_the_warnings_without_writing() {
+        let world = World::new();
+        let proj = world.project(
+            "p",
+            Some("JAIL_ENABLED=\"false\"\nJIRA_ENABLED=\"true\"\nSENTRY_ENABLED=\"TRUE\"\nJIRA_URL=\"https://j/browse/ $(id)\"\n"),
+        );
+        let before = snapshot(&proj);
+        let pre = check(&proj, &world.host).unwrap();
+        assert!(!pre.jail);
+        assert!(pre.jira, "\"true\" exactly");
+        assert!(!pre.sentry, "\"TRUE\" is not \"true\"");
+        assert_eq!(pre.jira_url.as_deref(), Some("https://j/browse/ $(id)"));
+        let warning = pre.warning.unwrap();
+        assert!(warning.contains("não tem todas as chaves"), "{warning}");
+        assert_eq!(warning, warning.trim_end(), "trimmed as before");
+        assert_eq!(snapshot(&proj), before, "check writes nothing");
+        // Every key: no warning, no URL.
+        fs::write(proj.join(".nick/nick.conf"), full_conf("false", "")).unwrap();
+        let pre = check(&proj, &world.host).unwrap();
+        assert_eq!(
+            pre,
+            Precheck {
+                jail: false,
+                jira: false,
+                sentry: false,
+                jira_url: None,
+                warning: None
+            }
+        );
+    }
+
+    /// Two projects (the case "dois projetos" of the old test_nick_agent.sh): each call reads the
+    /// config of the project it gets, never the one of the cwd of the nick nor of the call before.
+    #[test]
+    fn each_project_is_read_with_its_own_config() {
+        let world = World::new();
+        let one = world.project("um", Some(&full_conf("false", "")));
+        let two = world.project(
+            "dois",
+            Some("JIRA_ENABLED=\"true\"\nJIRA_URL=\"https://dois/\"\n"),
+        );
+        for _ in 0..2 {
+            let first = check(&one, &world.host).unwrap();
+            assert!(!first.jira && first.jira_url.is_none() && first.warning.is_none());
+            let second = check(&two, &world.host).unwrap();
+            assert!(second.jira);
+            assert_eq!(second.jira_url.as_deref(), Some("https://dois/"));
+            assert!(second.warning.unwrap().contains("dois/.nick/nick.conf"));
+        }
+        assert_eq!(jira_url(&one, &world.host), None);
+        assert_eq!(
+            jira_url(&two, &world.host).as_deref(),
+            Some("https://dois/")
+        );
+    }
+
+    #[test]
+    fn check_with_the_jail_on_runs_the_check_of_the_jail() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", "")));
+        let pre = check(&proj, &world.host).unwrap();
+        assert!(pre.jail);
+        assert_eq!(pre.warning, None);
+        // A broken jail: the error of jail::check, with the physical path of the config, after
+        // the warnings of the reading.
+        fs::write(
+            proj.join(".nick/nick.conf"),
+            "JAIL_ENABLED=\"true\"\nJAIL_CLIPBOARD=\"xyz\"\n",
+        )
+        .unwrap();
+        let conf = proj.join(".nick/nick.conf");
+        let loaded = config::load(conf.as_os_str().as_bytes(), &fs::read(&conf).unwrap());
+        let input = jail::CheckInput {
+            enabled: b"true",
+            clipboard: b"xyz",
+            hosts: b" ",
+            ports: b"",
+            conf_path: conf.as_os_str().as_bytes(),
+            shared: b"true",
+        };
+        let jail_error = jail::check(&input, &world.host.jail, &world.host.probe).unwrap_err();
+        assert_eq!(
+            check(&proj, &world.host),
+            Err(failure(&[loaded.warnings, jail_error].concat()))
+        );
+        // ai-jail missing: the error ends with the requirements of the jail.
+        let world = world.without_ai_jail();
+        fs::write(proj.join(".nick/nick.conf"), full_conf("true", "")).unwrap();
+        let err = check(&proj, &world.host).unwrap_err();
+        assert!(err.contains("ai-jail não encontrado no PATH."), "{err}");
+        assert!(err.contains("Requisitos da jail"), "{err}");
+        assert_eq!(snapshot(&proj).len(), 2, "only .nick/ and the config");
+    }
+
+    /// The hosts of the check of the jail: the MCPs of the project, a space and JAIL_ALLOW_HOSTS
+    /// (the string the old script built): an invalid host of the config is named in the error.
+    #[test]
+    fn the_hosts_of_the_jail_are_the_mcps_and_the_allowed_ones() {
+        let world = World::new();
+        let proj = world.project(
+            "p",
+            Some(&full_conf(
+                "true",
+                "JIRA_ENABLED=\"true\"\nJAIL_ALLOW_HOSTS=\"ok.com https://x\"\n",
+            )),
+        );
+        let err = check(&proj, &world.host).unwrap_err();
+        assert!(err.contains("tem um host inválido: \"https://x\""), "{err}");
+    }
+
+    // ---- render (the --render of the old script, NS-35) ----
+
+    /// The status line of the jail off, literally (`jail_print_status` of before).
+    const OFF_STATUS: &str = "Jail (ai-jail): desligada — o agente roda direto no seu shell.";
+
+    fn request(world: &World, kind: StageType, answers: &[(&'static str, &str)]) -> RenderRequest {
+        RenderRequest {
+            kind,
+            answers: answers.iter().map(|(f, v)| (*f, v.to_string())).collect(),
+            logs_dir: Some(world.root.join("logs")),
+        }
+    }
+
+    /// The answers of `render_args` of the old bin/tests/test_nick_agent.sh.
+    fn answers_of(kind: StageType) -> Vec<(&'static str, &'static str)> {
+        let editor = "Descrição longa de teste\ncom duas linhas.";
+        match kind {
+            StageType::Po => vec![("--title", "Título de teste"), ("--description", editor)],
+            StageType::PoDiscussion => vec![("--title", "Assunto de teste")],
+            StageType::PoJira => vec![
+                ("--jira-link", "https://jira.example.com/browse/SC-1"),
+                ("--description", "extra do jira"),
+            ],
+            StageType::PoSentry => vec![("--sentry-link", "https://sentry.example.com/issues/1")],
+            StageType::TechLeader => vec![
+                ("--jira-id", "SC-1"),
+                ("--title", "Título da tarefa"),
+                ("--description", editor),
+            ],
+            StageType::TechLeaderJira => vec![
+                ("--jira-link", "https://jira.example.com/browse/SC-2"),
+                ("--description", "contexto extra"),
+            ],
+            StageType::Development => vec![("--jira-id", "SC-1")],
+            StageType::Review => vec![("--jira-id", "SC-2"), ("--plan-path", "outro/plano.md")],
+        }
+    }
+
+    /// Each type: one log in the dir of the request, named `<type>_<AAAAMMDD_HHMMSS>.md`, with the
+    /// prompt (the captured one of the matrix: the whole matrix is in tests/launcher.rs), the
+    /// status of the jail off and nothing written in the project.
+    #[test]
+    fn render_writes_the_log_of_each_type_and_nothing_in_the_project() {
+        let world = World::new();
+        let conf = "JAIL_ENABLED=\"false\"\nJIRA_ENABLED=\"true\"\nSENTRY_ENABLED=\"true\"\nTDD_ENABLED=\"false\"\n";
+        for kind in StageType::ALL {
+            let proj = world.project(&format!("p_{}", kind.key()), Some(conf));
+            let logs = world.root.join(format!("logs_{}", kind.key()));
+            let before = snapshot(&proj);
+            let mut req = request(&world, kind, &answers_of(kind));
+            req.logs_dir = Some(logs.clone());
+            let rendered = render(&proj, &req, &world.host).unwrap();
+            assert_eq!(rendered.log.parent(), Some(logs.as_path()), "{kind:?}");
+            let name = rendered
+                .log
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let stamp = name
+                .strip_prefix(&format!("{}_", kind.key()))
+                .and_then(|rest| rest.strip_suffix(".md"))
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                stamp.len() == 15
+                    && stamp.as_bytes()[8] == b'_'
+                    && stamp
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| i == 8 || b.is_ascii_digit()),
+                "{name}"
+            );
+            assert_eq!(fs::read_dir(&logs).unwrap().count(), 1, "one log");
+            assert_eq!(rendered.prompt, fs::read_to_string(&rendered.log).unwrap());
+            assert!(
+                rendered
+                    .prompt
+                    .contains("## Troca de arquivos com o usuário")
+            );
+            assert_eq!(rendered.status, OFF_STATUS);
+            assert!(
+                rendered
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("não tem todas as chaves"))
+            );
+            assert_eq!(
+                snapshot(&proj),
+                before,
+                "{kind:?}: nothing written in the project"
+            );
+        }
+    }
+
+    /// The rules of the answers, as `type_answers` of the old script: a required one (or the ID)
+    /// of only spaces, tabs and line breaks is missing; a long text only when really empty; an
+    /// optional one may be left out; each a message of before, without the line `Uso:`.
+    #[test]
+    fn render_refuses_the_answers_as_the_old_script() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let refused = |kind: StageType, answers: &[(&'static str, &str)]| {
+            render(&proj, &request(&world, kind, answers), &world.host).unwrap_err()
+        };
+        assert_eq!(
+            refused(StageType::Po, &[("--title", "x")]),
+            "Erro: falta a resposta --description do tipo 'po'."
+        );
+        assert_eq!(
+            refused(
+                StageType::Po,
+                &[("--title", " \t\n "), ("--description", "x")]
+            ),
+            "Erro: falta a resposta --title do tipo 'po'."
+        );
+        assert_eq!(
+            refused(StageType::Po, &[("--title", "x"), ("--description", "")]),
+            "Erro: falta a resposta --description do tipo 'po'."
+        );
+        // A long text of only blanks is taken (read_via_editor).
+        assert!(
+            render(
+                &proj,
+                &request(
+                    &world,
+                    StageType::Po,
+                    &[("--title", "x"), ("--description", "  \n")]
+                ),
+                &world.host
+            )
+            .is_ok()
+        );
+        // A no-break space is not a blank of read.
+        assert!(
+            render(
+                &proj,
+                &request(&world, StageType::PoDiscussion, &[("--title", "\u{a0}")]),
+                &world.host
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            refused(StageType::Development, &[("--jira-id", "SC 1")]),
+            "Erro: ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta .nick/docs/<ID>/)."
+        );
+        assert_eq!(
+            refused(StageType::Development, &[]),
+            "Erro: falta a resposta --jira-id do tipo 'development'."
+        );
+        // In the order of the answers: the ID of tech_leader before its title.
+        assert_eq!(
+            refused(StageType::TechLeader, &[("--jira-id", "a/b")]),
+            "Erro: ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta .nick/docs/<ID>/)."
+        );
+        assert_eq!(
+            refused(
+                StageType::PoDiscussion,
+                &[("--jira-id", "SC-1"), ("--title", "x")]
+            ),
+            "Erro: a resposta --jira-id não pertence ao tipo 'po_discussion'."
+        );
+        assert_eq!(
+            refused(
+                StageType::PoDiscussion,
+                &[("--title", "x"), ("--title", "y")]
+            ),
+            "Erro: a resposta --title foi repetida."
+        );
+        assert_eq!(
+            fs::read_dir(world.root.join("logs")).map_or(0, |d| d.count()),
+            2,
+            "only the two taken"
+        );
+    }
+
+    /// The answers are checked before the config: an invalid ID in a project without config is
+    /// the error of the ID.
+    #[test]
+    fn render_checks_the_answers_before_the_config() {
+        let world = World::new();
+        let proj = world.project("p", None);
+        assert!(
+            render(
+                &proj,
+                &request(&world, StageType::Development, &[("--jira-id", "../x")]),
+                &world.host
+            )
+            .unwrap_err()
+            .starts_with("Erro: ID do Jira inválido")
+        );
+        assert!(
+            render(
+                &proj,
+                &request(&world, StageType::Development, &[("--jira-id", "SC-1")]),
+                &world.host
+            )
+            .unwrap_err()
+            .starts_with("Erro: não há configuração do projeto em ")
+        );
+    }
+
+    /// A type the project doesn't offer, after the warnings of the config.
+    #[test]
+    fn render_refuses_a_type_the_project_does_not_offer() {
+        let world = World::new();
+        let proj = world.project("p", Some("JAIL_ENABLED=\"false\"\n"));
+        let conf = proj.join(".nick/nick.conf");
+        let warnings =
+            config::load(conf.as_os_str().as_bytes(), b"JAIL_ENABLED=\"false\"\n").warnings;
+        for (kind, answers) in [
+            (StageType::PoJira, vec![("--jira-link", "x")]),
+            (StageType::TechLeaderJira, vec![("--jira-link", "x")]),
+            (StageType::PoSentry, vec![("--sentry-link", "x")]),
+        ] {
+            let mut expected = warnings.clone();
+            expected.extend_from_slice(
+                format!(
+                    "Erro: o tipo '{}' não está disponível neste projeto.\n",
+                    kind.key()
+                )
+                .as_bytes(),
+            );
+            assert_eq!(
+                render(&proj, &request(&world, kind, &answers), &world.host),
+                Err(failure(&expected))
+            );
+        }
+        assert!(!world.root.join("logs").exists(), "no log");
+    }
+
+    /// Development and Review: the plan of `.nick/docs/<ID>/plan.md` when none is given, the
+    /// review of Review, and the warning of a plan in the old place (relative to the physical
+    /// project).
+    #[test]
+    fn render_fills_the_plan_and_the_review_and_warns_of_an_old_plan() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let dev = render(
+            &proj,
+            &request(&world, StageType::Development, &[("--jira-id", "SC-7")]),
+            &world.host,
+        )
+        .unwrap();
+        assert!(
+            dev.prompt.contains(".nick/docs/SC-7/plan.md"),
+            "{}",
+            dev.prompt
+        );
+        assert_eq!(dev.warning, None);
+        let review = render(
+            &proj,
+            &request(
+                &world,
+                StageType::Review,
+                &[("--jira-id", "SC-7"), ("--plan-path", "outro/p.md")],
+            ),
+            &world.host,
+        )
+        .unwrap();
+        assert!(review.prompt.contains("outro/p.md"));
+        assert!(review.prompt.contains(&docs::review_path("SC-7")));
+        fs::create_dir_all(proj.join("docs/plans")).unwrap();
+        fs::write(proj.join("docs/plans/SC-7_x.md"), "").unwrap();
+        let link = world.root.join("atalho");
+        std::os::unix::fs::symlink(&proj, &link).unwrap();
+        let dev = render(
+            &link,
+            &request(&world, StageType::Development, &[("--jira-id", "SC-7")]),
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            dev.warning.as_deref(),
+            Some(
+                "Aviso: .nick/docs/SC-7/plan.md não existe, mas há um plano no lugar antigo: docs/plans/SC-7_x.md — para usá-lo, informe esse caminho na pergunta abaixo."
+            )
+        );
+        let po = render(
+            &proj,
+            &request(&world, StageType::PoDiscussion, &[("--title", "x")]),
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            po.warning, None,
+            "only Development and Review look at the old plans"
+        );
+    }
+
+    /// The dir of the logs comes in the request, absolute; without one, the error of before.
+    #[test]
+    fn render_needs_an_absolute_dir_of_the_logs() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        for logs_dir in [None, Some(PathBuf::from("logs")), Some(PathBuf::new())] {
+            let mut req = request(&world, StageType::PoDiscussion, &[("--title", "x")]);
+            req.logs_dir = logs_dir.clone();
+            assert_eq!(
+                render(&proj, &req, &world.host),
+                Err(crate::prompt::LOGS_DIR_ERROR.to_string()),
+                "{logs_dir:?}"
+            );
+        }
+        // A missing dir is created (mkdir -p).
+        let mut req = request(&world, StageType::PoDiscussion, &[("--title", "x")]);
+        req.logs_dir = Some(world.root.join("a/b/c"));
+        let Rendered { log, .. } = render(&proj, &req, &world.host).unwrap();
+        assert!(log.starts_with(world.root.join("a/b/c")));
+    }
+
+    /// The status of the jail on, after its check (Landlock and the clipboard level), never with
+    /// color (the old script printed it into a pipe).
+    #[test]
+    fn render_gives_the_status_of_the_jail_on() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", "JAIL_CLIPBOARD=\"brando\"\n")));
+        let rendered = render(
+            &proj,
+            &request(&world, StageType::PoDiscussion, &[("--title", "x")]),
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.status,
+            "⚠️ Jail (ai-jail): ativa | Landlock: inativo | modo de clipboard brando"
+        );
+    }
+
+    /// The name of the log in the local time, as `date +%Y%m%d_%H%M%S`: checked in a child run of
+    /// this test with a TZ of its own (the TZ is read once by the process).
+    #[test]
+    fn the_name_of_the_log_is_in_the_local_time() {
+        const CHILD: &str = "NICK_TEST_STAMP_CHILD";
+        // 2026-12-07 03:04:05 UTC.
+        const INSTANT: i64 = 1_796_612_645;
+        if let Some(out) = std::env::var_os(CHILD) {
+            fs::write(out, prompt_log::stamp(INSTANT)).unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for (tz, expected) in [
+            ("UTC", "20261207_030405"),
+            ("America/Sao_Paulo", "20261207_000405"),
+            ("Asia/Tokyo", "20261207_120405"),
+        ] {
+            let out = tmp.path().join(tz.replace('/', "_"));
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launcher::tests::the_name_of_the_log_is_in_the_local_time",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, &out)
+                .env("TZ", tz)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(fs::read_to_string(&out).unwrap(), expected, "{tz}");
+            // The same as the date of the old script, while it exists.
+            let date = std::process::Command::new("date")
+                .arg(format!("--date=@{INSTANT}"))
+                .arg("+%Y%m%d_%H%M%S")
+                .env("TZ", tz)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(date.stdout).unwrap().trim_end(),
+                expected,
+                "{tz}"
+            );
+        }
+    }
+
+    /// The warnings of the old plans follow the collation of the locale of the environment
+    /// (decision of the NS-78), now without `setlocale` (NS-81: `newlocale` + `strcoll_l`, safe
+    /// with the threads of the TUI). Checked in a child run of this test with LC_ALL of its own;
+    /// the locales the machine lacks are skipped, as before.
+    #[test]
+    fn the_old_plans_follow_the_collation_of_the_locale() {
+        const CHILD: &str = "NICK_TEST_COLLATION_CHILD";
+        let names = [
+            "SC-1_b.md",
+            "SC-1_B.md",
+            "SC-1_a.md",
+            "SC-1_A.md",
+            "SC-1_á.md",
+            "SC-1_Á.md",
+            "SC-1_z.md",
+            "SC-1_.md",
+            "SC-1_ação.md",
+            "SC-1_acao.md",
+        ];
+        if let Some(out) = std::env::var_os(CHILD) {
+            let world = World::new();
+            let proj = world.project("p", Some(&full_conf("false", "")));
+            fs::create_dir_all(proj.join("docs/plans")).unwrap();
+            for name in names {
+                fs::write(proj.join("docs/plans").join(name), "").unwrap();
+            }
+            let rendered = render(
+                &proj,
+                &request(&world, StageType::Development, &[("--jira-id", "SC-1")]),
+                &world.host,
+            )
+            .unwrap();
+            fs::write(out, rendered.warning.unwrap()).unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let order = |locale: &str| -> Vec<String> {
+            let out = tmp.path().join(locale);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launcher::tests::the_old_plans_follow_the_collation_of_the_locale",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, &out)
+                .env("LC_ALL", locale)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{locale}");
+            fs::read_to_string(&out)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let start = line.find("docs/plans/").unwrap() + "docs/plans/".len();
+                    line[start..line.find(" — ").unwrap()].to_string()
+                })
+                .collect()
+        };
+        let mut bytes: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        bytes.sort();
+        assert_eq!(order("C"), bytes);
+        let exists = |locale: &str| {
+            std::process::Command::new("locale")
+                .arg("-a")
+                .output()
+                .map(|out| {
+                    String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+                        l.replace('-', "")
+                            .eq_ignore_ascii_case(&locale.replace('-', ""))
+                    })
+                })
+                .unwrap_or(false)
+        };
+        if exists("C.UTF-8") {
+            assert_eq!(order("C.UTF-8"), bytes);
+        }
+        if exists("pt_BR.UTF-8") {
+            assert_eq!(
+                order("pt_BR.UTF-8"),
+                [
+                    "SC-1_acao.md",
+                    "SC-1_ação.md",
+                    "SC-1_a.md",
+                    "SC-1_A.md",
+                    "SC-1_á.md",
+                    "SC-1_Á.md",
+                    "SC-1_b.md",
+                    "SC-1_B.md",
+                    "SC-1_.md",
+                    "SC-1_z.md",
+                ]
+            );
+        } else {
+            eprintln!("pt_BR.UTF-8 não existe nesta máquina: a ordem dele não foi conferida");
+        }
+    }
+
+    // ---- prepare and pty_command (the launch and the resume of the old script) ----
+
+    const NAME: &str = "p · PO · NS-1";
+
+    /// A file of bin/tests/fixtures/, as text.
+    fn fixture(rel: &str) -> String {
+        fs::read_to_string(repo("bin/tests/fixtures").join(rel)).unwrap()
+    }
+
+    /// `$(cat ...)`: without the final line breaks.
+    fn cat(text: &str) -> String {
+        text.trim_end_matches('\n').to_string()
+    }
+
+    /// The hosts of the list of the nick (src/jail/allow_hosts.txt), in its order.
+    fn default_hosts() -> Vec<String> {
+        fs::read_to_string(repo("nick/src/jail/allow_hosts.txt"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split('#').next().unwrap().split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The case "tudo ligado" of the old suite: brando, Jira and Sentry, one allowed host and two
+    /// ports.
+    const ALL_ON: &str = "JIRA_ENABLED=\"true\"\nSENTRY_ENABLED=\"true\"\nJAIL_CLIPBOARD=\"brando\"\nJAIL_ALLOW_HOSTS=\"docs.example.com\"\nJAIL_FORWARD_PORTS=\"5050 54320\"\n";
+    const ALL_ON_HOSTS: &str = "mcp.atlassian.com, auth.atlassian.com, api.media.atlassian.com, mcp.sentry.dev, docs.example.com";
+
+    /// The notice of the argv: the instruction of the NS-41 (captured), and with the jail on a
+    /// blank line and the notice of the jail of the case (captured, with its markers swapped as
+    /// the old suite did), and then `extra` after another blank line.
+    fn expected_notice(jail: bool, extra: Option<&str>) -> String {
+        let mut notice = cat(&fixture("argv/aviso_permissao.txt"));
+        if jail {
+            let text = cat(&fixture(
+                "jail/notice/toolchains-sem_hosts-com_portas-com_playwright-sem.txt",
+            ))
+            .replace("<hosts padrão>", &default_hosts().join(", "))
+            .replace("mcp.atlassian.com, mcp.sentry.dev", ALL_ON_HOSTS)
+            .replace("54320, 6379", "5050, 54320");
+            notice.push_str("\n\n");
+            notice.push_str(&text);
+        }
+        if let Some(extra) = extra {
+            notice.push_str("\n\n");
+            notice.push_str(extra);
+        }
+        notice
+    }
+
+    /// The argv the old script ran, from the literal skeletons of bin/tests/fixtures/argv/: with
+    /// the jail on, `ai-jail <options of the case "tudo ligado"> -- claude ...`; off, `claude ...`.
+    fn expected_argv(jail: bool, development: bool, notice: &str, tail: &[&str]) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = Vec::new();
+        if jail {
+            argv.push("ai-jail".into());
+            for line in fixture("argv/ai_jail_tudo_ligado.txt").lines() {
+                if line == "<hosts padrão>" {
+                    for host in default_hosts() {
+                        argv.extend(["--allow-host".into(), host.into()]);
+                    }
+                } else {
+                    argv.push(line.into());
+                }
+            }
+        }
+        argv.push("claude".into());
+        let skeleton = if development {
+            "argv/claude_development.txt"
+        } else {
+            "argv/claude.txt"
+        };
+        for line in fixture(skeleton).lines() {
+            match line {
+                "<regras>" => argv.push(
+                    cat(&fs::read_to_string(repo("nick/src/claude/permissions.json")).unwrap())
+                        .into(),
+                ),
+                "<aviso>" => argv.push(notice.into()),
+                "<prompt>" => argv.extend(tail.iter().map(OsString::from)),
+                _ => argv.push(line.into()),
+            }
+        }
+        argv
+    }
+
+    fn prompt_file(world: &World, content: &[u8]) -> PathBuf {
+        let file = world.root.join("prompt.md");
+        fs::write(&file, content).unwrap();
+        file
+    }
+
+    fn new(kind: StageType, file: &Path) -> Launch<'_> {
+        Launch::New {
+            kind,
+            prompt_file: file,
+        }
+    }
+
+    #[test]
+    fn a_launch_out_of_the_jail_runs_claude_with_the_skeleton() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", ALL_ON)));
+        let file = prompt_file(&world, b"P1\nP2\n\n\n");
+        for kind in StageType::ALL {
+            let command = prepare(&proj, new(kind, &file), SESSION, NAME, &world.host).unwrap();
+            assert_eq!(
+                command.argv(),
+                expected_argv(
+                    false,
+                    kind == StageType::Development,
+                    &expected_notice(false, None),
+                    &["--session-id", SESSION, "--name", NAME, "P1\nP2"]
+                ),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_in_the_jail_runs_ai_jail_with_the_options_then_claude() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let file = prompt_file(&world, b"P");
+        for kind in [StageType::PoDiscussion, StageType::Development] {
+            let command = prepare(&proj, new(kind, &file), SESSION, NAME, &world.host).unwrap();
+            assert_eq!(
+                command.argv(),
+                expected_argv(
+                    true,
+                    kind == StageType::Development,
+                    &expected_notice(true, None),
+                    &["--session-id", SESSION, "--name", NAME, "P"]
+                ),
+                "{kind:?}"
+            );
+            assert_eq!(
+                command.argv()[1],
+                "--no-save-config",
+                "the options of the nick first"
+            );
+        }
+    }
+
+    /// The prompt as the `$(cat)` of the old script read it: the NULs dropped, then every final
+    /// line break; the file must be a readable file that is not empty.
+    #[test]
+    fn the_prompt_is_read_as_the_command_substitution_of_bash() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let file = prompt_file(&world, b"a\0b\n\0\n\n");
+        let command =
+            prepare(&proj, new(StageType::Po, &file), SESSION, NAME, &world.host).unwrap();
+        assert_eq!(command.argv().last().unwrap(), "ab");
+        let bytes = prompt_file(&world, b"\xff\n");
+        let command = prepare(
+            &proj,
+            new(StageType::Po, &bytes),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            command.argv().last().unwrap().as_bytes(),
+            b"\xff",
+            "bytes as they are"
+        );
+        let empty = prompt_file(&world, b"");
+        let missing = world.root.join("nao-existe.md");
+        for bad in [empty.as_path(), missing.as_path(), world.root.as_path()] {
+            assert_eq!(
+                prepare(&proj, new(StageType::Po, bad), SESSION, NAME, &world.host)
+                    .map(|c| c.argv()),
+                Err(format!(
+                    "Erro: o --prompt-file {} não é um arquivo legível e não vazio.",
+                    bad.display()
+                ))
+            );
+        }
+        assert_eq!(
+            prepare(&proj, new(StageType::Po, &file), "", NAME, &world.host).map(|c| c.argv()),
+            Err("Erro: informe o --session-id <uuid> (não vazio).".to_string())
+        );
+        assert_eq!(
+            prepare(&proj, new(StageType::Po, &file), SESSION, "", &world.host).map(|c| c.argv()),
+            Err("Erro: informe o --name <nome> (não vazio).".to_string())
+        );
+    }
+
+    /// The .nick/ tree is created in a launch and in a resume (C1), never when the check fails.
+    #[test]
+    fn the_tree_of_the_nick_is_created_by_the_launch_and_the_resume() {
+        let world = World::new();
+        let file = prompt_file(&world, b"P");
+        let launched = world.project("a", Some(&full_conf("false", "")));
+        prepare(
+            &launched,
+            new(StageType::Po, &file),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        let resumed = world.project("b", Some(&full_conf("false", "")));
+        prepare(
+            &resumed,
+            resume(Stage::Po, None, HolderKey::Ticket("NS-1"), false),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        for proj in [&launched, &resumed] {
+            assert_eq!(
+                fs::read_to_string(proj.join(".nick/.gitignore")).unwrap(),
+                "*\n!.gitignore\n!nick.conf\n"
+            );
+            assert!(proj.join(".nick/troca").is_dir() && proj.join(".nick/docs").is_dir());
+        }
+        let broken = world.project("c", Some("JAIL_ENABLED=\"true\"\nJAIL_CLIPBOARD=\"xyz\"\n"));
+        assert!(
+            prepare(
+                &broken,
+                new(StageType::Po, &file),
+                SESSION,
+                NAME,
+                &world.host
+            )
+            .is_err()
+        );
+        assert!(!broken.join(".nick/troca").exists(), "nothing created");
+        // The error of the tree, with the physical path.
+        let blocked = world.project("d", Some(&full_conf("false", "")));
+        fs::write(blocked.join(".nick/troca"), "x").unwrap();
+        assert_eq!(
+            prepare(
+                &blocked,
+                new(StageType::Po, &file),
+                SESSION,
+                NAME,
+                &world.host
+            )
+            .map(|c| c.argv()),
+            Err(format!(
+                "Erro: não foi possível criar a estrutura .nick/ (.gitignore, troca/ e docs/) em {}.",
+                blocked.display()
+            ))
+        );
+    }
+
+    fn resume<'a>(
+        stage: Stage,
+        opened_key: Option<&'a str>,
+        holder_key: HolderKey<'a>,
+        jail_off: bool,
+    ) -> Launch<'a> {
+        Launch::Resume {
+            stage,
+            opened_key,
+            holder_key,
+            jail_off,
+        }
+    }
+
+    #[test]
+    fn a_resume_runs_claude_in_its_conversation_with_no_prompt() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let tail = ["--resume", SESSION, "--name", NAME];
+        for stage in Stage::ALL {
+            let command = prepare(
+                &proj,
+                resume(stage, Some("NS-1"), HolderKey::Ticket("NS-1"), false),
+                SESSION,
+                NAME,
+                &world.host,
+            )
+            .unwrap();
+            assert_eq!(
+                command.argv(),
+                expected_argv(
+                    true,
+                    stage == Stage::Development,
+                    &expected_notice(true, None),
+                    &tail
+                ),
+                "{stage:?}"
+            );
+        }
+        // Without the opened key: no notice of a new ID.
+        let command = prepare(
+            &proj,
+            resume(Stage::Po, None, HolderKey::Ticket("NS-2"), false),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            command.argv(),
+            expected_argv(true, false, &expected_notice(true, None), &tail)
+        );
+    }
+
+    /// The ID changed after the conversation started: the notice of the ticket, or of the epic
+    /// (NS-40), last, after a blank line.
+    #[test]
+    fn a_resume_whose_id_changed_tells_the_new_folder() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let tail = ["--resume", SESSION, "--name", NAME];
+        let ticket = "O ID deste ticket mudou de NS-1 para NS-9 depois que esta conversa começou. A pasta do ticket agora é .nick/docs/NS-9/ (antes era .nick/docs/NS-1/): use o caminho novo para o plano, o review e os artefatos.";
+        let command = prepare(
+            &proj,
+            resume(
+                Stage::TechLeader,
+                Some("NS-1"),
+                HolderKey::Ticket("NS-9"),
+                false,
+            ),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            command.argv(),
+            expected_argv(false, false, &expected_notice(false, Some(ticket)), &tail)
+        );
+        let epic = "O ID deste épico mudou de E-1 para E-2 depois que esta conversa começou. A pasta do épico agora é .nick/docs/E-2/ (antes era .nick/docs/E-1/): use o caminho novo para o plano e os artefatos.";
+        let command = prepare(
+            &proj,
+            resume(Stage::Po, Some("E-1"), HolderKey::Epic("E-2"), false),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            command.argv(),
+            expected_argv(false, false, &expected_notice(false, Some(epic)), &tail)
+        );
+    }
+
+    /// NS-57: `--no-jail` turns the jail off only after its check with the JAIL_ENABLED of the
+    /// project (a broken jail still fails); then claude runs directly, with no notice of the jail.
+    #[test]
+    fn a_resume_out_of_the_jail_runs_claude_after_the_check_of_the_jail() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let tail = ["--resume", SESSION, "--name", NAME];
+        let command = prepare(
+            &proj,
+            resume(Stage::Development, None, HolderKey::Ticket("NS-1"), true),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap();
+        assert_eq!(
+            command.argv(),
+            expected_argv(false, true, &expected_notice(false, None), &tail)
+        );
+        let world = world.without_ai_jail();
+        let err = prepare(
+            &proj,
+            resume(Stage::Po, None, HolderKey::Ticket("NS-1"), true),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .map(|c| c.argv())
+        .unwrap_err();
+        assert!(err.contains("ai-jail não encontrado no PATH."), "{err}");
+    }
+
+    /// The IDs of a resume by the rule of the nick, before the config: the one of now and the
+    /// one it was opened with (an empty one included).
+    #[test]
+    fn a_resume_checks_its_ids_before_the_config() {
+        let world = World::new();
+        let proj = world.project("p", None);
+        let invalid = format!("Erro: {}", tickets::INVALID_ID_MESSAGE);
+        for launch in [
+            resume(Stage::Po, None, HolderKey::Ticket("a b"), false),
+            resume(Stage::Po, Some(""), HolderKey::Ticket("NS-1"), false),
+            resume(Stage::Po, Some("../x"), HolderKey::Epic("E-1"), false),
+        ] {
+            assert_eq!(
+                prepare(&proj, launch, SESSION, NAME, &world.host).map(|c| c.argv()),
+                Err(invalid.clone()),
+                "{launch:?}"
+            );
+        }
+        assert_eq!(
+            prepare(
+                &proj,
+                resume(Stage::Po, None, HolderKey::Ticket(""), false),
+                SESSION,
+                NAME,
+                &world.host
+            )
+            .map(|c| c.argv()),
+            Err("Erro: informe o --ticket-id <id>.".to_string())
+        );
+        assert_eq!(
+            prepare(
+                &proj,
+                resume(Stage::Po, None, HolderKey::Epic(""), false),
+                SESSION,
+                NAME,
+                &world.host
+            )
+            .map(|c| c.argv()),
+            Err("Erro: informe o --epic-id <id>.".to_string())
+        );
+        assert!(
+            prepare(
+                &proj,
+                resume(Stage::Po, None, HolderKey::Ticket("NS-1"), false),
+                SESSION,
+                NAME,
+                &world.host
+            )
+            .map(|c| c.argv())
+            .unwrap_err()
+            .starts_with("Erro: não há configuração do projeto em ")
+        );
+    }
+
+    /// The command of the PTY: the program and its arguments as prepared, the cwd at the project
+    /// and the terminal of the nick.
+    #[test]
+    fn the_pty_command_runs_the_argv_in_the_project() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let file = prompt_file(&world, b"P");
+        let command =
+            prepare(&proj, new(StageType::Po, &file), SESSION, NAME, &world.host).unwrap();
+        let argv = command.argv();
+        let pty = pty_command(command);
+        let got: Vec<OsString> = pty.get_argv().clone();
+        assert_eq!(got, argv);
+        assert_eq!(got[0], "ai-jail");
+        assert_eq!(
+            pty.get_cwd().map(OsString::from),
+            Some(proj.clone().into_os_string())
+        );
+        assert_eq!(pty.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(pty.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(pty.get_env("PWD"), Some(proj.as_os_str()));
+    }
+
+    /// Decision of the analyst (NS-81, paridade.md): the PWD of the agent is the physical project,
+    /// as the bash in between gave it (never the PWD of the nick, another dir); the cwd too, by a
+    /// link.
+    #[test]
+    fn the_pty_command_runs_in_the_physical_project_with_its_pwd() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let link = world.root.join("atalho");
+        std::os::unix::fs::symlink(&proj, &link).unwrap();
+        let file = prompt_file(&world, b"P");
+        let command =
+            prepare(&link, new(StageType::Po, &file), SESSION, NAME, &world.host).unwrap();
+        let pty = pty_command(command);
+        assert_eq!(
+            pty.get_cwd().map(OsString::from),
+            Some(proj.clone().into_os_string())
+        );
+        assert_eq!(pty.get_env("PWD"), Some(proj.as_os_str()));
+    }
+
+    // ---- jira_url (the --jira-url of the old script, NS-53) ----
+
+    #[test]
+    fn jira_url_reads_only_the_config() {
+        let world = World::new();
+        let proj = world.project("p", None);
+        assert_eq!(jira_url(&proj, &world.host), None, "no config");
+        assert!(!proj.join(".nick").exists(), "nothing created");
+        let proj = world.project("p", Some("JAIL_ENABLED=\"false\"\n"));
+        assert_eq!(jira_url(&proj, &world.host), None, "no key");
+        fs::write(
+            proj.join(".nick/nick.conf"),
+            "JAIL_ENABLED=\"true\"\nJAIL_CLIPBOARD=\"xyz\"\nJIRA_URL=\"https://j/browse/\"\n",
+        )
+        .unwrap();
+        assert!(
+            check(&proj, &world.host).is_err(),
+            "control: the jail is broken"
+        );
+        assert_eq!(
+            jira_url(&proj, &world.host),
+            Some("https://j/browse/".to_string()),
+            "a broken jail never hides the links"
+        );
+        fs::write(
+            proj.join(".nick/nick.conf"),
+            b"JIRA_URL=\"https://j/\xff\"\n",
+        )
+        .unwrap();
+        assert_eq!(jira_url(&proj, &world.host), None, "not UTF-8");
+        // Only the old file: None.
+        let old = world.project("old", None);
+        fs::write(old.join(".nick.conf"), "JIRA_URL=\"https://j/\"\n").unwrap();
+        assert_eq!(jira_url(&old, &world.host), None);
+    }
+
+    // ---- has_conversation and link_check (NS-39, NS-50, NS-62) ----
+
+    const SESSION: &str = "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60";
+
+    /// The folder of claude for `dir`, as claude names it.
+    fn claude_folder(world: &World, dir: &Path) -> PathBuf {
+        let name: String = dir
+            .display()
+            .to_string()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        world.root.join("claude/projects").join(name)
+    }
+
+    fn continued(from: &str, to: &str) -> String {
+        format!(
+            "{{\"type\":\"continued-in\",\"timestamp\":\"2026-11-21T14:41:33.908Z\",\
+             \"sessionId\":\"{from}\",\"continuedInSessionId\":\"{to}\"}}\n"
+        )
+    }
+
+    #[test]
+    fn has_conversation_follows_the_chain_in_the_folder_of_the_physical_path() {
+        let world = World::new();
+        let proj = world.project("meu proj", None);
+        let link = world.root.join("atalho");
+        std::os::unix::fs::symlink(&proj, &link).unwrap();
+        assert_eq!(
+            has_conversation(&link, SESSION, &world.host),
+            Ok(None),
+            "no config needed"
+        );
+        let folder = claude_folder(&world, &proj);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(format!("{SESSION}.jsonl")), "{}\n").unwrap();
+        assert_eq!(
+            has_conversation(&link, SESSION, &world.host),
+            Ok(Some(SESSION.to_string()))
+        );
+        let next = "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a61";
+        fs::write(
+            folder.join(format!("{SESSION}.jsonl")),
+            continued(SESSION, next),
+        )
+        .unwrap();
+        fs::write(folder.join(format!("{next}.jsonl")), "{}\n").unwrap();
+        assert_eq!(
+            has_conversation(&link, SESSION, &world.host),
+            Ok(Some(next.to_string()))
+        );
+        assert_eq!(fs::read_dir(&proj).unwrap().count(), 0, "nothing written");
+        assert_eq!(
+            has_conversation(&proj, "", &world.host),
+            Err(
+                "Erro: informe o --has-conversation <uuid> (não vazio), sem outros argumentos."
+                    .to_string()
+            )
+        );
+    }
+
+    /// `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`: an empty one counts as missing.
+    #[test]
+    fn the_folder_of_claude_falls_back_to_the_home() {
+        let mut world = World::new();
+        let proj = world.project("p", None);
+        world.host.claude_config_dir = Some(OsString::new());
+        let folder = {
+            let name: String = proj
+                .display()
+                .to_string()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            world.root.join("home/.claude/projects").join(name)
+        };
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(format!("{SESSION}.jsonl")), "{}\n").unwrap();
+        assert_eq!(
+            has_conversation(&proj, SESSION, &world.host),
+            Ok(Some(SESSION.to_string()))
+        );
+        world.host.claude_config_dir = None;
+        assert_eq!(
+            has_conversation(&proj, SESSION, &world.host),
+            Ok(Some(SESSION.to_string()))
+        );
+        world.host.home = None;
+        assert!(
+            has_conversation(&proj, SESSION, &world.host)
+                .unwrap_err()
+                .starts_with("Erro: ")
+        );
+    }
+
+    fn conversation(cwd: &Path) -> String {
+        format!(
+            "{{\"type\":\"mode\",\"mode\":\"normal\",\"sessionId\":\"{SESSION}\"}}\n\
+             {{\"parentUuid\":null,\"type\":\"user\",\"cwd\":\"{}\",\"sessionId\":\"{SESSION}\"}}\n",
+            cwd.display()
+        )
+    }
+
+    #[test]
+    fn link_check_gives_each_answer() {
+        let world = World::new();
+        let proj = world.project("meu-app", None);
+        let other = world.project("meu_app", None);
+        assert_eq!(
+            link_check(&proj, SESSION, &world.host),
+            Ok(LinkCheck::Missing)
+        );
+        let folder = claude_folder(&world, &proj);
+        assert_eq!(
+            folder,
+            claude_folder(&world, &other),
+            "the same folder of claude"
+        );
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{SESSION}.jsonl"));
+        fs::write(&file, "{}\n").unwrap();
+        assert_eq!(
+            link_check(&proj, SESSION, &world.host),
+            Ok(LinkCheck::UnknownCwd)
+        );
+        fs::write(&file, conversation(&other)).unwrap();
+        assert_eq!(
+            link_check(&proj, SESSION, &world.host),
+            Ok(LinkCheck::OtherCwd(other.display().to_string()))
+        );
+        fs::write(&file, conversation(&proj)).unwrap();
+        let Ok(LinkCheck::Ready { latest, age }) = link_check(&proj, SESSION, &world.host) else {
+            panic!("ready");
+        };
+        assert_eq!(latest, SESSION);
+        assert!(age < 60, "{age}");
+        // A date in the future: 0.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        assert_eq!(
+            link_check(&proj, SESSION, &world.host),
+            Ok(LinkCheck::Ready {
+                latest: SESSION.to_string(),
+                age: 0
+            })
+        );
+        assert_eq!(fs::read_dir(&proj).unwrap().count(), 0, "nothing written");
+        for bad in ["X", "", &SESSION.to_uppercase(), &format!("{SESSION}\n")] {
+            assert_eq!(
+                link_check(&proj, bad, &world.host),
+                Err(
+                    "Erro: informe o --link-check <uuid> (um UUID minúsculo), sem outros \
+                     argumentos."
+                        .to_string()
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The age is the one of the last session of the chain (NS-50), whose file is the one to be
+    /// resumed; a file of it that can't be stated is the error of before.
+    #[test]
+    fn link_check_dates_the_last_session_of_the_chain() {
+        let world = World::new();
+        let proj = world.project("p", None);
+        let folder = claude_folder(&world, &proj);
+        fs::create_dir_all(&folder).unwrap();
+        let next = "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a61";
+        let mut first = conversation(&proj);
+        first.push_str(&continued(SESSION, next));
+        fs::write(folder.join(format!("{SESSION}.jsonl")), first).unwrap();
+        let next_file = folder.join(format!("{next}.jsonl"));
+        fs::write(&next_file, "{}\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(500);
+        fs::File::options()
+            .write(true)
+            .open(&next_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let Ok(LinkCheck::Ready { latest, age }) = link_check(&proj, SESSION, &world.host) else {
+            panic!("ready");
+        };
+        assert_eq!(latest, next);
+        assert!((500..560).contains(&age), "{age}");
+    }
+}

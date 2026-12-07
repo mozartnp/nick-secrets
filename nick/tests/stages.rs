@@ -1,16 +1,19 @@
 //! The differential of the stages (NS-35): for the 8 types, the answers built the way the App
-//! builds them (stages.rs, from raw values with spaces around them) and sent by the real
-//! `launch::run_render` give the prompt captured from the bash oracle (the `render_prompt` of the
+//! builds them (stages.rs, from raw values with spaces around them) and sent to the real
+//! `launcher::render` (NS-81; before, `launch::run_render` and bin/nick-agent) give the prompt
+//! captured from the bash oracle (the `render_prompt` of the
 //! old auto_scrum/prompt.sh with the answers as the read of the old menu left them, NS-78), byte
-//! for byte, and the real `AgentSession::spawn` with that log gives the argv of claude of before (a
+//! for byte, and the real `AgentSession::spawn` of the command of `launcher::prepare` with that log
+//! gives the argv of claude of before (a
 //! literal skeleton), but for `--session-id <uuid> --name <name>`. Until the NS-75 the oracle was
 //! the old command-line script of the auto_scrum, run side by side, and until the NS-78 the
 //! prompt.sh through bin/tests/fixtures/render_oracle.sh; both left the repository (ABOUT.md), and
 //! the captured prompts are in bin/tests/fixtures/prompts/stages_<scenario>/<type>.md (by a capture
-//! script removed with the bash, NS-78). It covers the mapping field → argument that the bash
-//! differential (bin/tests/test_nick_agent.sh) does not see. The fake claude of
+//! script removed with the bash, NS-78). It covers the mapping field → argument that the
+//! differential of the launcher (tests/launcher.rs; before the NS-81, bin/tests/test_nick_agent.sh)
+//! does not see. The fake claude of
 //! bin/tests/fixtures/bin records the argv; nothing real is launched, and the logs go to a
-//! temporary dir (NICK_PROMPT_LOGS_DIR). Since the NS-40 it covers the epic too: the 6 types of PO
+//! temporary dir (the `logs_dir` of the request). Since the NS-40 it covers the epic too: the 6 types of PO
 //! and Tech Leader with the ID of an epic, as the App fills it; since the NS-53, the two types with
 //! the Jira link filled by the App.
 
@@ -20,7 +23,8 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use nick::agent_session::{AgentEvent, AgentSession};
-use nick::launch::{self, Launch, RenderRequest};
+use nick::launch::{Launch, RenderRequest};
+use nick::launcher::{self, Host};
 use nick::stages::{self, Input, Rule, StageType};
 
 /// The tests of this binary change and read the environment: one at a time.
@@ -98,7 +102,7 @@ fn captured(scenario: &str, kind: StageType) -> Vec<u8> {
 /// The argv of claude of before, but for `--session-id <uuid> --name <name>`, with the jail off:
 /// the literal skeleton (captured from the removed script,
 /// .nick/docs/NS-75/literais_capturados.txt) of bin/tests/fixtures/argv/, the same files of
-/// bin/tests/test_nick_agent.sh, one argument per line, with its markers replaced — `<regras>`
+/// the old bin/tests/test_nick_agent.sh, one argument per line, with its markers replaced — `<regras>`
 /// (nick/src/claude/permissions.json, read from the disk), `<aviso>` (the instruction of the NS-41
 /// captured from the old bash library, bin/tests/fixtures/argv/aviso_permissao.txt, NS-79: never
 /// the Rust checked against itself) and `<prompt>` (the log, without its final line breaks, as the
@@ -139,8 +143,6 @@ fn without_session(argv: &str) -> String {
 #[test]
 fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     let _env = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    // NS-77: the launcher reads the config through this nick (NICK_BIN, launch.rs).
-    launch::set_nick_bin(env!("CARGO_BIN_EXE_nick").into());
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let project = root.join("proj");
@@ -167,26 +169,28 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         std::env::var("PATH").unwrap_or_default()
     );
     // SAFETY: the other test of this binary waits for the lock of ENV (taken above), and this
-    // one has no thread of its own yet: the launcher (run by run_render and by the PTY of
-    // AgentSession) inherits the fake claude in the PATH, its log and the dir of the logs of the
-    // prompts.
+    // one has no thread of its own yet: the command of the agent (NS-81: `launcher::pty_command`,
+    // in the PTY of AgentSession) inherits the fake claude in the PATH and its log.
     unsafe {
         std::env::set_var("PATH", &path);
         std::env::set_var("FAKE_CLAUDE_LOG", &agent_argv);
         std::env::remove_var("FAKE_CLAUDE_MODE");
-        std::env::set_var("NICK_PROMPT_LOGS_DIR", root.join("agent_logs"));
     }
+    // The launcher of the nick (NS-81), with the environment just set; the logs of the prompts in
+    // the dir of the test.
+    let host = Host::from_process(repo("bin/nick-init"));
+    let logs = root.join("agent_logs");
     for kind in StageType::ALL {
         let values = raw_values(kind);
         let answers = stages::render_args(kind, &values).expect("the answers pass");
-        let rendered = launch::run_render(
-            &nick::resources::Resources::checkout().launcher(),
+        let rendered = launcher::render(
             &project,
             &RenderRequest {
                 kind,
                 answers,
-                logs_dir: None,
+                logs_dir: Some(logs.clone()),
             },
+            &host,
         )
         .unwrap_or_else(|err| panic!("{}: {err}", kind.key()));
         assert_eq!(
@@ -223,20 +227,19 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         }
         let _ = fs::remove_file(&agent_argv);
         let (tx, rx) = mpsc::channel::<AgentEvent>();
-        let mut session = AgentSession::spawn(
-            &nick::resources::Resources::checkout().launcher(),
+        let command = launcher::prepare(
             &project,
-            1,
-            SESSION_ID,
-            NAME,
             Launch::New {
                 kind,
                 prompt_file: &rendered.log,
             },
-            (24, 80),
-            tx,
+            SESSION_ID,
+            NAME,
+            &host,
         )
-        .unwrap();
+        .unwrap_or_else(|err| panic!("{}: {err}", kind.key()));
+        let mut session =
+            AgentSession::spawn(launcher::pty_command(command), 1, (24, 80), tx).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         while session.exit_code().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -284,14 +287,14 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             })
             .collect();
         let answers = stages::render_args(kind, &values).expect("the answers pass");
-        let rendered = launch::run_render(
-            &nick::resources::Resources::checkout().launcher(),
+        let rendered = launcher::render(
             &project,
             &RenderRequest {
                 kind,
                 answers,
-                logs_dir: None,
+                logs_dir: Some(logs.clone()),
             },
+            &host,
         )
         .unwrap_or_else(|err| panic!("{} of an epic: {err}", kind.key()));
         assert_eq!(
@@ -340,14 +343,14 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             .collect();
         assert_eq!(values[0], "https://empresa.atlassian.net/jira/browse/NS-1");
         let answers = stages::render_args(kind, &values).expect("the answers pass");
-        let rendered = launch::run_render(
-            &nick::resources::Resources::checkout().launcher(),
+        let rendered = launcher::render(
             &project,
             &RenderRequest {
                 kind,
                 answers,
-                logs_dir: None,
+                logs_dir: Some(logs.clone()),
             },
+            &host,
         )
         .unwrap_or_else(|err| panic!("{} with the link: {err}", kind.key()));
         assert_eq!(
@@ -368,7 +371,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
 
 /// The menu of an epic is only of the nick (NS-40): the menu of the stages with Jira and Sentry
 /// on has the 8 types (the literal list of the old menu, the `ALL_TYPES` of
-/// bin/tests/test_nick_agent.sh; until the NS-75 its `choose_type` ran for real here), while
+/// the old bin/tests/test_nick_agent.sh; until the NS-75 its `choose_type` ran for real here), while
 /// `epic_menu` has only the 6 of PO and Tech Leader.
 #[test]
 fn the_menu_of_an_epic_is_only_of_the_nick() {

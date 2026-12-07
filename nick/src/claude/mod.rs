@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::agents::Stage;
 use crate::config::decode_one;
 use crate::launch::is_session_id;
 
@@ -67,6 +68,51 @@ const PERMISSION_NOTICE: &str = concat!(
 /// The instruction not to work around a refused command (`PERMISSION_NOTICE`).
 pub fn permission_notice() -> &'static str {
     PERMISSION_NOTICE
+}
+
+/// The session of claude an agent opens (NS-39): a new one, with its id and the prompt, or the
+/// resume of a stopped one, by its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Session<'a> {
+    New { id: &'a str, prompt: OsString },
+    Resume { id: &'a str },
+}
+
+/// The flag of the session: `--resume` in a resume, `--session-id` in a launch (also named by the
+/// message of an empty session, in the launcher).
+pub fn session_flag(resume: bool) -> &'static str {
+    if resume { "--resume" } else { "--session-id" }
+}
+
+/// The flag of the name of the session (also named by the message of an empty name).
+pub const NAME_FLAG: &str = "--name";
+
+/// The arguments of claude for an agent of `stage` (NS-81: the `exec_claude` of the old
+/// bin/nick-agent; the launcher module puts them after `claude`, alone or behind ai-jail), in this
+/// order: `--settings <rules>` (`settings_arg`), `--permission-mode auto` only in the Development
+/// stage (ABOUT.md, "Modo auto só na etapa de Desenvolvimento"), the single
+/// `--append-system-prompt <notice>` (NS-41: it always exists, and the launcher builds it), then
+/// `--session-id <id> --name <name> <prompt>` in a launch, `--resume <id> --name <name>` in a
+/// resume. The only place of the crate with the flags of claude (a structural test,
+/// tests/agent.rs).
+pub fn args(stage: Stage, notice: &OsStr, session: Session, name: &str) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec!["--settings".into(), settings_arg().into()];
+    if stage == Stage::Development {
+        argv.extend(["--permission-mode".into(), "auto".into()]);
+    }
+    argv.extend(["--append-system-prompt".into(), notice.to_os_string()]);
+    let (id, prompt) = match session {
+        Session::New { id, prompt } => (id, Some(prompt)),
+        Session::Resume { id } => (id, None),
+    };
+    argv.extend([
+        session_flag(prompt.is_none()).into(),
+        id.into(),
+        NAME_FLAG.into(),
+        name.into(),
+    ]);
+    argv.extend(prompt);
+    argv
 }
 
 // ---- the conversations of claude ----
@@ -306,6 +352,84 @@ mod tests {
                 .join("../bin/tests/fixtures/argv/aviso_permissao.txt"),
         )
         .unwrap()
+    }
+
+    /// A skeleton of bin/tests/fixtures/argv/ (one argument per line), with `<regras>` as the
+    /// rules of the binary.
+    fn skeleton(name: &str) -> Vec<std::ffi::OsString> {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../bin/tests/fixtures/argv")
+                .join(name),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| match line {
+            "<regras>" => std::ffi::OsString::from(settings_arg()),
+            _ => std::ffi::OsString::from(line),
+        })
+        .collect()
+    }
+
+    /// NS-81: the argv of claude, as the exec_claude of bin/nick-agent built it: the rules, the
+    /// auto mode only in the Development stage, the single notice, the session, the name and the
+    /// prompt, in this order (the skeletons leave the session and the name out).
+    #[test]
+    fn the_args_of_claude_are_the_skeletons() {
+        use crate::agents::Stage;
+        for stage in Stage::ALL {
+            let mut expected = match stage {
+                Stage::Development => skeleton("claude_development.txt"),
+                _ => skeleton("claude.txt"),
+            };
+            let prompt = expected.pop().unwrap();
+            assert_eq!(prompt, "<prompt>");
+            expected.extend(["--session-id", "s-1", "--name", "p · Dev · NS-1"].map(Into::into));
+            expected.push(prompt);
+            let session = Session::New {
+                id: "s-1",
+                prompt: "<prompt>".into(),
+            };
+            assert_eq!(
+                args(stage, OsStr::new("<aviso>"), session, "p · Dev · NS-1"),
+                expected,
+                "{stage:?}"
+            );
+        }
+    }
+
+    /// A resume: the session goes with --resume, after it the name, and no prompt; the notice is
+    /// one argument, bytes included, and an empty one is still there.
+    #[test]
+    fn a_resume_has_no_prompt_and_the_notice_goes_as_it_is() {
+        use crate::agents::Stage;
+        use std::os::unix::ffi::OsStrExt;
+        let notice = OsStr::from_bytes(b"linha 1\n\nlinha \xff 2");
+        let argv = args(Stage::Review, notice, Session::Resume { id: "s-1" }, "n");
+        let expected: Vec<std::ffi::OsString> = vec![
+            "--settings".into(),
+            settings_arg().into(),
+            "--append-system-prompt".into(),
+            notice.to_os_string(),
+            "--resume".into(),
+            "s-1".into(),
+            "--name".into(),
+            "n".into(),
+        ];
+        assert_eq!(argv, expected);
+        assert_eq!(
+            args(Stage::Po, OsStr::new(""), Session::Resume { id: "s" }, "n")[3],
+            "",
+            "an empty notice is still one argument"
+        );
+    }
+
+    /// The flags the launcher names in its messages (an empty session or name) are these.
+    #[test]
+    fn the_flags_of_the_session_and_of_the_name() {
+        assert_eq!(session_flag(false), "--session-id");
+        assert_eq!(session_flag(true), "--resume");
+        assert_eq!(NAME_FLAG, "--name");
     }
 
     #[test]

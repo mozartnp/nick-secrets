@@ -312,7 +312,7 @@ fn is_utf8_cntrl(code: u32) -> bool {
 /// One character at the start of `bytes` as glibc's mbrtowc decodes UTF-8: sequences of up to 6
 /// bytes (code points up to 0x7FFFFFFF), never an overlong form nor a surrogate. Its length and
 /// code point, or None when the bytes are not a character.
-fn decode_one(bytes: &[u8]) -> Option<(usize, u32)> {
+pub(crate) fn decode_one(bytes: &[u8]) -> Option<(usize, u32)> {
     let lead = *bytes.first()?;
     let (len, initial, min) = match lead {
         0x00..=0x7f => return Some((1, u32::from(lead))),

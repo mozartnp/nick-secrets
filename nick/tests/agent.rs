@@ -265,7 +265,8 @@ fn an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends() {
     );
     assert!(argv.contains("--permission-mode\nauto\n"), "{argv}");
     // NS-41: out of the jail too, the launcher sends one --append-system-prompt (the instruction
-    // about the permission rules; its text is the bash library's, so only the flag is checked).
+    // about the permission rules; its text is src/claude/'s, compared with the captured one in
+    // tests/stages.rs and tests/cli.rs, so only the flag is checked).
     assert_eq!(
         argv.lines()
             .filter(|l| *l == "--append-system-prompt")
@@ -4962,4 +4963,158 @@ fn deleting_an_agent_is_cancelled_by_any_other_key() {
     nick.keep_screen("NS-68: árvore depois de cancelar");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
+}
+
+// ---- structure: what is specific to claude lives only in src/claude/ (NS-79) ----
+
+/// The opening of the instruction of the NS-41 (src/claude/mod.rs: `permission_notice`).
+const NOTICE_OPENING: &str = "Regras de permissão: esta sessão foi aberta pelo nick";
+
+/// The pieces only src/claude/ may hold in its production code: the instruction of the NS-41, the
+/// records of the conversations (as Rust text: the `"cwd":"` in a normal or a raw string) and
+/// the rules file.
+const CLAUDE_ONLY: [&str; 6] = [
+    NOTICE_OPENING,
+    "continued-in",
+    "continuedInSessionId",
+    "\\\"cwd\\\":\\\"",
+    "\"cwd\":\"",
+    "permissions.json",
+];
+
+/// The pieces of `CLAUDE_ONLY` in `code`.
+fn claude_only_violations(code: &str) -> Vec<&'static str> {
+    CLAUDE_ONLY
+        .into_iter()
+        .filter(|piece| code.contains(piece))
+        .collect()
+}
+
+/// Whether `text` has a permission rule: `Bash(` or `Read(` as a word (a `BufRead(` is not one).
+fn has_rule(text: &str) -> bool {
+    ["Bash(", "Read("].into_iter().any(|rule| {
+        text.match_indices(rule).any(|(at, _)| {
+            !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    })
+}
+
+/// The lines of a bash file that are not whole-line comments.
+fn bash_code(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn repo_file(path: &str) -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)).unwrap()
+}
+
+/// The templates of the prompt (auto_scrum/templates/*.md), with their names.
+fn templates() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../auto_scrum/templates");
+    let mut out: Vec<(String, String)> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "md"))
+        .map(|path| {
+            (
+                path.display().to_string(),
+                fs::read_to_string(&path).unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn only_src_claude_holds_what_is_specific_to_claude() {
+    let mut checked = 0;
+    for (name, source) in sources() {
+        let code = production(&source);
+        if name.contains("/src/claude/") {
+            // Positive control: src/claude/ holds every piece, so the guard bites.
+            for piece in CLAUDE_ONLY {
+                if piece == "\"cwd\":\"" {
+                    continue;
+                }
+                assert!(code.contains(piece), "control: {name} has {piece:?}");
+            }
+            continue;
+        }
+        checked += 1;
+        assert_eq!(
+            claude_only_violations(&code),
+            Vec::<&str>::new(),
+            "{name}: only src/claude/ holds the rules, the notice and the records of claude"
+        );
+    }
+    assert!(checked > 20, "the sources of src/ were read ({checked})");
+}
+
+/// The guard sees each piece in production code, and not in a comment nor in the unit tests.
+#[test]
+fn the_guard_of_src_claude_finds_each_piece() {
+    for sample in [
+        "const X: &str = \"Regras de permissão: esta sessão foi aberta pelo nick com\";",
+        "if line.contains(b\"continued-in\") {}",
+        "let k = \"continuedInSessionId\";",
+        "const CWD: &[u8] = b\"\\\"cwd\\\":\\\"\";",
+        "const CWD: &str = r#\"\"cwd\":\"\"#;",
+        "const S: &str = include_str!(\"claude/permissions.json\");",
+    ] {
+        assert_eq!(
+            claude_only_violations(&production(sample)).len(),
+            1,
+            "{sample}"
+        );
+    }
+    assert_eq!(
+        claude_only_violations(&production(
+            "// a continued-in record\nfn a() {}\n#[cfg(test)]\nmod tests { \"continued-in\"; }"
+        )),
+        Vec::<&str>::new()
+    );
+}
+
+/// NS-41: the instruction is never copied into the launcher, a template or src/prompt.rs (the
+/// guard that was in lib/tests/test_claude.sh until the NS-79).
+#[test]
+fn the_notice_of_the_ns_41_is_not_in_the_launcher_the_templates_nor_prompt_rs() {
+    let mut texts = templates();
+    assert_eq!(texts.len(), 8, "the 8 templates were read");
+    texts.push(("bin/nick-agent".into(), repo_file("bin/nick-agent")));
+    texts.push(("nick/src/prompt.rs".into(), repo_file("nick/src/prompt.rs")));
+    for (name, text) in texts {
+        assert!(!text.contains(NOTICE_OPENING), "{name}");
+    }
+    // Positive control: the captured notice has the opening.
+    assert!(repo_file("bin/tests/fixtures/argv/aviso_permissao.txt").starts_with(NOTICE_OPENING));
+}
+
+/// No permission rule (`Bash(`/`Read(`) in the production code of src/, in the code of the launcher
+/// nor in the templates: the single source of the rules is src/claude/permissions.json.
+#[test]
+fn no_rule_out_of_the_rules_file() {
+    for (name, source) in sources() {
+        assert!(!has_rule(&production(&source)), "{name}");
+    }
+    assert!(
+        !has_rule(&bash_code(&repo_file("bin/nick-agent"))),
+        "bin/nick-agent"
+    );
+    for (name, text) in templates() {
+        assert!(!has_rule(&text), "{name}");
+    }
+    // Positive controls: the rules file has rules, and the check sees a word, not a BufRead(.
+    assert!(has_rule(&repo_file("nick/src/claude/permissions.json")));
+    assert!(has_rule("x = \"Read(~/.ssh/**)\""));
+    assert!(has_rule("Bash(sudo *)"));
+    assert!(!has_rule("let r = BufRead(x); MyBash(y);"));
+    assert!(!has_rule(&bash_code("# Bash(sudo *) in a comment")));
 }

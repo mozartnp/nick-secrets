@@ -763,3 +763,156 @@ fn a_bridge_output_that_cant_be_written_exits_with_1_and_the_error() {
         assert_eq!(err.lines().count(), 1, "{label}: {err:?}");
     }
 }
+
+// ---- the piece `claude` of the bridge (NS-79): settings, permission-notice, conversation-file,
+// conversation-latest, conversation-cwd ----
+
+/// `__bridge claude <args>` with the cwd at a temporary dir.
+fn bridge_claude(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let mut full = vec![os("__bridge"), os("claude")];
+    full.extend_from_slice(args);
+    bridge_in(&full, dir.path(), &[])
+}
+
+#[test]
+fn bridge_claude_settings_prints_the_rules_file_as_it_is() {
+    let out = bridge_claude(&[os("settings")]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let file = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/claude/permissions.json"),
+    )
+    .unwrap();
+    assert_eq!(out.stdout, file);
+}
+
+#[test]
+fn bridge_claude_permission_notice_prints_the_captured_notice() {
+    let out = bridge_claude(&[os("permission-notice")]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let fixture = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bin/tests/fixtures/argv/aviso_permissao.txt"),
+    )
+    .unwrap();
+    assert_eq!(out.stdout, fixture);
+}
+
+#[test]
+fn bridge_claude_conversation_file_prints_the_path_and_a_line_break() {
+    let out = bridge_claude(&[
+        os("conversation-file"),
+        std::ffi::OsStr::from_bytes(b"/cfg\xff/"),
+        os("/home/u/meu_proj.v2/a b é"),
+        os("0f8e-11"),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        b"/cfg\xff//projects/-home-u-meu-proj-v2-a-b--/0f8e-11.jsonl\n"
+    );
+}
+
+#[test]
+fn bridge_claude_conversation_latest_follows_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("cfg/projects/-proj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let a = "0000000a-0000-4000-8000-00000000000a";
+    let b = "0000000b-0000-4000-8000-00000000000b";
+    std::fs::write(
+        folder.join(format!("{a}.jsonl")),
+        format!(
+            "{{\"type\":\"continued-in\",\"sessionId\":\"{a}\",\"continuedInSessionId\":\"{b}\"}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(folder.join(format!("{b}.jsonl")), "{}\n").unwrap();
+    let cfg = dir.path().join("cfg");
+    for (session, expected) in [(a, b), (b, b), ("nao-existe", "nao-existe")] {
+        let out = bridge_claude(&[
+            os("conversation-latest"),
+            cfg.as_os_str(),
+            os("/proj"),
+            os(session),
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{session}");
+        assert!(out.stderr.is_empty(), "{session}");
+        assert_eq!(out.stdout, format!("{expected}\n").as_bytes(), "{session}");
+    }
+}
+
+#[test]
+fn bridge_claude_conversation_cwd_prints_the_cwd_or_an_empty_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("c.jsonl");
+    std::fs::write(&file, b"{\"x\":1}\n{\"cwd\":\"/home/u/\xc3\xa9 x\"}\n").unwrap();
+    let out = bridge_claude(&[os("conversation-cwd"), file.as_os_str()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(out.stdout, b"/home/u/\xc3\xa9 x\n");
+    for unknown in [
+        dir.path().join("nao existe.jsonl"),
+        dir.path().to_path_buf(),
+    ] {
+        let out = bridge_claude(&[os("conversation-cwd"), unknown.as_os_str()]);
+        assert_eq!(out.status.code(), Some(0), "{unknown:?}");
+        assert!(out.stderr.is_empty(), "{unknown:?}");
+        assert_eq!(out.stdout, b"\n", "{unknown:?}");
+    }
+}
+
+#[test]
+fn a_wrong_use_of_the_claude_piece_exits_with_2() {
+    for args in [
+        &[][..],
+        &["settings", "x"],
+        &["permission-notice", "x"],
+        &["conversation-file", "/c", "/d"],
+        &["conversation-file", "/c", "/d", "s", "x"],
+        &["conversation-latest", "/c", "/d"],
+        &["conversation-latest", "/c", "/d", "s", "x"],
+        &["conversation-cwd"],
+        &["conversation-cwd", "/a", "/b"],
+        &["other"],
+        &["Settings"],
+    ] {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| os(a)).collect();
+        let out = bridge_claude(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("Erro: uso interno do nick: ") && stderr.contains("__bridge claude"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+}
+
+/// An output of the piece `claude` that can't be written is an error, never a silent 0: the
+/// launcher (`$(...) || exit 1`) never opens claude without the rules or the notice.
+#[test]
+fn a_claude_output_that_cant_be_written_exits_with_1_and_the_error() {
+    for args in [
+        &["settings"][..],
+        &["permission-notice"],
+        &["conversation-file", "/c", "/d", "s"],
+        &["conversation-latest", "/c", "/d", "s"],
+        &["conversation-cwd", "/nao/existe"],
+    ] {
+        let mut full = vec![os("__bridge"), os("claude")];
+        full.extend(args.iter().map(|a| os(a)));
+        let out = bridge_to_full(&full, &[]);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.starts_with("Erro: não consegui escrever a saída: ") && err.ends_with(".\n"),
+            "{args:?}: {err:?}"
+        );
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err:?}");
+    }
+}

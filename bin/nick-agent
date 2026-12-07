@@ -3,9 +3,11 @@
 # nick-agent: opens the claude of one agent of the nick shell (NS-33, NS-35) in the project of the
 # cwd, with the prompt of an auto_scrum stage, by the same path as the old command-line script of
 # the auto_scrum (removed in the NS-75; see ABOUT.md): the project config (.nick/nick.conf of the
-# cwd, through lib/config/), jail_check, claude_settings_load, claude_permission_notice,
-# jail_agent_notice and jail_exec of lib/, and the prompt assembly of the nick binary (NS-78:
-# `nick __bridge prompt ...`, prompt.rs, in the place of the old auto_scrum/prompt.sh). The nick
+# cwd, through lib/config/), jail_check, jail_agent_notice and jail_exec of lib/, the prompt
+# assembly of the nick binary (NS-78: `nick __bridge prompt ...`, prompt.rs, in the place of the old
+# auto_scrum/prompt.sh), and the claude rules, the instruction not to work around a refusal and the
+# reading of the conversations of the nick binary too (NS-79: `nick __bridge claude ...`,
+# src/claude/, in the place of the old lib/claude/). The nick
 # shell runs it as `bash <absolute path of this script> ...` with the cwd at the project: --check
 # and --render outside the PTY, then the launch in it.
 #   nick-agent --check
@@ -48,61 +50,65 @@
 #       jail_print_status and jail_exec of claude with the argv of the old script plus --session-id
 #       and --name: the deny/ask rules, --permission-mode auto only with --type development, one
 #       --append-system-prompt, always (NS-41), with the instruction not to work around a refused
-#       command (claude_permission_notice) and, only with the jail on, a blank line and the jail
-#       notice, --session-id, --name and the content of <file> (the log of --render) as the last
-#       argument.
+#       command (`nick __bridge claude permission-notice`) and, only with the jail on, a blank line
+#       and the jail notice, --session-id, --name and the content of <file> (the log of --render) as
+#       the last argument.
 #   nick-agent --resume <uuid> --name <name> --stage <stage> [--opened-id <id>]
 #              (--ticket-id <id> | --epic-id <id>) [--no-jail]
 #       (NS-39) resumes the conversation <uuid> of a stopped agent, by the same path as the launch
 #       (the same checks, config_dir_prepare, jail_print_status and jail_exec, with the config of
 #       now): claude --settings <rules> [--permission-mode auto only with --stage development]
 #       --append-system-prompt <notice> --resume <uuid> --name <name>, with no prompt. The notice
-#       always starts with claude_permission_notice (NS-41); then, each after a blank line, the jail
-#       one (only with the jail on) and, when --opened-id (the ticket key the agent was opened with)
-#       differs from --ticket-id (the key of now), the notice of the bridge (`nick __bridge prompt
-#       resume-notice`): the folder of the ticket changed. The stage, and not the type, because the
-#       type of an agent is not stored. An agent of an epic (NS-40) gets --epic-id in the place of
-#       --ticket-id (exactly one of the two), and the notice of an epic. --no-jail (NS-57, a flag
-#       with no value, only here) turns the jail off for this opening only: the checks run the same,
-#       jail_check with the JAIL_ENABLED of the project included (a broken jail still fails: it is
-#       an explicit choice of the operator, not a fallback), and only after them JAIL_ENABLED
-#       becomes "false", so jail_print_status says off, there is no jail notice and jail_exec runs
-#       claude directly. There is no flag that turns the jail on: resuming without --no-jail follows
-#       the config. With the jail off in the project it changes nothing.
+#       always starts with the instruction of the NS-41 (`nick __bridge claude permission-notice`);
+#       then, each after a blank line, the jail one (only with the jail on) and, when --opened-id
+#       (the ticket key the agent was opened with) differs from --ticket-id (the key of now), the
+#       notice of the bridge (`nick __bridge prompt resume-notice`): the folder of the ticket
+#       changed. The stage, and not the type, because the type of an agent is not stored. An agent
+#       of an epic (NS-40) gets --epic-id in the place of --ticket-id (exactly one of the two), and
+#       the notice of an epic. --no-jail (NS-57, a flag with no value, only here) turns the jail off
+#       for this opening only: the checks run the same, jail_check with the JAIL_ENABLED of the
+#       project included (a broken jail still fails: it is an explicit choice of the operator, not a
+#       fallback), and only after them JAIL_ENABLED becomes "false", so jail_print_status says off,
+#       there is no jail notice and jail_exec runs claude directly. There is no flag that turns the
+#       jail on: resuming without --no-jail follows the config. With the jail off in the project it
+#       changes nothing.
 #   nick-agent --has-conversation <uuid>
 #       (NS-39) whether claude keeps the conversation <uuid> of a session run with the cwd at this
-#       project (claude_conversation_file of lib/claude/, under ${CLAUDE_CONFIG_DIR:-$HOME/.claude}),
-#       always with exit 0: without the file, exactly one line, conversation=false; with it,
-#       conversation=true and then session=<the last session of the chain> (NS-50: claude may go on
-#       with the conversation in another session, and claude_conversation_latest follows the
-#       continued-in records; <uuid> itself when there is no chain or the file is unreadable). It
-#       needs no config, launches nothing and writes nothing.
+#       project (`nick __bridge claude conversation-file`, under
+#       ${CLAUDE_CONFIG_DIR:-$HOME/.claude}), always with exit 0: without the file, exactly one
+#       line, conversation=false; with it, conversation=true and then session=<the last session of
+#       the chain> (NS-50: claude may go on with the conversation in another session, and `nick
+#       __bridge claude conversation-latest` follows the continued-in records; <uuid> itself when
+#       there is no chain or the file is unreadable). It needs no config, launches nothing and
+#       writes nothing; it needs NICK_BIN (NS-79).
 #   nick-agent --link-check <uuid>
 #       (NS-62) whether the conversation <uuid> of a claude opened out of the nick can be linked to
-#       an agent of this project, always with exit 0 and one of these answers: link=missing (no
-#       file of <uuid> in the claude folder of this project, claude_conversation_file);
-#       link=unknown-cwd (the cwd claude wrote in it can't be read without decoding JSON,
-#       claude_conversation_cwd); link=other-cwd and then cwd=<the cwd written, as it is> (the
+#       an agent of this project, always with exit 0 and one of these answers: link=missing (no file
+#       of <uuid> in the claude folder of this project, `__bridge claude conversation-file`);
+#       link=unknown-cwd (the cwd claude wrote in it can't be read without decoding JSON, `__bridge
+#       claude conversation-cwd`); link=other-cwd and then cwd=<the cwd written, as it is> (the
 #       conversation was opened in another folder: two projects may share a claude folder, as
 #       /x/meu_app and /x/meu-app do, so finding the file proves nothing); or link=ok, then
-#       session=<the last session of the chain, claude_conversation_latest, NS-50> and age=<seconds
-#       since the file of that session changed, 0 when it is in the future>. The cwd is compared
-#       byte by byte with pwd -P, and checked in the file of <uuid>. <uuid> must be a lowercase
-#       UUID (it becomes a file name); anything else is a usage error. A date of the file that can't
-#       be read is an error (stderr, exit 1). It needs no config, launches nothing and writes
-#       nothing.
+#       session=<the last session of the chain, `__bridge claude conversation-latest`, NS-50> and
+#       age=<seconds since the file of that session changed, 0 when it is in the future>. The cwd is
+#       compared byte by byte with pwd -P, and checked in the file of <uuid>. <uuid> must be a
+#       lowercase UUID (it becomes a file name); anything else is a usage error. A date of the file
+#       that can't be read is an error (stderr, exit 1). It needs no config, launches nothing and
+#       writes nothing; it needs NICK_BIN (NS-79).
 # The UUID format is not checked here, except by --link-check (claude checks it; the nick always
 # generates a valid one).
 # There is no variable that swaps this script nor any part of the launch: the shell finds it by a
 # path fixed at build time, and this is the path that guarantees the jail and the rules.
 # NICK_BIN (NS-77) is the path of the nick binary, which reads the project config
-# (`nick __bridge config ...`, lib/config/bridge.sh) and, since the NS-78, checks the ID and
-# builds the prompt (`nick __bridge prompt ...`). The nick always sets it, over any inherited
-# value, so in real use it swaps nothing; whoever runs this script by hand with another NICK_BIN
-# already controls the machine. It is removed from the environment at the start (it never reaches
-# claude nor ai-jail), and only the modes that read the config need it: without it (empty,
-# relative or not executable) they exit with 1 and an error on stderr (--render and --resume
-# before even the check of the ID).
+# (`nick __bridge config ...`, lib/config/bridge.sh), since the NS-78 checks the ID and builds the
+# prompt (`nick __bridge prompt ...`), and since the NS-79 holds the claude rules, the instruction
+# of the NS-41 and the reading of the conversations (`nick __bridge claude ...`). The nick always
+# sets it, over any inherited value, so in real use it swaps nothing; whoever runs this script by
+# hand with another NICK_BIN already controls the machine. It is removed from the environment at
+# the start (it never reaches claude nor ai-jail), and every mode but --jail-requirements needs
+# it: without it (empty, relative or not executable) they exit with 1 and an error on stderr
+# (--render and --resume before even the check of the ID; --has-conversation and --link-check
+# after the check of their arguments).
 set -euo pipefail
 
 # The nick binary (NICK_BIN), out of the environment from here on.
@@ -121,8 +127,6 @@ source "$SCRIPT_DIR/../lib/config/keys.sh"
 source "$SCRIPT_DIR/../lib/config/bridge.sh"
 # shellcheck source=SCRIPTDIR/../lib/jail/jail.sh
 source "$SCRIPT_DIR/../lib/jail/jail.sh"
-# shellcheck source=SCRIPTDIR/../lib/claude/claude.sh
-source "$SCRIPT_DIR/../lib/claude/claude.sh"
 
 # The keys of the config (lib/config/keys.sh). A bad registration stops the script on load
 # (set -e): it is a programming error.
@@ -151,8 +155,8 @@ JAIL_ENABLED=""
 JAIL_CLIPBOARD=""
 JAIL_FORWARD_PORTS=""
 JAIL_ALLOW_HOSTS=""
-# The content of lib/claude/permissions.json (claude_settings_load). Never CLAUDE_*: Claude Code
-# reads CLAUDE_* from the environment.
+# The claude rules, from the binary (`nick __bridge claude settings`, NS-79). Never CLAUDE_*: Claude
+# Code reads CLAUDE_* from the environment.
 NICK_CLAUDE_SETTINGS=""
 # The extra hosts of the jail: the MCPs (jail_mcp_hosts) and then JAIL_ALLOW_HOSTS.
 AGENT_JAIL_HOSTS=""
@@ -172,7 +176,8 @@ usage_error() {
 
 # require_nick_bin: the nick binary (AGENT_NICK_BIN, NS-77) must be an absolute path of an
 # executable file; otherwise the error on stderr and exit 1. Before the first call of the bridge:
-# in load_config and, since the NS-78, in the check of the ID (check_jira_id).
+# in load_config, since the NS-78 in the check of the ID (check_jira_id) and, since the NS-79, in
+# --has-conversation and --link-check.
 require_nick_bin() {
   case "$AGENT_NICK_BIN" in
     /*) ;;
@@ -217,14 +222,23 @@ load_config() {
 
 # load_and_check: the checks of every mode, in order — load_config (the old .nick.conf, the cwd
 # config and its reading), jail_check (the config of the cwd is always the team's shared one)
-# and claude_settings_load. Any failure exits with 1, with the message of the lib on stderr.
+# and the claude rules (`nick __bridge claude settings`, NS-79; the $(...) drops the final line
+# breaks, as the old $(cat) did). Any failure exits with 1, with the message on stderr: a bridge
+# that fails keeps its own stderr, never another message; a bridge that gives only whitespace
+# gives the error of the rules (decision A1 of the NS-79: in the binary they can't be empty, the
+# build breaks). The path of the binary goes to the terminal, so control characters become "?".
 load_and_check() {
   local cwd_config
   load_config
   cwd_config="$(config_cwd_file)"
   AGENT_JAIL_HOSTS="$(jail_mcp_hosts "$JIRA_ENABLED" "$SENTRY_ENABLED") $JAIL_ALLOW_HOSTS"
   jail_check "$JAIL_ENABLED" "$JAIL_CLIPBOARD" "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS" "$cwd_config" "true" || exit 1
-  claude_settings_load NICK_CLAUDE_SETTINGS || exit 1
+  NICK_CLAUDE_SETTINGS="$("$AGENT_NICK_BIN" __bridge claude settings)" || exit 1
+  if [ -z "${NICK_CLAUDE_SETTINGS//[[:space:]]/}" ]; then
+    echo "Erro: regras de permissão do Claude Code não encontradas ou ilegíveis: ${AGENT_NICK_BIN//[[:cntrl:]]/?} __bridge claude settings" >&2
+    echo "O nick não abre o claude sem essas regras." >&2
+    exit 1
+  fi
 }
 
 # type_known <type>: whether <type> is one of AGENT_TYPES.
@@ -385,7 +399,8 @@ launch_mode() {
 # resume, NS-39), after load_and_check: claude by jail_exec with the rules inline, auto mode only
 # in the Development stage (ABOUT.md, "Modo auto só na etapa de Desenvolvimento"; the key of the
 # type and of the stage is the same, development), one --append-system-prompt, always (NS-41),
-# with the instruction not to work around a refused command (claude_permission_notice), then the
+# with the instruction not to work around a refused command (`nick __bridge claude
+# permission-notice`, NS-79; the $(...) drops its final line break), then the
 # jail notice (only with the jail on) and <notice> (when not empty), each after a blank line, and
 # [args]. Never returns (jail_exec ends with exec).
 exec_claude() {
@@ -393,7 +408,7 @@ exec_claude() {
   shift 2
   claude_args=(--settings "$NICK_CLAUDE_SETTINGS")
   [ "$type" = "development" ] && claude_args+=(--permission-mode auto)
-  notice="$(claude_permission_notice)"
+  notice="$("$AGENT_NICK_BIN" __bridge claude permission-notice)" || exit 1
   if [ "$JAIL_ENABLED" = "true" ]; then
     notice+=$'\n\n'"$(jail_agent_notice "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS")"
   fi
@@ -481,31 +496,34 @@ resume_mode() {
   exec_claude "$stage" "$notice" --resume "$session_id" --name "$name"
 }
 
-# has_conversation_mode <uuid>: the --has-conversation mode (see the header). The locale is UTF-8
-# here (C.UTF-8, whatever the one of the nick), so an accented letter of the cwd is one "-", as
-# claude does (lib/claude/claude.sh: claude_conversation_file).
+# has_conversation_mode <uuid>: the --has-conversation mode (see the header), by the bridge
+# (`nick __bridge claude conversation-file` and `conversation-latest`, NS-79), which always replaces
+# by character as under a UTF-8 locale (an accented letter of the cwd is one "-", as claude does).
+# The C.UTF-8 below changes nothing for the binary since then (kept until the R5).
 has_conversation_mode() {
   local LC_ALL=C.UTF-8 file="" config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" dir="" latest=""
   if [ "$#" -ne 1 ] || [ -z "$1" ]; then
     usage_error "informe o --has-conversation <uuid> (não vazio), sem outros argumentos."
   fi
+  require_nick_bin
   dir="$(pwd -P)"
-  claude_conversation_file "$config_dir" "$dir" "$1" file
+  file="$("$AGENT_NICK_BIN" __bridge claude conversation-file "$config_dir" "$dir" "$1")" || exit 1
   if [ ! -f "$file" ]; then
     echo "conversation=false"
     return 0
   fi
   # NS-50: the session the conversation went on in (the chain of continued-in records).
-  claude_conversation_latest "$config_dir" "$dir" "$1" latest
+  latest="$("$AGENT_NICK_BIN" __bridge claude conversation-latest "$config_dir" "$dir" "$1")" || exit 1
   echo "conversation=true"
   echo "session=$latest"
 }
 
 # link_check_mode <uuid>: the --link-check mode (see the header), in the mold of
-# has_conversation_mode: the locale is UTF-8 (the folder of claude, claude_conversation_file), no
-# load_and_check (no config) and nothing written. The UUID is checked as claude_conversation_latest
-# checks the next hop (lowercase 8-4-4-4-12 hex, grep -Eqx under LC_ALL=C), and its length too, so a
-# value with a line break never passes by one of its lines.
+# has_conversation_mode: the bridge for the folder of claude, the cwd and the chain (NS-79), no
+# load_and_check (no config) and nothing written. The UUID is checked as the chain
+# (`__bridge claude conversation-latest`) checks the next hop (lowercase 8-4-4-4-12 hex, grep -Eqx
+# under LC_ALL=C), and its length too, so a value with a line break never passes by one of its
+# lines.
 link_check_mode() {
   local LC_ALL=C.UTF-8 file="" config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" dir="" cwd="" latest="" latest_file=""
   local now="" mtime="" age=0
@@ -513,13 +531,14 @@ link_check_mode() {
     ! printf '%s\n' "$1" | LC_ALL=C grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'; then
     usage_error "informe o --link-check <uuid> (um UUID minúsculo), sem outros argumentos."
   fi
+  require_nick_bin
   dir="$(pwd -P)"
-  claude_conversation_file "$config_dir" "$dir" "$1" file
+  file="$("$AGENT_NICK_BIN" __bridge claude conversation-file "$config_dir" "$dir" "$1")" || exit 1
   if [ ! -f "$file" ]; then
     echo "link=missing"
     return 0
   fi
-  claude_conversation_cwd "$file" cwd
+  cwd="$("$AGENT_NICK_BIN" __bridge claude conversation-cwd "$file")" || exit 1
   if [ -z "$cwd" ]; then
     echo "link=unknown-cwd"
     return 0
@@ -531,8 +550,8 @@ link_check_mode() {
   fi
   # NS-50: the session the conversation went on in, which is the one to be resumed, so its file
   # gives the age.
-  claude_conversation_latest "$config_dir" "$dir" "$1" latest
-  claude_conversation_file "$config_dir" "$dir" "$latest" latest_file
+  latest="$("$AGENT_NICK_BIN" __bridge claude conversation-latest "$config_dir" "$dir" "$1")" || exit 1
+  latest_file="$("$AGENT_NICK_BIN" __bridge claude conversation-file "$config_dir" "$dir" "$latest")" || exit 1
   now="$(date +%s)"
   mtime="$(stat -c %Y -- "$latest_file" 2> /dev/null)" || mtime=""
   case "$mtime" in

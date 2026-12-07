@@ -163,6 +163,7 @@ assert_eq "755" "$(mode_of "$prefix/share/nick/bin/nick-agent")" "bin/nick-agent
 assert_eq "755" "$(mode_of "$prefix/share/nick/bin/nick-init")" "bin/nick-init com 0755"
 assert_eq "644" "$(mode_of "$prefix/share/nick/lib/config/config.sh")" "lib com 0644"
 assert_not_exists "$prefix/share/nick/auto_scrum" "NS-78: nada do auto_scrum/ no share/nick/ (os templates estão no binário)"
+assert_not_exists "$prefix/share/nick/lib/claude" "NS-79: nada da lib/claude/ no share/nick/ (as regras estão no binário)"
 assert_eq "644" "$(mode_of "$prefix/share/nick/.nick-install")" "manifesto com 0644"
 assert_eq "true" "$(cmp -s "$FAKE_NICK" "$prefix/bin/nick" && echo true || echo false)" "bin/nick é o binário dado"
 assert_eq "true" "$(cmp -s "$ROOT_DIR/bin/nick-agent" "$prefix/share/nick/bin/nick-agent" && echo true || echo false)" "bin/nick-agent é o do checkout"
@@ -413,6 +414,26 @@ assert_not_exists "$prefix/share/nick/auto_scrum/prompt.sh" "reinstalar por cima
 assert_not_exists "$prefix/share/nick/auto_scrum" "reinstalar por cima da antiga: a pasta auto_scrum/ saiu (vazia)"
 assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga: a árvore é a da regra"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "auto_scrum" "reinstalar por cima da antiga: o manifesto novo não lista o auto_scrum/"
+
+echo "== install por cima de uma instalação de antes do NS-79: a lib/claude/ sai do share/nick/ =="
+# A instalação antiga levava a lib/claude/claude.sh e o permissions.json; o manifesto dela os lista,
+# e o remove_installed da reinstalação os apaga (e a pasta que ficou vazia).
+case_dir="$TEST_TMP/reinstall_ns79"
+prefix="$case_dir/p"
+run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
+mkdir -p "$prefix/share/nick/lib/claude"
+for file in claude.sh permissions.json; do
+  echo "velho" > "$prefix/share/nick/lib/claude/$file"
+  echo "share/nick/lib/claude/$file" >> "$prefix/share/nick/.nick-install"
+done
+assert_exists "$prefix/share/nick/lib/claude/claude.sh" "guarda: a instalação antiga tem a lib/claude/claude.sh"
+run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
+assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da antiga (NS-79): sai com 0"
+assert_not_exists "$prefix/share/nick/lib/claude/claude.sh" "reinstalar por cima da antiga (NS-79): o claude.sh saiu"
+assert_not_exists "$prefix/share/nick/lib/claude" "reinstalar por cima da antiga (NS-79): a pasta lib/claude/ saiu (vazia)"
+assert_exists "$prefix/share/nick/lib/jail/jail.sh" "reinstalar por cima da antiga (NS-79): as outras libs ficam"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-79): a árvore é a da regra"
+assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "lib/claude" "reinstalar por cima da antiga (NS-79): o manifesto novo não lista a lib/claude/"
 
 echo "== nunca chama o sudo =="
 assert_not_exists "$SUDO_MARKER" "o sudo falso nunca foi chamado em nenhum caso"

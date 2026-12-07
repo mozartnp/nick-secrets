@@ -31,6 +31,16 @@
 //!   In `render`, `resume-notice` and `logs-dir`, a stdout that can't be written (a full disk, an
 //!   I/O error) gives `Erro: não consegui escrever a saída: <reason>.` on stderr and exit 1, never
 //!   a silent 0 (`write_out`).
+//! - `__bridge claude ...` (NS-79): the piece of Claude Code (src/claude/), in the place of the old
+//!   lib/claude/ of bash. Each operation prints on stdout, as bytes, and exits 0, or 1 when the
+//!   stdout can't be written (`write_out`):
+//!   - `settings`: the rules (`claude::SETTINGS`) as they are;
+//!   - `permission-notice`: the instruction of the NS-41 (`claude::permission_notice`);
+//!   - `conversation-file <config_dir> <dir> <session>`: the path and a line break;
+//!   - `conversation-latest <config_dir> <dir> <session>`: the last session of the chain and a line
+//!     break;
+//!   - `conversation-cwd <file>`: the cwd and a line break, or only the line break when it is
+//!     unknown.
 //!
 //! Called by `handle_args` of main.rs before anything of the TUI (no database, no state dir).
 
@@ -40,6 +50,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::ExitCode;
 
+use crate::claude;
 use crate::config::{self, Legacy};
 use crate::prompt::{self, Answers, Flags, Holder};
 use crate::stages::StageType;
@@ -48,8 +59,11 @@ use crate::tickets;
 /// The usage of the bridge, in the internal error.
 const USAGE: &str = "esperado __bridge config load <arquivo>, __bridge config legacy-check \
      <diretório>, __bridge prompt render <tipo> <opções>, __bridge prompt jira-id-valid <id>, \
-     __bridge prompt resume-notice <antigo> <novo> ticket|epic, __bridge prompt logs-dir ou \
-     __bridge prompt legacy-plan <id>.";
+     __bridge prompt resume-notice <antigo> <novo> ticket|epic, __bridge prompt logs-dir, \
+     __bridge prompt legacy-plan <id>, __bridge claude settings, __bridge claude \
+     permission-notice, __bridge claude conversation-file <config> <diretório> <sessão>, \
+     __bridge claude conversation-latest <config> <diretório> <sessão> ou __bridge claude \
+     conversation-cwd <arquivo>.";
 
 /// The options of `prompt render`, all required.
 const RENDER_OPTIONS: [&str; 12] = [
@@ -95,11 +109,7 @@ pub fn run(args: &[OsString]) -> ExitCode {
         }
         [b"prompt", b"logs-dir"] => {
             match prompt::logs_dir(std::env::var_os("NICK_PROMPT_LOGS_DIR").as_deref()) {
-                Ok(dir) => {
-                    let mut line = dir.into_os_string().into_vec();
-                    line.push(b'\n');
-                    write_out(&line)
-                }
+                Ok(dir) => write_line(dir.into_os_string()),
                 Err(message) => {
                     write_err(format!("{message}\n").as_bytes());
                     ExitCode::FAILURE
@@ -111,8 +121,35 @@ pub fn run(args: &[OsString]) -> ExitCode {
             write_err(&prompt::legacy_plan_warnings(Path::new("."), id));
             ExitCode::SUCCESS
         }
+        [b"claude", b"settings"] => write_out(claude::SETTINGS.as_bytes()),
+        [b"claude", b"permission-notice"] => write_out(claude::permission_notice().as_bytes()),
+        [b"claude", b"conversation-file", config_dir, dir, session] => {
+            let file = claude::conversation_file(
+                OsStr::from_bytes(config_dir),
+                OsStr::from_bytes(dir),
+                OsStr::from_bytes(session),
+            );
+            write_line(file.into_os_string())
+        }
+        [b"claude", b"conversation-latest", config_dir, dir, session] => {
+            write_line(claude::conversation_latest(
+                OsStr::from_bytes(config_dir),
+                OsStr::from_bytes(dir),
+                OsStr::from_bytes(session),
+            ))
+        }
+        [b"claude", b"conversation-cwd", file] => write_line(
+            claude::conversation_cwd(Path::new(OsStr::from_bytes(file))).unwrap_or_default(),
+        ),
         _ => usage_error(),
     }
+}
+
+/// `value` and a line break, by `write_out`.
+fn write_line(value: OsString) -> ExitCode {
+    let mut line = value.into_vec();
+    line.push(b'\n');
+    write_out(&line)
 }
 
 /// A wrong use of the bridge: the internal error, exit 2.

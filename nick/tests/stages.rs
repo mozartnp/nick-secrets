@@ -16,7 +16,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -100,8 +99,10 @@ fn captured(scenario: &str, kind: StageType) -> Vec<u8> {
 /// the literal skeleton (captured from the removed script,
 /// .nick/docs/NS-75/literais_capturados.txt) of bin/tests/fixtures/argv/, the same files of
 /// bin/tests/test_nick_agent.sh, one argument per line, with its markers replaced — `<regras>`
-/// (lib/claude/permissions.json), `<aviso>` (`claude_permission_notice` of lib/claude/) and
-/// `<prompt>` (the log, without its final line breaks, as the `$(cat)` of the launcher).
+/// (nick/src/claude/permissions.json, read from the disk), `<aviso>` (the instruction of the NS-41
+/// captured from the old bash library, bin/tests/fixtures/argv/aviso_permissao.txt, NS-79: never
+/// the Rust checked against itself) and `<prompt>` (the log, without its final line breaks, as the
+/// `$(cat)` of the launcher).
 fn expected_argv(kind: StageType, log: &Path) -> String {
     let file = if kind == StageType::Development {
         "bin/tests/fixtures/argv/claude_development.txt"
@@ -110,17 +111,9 @@ fn expected_argv(kind: StageType, log: &Path) -> String {
     };
     let skeleton = fs::read_to_string(repo(file)).unwrap();
     assert!(skeleton.contains("<prompt>"), "{file}: {skeleton:?}");
-    let rules = fs::read_to_string(repo("lib/claude/permissions.json")).unwrap();
-    let notice = Command::new("bash")
-        .arg("-c")
-        .arg("source \"$1\"; claude_permission_notice")
-        .arg("notice")
-        .arg(repo("lib/claude/claude.sh"))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(notice.status.success());
-    let notice = String::from_utf8(notice.stdout).unwrap();
+    let rules = fs::read_to_string(repo("nick/src/claude/permissions.json")).unwrap();
+    let notice = fs::read_to_string(repo("bin/tests/fixtures/argv/aviso_permissao.txt")).unwrap();
+    assert!(notice.starts_with("Regras de permissão"), "{notice:?}");
     let prompt = fs::read_to_string(log).unwrap();
     skeleton
         .lines()

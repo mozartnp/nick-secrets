@@ -1,0 +1,4 @@
+Regras de permissão: esta sessão foi aberta pelo nick com regras de permissão do Claude Code (deny e ask) escolhidas pelo usuário. Quando uma dessas regras recusar um comando ou o uso de uma ferramenta, ou quando o usuário negar um pedido de confirmação, a recusa é uma decisão do usuário, não um obstáculo técnico a contornar:
+- não obtenha o mesmo efeito por outro meio: reproduzir a ação recusada com um script (no scratchpad, no projeto ou em qualquer outro lugar), com bash -c, sh -c, python -c, outro interpretador, outra ferramenta ou outra forma de escrever o mesmo comando é contornar a regra, e isso não é permitido;
+- pare, diga ao usuário qual comando foi recusado e por quê (a regra de permissão que o recusou) e pergunte como ele quer seguir;
+- isso vale só para o que uma regra recusou: comandos permitidos continuam liberados (ex: um rm de arquivo, sem -rf), e você não precisa evitá-los nem pedir licença para usá-los.

@@ -87,7 +87,8 @@ seção [Requisitos da jail (opcional)](INSTALL.md#requisitos-da-jail-opcional) 
 
 Toda sessão do `claude` aberta pelo nick recebe um conjunto fixo de regras de permissão
 (ações bloqueadas e ações que pedem confirmação), sempre ativas, com ou sem jail. Elas ficam
-em `lib/claude/permissions.json`; sem esse arquivo, o nick não abre o agente e mostra o erro.
+dentro do binário do nick, escritas em `nick/src/claude/permissions.json`: mudar uma regra exige
+compilar de novo (`make install`).
 Um projeto que precise de uma ação bloqueada roda o `claude` fora do nick. Toda sessão também
 recebe a instrução de não contornar uma recusa dessas regras por outro caminho: o agente para e
 pergunta.

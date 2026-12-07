@@ -1184,6 +1184,12 @@ checagens.
 
 ## Código compartilhado entre ferramentas (`lib/`)
 
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): a `lib/claude/` saiu inteira, com a
+> suíte `lib/tests/test_claude.sh`. As regras (`nick/src/claude/permissions.json`, embutidas no
+> binário), a instrução do NS-41 e a leitura das conversas são Rust (`nick/src/claude/`), e o
+> `bin/nick-agent` as pede pela ponte (`nick __bridge claude ...`). Hoje a `lib/` tem duas
+> bibliotecas: `lib/config/` e `lib/jail/`. O que esta seção diz da `lib/claude/` é histórico.
+
 > **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): a `lib/config/`
 > ganhou o `bridge.sh`, o lado bash da ponte (temporário, até a R5). Ele segue as regras da
 > biblioteca e, como o leitor fazia, escreve com `printf -v` só as globais das chaves registradas.
@@ -2099,6 +2105,14 @@ credential helper do git. A detecção da versão do ai-jail saiu desta lista no
 
 ## Regras de deny/ask do Claude Code (`lib/claude/`)
 
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): as regras não mudaram, mas o arquivo
+> mudou de lugar, de `lib/claude/permissions.json` para `nick/src/claude/permissions.json`, e vai
+> embutido no binário (`include_str!`). Mudar uma regra exige recompilar (`make install`). O arquivo
+> ausente ou vazio quebra a compilação, em vez de dar o erro em execução. O launcher pega o conteúdo
+> por `nick __bridge claude settings`; uma ponte que falha ou devolve vazio sai com 1, sem lançar
+> nada. O formato e as regras obrigatórias são conferidos em `nick/tests/claude.rs`, com o
+> `serde_json` só como dev-dependency (sem `jq` nem `python3`).
+
 A jail isola a máquina, mas não protege o próprio repositório (`git reset --hard`, `git
 clean`), o remote (`git push --force`) nem impede commit ou push sem revisão; e é opt-in.
 Toda sessão do `claude` aberta pelo nick, em todas as etapas, com ou sem jail, recebe um
@@ -2203,6 +2217,12 @@ regras por projeto; hooks; regras de rede/MCP; `lib/ai/`; mudar `lib/config/conf
 `lib/jail/jail.sh`; qualquer dependência nova em runtime.
 
 ### Instrução de não contornar uma recusa (NS-41)
+
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): a fonte única do texto passou a ser
+> `nick/src/claude/mod.rs` (`permission_notice()`), entregue ao launcher por
+> `nick __bridge claude permission-notice`. O texto não mudou: ele foi capturado da lib bash em
+> `bin/tests/fixtures/argv/aviso_permissao.txt`, o oráculo dos testes. A guarda de cópias está em
+> `nick/tests/agent.rs`.
 
 **O problema.** As regras casam pelo texto do comando (acima). Quando uma delas recusava um
 comando (ex: `rm -rf`), o agente costumava refazer a mesma ação por outro caminho (um script no
@@ -4145,6 +4165,11 @@ estão em `.nick/docs/NS-38/telas/`.
 
 ## Rust no projeto: retomar e arquivar agentes (NS-39)
 
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): o `claude_conversation_file` virou
+> `claude::conversation_file` (`nick/src/claude/`), chamado pelo launcher por
+> `nick __bridge claude conversation-file`. O layout é o mesmo. O `--has-conversation` passou a
+> exigir o `NICK_BIN`.
+
 > **Mudou no NS-68** (seção "Rust no projeto: apagar um agente (NS-68)"): o "apagar agentes de
 > vez", fora do escopo aqui, passou a existir. A tecla `Delete` apaga um agente vivo, parado ou
 > arquivado **só do nick** (a linha de `agents`; a conversa do `claude` fica), com duas
@@ -4915,6 +4940,11 @@ nunca com o trap. Um modo novo do `claude` falso que precise terminar no Ctrl+C 
 as flags do kitty além da 1, um protocolo de teclado no terminal embutido e o `modifyOtherKeys`.
 
 ## Rust no projeto: retomada segue a troca de sessão do claude (NS-50)
+
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): o `claude_conversation_latest` virou
+> `claude::conversation_latest` (`nick/src/claude/`, `nick __bridge claude conversation-latest`),
+> com as mesmas regras, conferidas por paridade. Ele lê o arquivo em streaming e repete o que o GNU
+> grep fazia com um arquivo "binário" (NUL ou UTF-8 inválido).
 
 Bug do épico NS-28. O nick retomava um agente por `claude --resume <session_id>` (NS-39), mas o
 `claude` pode continuar a conversa **noutra sessão**, e aí a retomada abria a conversa antiga.
@@ -6857,6 +6887,10 @@ transferência, e a ajuda da árvore, das Configurações e dos diálogos.
 
 ## Rust no projeto: vincular sessão existente (NS-62)
 
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): o `claude_conversation_cwd` virou
+> `claude::conversation_cwd` (`nick/src/claude/`, `nick __bridge claude conversation-cwd`), com as
+> mesmas regras, conferidas por paridade. O `--link-check` passou a exigir o `NICK_BIN`.
+
 > **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
 > (NS-67)"): a colagem do ID chega inteira (`Event::Paste`), com o bracketed paste ligado fora do
 > agente: cada quebra de linha vira um espaço no campo, que o `trim_read` tira nas pontas. O `\n`
@@ -8019,6 +8053,11 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
 
 ## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
 
+> **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): a ponte ganhou a peça `claude`
+> (`settings`, `permission-notice`, `conversation-file`, `conversation-latest` e
+> `conversation-cwd`). O `--has-conversation` e o `--link-check` passaram a exigir o `NICK_BIN`,
+> depois da validação dos argumentos. Hoje só o `--jail-requirements` funciona sem ele.
+
 > **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): a ponte ganhou a
 > peça `prompt` (`render`, `jira-id-valid`, `resume-notice`, `logs-dir` e `legacy-plan`), chamada
 > direto do `bin/nick-agent`, sem um `lib/<peça>/bridge.sh`. O `--render` e o `--resume` passaram a
@@ -8297,3 +8336,115 @@ com a ferramenta do NS-77. O relatório está em `.nick/docs/NS-78/paridade.md`.
 - O launcher recusa IDs que o `prompt.sh` aceitava (NBSP, não UTF-8 e, no locale `C`, espaços
   Unicode).
 - O `--render` e o `--resume` exigem o `NICK_BIN` antes de validar o ID.
+
+## Migração para Rust: regras e conversas do `claude` (NS-79)
+
+Terceira fatia (R3) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`). A
+`lib/claude/` virou o módulo `nick/src/claude/`. Ela tinha as regras de deny/ask
+(`permissions.json`), a instrução de não contornar uma recusa (NS-41) e a leitura das conversas do
+`claude` (NS-39, NS-50, NS-62). O `bin/nick-agent` continua em bash até a R5 e chama o Rust pela
+ponte. Saíram o `lib/claude/claude.sh` e a suíte `lib/tests/test_claude.sh`, e o
+`permissions.json` mudou de pasta (`git mv`).
+
+### O módulo `src/claude/`
+
+- **`SETTINGS`**: o `permissions.json` embutido com `include_str!`. O **`settings_arg()`** é esse
+  conteúdo sem as quebras de linha finais, o mesmo que o `$(...)` do launcher entrega ao
+  `--settings`.
+- **`permission_notice()`**: a instrução do NS-41, o mesmo texto de antes.
+- **`conversation_file(config_dir, dir, session)`**: o arquivo da conversa,
+  `<config_dir>/projects/<pasta>/<sessão>.jsonl`. A pasta é o `dir` com cada caractere que não é
+  `[A-Za-z0-9-]` trocado por `-`, montada em bytes. O caractere é lido com o mesmo `decode_one` do
+  `config.rs` (o `mbrtowc` do glibc), que virou `pub(crate)`. Se o `dir` tem um byte que o glibc
+  recusa, o valor inteiro é trocado byte a byte, como o bash fazia.
+- **`conversation_latest(config_dir, dir, session)`**: segue os registros `continued-in`, com as
+  mesmas regras: no máximo 50 saltos, sem ciclo, o próximo é um UUID minúsculo com arquivo, e o
+  dono do registro é a sessão atual. O UUID é checado pelo `launch::is_session_id` (NS-62), a regra
+  única do id de sessão do `claude` no crate, a mesma do `session=` que o launcher devolve (achado
+  do review: havia uma cópia em `src/claude/`).
+- **`conversation_cwd(arquivo)`**: o `cwd` da primeira linha que tem `"cwd":"`, sem decodificar
+  JSON. A linha com dois `"cwd":"`, um valor com `\` ou um valor vazio dão "desconhecido".
+
+O GNU grep tratava um arquivo "binário" de um jeito próprio, e o Rust repete esse comportamento
+(observado em `.nick/docs/NS-79/grep_binario.md`):
+
+- Um NUL faz o grep não imprimir nada, e aí nem a cadeia anda nem o `cwd` é lido.
+- Uma linha que casa, mas tem UTF-8 inválido, é pulada. Com `-m1`, ela gasta o casamento.
+
+A leitura é em streaming (`BufReader`), sem carregar o arquivo inteiro.
+
+### A1 e A2: as regras no binário e o teste de formato
+
+- **A1 (decisão do analista):** o arquivo ausente ou vazio (só espaços) quebra a compilação.
+  São o `include_str!` e um `const _: () = assert!(!is_blank(SETTINGS...))`. Não existe mais o
+  erro em execução por arquivo faltando. O launcher ainda confere o que a ponte devolve: uma ponte
+  que falha, ou que devolve vazio, dá `Erro: regras de permissão do Claude Code não encontradas ou
+  ilegíveis: <NICK_BIN> __bridge claude settings` e código 1, sem abrir o `claude`. A prova por
+  sabotagem, feita numa cópia do crate e nunca no repositório, está em
+  `.nick/docs/NS-79/sabotagem_a1.log`.
+- **A2 (decisão do analista):** o formato do JSON e as regras obrigatórias são conferidos em
+  `nick/tests/claude.rs` com o `serde_json`, só em `[dev-dependencies]`: o binário não ganhou
+  dependência. Antes, isso usava `jq` ou `python3`.
+
+**Impacto aceito:** mudar uma regra exige recompilar (`make install` no uso instalado). O
+`share/nick/` não tem mais `lib/claude/`, e uma reinstalação por cima de uma instalação antiga a
+remove (pelo manifesto, `install/tests/test_install.sh`).
+
+### A peça `claude` da ponte
+
+`nick __bridge claude <op>` (`bridge.rs`). Um uso errado dá código 2, e uma saída que não dá para
+gravar dá código 1 com `Erro: não consegui escrever a saída: <motivo>.`, como nas outras peças.
+
+| Operação | Saída |
+|---|---|
+| `settings` | o `permissions.json`, como está |
+| `permission-notice` | a instrução do NS-41 |
+| `conversation-file <config_dir> <dir> <sessão>` | o caminho e `\n` |
+| `conversation-latest <config_dir> <dir> <sessão>` | a última sessão da cadeia e `\n` |
+| `conversation-cwd <arquivo>` | o `cwd` e `\n`, ou só `\n` quando é desconhecido |
+
+Não há `lib/claude/bridge.sh`: o launcher chama cada operação direto, com `|| exit 1`. O
+`--has-conversation` e o `--link-check` passaram a exigir o `NICK_BIN` (`require_nick_bin`),
+depois de validar os argumentos. Hoje só o `--jail-requirements` funciona sem ele.
+
+### O texto capturado da instrução (NS-41)
+
+Antes de a lib sair, a saída da `claude_permission_notice` foi gravada em
+`bin/tests/fixtures/argv/aviso_permissao.txt` (4 linhas). Esse arquivo é o gabarito do `<aviso>`
+nos diferenciais de argv (`bin/tests/test_nick_agent.sh`, `nick/tests/stages.rs`) e da ponte
+(`nick/tests/cli.rs`), para o Rust nunca ser conferido contra ele mesmo. Mudar o texto de propósito
+exige mudar o fixture junto.
+
+### A paridade e as diferenças decididas
+
+O corpus (`.nick/docs/NS-79/claude_cases.sh`, já sem uso) comparou a ponte com a lib bash em
+`C.UTF-8`, `pt_BR.UTF-8` e `C`, com a ferramenta do NS-77. O relatório está em
+`.nick/docs/NS-79/paridade.md`. Foram 261 casos, 244 iguais e 17 diferentes, todas aceitas pelo
+analista:
+
+- **A, um NUL depois dos primeiros ~96 KiB:** o grep só via o NUL dentro do primeiro buffer, e o
+  Rust vê o NUL em qualquer ponto. Nos dois casos o Rust fica do lado seguro: a cadeia para, e o
+  vínculo é recusado. Num `.jsonl` do `claude`, um NUL cru é arquivo corrompido.
+- **B, locale `C`:** o Rust segue sempre os locales UTF-8 (decisão do NS-77), e o launcher força
+  `C.UTF-8` nesses modos. No uso real não há diferença.
+- **C(a):** para repetir o grep nos arquivos pequenos, o `conversation_cwd` continua lendo o
+  arquivo depois da linha do `cwd`, procurando NUL, sem guardar as linhas.
+
+### Regras estruturais
+
+- **Só o `src/claude/` tem o que é do `claude`** (`nick/tests/agent.rs`, com controle positivo):
+  no código de produção dos outros arquivos de `src/` não entram a frase do NS-41,
+  `continued-in`, `continuedInSessionId`, `"cwd":"` nem `permissions.json`.
+- **A frase do NS-41 não é copiada** no `bin/nick-agent`, nos templates nem no `prompt.rs`.
+- **Nenhuma regra (`Bash(`/`Read(`) fora do `permissions.json`**: nem no código de produção do
+  `nick/src`, nem no código do launcher, nem nos templates.
+- **O launcher não carrega a lib antiga:** nem `lib/claude`, nem `claude.sh`, nem as funções
+  `claude_*`. Ele chama as 5 operações da ponte (`bin/tests/test_nick_agent.sh`).
+- **`lib/claude` e `claude.sh` ficam fora do `README.md`, do `INSTALL.md` e do `Makefile`**
+  (`tests/test_legacy_refs.sh`), com o mesmo critério do NS-78.
+
+### Impactos negativos (aceitos)
+
+- Mudar uma regra de permissão exige recompilar (`make install` no uso instalado).
+- O `--has-conversation` e o `--link-check` exigem o `NICK_BIN`.
+- Diferenças A e B: os arquivos corrompidos grandes e o locale `C`, acima.

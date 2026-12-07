@@ -11,6 +11,7 @@ pub mod agents;
 pub mod app;
 pub mod bindings;
 pub mod bridge;
+pub mod claude;
 pub mod config;
 pub mod db;
 pub mod deps;

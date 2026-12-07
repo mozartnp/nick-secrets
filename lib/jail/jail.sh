@@ -24,7 +24,7 @@
 # Rules (see ABOUT.md, "Código compartilhado entre ferramentas (lib/)"):
 #   - loading it only assigns JAIL_BIN, JAIL_VERSION_MIN, JAIL_OS_RELEASE_FILE, JAIL_HOSTS_FILE
 #     and JAIL_LANDLOCK and defines functions: it prints nothing and runs no command but the builtins (cd, pwd)
-#     that make JAIL_HOSTS_FILE absolute, as lib/claude/claude.sh does for its rules file;
+#     that make JAIL_HOSTS_FILE absolute, as the old lib/claude/claude.sh did for its rules file;
 #   - no shebang and no executable bit; no set -euo pipefail of its own, but it works with
 #     or without it in the caller;
 #   - every function is prefixed jail_ and every global JAIL_;

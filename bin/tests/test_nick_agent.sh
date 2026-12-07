@@ -2,15 +2,16 @@
 #
 # test_nick_agent: testes em bash puro (sem framework) do bin/nick-agent (NS-33, NS-35), o launcher
 # que a casca nick usa pra abrir o claude de um agente: carrega o .nick/nick.conf do cwd pelo
-# lib/config/, monta o prompt pela ponte do binário (--render, nick __bridge prompt, NS-78) e lança
-# pelo lib/ (jail_check,
-# claude_settings_load, jail_agent_notice e jail_exec), o mesmo caminho do antigo script de linha
-# de comando do auto_scrum (removido no NS-75; ver ABOUT.md). Os logs do --render vão pro
+# lib/config/, monta o prompt pela ponte do binário (--render, nick __bridge prompt, NS-78), pega as
+# regras e a instrução do claude pela ponte (nick __bridge claude, NS-79) e lança pelo lib/
+# (jail_check, jail_agent_notice e jail_exec), o mesmo caminho do antigo script de linha de comando
+# do auto_scrum (removido no NS-75; ver ABOUT.md). Os logs do --render vão pro
 # NICK_PROMPT_LOGS_DIR de cada caso (sem ele, o --render recusa). O ai-jail e o claude reais
 # nunca são usados: os casos
 # põem à frente do PATH os falsos de bin/tests/fixtures/bin/ (os mesmos dos testes Rust da
-# casca), e o argv esperado sai da própria lib (jail_options, jail_mcp_hosts, jail_agent_notice
-# e o permissions.json), nunca escrito à mão. Cada caso roda com o cwd num projeto temporário:
+# casca), e o argv esperado sai da própria lib (jail_options, jail_mcp_hosts, jail_agent_notice), do
+# permissions.json lido do disco e da instrução do NS-41 capturada da antiga lib bash
+# (bin/tests/fixtures/argv/aviso_permissao.txt, NS-79), nunca escrito à mão. Cada caso roda com o cwd num projeto temporário:
 # nada é escrito no repositório. Achada pelo tests/run_all.sh (make test) sozinha.
 set -euo pipefail
 
@@ -21,8 +22,10 @@ NICK_INIT="$ROOT_DIR/bin/nick-init"
 CONFIG_SH="$ROOT_DIR/lib/config/config.sh"
 KEYS_SH="$ROOT_DIR/lib/config/keys.sh"
 JAIL_SH="$ROOT_DIR/lib/jail/jail.sh"
-CLAUDE_SH="$ROOT_DIR/lib/claude/claude.sh"
-PERMISSIONS_JSON="$ROOT_DIR/lib/claude/permissions.json"
+# As regras do claude, embutidas no binário (NS-79): o arquivo lido do disco é o oráculo do --settings.
+PERMISSIONS_JSON="$ROOT_DIR/nick/src/claude/permissions.json"
+# A instrução do NS-41, capturada da antiga lib bash (claude_permission_notice) antes de ela sair.
+NOTICE_FIXTURE="$SCRIPT_DIR/fixtures/argv/aviso_permissao.txt"
 FIXTURES_BIN="$SCRIPT_DIR/fixtures/bin"
 
 failures=0
@@ -148,15 +151,11 @@ lib_call() {
   lib_call_from "$JAIL_SH" "$@"
 }
 
-# claude_lib_call <case_dir> <função> [args...]: lib_call_from com lib/claude/claude.sh.
-claude_lib_call() {
-  lib_call_from "$CLAUDE_SH" "$@"
-}
-
-# permission_notice <case_dir>: a instrução de não contornar uma recusa (NS-41), calculada pela
-# própria lib (claude_permission_notice): nenhum texto dela copiado nesta suíte.
+# permission_notice <case_dir>: a instrução de não contornar uma recusa (NS-41), lida do fixture
+# capturado da antiga lib bash (NS-79): nenhum texto dela copiado nesta suíte, e o Rust nunca é
+# conferido contra ele mesmo. O <case_dir> não muda nada (a instrução é fixa).
 permission_notice() {
-  claude_lib_call "$1" claude_permission_notice
+  cat "$NOTICE_FIXTURE"
 }
 
 # hosts_of <case_dir> <jira> <sentry> <allow_hosts>: os hosts extras como o launcher os monta: os
@@ -228,11 +227,14 @@ tree_snapshot() {
 
 # claude_command_lines <file>: imprime as linhas de código de <file> que citam claude ou ai-jail
 # como palavra solta (um comando), fora a linha do jail_exec com o JAIL_ENABLED do projeto, que é
-# o único lançamento permitido. claude_settings_load, lib/claude/claude.sh e afins não contam.
+# o único lançamento permitido. claude_* e afins não contam, nem a peça claude da ponte do binário
+# (`__bridge claude ...`, NS-79), que é um argumento do nick, nem uma mensagem de erro inteira num
+# echo para o stderr (a do A1 cita "o claude", NS-79: antes ela era da lib/claude/).
 claude_command_lines() {
   # Aspas simples intencionais: o $JAIL_ENABLED é texto do código procurado.
   # shellcheck disable=SC2016
-  code_lines "$1" | grep -E '(^|[^[:alnum:]_./-])(claude|ai-jail)([^[:alnum:]_./-]|$)' |
+  code_lines "$1" | grep -vE '^[[:space:]]*echo "[^"$`]*" >&2$' | sed 's/__bridge claude /__bridge-claude /g' |
+    grep -E '(^|[^[:alnum:]_./-])(claude|ai-jail)([^[:alnum:]_./-]|$)' |
     grep -vE '^[[:space:]]*jail_exec "\$JAIL_ENABLED" ' || true
 }
 
@@ -302,55 +304,76 @@ for off_bad in 'JAIL_FORWARD_PORTS="abc 70000"' 'JAIL_ALLOW_HOSTS="https://x.io"
 done
 
 echo
-echo "== regras do claude ausentes, vazias ou ilegíveis: sai com 1 e nada é lançado =="
-# O caminho das regras é fixo (ao lado do lib/claude/claude.sh, sem variável que o troque): os
-# casos rodam uma cópia do launcher e do lib/, com o permissions.json da cópia mexido (o prompt é
-# da ponte, no binário: NS-78). Nada muda no repositório.
-rules_tree="$TEST_TMP/rules_tree"
-mkdir -p "$rules_tree/bin"
-cp -a "$LAUNCHER" "$NICK_INIT" "$rules_tree/bin/"
-cp -a "$ROOT_DIR/lib" "$rules_tree/"
-rules_file="$rules_tree/lib/claude/permissions.json"
-rules_launcher="$LAUNCHER"
-for rules_case in ausente vazio so_espacos ilegivel; do
-  cp -a "$PERMISSIONS_JSON" "$rules_file"
-  case "$rules_case" in
-    ausente) rm -f "$rules_file" ;;
-    vazio) : > "$rules_file" ;;
-    so_espacos) printf ' \t\n\n' > "$rules_file" ;;
-    ilegivel) chmod 000 "$rules_file" ;;
+echo "== regras do claude: uma ponte que falha ou devolve vazio sai com 1 e nada é lançado (A1, NS-79) =="
+# As regras estão embutidas no binário (nick/src/claude/permissions.json): ausentes ou vazias, o
+# build quebra. Em execução, o launcher trata a ponte (nick __bridge claude settings) que falha ou
+# devolve vazio como erro. Um NICK_BIN falso repassa tudo ao binário real, menos essa operação.
+rules_dir="$TEST_TMP/rules_bridge"
+mkdir -p "$rules_dir"
+# rules_bin <modo> <arquivo>: grava em <arquivo> o NICK_BIN falso do <modo> (fail: stderr e código 1;
+# empty: nada e código 0; spaces: só espaços e código 0).
+rules_bin() {
+  cat > "$2" << FAKE
+#!/usr/bin/env bash
+if [ "\$#" -eq 3 ] && [ "\$1 \$2 \$3" = "__bridge claude settings" ]; then
+  case "$1" in
+    fail) echo "falha da ponte de teste" >&2; exit 1 ;;
+    empty) exit 0 ;;
+    spaces) printf ' \t\n\n'; exit 0 ;;
   esac
-  if [ "$rules_case" = "ilegivel" ] && [ -r "$rules_file" ]; then
-    echo "  PULADO: regras ilegíveis (quem roda a suíte lê o arquivo mesmo sem permissão, ex: root)"
-    chmod 644 "$rules_file"
-    continue
-  fi
+fi
+exec '$NICK_BIN_PATH' "\$@"
+FAKE
+  chmod +x "$2"
+}
+rules_error() {
+  printf '%s\n' "Erro: regras de permissão do Claude Code não encontradas ou ilegíveis: $1 __bridge claude settings" "O nick não abre o claude sem essas regras."
+}
+for rules_case in fail empty spaces; do
+  rules_fake="$rules_dir/nick_$rules_case"
+  rules_bin "$rules_case" "$rules_fake"
   for rules_mode in launch check; do
     case_dir="$TEST_TMP/rules_${rules_case}_$rules_mode"
     proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
-    LAUNCHER="$rules_tree/bin/nick-agent"
     if [ "$rules_mode" = "launch" ]; then
-      launch "$case_dir" "$proj"
+      launch "$case_dir" "$proj" NICK_BIN="$rules_fake"
     else
-      run_agent "$case_dir" "$proj" -- --check
+      run_agent "$case_dir" "$proj" NICK_BIN="$rules_fake" -- --check
     fi
-    LAUNCHER="$rules_launcher"
-    label="regras $rules_case ($rules_mode)"
+    label="ponte das regras: $rules_case ($rules_mode)"
     assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
-    assert_eq "Erro: regras de permissão do Claude Code não encontradas ou ilegíveis: $rules_file"$'\n'"O nick não abre o claude sem essas regras." "$(file_of "$case_dir/err")" "$label: o erro do claude_settings_load, exato"
+    if [ "$rules_case" = "fail" ]; then
+      assert_eq "falha da ponte de teste" "$(file_of "$case_dir/err")" "$label: o stderr é o da ponte, sem outra mensagem"
+    else
+      assert_eq "$(rules_error "$rules_fake")" "$(file_of "$case_dir/err")" "$label: o erro do A1, exato, citando a ponte"
+    fi
     assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout"
     assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
+    assert_not_exists "$case_dir/claude.argv" "$label: o claude falso não é chamado"
   done
-  chmod 644 "$rules_file" 2> /dev/null || true
 done
-# Controle positivo: a cópia com as regras de verdade abre o agente.
-cp -a "$PERMISSIONS_JSON" "$rules_file"
+# Com a jail ligada, o mesmo: nem o lançamento pelo ai-jail.
+case_dir="$TEST_TMP/rules_empty_jail"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
+launch "$case_dir" "$proj" NICK_BIN="$rules_dir/nick_empty"
+assert_eq "1" "$(file_of "$case_dir/rc")" "ponte das regras vazia, jail ligada: sai com 1"
+assert_not_contains "$(file_of "$case_dir/order")" "claude" "ponte das regras vazia, jail ligada: o claude não é lançado"
+assert_not_exists "$case_dir/claude.argv" "ponte das regras vazia, jail ligada: o claude falso não é chamado"
+# O caminho do binário vai para o terminal: um caractere de controle vira "?".
+rules_ctl_dir="$rules_dir/a"$'\e'"b"
+mkdir -p "$rules_ctl_dir"
+rules_bin empty "$rules_ctl_dir/nick"
+case_dir="$TEST_TMP/rules_control_char"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+run_agent "$case_dir" "$proj" NICK_BIN="$rules_ctl_dir/nick" -- --check
+assert_eq "$(rules_error "$rules_dir/a?b/nick")" "$(file_of "$case_dir/err")" "ponte das regras vazia: o ESC do caminho do binário vira '?'"
+# Controle positivo: o falso que repassa a operação abre o agente.
+rules_bin pass "$rules_dir/nick_pass"
 case_dir="$TEST_TMP/rules_control"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
-LAUNCHER="$rules_tree/bin/nick-agent"
-launch "$case_dir" "$proj"
-LAUNCHER="$rules_launcher"
-assert_eq "0|claude" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/order")" "controle positivo: a cópia do launcher com as regras de verdade abre o claude"
+launch "$case_dir" "$proj" NICK_BIN="$rules_dir/nick_pass"
+assert_eq "0|claude" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/order")" "controle positivo: o NICK_BIN falso que repassa as regras abre o claude"
+assert_eq "$(expected_claude_argv "$case_dir" false "" "")" "$(file_of "$case_dir/claude.argv")" "controle positivo: o argv de sempre"
 
 echo
 echo "== dois projetos: cada execução usa a configuração do próprio cwd =="
@@ -907,7 +930,7 @@ assert_eq "" "$(file_of "$case_dir/out")" "sem argumentos: nada no stdout"
 # O ramo do --jail-requirements no main não carrega configuração nem as regras do claude.
 req_branch="$(sed -n '/^    --jail-requirements)$/,/^      ;;$/p' "$LAUNCHER")"
 assert_contains "$req_branch" "jail_print_requirements" "o ramo do --jail-requirements chama o jail_print_requirements"
-assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|config_bridge_|claude_settings_load|jail_check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda o jail_check nem lê as regras do claude"
+assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|config_bridge_|__bridge claude|jail_check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda o jail_check nem lê as regras do claude"
 assert_contains "$(sed -n '2,/^set -euo pipefail$/p' "$LAUNCHER")" "nick-agent --jail-requirements" "o cabeçalho do launcher documenta o --jail-requirements"
 
 echo
@@ -1879,31 +1902,58 @@ assert_eq "1" "$(file_of "$case_dir/rc")" "prompt que não dá para gravar: o --
 assert_contains "$(file_of "$case_dir/err")" "Erro: não consegui escrever a saída: " "prompt que não dá para gravar: o erro da ponte no stderr"
 assert_not_contains "$(file_of "$case_dir/out")" "log=" "prompt que não dá para gravar: sem log= (a TUI não abre a prévia)"
 assert_eq "" "$(file_of "$case_dir/order")" "prompt que não dá para gravar: nem o ai-jail nem o claude"
-# Os modos que não leem a configuração funcionam sem ele, com a mesma saída.
+# O --jail-requirements não lê a configuração nem usa a ponte: funciona sem ele, com a mesma saída.
 nb_uuid="1a2b3c4d-0000-4000-8000-000000000000"
-for nb_mode in --jail-requirements --has-conversation --link-check; do
-  nb_args=("$nb_mode")
-  [ "$nb_mode" = "--jail-requirements" ] || nb_args+=("$nb_uuid")
-  for nb_with in with without; do
-    case_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_$nb_with"
+nb_mode=--jail-requirements
+nb_args=("$nb_mode")
+for nb_with in with without; do
+  case_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_$nb_with"
+  mkdir -p "$case_dir/cwd"
+  if [ "$nb_with" = "with" ]; then
+    run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" -- "${nb_args[@]}"
+  else
+    run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" UNSET:NICK_BIN -- "${nb_args[@]}"
+  fi
+done
+with_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_with"
+without_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_without"
+assert_eq "$(file_of "$with_dir/rc")|$(file_of "$with_dir/out")|$(file_of "$with_dir/err")" "$(file_of "$without_dir/rc")|$(file_of "$without_dir/out")|$(file_of "$without_dir/err")" "$nb_mode sem NICK_BIN: o mesmo código, stdout e stderr que com ele"
+assert_not_contains "$(file_of "$without_dir/err")" "NICK_BIN" "$nb_mode sem NICK_BIN: não fala do binário"
+# NS-79: o --has-conversation e o --link-check leem as conversas pela ponte (nick __bridge claude),
+# então exigem o binário, depois da validação dos argumentos (o erro de uso vem antes).
+for nb_mode in --has-conversation --link-check; do
+  for nb_case in unset relative missing; do
+    case "$nb_case" in
+      unset) nb_env=(UNSET:NICK_BIN) ;;
+      relative) nb_env=(NICK_BIN=nick) ;;
+      missing) nb_env=(NICK_BIN="$nb_dir/nao-existe") ;;
+    esac
+    case_dir="$TEST_TMP/nick_bin_conv_${nb_mode#--}_$nb_case"
     mkdir -p "$case_dir/cwd"
-    if [ "$nb_with" = "with" ]; then
-      run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" -- "${nb_args[@]}"
-    else
-      run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" UNSET:NICK_BIN -- "${nb_args[@]}"
-    fi
+    run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" "${nb_env[@]}" -- "$nb_mode" "$nb_uuid"
+    label="$nb_mode sem NICK_BIN ($nb_case)"
+    assert_eq "1|$nick_bin_error" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/err")" "$label: sai com 1 e o erro do binário, exato"
+    assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout"
   done
-  with_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_with"
-  without_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_without"
-  assert_eq "$(file_of "$with_dir/rc")|$(file_of "$with_dir/out")|$(file_of "$with_dir/err")" "$(file_of "$without_dir/rc")|$(file_of "$without_dir/out")|$(file_of "$without_dir/err")" "$nb_mode sem NICK_BIN: o mesmo código, stdout e stderr que com ele"
-  assert_not_contains "$(file_of "$without_dir/err")" "NICK_BIN" "$nb_mode sem NICK_BIN: não fala do binário"
+  case_dir="$TEST_TMP/nick_bin_conv_${nb_mode#--}_usage"
+  mkdir -p "$case_dir/cwd"
+  run_agent "$case_dir" "$case_dir/cwd" UNSET:NICK_BIN -- "$nb_mode" "$nb_uuid" extra
+  assert_eq "1" "$(file_of "$case_dir/rc")" "$nb_mode com argumento a mais e sem NICK_BIN: sai com 1"
+  assert_contains "$(file_of "$case_dir/err")" "$USAGE" "$nb_mode com argumento a mais e sem NICK_BIN: o erro de uso vem antes"
+  assert_not_contains "$(file_of "$case_dir/err")" "NICK_BIN" "$nb_mode com argumento a mais e sem NICK_BIN: não fala do binário"
+  case_dir="$TEST_TMP/nick_bin_conv_${nb_mode#--}_with"
+  mkdir -p "$case_dir/cwd"
+  run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" -- "$nb_mode" "$nb_uuid"
+  assert_eq "0" "$(file_of "$case_dir/rc")" "controle positivo: $nb_mode com o NICK_BIN sai com 0"
 done
 # A leitura é a do binário: um nick falso que responde outra JIRA_URL muda a saída do --check.
 fake_reader="$nb_dir/fake_nick"
-cat > "$fake_reader" << 'FAKE'
+# NS-79: a peça claude (as regras) vai para o binário real, também registrada.
+cat > "$fake_reader" << FAKE
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "${0%/*}/fake_nick.argv"
-case "$3" in
+printf '%s\n' "\$*" >> "\${0%/*}/fake_nick.argv"
+[ "\$2" = "claude" ] && exec '$NICK_BIN_PATH' "\$@"
+case "\$3" in
   load) printf '%s\n' 'JIRA_URL=do-binario' ;;
 esac
 FAKE
@@ -1912,7 +1962,7 @@ case_dir="$TEST_TMP/nick_bin_fake_reader"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' 'JIRA_URL="do-arquivo"')"
 run_agent "$case_dir" "$proj" NICK_BIN="$fake_reader" -- --check
 assert_eq "0|jail=false"$'\n'"jira=false"$'\n'"sentry=false"$'\n'"jira_url=do-binario" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "um NICK_BIN falso: o --check mostra o valor que o binário deu"
-assert_eq "__bridge config legacy-check $proj"$'\n'"__bridge config load $proj/.nick/nick.conf" "$(file_of "$nb_dir/fake_nick.argv")" "um NICK_BIN falso: o launcher chama a checagem do antigo e a leitura, nessa ordem"
+assert_eq "__bridge config legacy-check $proj"$'\n'"__bridge config load $proj/.nick/nick.conf"$'\n'"__bridge claude settings" "$(file_of "$nb_dir/fake_nick.argv")" "um NICK_BIN falso: o launcher chama a checagem do antigo, a leitura e as regras do claude (NS-79), nessa ordem"
 # O NICK_BIN não chega ao claude (fora e dentro da jail).
 for nb_jail in false true; do
   case_dir="$TEST_TMP/nick_bin_env_$nb_jail"
@@ -1930,9 +1980,9 @@ assert_contains "$(head -n 1 "$LAUNCHER")" "#!/usr/bin/env bash" "o launcher é 
 assert_eq "set -euo pipefail" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | sed -n 1p)" "a 1ª linha de código depois do shebang (e do cabeçalho) é set -euo pipefail"
 assert_eq "x" "$([ -x "$LAUNCHER" ] && echo x || true)" "o launcher tem bit de execução (como o bin/nick-init)"
 # shellcheck disable=SC2016
-assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"'$'\n''source "$SCRIPT_DIR/../lib/claude/claude.sh"' \
-  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as cinco do lib/ (com a ponte da configuração, NS-77), na ordem de sempre (NS-78: sem o auto_scrum/prompt.sh, o prompt é da ponte)"
-assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'lib/claude/claude.sh"$' | tail -n 1)" \
+assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"' \
+  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as quatro do lib/ (com a ponte da configuração, NS-77), na ordem de sempre (NS-78: sem o auto_scrum/prompt.sh, o prompt é da ponte; NS-79: sem a lib/claude/, o claude é da ponte)"
+assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'lib/jail/jail.sh"$' | tail -n 1)" \
   "config_register_nick_keys vem logo depois das linhas source, no topo (fora de função)"
 assert_eq "" "$(claude_command_lines "$LAUNCHER")" "nenhuma linha de código chama claude ou ai-jail fora do jail_exec \"\$JAIL_ENABLED\""
 assert_eq "1" "$(printf '%s\n' "$launcher_code" | grep -c 'jail_exec ' || true)" "uma única chamada de jail_exec"
@@ -1966,10 +2016,10 @@ fi
 sample="$TEST_TMP/sample.sh"
 # Aspas simples intencionais: é texto de código bash, comparado literalmente.
 # shellcheck disable=SC2016
-printf '%s\n' '# claude no comentário não conta' 'claude_settings_load NICK_CLAUDE_SETTINGS' 'exec claude --settings "$x"' 'ai-jail -- claude' '  jail_exec "$JAIL_ENABLED" "" "" "" claude "${args[@]}"' > "$sample"
+printf '%s\n' '# claude no comentário não conta' 'claude_settings_load NICK_CLAUDE_SETTINGS' 'exec claude --settings "$x"' 'ai-jail -- claude' '  jail_exec "$JAIL_ENABLED" "" "" "" claude "${args[@]}"' '  s="$("$AGENT_NICK_BIN" __bridge claude settings)" || exit 1' '  "$AGENT_NICK_BIN" __bridge claude settings; claude -p x' '    echo "O nick não abre o claude sem essas regras." >&2' '  echo "x" >&2; claude' '  echo "$(claude)" >&2' > "$sample"
 # shellcheck disable=SC2016
-assert_eq 'exec claude --settings "$x"'$'\n''ai-jail -- claude' "$(claude_command_lines "$sample")" \
-  "controle positivo: o filtro acha claude/ai-jail chamados direto e ignora comentário, claude_* e o jail_exec"
+assert_eq 'exec claude --settings "$x"'$'\n''ai-jail -- claude'$'\n''  "$AGENT_NICK_BIN" __bridge-claude settings; claude -p x'$'\n''  echo "x" >&2; claude'$'\n''  echo "$(claude)" >&2' "$(claude_command_lines "$sample")" \
+  "controle positivo: o filtro acha claude/ai-jail chamados direto e ignora comentário, claude_*, o jail_exec, a peça claude da ponte e uma mensagem inteira num echo (mas não um claude depois deles nem num \$(...))"
 # --permission-mode: uma única ocorrência no código, condicionada ao development (adaptado no
 # NS-35: até o NS-34 o launcher nunca o passava).
 # permission_lines <file>: as linhas de código de <file> com --permission-mode.
@@ -1995,6 +2045,14 @@ assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "$prompt_build_pattern
 # shellcheck disable=SC2016
 assert_eq "4" "$(printf '%s\n' 'source "$SCRIPT_DIR/../auto_scrum/prompt.sh"' '  build_prompt_blocks' '  envsubst "$x"' 'render_prompt "$PROMPT_TEMPLATES_DIR" x' '  y="$(templates/x)"' | grep -cE "$prompt_build_pattern" || true)" "controle positivo: o filtro acha o prompt.sh, o build_*_blocks, o envsubst e o templates/"
 assert_contains "$launcher_code" "__bridge prompt render" "o prompt é montado pela ponte (nick __bridge prompt render)"
+# NS-79: as regras, a instrução do NS-41 e a leitura das conversas são do binário (nick/src/claude/).
+claude_lib_pattern='lib/claude|claude\.sh|claude_settings_load|claude_print_settings_error|claude_permission_notice|claude_conversation_|NICK_CLAUDE_PERMISSIONS_FILE|permissions\.json'
+assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "$claude_lib_pattern" || true)" "o launcher não carrega nem chama a lib/claude/ (nem lê o permissions.json)"
+# shellcheck disable=SC2016
+assert_eq "4" "$(printf '%s\n' 'source "$SCRIPT_DIR/../lib/claude/claude.sh"' '  claude_settings_load NICK_CLAUDE_SETTINGS || exit 1' '  notice="$(claude_permission_notice)"' '  claude_conversation_file "$a" "$b" "$1" file' | grep -cE "$claude_lib_pattern" || true)" "controle positivo: o filtro acha o source da lib/claude/ e as chamadas das funções dela"
+for claude_op in settings permission-notice conversation-file conversation-latest conversation-cwd; do
+  assert_contains "$launcher_code" "__bridge claude $claude_op" "o launcher chama a ponte: __bridge claude $claude_op"
+done
 # Os tipos do launcher são os 8 do menu de antes (com tudo ligado), na mesma ordem: a lista
 # literal, que antes era conferida contra o menu do script removido no NS-75.
 assert_eq "po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review" "${ALL_TYPES[*]}" "guarda: os 8 tipos desta suíte são os de antes, na ordem (literal)"

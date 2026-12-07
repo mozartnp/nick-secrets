@@ -31,6 +31,11 @@ conteúdo voltado a ele, e trocar isso pra inglês só atrapalharia sem ganho re
 
 ## Qualidade de código bash
 
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `bin/nick-agent`, a
+> `lib/config/bridge.sh` e as suítes deles saíram. As ferramentas em bash são o `bin/nick-init`, a
+> `lib/config/` e o instalador. A cópia de sabotagem continua levando o `bin/` (o `nick-init` e os
+> fixtures `bin/tests/fixtures/`, lidos pelos testes Rust).
+
 > **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o `auto_scrum/prompt.sh` e o
 > `auto_scrum/tests/` saíram, então a cópia de sabotagem não os leva mais. O
 > `auto_scrum/templates/` **continua obrigatório** na cópia: o binário embute os templates na
@@ -2873,6 +2878,13 @@ a estimativa do `wrapped_rows` dos diálogos, para não sobrar linha vazia. O
 
 ## Rust no projeto: agentes na casca `nick` (NS-33)
 
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): a regra "o Rust só lança o
+> launcher" virou "só o `src/launcher/` executa o comando de um agente". O PTY executa direto o
+> `ai-jail` ou o `claude`, sem `bash` no meio, e a pré-checagem e o `render` são funções chamadas em
+> processo. A falha tardia (a verificação do lançamento) vira o alerta "Agente não aberto", com a
+> linha encerrada, e não mais um PTY que termina com código 1 (C3). O status da jail não aparece
+> mais no PTY (C2).
+
 > **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
 > (NS-67)"): só a captura do mouse liga e desliga com a tela do agente
 > (`terminal::enter_mouse_mode`/`leave_mouse_mode`). O bracketed paste fica ligado o tempo todo na
@@ -4192,6 +4204,11 @@ atalho com um ticket selecionado indo ao último agente e voltando (com a borda 
 estão em `.nick/docs/NS-38/telas/`.
 
 ## Rust no projeto: retomar e arquivar agentes (NS-39)
+
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `--resume`, o
+> `--has-conversation` e o `--link-check` do `bin/nick-agent` viraram o `launcher::prepare` (com
+> `Launch::Resume`), o `launcher::has_conversation` e o `launcher::link_check`. As regras e os
+> textos são os mesmos; os erros de argumento perdem a linha `Uso:` (D1).
 
 > **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): o `claude_conversation_file` virou
 > `claude::conversation_file` (`nick/src/claude/`), chamado pelo launcher por
@@ -5643,6 +5660,10 @@ README não mudou (regra "README genérico").
 **Fora de escopo:** escurecer o fundo atrás do diálogo e mudar o texto ou o tamanho dos diálogos.
 
 ## Rust no projeto: instalador local (NS-52)
+
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `share/nick/` não tem mais
+> `bin/nick-agent` nem `lib/config/bridge.sh`, e reinstalar por cima de uma instalação antiga os
+> remove pelo manifesto. O nick instalado só usa do prefixo o `bin/nick-init` e a `lib/config/`.
 
 > **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o
 > `share/nick/` não tem mais `auto_scrum/` (os templates estão no binário), e reinstalar por cima
@@ -7819,6 +7840,12 @@ que ainda não entregou o `man/nick.1`).
 
 ## Remoção do `auto_scrum.sh` e do protótipo (NS-75)
 
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `--jail-requirements` virou o
+> `launcher::jail_requirements()`, chamado em processo, sem `NICK_BIN`. O prazo de 3 s continua: o
+> `ai-jail --version` roda num grupo próprio e, no estouro, leva `killpg(SIGKILL)` (C4). Com o
+> `PATH` vazio os requisitos agora funcionam, e a barra mostra o diagnóstico em vez do aviso
+> genérico.
+
 > **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): o `bin/nick-agent --jail-requirements`
 > passou a exigir o `NICK_BIN`, porque os requisitos vêm de `nick __bridge jail requirements`. Pelo
 > `nick` nada muda (o `launcher_command` sempre o põe). Sem o binário, o modo sai com 1 e a barra
@@ -8088,6 +8115,13 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
 
 ## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
 
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): a ponte saiu inteira (`nick
+> __bridge`, `bridge.rs`, `lib/config/bridge.sh`), com o `NICK_BIN` e o `tests/nick_bin.sh`. O
+> leitor (`config::load`) é chamado em processo pelo launcher. O "Dois registros de chaves até a R6"
+> ganhou um segundo guarda, o da árvore `.nick/` (C1), e passou a provar no
+> `nick/tests/config_registry.rs` o que as suítes bash provavam pela ponte. A ferramenta de
+> paridade (`tests/parity/`) continua para a R6.
+
 > **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): a ponte ganhou a peça `jail`
 > (`mcp-hosts`, `check`, `status`, `notice`, `options` e `requirements`). O `--jail-requirements`
 > passou a exigir o `NICK_BIN`, e com isso **todos** os modos do launcher exigem o binário: deixa
@@ -8218,6 +8252,11 @@ relatório está em `.nick/docs/NS-77/paridade.md`: 456 casos, 446 iguais.
   mensagens do `launch.rs`, e também sai com 1.
 
 ## Migração para Rust: renderização do prompt (NS-78)
+
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): a peça `prompt` da ponte saiu. A
+> colação dos planos antigos não usa mais `setlocale`: é `newlocale` + `strcoll_l`, lida do ambiente
+> a cada chamada, segura com threads. O diretório dos logs vem no `RenderRequest`, não mais do
+> `NICK_PROMPT_LOGS_DIR`.
 
 Segunda fatia (R2) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`). A montagem do
 prompt das etapas, que era o `auto_scrum/prompt.sh` com o `envsubst`, agora é Rust
@@ -8379,6 +8418,10 @@ com a ferramenta do NS-77. O relatório está em `.nick/docs/NS-78/paridade.md`.
 
 ## Migração para Rust: regras e conversas do `claude` (NS-79)
 
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): a peça `claude` da ponte saiu. O
+> `claude::args` monta todo o argv do `claude`, inclusive a sessão (`claude::Session`), o `--name` e
+> o prompt: o `src/claude/` é o único lugar das flags do `claude`.
+
 Terceira fatia (R3) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`). A
 `lib/claude/` virou o módulo `nick/src/claude/`. Ela tinha as regras de deny/ask
 (`permissions.json`), a instrução de não contornar uma recusa (NS-41) e a leitura das conversas do
@@ -8491,6 +8534,11 @@ analista:
 - Diferenças A e B: os arquivos corrompidos grandes e o locale `C`, acima.
 
 ## Migração para Rust: a jail (NS-80)
+
+> **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): a peça `jail` da ponte saiu, com a
+> defesa das opções vazias do B2 (as opções são um `Vec` em processo, sem texto a ler). A exceção do
+> `src/jail/` na guarda de lançamento continua. O prazo do `--version` dos requisitos passou para o
+> executor do launcher (C4).
 
 Quarta fatia (R4) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
 `.nick/docs/NS-80/plan.md`). A `lib/jail/` virou o módulo `nick/src/jail/`. O `bin/nick-agent`
@@ -8648,3 +8696,161 @@ Nenhuma diferença veio do locale `C`. O erro do B1 não tem caso (inalcançáve
 - O `--jail-requirements` exige o `NICK_BIN`, como os outros modos.
 - As diferenças da paridade, acima: a quebra de linha no `HOME`, o aviso do NUL e o `ai-jail` que o
   `command -v` achava mas não rodava.
+
+## Migração para Rust: o launcher (NS-81)
+
+Quinta fatia (R5) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
+`.nick/docs/NS-81/plan.md`). O `bin/nick-agent` (bash) virou o módulo `nick/src/launcher/`, chamado
+em processo pela TUI. Saíram o script, a suíte dele (`bin/tests/test_nick_agent.sh`), a ponte
+inteira (`nick/src/bridge.rs`, o `nick __bridge`, a `lib/config/bridge.sh` e a
+`lib/tests/test_bridge.sh`), o `NICK_BIN` e o `tests/nick_bin.sh`. Ficam em bash até a R6 o
+`bin/nick-init` e a `lib/config/` (o esqueleto e o registro das chaves).
+
+### O módulo `src/launcher/`
+
+Os modos do script viraram funções, que devolvem valores tipados (sem protocolo de texto):
+
+| Antes (`bin/nick-agent`) | Agora (`launcher::`) |
+|---|---|
+| `--check` | `check(projeto, host) -> Result<Precheck, String>` |
+| `--jira-url` | `jira_url(projeto, host) -> Option<String>` |
+| `--jail-requirements` | `jail_requirements() -> Option<Vec<String>>` |
+| `--render` | `render(projeto, &RenderRequest, host) -> Result<Rendered, String>` |
+| `--has-conversation` | `has_conversation(projeto, sessão, host) -> Result<Option<String>, String>` |
+| `--link-check` | `link_check(projeto, sessão, host) -> Result<LinkCheck, String>` |
+| lançamento e retomada | `prepare(projeto, Launch, sessão, nome, host) -> Result<AgentCommand, String>` + `pty_command(AgentCommand) -> CommandBuilder` |
+
+- **`Host`:** o que o script herdava do ambiente (`HOME`, `CLAUDE_CONFIG_DIR`,
+  `PLAYWRIGHT_BROWSERS_PATH`, `TMPDIR` e `PATH`, pelo `jail::Env` e pelo `jail::Probe`), lido uma
+  vez no `main.rs` (`Host::from_process`) e passado a cada função. Os testes do crate trocam o
+  `PATH` com `Host::with_probe_path`.
+- **O projeto vem por parâmetro**, sempre resolvido para o caminho físico (o `pwd -P` de antes). O
+  launcher nunca lê nem muda o cwd do processo (guarda estrutural).
+- **O argv:** o `claude::args` (`src/claude/`) monta os argumentos do `claude`, inclusive a
+  sessão (`claude::Session::New`/`Resume`), o `--name` e o prompt. O launcher acrescenta
+  `ai-jail <jail::options> --` na frente quando a jail está ligada. O `AgentCommand` guarda o
+  programa (`ai-jail` ou `claude`) separado dos argumentos. O PTY executa esse argv
+  **direto**, sem `bash` no meio. O pid do filho do PTY continua sendo o do `claude` (ou o do
+  `ai-jail`, que faz `exec` dele).
+- **O ambiente do agente:** o do nick, com o cwd e o `PWD` no projeto físico, `TERM=xterm-256color`
+  e `COLORTERM=truecolor`.
+
+### C1: a árvore `.nick/` em Rust, e o guarda de duas versões até a R6
+
+O `config_dir_prepare` do bash ganhou uma cópia em Rust (`docs::prepare_nick_dir`), que o
+lançamento e a retomada chamam. O bash continua para o `bin/nick-init`. O
+`nick/tests/config_registry.rs` roda as duas versões nos mesmos casos (vazio, árvore existente,
+`.gitignore` editado, `troca` sendo um arquivo, `.nick/` somente leitura) e compara a árvore, o
+código e a mensagem, com controle positivo numa cópia do `config.sh`. É o segundo guarda de duas
+versões, ao lado de "Dois registros de chaves até a R6" (seção do NS-77). A R6 apaga o bash e os
+dois guardas.
+
+O mesmo arquivo passou a provar o que as suítes bash provavam pela ponte (decisão do analista,
+NS-81): o esqueleto do `keys.sh` e o `nick.conf` que o `bin/nick-init` grava são lidos pelo
+`config::load` sem nenhum aviso; cada chave liga/desliga do esqueleto é checada e nenhuma de texto
+é; o bloco do aviso de chave ausente é o esqueleto, e colado volta sem aviso; e as chaves da jail e
+a `JIRA_URL` se comportam como antes.
+
+### C2: o PTY não mostra mais o status da jail
+
+O script imprimia a linha de status da jail (e os avisos da configuração) no PTY antes do
+`claude`. Sem o bash, nada aparece antes do `claude`. O status continua na prévia do prompt, que
+vem do `render`.
+
+### C3: a falha tardia vira o alerta
+
+A verificação do lançamento (`prepare`: configuração, jail, árvore `.nick/`) roda antes de abrir o
+PTY. Uma recusa vira `SpawnError::Refused`: o alerta "Agente não aberto" com `Nada foi aberto.` e a
+mensagem, como na pré-checagem, e a linha do agente é encerrada. Antes, o PTY abria e terminava
+com código 1. Uma falha do próprio PTY (`SpawnError::Pty`) continua na barra, com
+`Não consegui abrir o agente: <erro>.`.
+
+### C4: o prazo dos requisitos da jail
+
+O `src/jail/` monta o `ai-jail --version` (com stdin nulo) e recebe quem o roda (`RunVersion`). O
+launcher fornece o executor com prazo: o processo num grupo próprio (`process_group(0)`), o laço
+`try_wait` até `JAIL_REQUIREMENTS_TIMEOUT` (3 s) e, no estouro, `killpg(SIGKILL)` no grupo. O
+`src/jail/` continua sem `process_group`, `setsid` e `pre_exec`, e com os dois `Command::new` do
+NS-80.
+
+### A hora local e a colação, sem `setlocale`
+
+- **O nome do log do prompt** (`<tipo>_<AAAAMMDD_HHMMSS>.md`) usa o `localtime_r` da `libc`, como o
+  `date` do script.
+- **A ordem dos avisos de plano antigo** segue a colação do ambiente (`LC_ALL`, `LC_COLLATE` ou
+  `LANG`) por `newlocale(LC_COLLATE_MASK, "")` + `strcoll_l` + `freelocale`, que não tocam o locale
+  do processo e são seguros com threads. O `strcoll_l` foi declarado num `extern "C"` no
+  `prompt.rs`, porque a crate `libc` não o tem. O `setlocale` (e o
+  `use_collation_of_the_environment` da ponte) saiu, e uma guarda proíbe o `setlocale` em `nick/src`.
+
+### A paridade e as diferenças decididas
+
+Antes da troca, um teste temporário rodou o script e o módulo lado a lado, os dois num PTY, em 335
+casos (relatório em `.nick/docs/NS-81/paridade.md`). Iguais em todos: o argv do `ai-jail` e do
+`claude`, o ambiente do `claude` variável por variável (medido no `exec`, com o
+`FAKE_CLAUDE_EXEC_ENV` do `claude` falso), o código de saída, o prompt, o status e os avisos. As
+diferenças caíram em cinco classes, e uma sexta (D6) apareceu depois da troca:
+
+- **D1:** os erros de argumento saem sem a linha `Uso: nick-agent ...` (não há mais linha de
+  comando).
+- **D2:** o status da jail não aparece no PTY (C2).
+- **D3** (aceita pelo analista): um prompt com NUL não imprime mais o aviso
+  `ignored null byte in input` do bash. O argv é o mesmo.
+- **D4** (aceita pelo analista): sem `CLAUDE_CONFIG_DIR` e sem `HOME`, o `has_conversation` e o
+  `link_check` dão `Erro: não sei onde fica a pasta do claude: ...`, no lugar do
+  `HOME: unbound variable` do bash.
+- **D5** (decisão do analista): o agente recebe `PWD=<projeto físico>`, como recebia do bash, e
+  nunca o `PWD` da TUI (a pasta onde o nick foi aberto). Fora o `PWD`, nada no caminho acrescenta
+  nem muda o ambiente: o `SHLVL` do nick chega como está (o bash no meio o mudava) e nenhum
+  `NICK_BIN` é acrescentado. O `claude` não é um shell. Provado de ponta a ponta, no ambiente do
+  `exec` do `claude` (`FAKE_CLAUDE_EXEC_ENV`), por
+  `the_agent_gets_the_pwd_of_the_project_and_nothing_of_the_shell_of_the_nick`
+  (`nick/tests/agent.rs`).
+- **D6** (aceita pelo analista no review): com o `PATH` vazio, os requisitos da jail agora
+  funcionam (o bash não rodava sem o `PATH`). A barra diz `Faltam no PATH: claude.` e o diagnóstico
+  mostra `[falta] ai-jail` e `[falta] bwrap (bubblewrap)`, com o comando de instalação, no lugar
+  do aviso genérico `Faltam no PATH: claude, ai-jail, bwrap.`. Nos dois casos nenhum agente abre;
+  só o texto fica mais preciso.
+
+Cada caso da suíte bash tem um teste Rust ou o motivo de não ter, na tabela do `paridade.md`.
+
+### Regras estruturais
+
+Em `nick/tests/agent.rs` (`only_the_launcher_runs_the_command_of_an_agent`, com os controles
+positivos em `the_rules_of_the_launcher_see_what_they_forbid` e a sabotagem do código real em
+`.nick/docs/NS-81/sabotagem_guardas.md`):
+
+- **Só o `src/launcher/` executa o comando de um agente:** um único `CommandBuilder::new` em todo o
+  `nick/src`, no `pty_command`, com o programa do comando preparado (`AgentCommand.program`, um
+  campo próprio: nunca escrito no código e sem valor padrão, para nenhum caminho cair no `claude`
+  fora da jail). Nenhum
+  `Command::new`/`CommandBuilder::new` de `claude` ou `ai-jail` (salvo a exceção do NS-80 no
+  `src/jail/`) e nenhum `.exec(`.
+- **`bash` como programa só duas vezes:** a do `init.rs` (`bin/nick-init`, sai na R6) e a do
+  `editor.rs` (sai na R7). Uma terceira falha.
+- **Só o `src/claude/` tem flag do `claude`** como literal: `--settings`, `--permission-mode`,
+  `--append-system-prompt`, `--session-id`, `--resume` e `--name`.
+- **O `src/launcher/` não lê nem muda o cwd** do processo (`current_dir()`, `set_current_dir`).
+- **Sem ponte:** nenhum `__bridge`, `NICK_BIN` nem `nick-agent` no código de produção de `nick/src`
+  (comentários de histórico podem citar).
+- **Sem `setlocale`** em `nick/src`.
+- **`nick-agent` e `__bridge` ficam fora do `README.md`, do `INSTALL.md` e do `Makefile`**
+  (`tests/test_legacy_refs.sh`).
+- A instalação não tem mais `bin/nick-agent` nem `lib/config/bridge.sh`, e uma reinstalação por
+  cima de uma de antes os remove pelo manifesto (`install/tests/test_install.sh`).
+
+O `PROJECT_WRITE_EXCEPTIONS` ganhou o `create_dir` e o `fs::write` do `launcher/prompt_log.rs`: a
+pasta e o log do prompt, na pasta de estado, fora do projeto. Esse arquivo só recebe a pasta dos
+logs, nunca um projeto; o `launcher/mod.rs`, que recebe o projeto em toda função, não escreve nada
+(o controle positivo confere que uma escrita nele é recusada). A árvore `.nick/` continua sendo
+criada só pelo `docs.rs`.
+
+### Impactos negativos (aceitos)
+
+- **A TUI espera a verificação do lançamento:** ela rodava no PTY e agora roda na thread principal,
+  antes do `spawn` (com a jail ligada, inclui o `ai-jail ... -- true`). É uma espera curta a mais
+  por abertura. O `check` já era síncrono.
+- A verificação do lançamento roda com stdin nulo, e não mais com o do PTY. O `ai-jail ... -- true`
+  não lê o stdin.
+- As diferenças da paridade, acima (D1 a D6).
+- O `config_dir_prepare` existe em duas versões até a R6, presas pelo guarda.

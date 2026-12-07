@@ -1,12 +1,12 @@
-//! Where the nick finds its files (NS-52): bin/nick-init, bin/nick-agent and, through them, lib/
-//! (auto_scrum/ too until the NS-78: the prompt templates are in the binary now, prompt.rs).
+//! Where the nick finds its files (NS-52): bin/nick-init and, through it, lib/ (auto_scrum/ too
+//! until the NS-78: the prompt templates are in the binary now, prompt.rs; bin/nick-agent too until
+//! the NS-81: the launcher is in the binary now, launcher/).
 //! Decided by where the binary itself is (`std::env::current_exe`, read by main.rs and passed
 //! here), never by a variable:
 //! - installed (`make install`): `<dir of the binary>/../share/nick/.nick-install` exists, and
 //!   the root is that `share/nick/`. Never falls back to the checkout: the binary and a checkout
 //!   may be of different versions, and the Rust of one with the bash of the other would break
-//!   the protocol of `--check`/`--render` without a word. A missing file gives its own message,
-//!   with the path in the prefix;
+//!   without a word. A missing file gives its own message, with the path in the prefix;
 //! - checkout (`cargo run`, `cargo test`, the old `cargo install --path nick`): the root is the
 //!   checkout the binary was built from (`CARGO_MANIFEST_DIR/..`), normalized.
 
@@ -57,11 +57,6 @@ impl Resources {
     pub fn init(&self) -> PathBuf {
         crate::init::init_path(None, self.root())
     }
-
-    /// bin/nick-agent under the root (launch.rs).
-    pub fn launcher(&self) -> PathBuf {
-        crate::launch::launcher_path(self.root())
-    }
 }
 
 #[cfg(test)]
@@ -100,7 +95,6 @@ mod tests {
         let found = locate(Some(&root.join("bin/nick")));
         assert_eq!(found, Resources::Installed(root.join("share/nick")));
         assert!(no_dot_dot(found.root()), "{found:?}");
-        assert_eq!(found.launcher(), root.join("share/nick/bin/nick-agent"));
         assert_eq!(found.init(), root.join("share/nick/bin/nick-init"));
     }
 
@@ -111,7 +105,6 @@ mod tests {
         assert_eq!(found, Resources::Checkout(repository()));
         assert_eq!(found, Resources::checkout());
         assert!(no_dot_dot(found.root()), "{found:?}");
-        assert_eq!(found.launcher(), repository().join("bin/nick-agent"));
         assert_eq!(found.init(), repository().join("bin/nick-init"));
     }
 
@@ -128,16 +121,16 @@ mod tests {
         assert_eq!(locate(Some(&exe)), Resources::checkout());
     }
 
-    /// No fallback: with the marker, a missing bin/nick-agent in the prefix stays in the prefix
+    /// No fallback: with the marker, a missing bin/nick-init in the prefix stays in the prefix
     /// (the message of the missing file shows that path), even though the checkout has one.
     #[test]
     fn installed_without_its_files_never_falls_back_to_the_checkout() {
         let (_tmp, root) = prefix(true);
         let found = locate(Some(&root.join("bin/nick")));
         assert_eq!(found, Resources::Installed(root.join("share/nick")));
-        assert!(!found.launcher().exists());
-        assert!(found.launcher().starts_with(&root));
-        assert!(repository().join("bin/nick-agent").is_file());
+        assert!(!found.init().exists());
+        assert!(found.init().starts_with(&root));
+        assert!(repository().join("bin/nick-init").is_file());
     }
 
     #[test]
@@ -146,6 +139,6 @@ mod tests {
         let exe = root.join("bin/../bin/./nick");
         let found = locate(Some(&exe));
         assert_eq!(found, Resources::Installed(root.join("share/nick")));
-        assert!(no_dot_dot(&found.launcher()));
+        assert!(no_dot_dot(&found.init()));
     }
 }

@@ -1,11 +1,12 @@
 //! The docs dir of a ticket in a project, `<project>/.nick/docs/<ID>/` (NS-36), with no screen:
 //! its path, whether its artifacts (`plan.md`, `review.md`) exist right now, read from the disk
-//! at each call (nothing goes to the database, and their content is never read), and the rename
-//! of the dir when the ID of the ticket is edited (`tickets::edit_id`). The rename is the only
-//! write of the nick inside a project (a structural test checks it). It uses
-//! `renameat2(RENAME_NOREPLACE)`: `rename(2)` silently replaces an empty directory at the
-//! destination, and the edition must never overwrite nor merge folders. The errors are the
-//! messages for the status bar, in PT-BR.
+//! at each call (nothing goes to the database, and their content is never read), the rename of
+//! the dir when the ID of the ticket is edited (`tickets::edit_id`) and, since the NS-81, the
+//! `.nick/` tree an agent needs when it opens (`prepare_nick_dir`, the old `config_dir_prepare` of
+//! bash). These are the only writes of the nick inside a project (a structural test checks that
+//! only this file writes there). The rename uses `renameat2(RENAME_NOREPLACE)`: `rename(2)`
+//! silently replaces an empty directory at the destination, and the edition must never overwrite
+//! nor merge folders. The errors are the messages for the status bar, in PT-BR.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -136,6 +137,35 @@ fn rename_with(
         Err(Errno::EEXIST) => Err(exists_message(new)),
         Err(err) => Err(failed(&err.desc())),
     }
+}
+
+/// The lines of `.nick/.gitignore`: everything in `.nick/` is ignored but the file itself and the
+/// config (`nick.conf`), which the team versions.
+const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
+
+/// Creates the `.nick/` tree of `project` before an agent opens (NS-81, C1: the
+/// `config_dir_prepare` of lib/config/config.sh, which `bin/nick-init` still runs until the R6;
+/// `nick/tests/config_registry.rs` compares both): `.nick/troca` and `.nick/docs` (both tried, as
+/// `mkdir -p` does), then `.nick/.gitignore` only when it does not exist (`[ -e ]`, which follows a
+/// link: a broken one is written through, as the `>` of bash). An existing tree, an edited
+/// `.gitignore` and whatever troca/ and docs/ hold stay as they are. Any failure gives the message
+/// of the bash, with `project` as it comes (the launcher passes the physical path, the `$PWD` of
+/// bash).
+pub fn prepare_nick_dir(project: &Path) -> Result<(), String> {
+    let nick = project.join(NICK_DIR_NAME);
+    let exchange = std::fs::create_dir_all(nick.join(EXCHANGE_DIR_NAME));
+    let docs = std::fs::create_dir_all(nick.join(DOCS_DIR_NAME));
+    if exchange.is_ok() && docs.is_ok() {
+        let ignore = nick.join(".gitignore");
+        if ignore.exists() || std::fs::write(&ignore, GITIGNORE).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Erro: não foi possível criar a estrutura {NICK_DIR_NAME}/ (.gitignore, \
+         {EXCHANGE_DIR_NAME}/ e {DOCS_DIR_NAME}/) em {}.",
+        project.display()
+    ))
 }
 
 /// The inverse of a `rename` that moved the folder: `.nick/docs/<new>` back to
@@ -358,6 +388,142 @@ mod tests {
             );
             assert_eq!(snapshot(&root), before, "{kind}");
         }
+    }
+
+    // ---- NS-81 (C1): the .nick/ tree, as the config_dir_prepare of lib/config/config.sh ----
+
+    const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
+
+    /// A project dir with nothing in it, physical (the message shows it as it comes).
+    fn empty_project() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap().join("p");
+        fs::create_dir_all(&root).unwrap();
+        (tmp, root)
+    }
+
+    fn prepare_error(root: &Path) -> Result<(), String> {
+        Err(format!(
+            "Erro: não foi possível criar a estrutura .nick/ (.gitignore, troca/ e docs/) em {}.",
+            root.display()
+        ))
+    }
+
+    #[test]
+    fn prepare_creates_the_tree_in_an_empty_project() {
+        let (_tmp, root) = empty_project();
+        assert_eq!(prepare_nick_dir(&root), Ok(()));
+        assert!(root.join(".nick/troca").is_dir());
+        assert!(root.join(".nick/docs").is_dir());
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/.gitignore")).unwrap(),
+            GITIGNORE
+        );
+        let mut names: Vec<_> = fs::read_dir(root.join(".nick"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".gitignore", "docs", "troca"]);
+    }
+
+    /// An existing tree stays as it is: the .gitignore, edited or not, and what is in troca/ and
+    /// docs/.
+    #[test]
+    fn prepare_keeps_an_existing_tree_and_an_edited_gitignore() {
+        let (_tmp, root) = project();
+        with_docs(&root, "NS-1");
+        fs::create_dir_all(root.join(".nick/troca")).unwrap();
+        fs::write(root.join(".nick/troca/print.png"), "x").unwrap();
+        fs::write(root.join(".nick/.gitignore"), "editado\n").unwrap();
+        let before = snapshot(&root);
+        assert_eq!(prepare_nick_dir(&root), Ok(()));
+        assert_eq!(snapshot(&root), before);
+    }
+
+    /// Only a missing .gitignore is written: one that only troca/ and docs/ lack gets them.
+    #[test]
+    fn prepare_writes_the_gitignore_only_when_it_is_missing() {
+        let (_tmp, root) = project();
+        assert_eq!(prepare_nick_dir(&root), Ok(()));
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/.gitignore")).unwrap(),
+            GITIGNORE
+        );
+        // The config is never touched (compared as bytes, as the fixture of `project` wrote it).
+        let config = root.join(".nick/nick.conf");
+        assert_eq!(
+            fs::read(&config).unwrap(),
+            b"STACK_DESCRIPTION=\"\"\n",
+            "the config is never touched"
+        );
+    }
+
+    /// `[ -e ]` follows a link: a broken link is a missing .gitignore, and the write goes through
+    /// it (the `>` of bash), creating its target.
+    #[test]
+    fn a_broken_link_as_the_gitignore_is_written_through() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        symlink("alvo", root.join(".nick/.gitignore")).unwrap();
+        assert_eq!(prepare_nick_dir(&root), Ok(()));
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/alvo")).unwrap(),
+            GITIGNORE
+        );
+        assert!(
+            fs::symlink_metadata(root.join(".nick/.gitignore"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// `.nick/troca` as a file: the error, and docs/ is created all the same (mkdir -p goes on
+    /// with the next dir), with no .gitignore.
+    #[test]
+    fn troca_as_a_file_is_the_error_and_docs_is_created_anyway() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        fs::write(root.join(".nick/troca"), "arquivo").unwrap();
+        assert_eq!(prepare_nick_dir(&root), prepare_error(&root));
+        assert!(root.join(".nick/docs").is_dir());
+        assert!(!root.join(".nick/.gitignore").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/troca")).unwrap(),
+            "arquivo"
+        );
+    }
+
+    /// `.nick/` read-only: the error (skipped as root, which writes anyway).
+    #[test]
+    fn a_read_only_nick_dir_is_the_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(root.join(".nick/probe"), "").is_ok() {
+            return;
+        }
+        let result = prepare_nick_dir(&root);
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result, prepare_error(&root));
+        // The tree there but the .gitignore missing and .nick/ read-only: the write fails.
+        fs::create_dir_all(root.join(".nick/troca")).unwrap();
+        fs::create_dir_all(root.join(".nick/docs")).unwrap();
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o555)).unwrap();
+        let result = prepare_nick_dir(&root);
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result, prepare_error(&root));
+    }
+
+    /// The path in the message comes as given (the launcher passes the physical one), with its
+    /// control characters as they are, as the `$PWD` of bash.
+    #[test]
+    fn the_message_names_the_project_as_given() {
+        let (_tmp, root) = empty_project();
+        fs::write(root.join(".nick"), "arquivo").unwrap();
+        assert_eq!(prepare_nick_dir(&root), prepare_error(&root));
     }
 
     #[test]

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# Fake ai-jail of the bin/nick-agent tests (NS-33), used by the bash suite
-# (bin/tests/test_nick_agent.sh) and by the Rust tests of the nick shell (nick/src/agent_session.rs
-# and nick/tests/agent.rs), in front of the PATH. It never opens a sandbox.
+# Fake ai-jail of the tests of the launcher (NS-33; of bin/nick-agent and its bash suite until the
+# NS-81), used by the Rust tests of the nick shell (nick/src/launcher/, nick/src/agent_session.rs,
+# nick/tests/agent.rs and the others), in front of the PATH. It never opens a sandbox.
 #   --version        prints "ai-jail ${FAKE_JAIL_VERSION:-3.2.0}" and exits with 0 (after
 #                    sleeping $FAKE_JAIL_SLEEP seconds, if set: an ai-jail that hangs, NS-75;
 #                    before the sleep, its own pid, the pid of its parent, the process that ran
-#                    it — since the NS-80 the nick binary, `nick __bridge jail requirements` —
+#                    it — since the NS-81 the nick binary itself (`launcher::jail_requirements`) —
 #                    and the command line of the parent (/proc), one per line in
 #                    $FAKE_JAIL_PID_FILE, if set);
 #   ... -- true      the check of the jail (jail::check, src/jail/): appends "ai-jail -- true" to

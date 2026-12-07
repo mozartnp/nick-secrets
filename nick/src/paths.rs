@@ -69,8 +69,8 @@ pub fn prompt_logs_dir(state_dir: &Path, name: &str, id: i64) -> PathBuf {
 
 /// Removes `.` and `..` from an absolute path without touching the disk (the program it names
 /// may be missing, and the message then shows this path). Used for the root of the files of the
-/// nick (resources.rs, NS-52) and the paths under it: bin/nick-init (init.rs) and bin/nick-agent
-/// (launch.rs).
+/// nick (resources.rs, NS-52) and the paths under it: bin/nick-init (init.rs; bin/nick-agent too,
+/// until the NS-81).
 pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {

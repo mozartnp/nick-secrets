@@ -1,8 +1,8 @@
 //! The prompts captured from the bash oracle (NS-78):
 //! bin/tests/fixtures/prompts/<suite>_<scenario>/<type>.md, captured from the bash oracle
 //! (auto_scrum/prompt.sh) by a capture script, both removed right after the capture (NS-78; the run
-//! is in .nick/docs/NS-78/). The differentials (bin/tests/test_nick_agent.sh and
-//! nick/tests/stages.rs) compare the log of the launcher with them; here each one is compared with
+//! is in .nick/docs/NS-78/). The differentials (nick/tests/launcher.rs, which took the place of
+//! bin/tests/test_nick_agent.sh in the NS-81, and nick/tests/stages.rs) compare the log of the launcher with them; here each one is compared with
 //! `prompt::render` directly, with the same answers and flags, so the reference protects the Rust
 //! without the launcher too.
 //!
@@ -43,10 +43,10 @@ fn bytes(value: &str) -> Vec<u8> {
     value.as_bytes().to_vec()
 }
 
-/// The description of the editor of bin/tests/test_nick_agent.sh (EDITOR_DESCRIPTION).
+/// The description of the editor of the old bin/tests/test_nick_agent.sh (EDITOR_DESCRIPTION).
 const AGENT_EDITOR: &str = "Descrição longa de teste\ncom duas linhas.";
 
-/// The answers of `oracle_answers` of bin/tests/test_nick_agent.sh, with the default plan and
+/// The answers of `oracle_answers` of the old bin/tests/test_nick_agent.sh, with the default plan and
 /// review the launcher fills.
 fn agent_answers(kind: StageType) -> Answers {
     let mut a = Answers::default();
@@ -140,7 +140,7 @@ fn flags(stack: &str, sentry: &str, permission: &str, production: &str, tdd: &st
 /// Every captured prompt, with its input.
 fn fixtures() -> Vec<Fixture> {
     let mut all = Vec::new();
-    // bin/tests/test_nick_agent.sh: the matrix (name, jira, flags) × the types available.
+    // the old bin/tests/test_nick_agent.sh: the matrix (name, jira, flags) × the types available.
     let matrix = [
         ("tudo_desligado", false, flags("", "", "", "", "false")),
         (

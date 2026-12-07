@@ -1,6 +1,5 @@
 //! The rules of the tickets of a project, with no screen (in the mold of projects.rs): the title,
-//! the Jira ID (`jira_id_valid`, the one rule of the nick, also of bin/nick-agent through the
-//! bridge since the NS-78), the provisional short UUID when there is no ID, renaming, hiding and
+//! the Jira ID (`jira_id_valid`, the one rule of the nick, also of the launcher, NS-81), the provisional short UUID when there is no ID, renaming, hiding and
 //! restoring, the stage of the ticket and its history (NS-36), and editing the ID. Everything lives
 //! only in the database, with one exception: `edit_id` renames `.nick/docs/<old ID>/` to
 //! `.nick/docs/<new ID>/` (docs.rs), the only write of the nick in a project; no function here
@@ -25,7 +24,7 @@ pub const MAX_ID_ATTEMPTS: usize = 5;
 
 /// The refusal of an invalid Jira ID: the text of the old menu (the script removed in the NS-75)
 /// without "Tente de novo.", and without the value (it may carry control characters); the same
-/// text as the usage error of bin/nick-agent.
+/// text as the refusal of the launcher.
 pub const INVALID_ID_MESSAGE: &str = "ID do Jira inválido: não pode ter /, .., espaço nem \
      caractere de controle (ele vira o nome da pasta .nick/docs/<ID>/).";
 
@@ -36,9 +35,9 @@ pub const NO_UNIQUE_ID_MESSAGE: &str =
 /// The rule of the nick for a Jira ID: the ID becomes the name of the docs dir
 /// (`.nick/docs/<ID>/`), so it refuses the empty one, exactly ".", any "/", any "..", any
 /// whitespace and any control character, by the Unicode classes (a no-break space or a C1
-/// control is refused in any locale). The one copy of the rule: the TUI calls it, and
-/// bin/nick-agent through the bridge (`nick __bridge prompt jira-id-valid`, NS-78), which took the
-/// place of the mirror in auto_scrum/prompt.sh (ABOUT.md).
+/// control is refused in any locale). The one copy of the rule: the TUI and the launcher call it
+/// (NS-81; from the NS-78, bin/nick-agent through the bridge), which took the place of the mirror
+/// in auto_scrum/prompt.sh (ABOUT.md).
 pub fn jira_id_valid(id: &str) -> bool {
     !(id.is_empty()
         || id == "."
@@ -48,7 +47,7 @@ pub fn jira_id_valid(id: &str) -> bool {
 }
 
 /// The Jira link of a ticket or of an epic (NS-53): the base (the JIRA_URL of the project, from
-/// `bin/nick-agent`) followed by the key, literally (no `/` added, no scheme checked: the base is
+/// `launcher::check` or `launcher::jira_url`) followed by the key, literally (no `/` added, no scheme checked: the base is
 /// kept as typed). `None` without a base, with an empty one or with a provisional key (a UUID,
 /// which is no ID of the Jira). The only place that joins a base and a key: the panels and the
 /// forms of the stages all go through it.

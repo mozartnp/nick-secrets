@@ -2,9 +2,10 @@
 #
 # install.sh: the local installer of the nick (NS-52), called by make install and make uninstall
 # (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and the files it runs
-# (bin/nick-agent, bin/nick-init and lib/) in $PREFIX/share/nick/, in the same tree as the checkout,
-# so no script changes how it finds lib/. The prompt templates are in the binary (NS-78,
-# nick/src/prompt.rs): nothing of auto_scrum/ is installed. The nick knows it is installed by the
+# (bin/nick-init and lib/) in $PREFIX/share/nick/, in the same tree as the checkout, so no script
+# changes how it finds lib/. The prompt templates are in the binary (NS-78, nick/src/prompt.rs):
+# nothing of auto_scrum/ is installed; so is the launcher of the agents (NS-81, nick/src/launcher/):
+# bin/nick-agent is gone. The nick knows it is installed by the
 # manifest $PREFIX/share/nick/.nick-install beside its binary (nick/src/resources.rs). The default
 # prefix is $HOME/.local: no sudo, no password. The uninstall removes only what the manifest lists
 # (never rm -r) and never touches the state directory (the database, the agents and the logs). Its

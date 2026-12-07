@@ -1,15 +1,15 @@
-//! The terminal of an agent (NS-33): a PTY running `bash <bin/nick-agent> --session-id <uuid>
-//! --name <name> --type <type> --prompt-file <log>` (the launcher runs claude with the prompt
-//! of the log, inside the jail when the project asks for it, through lib/; NS-35), a vt100 parser that emulates its screen, a reader thread that drains the PTY
-//! all the time (an unread PTY fills up and blocks the child on write) and a waiter thread that
-//! reaps the child. Written from the findings of the panel prototype (NS-29, removed in the
-//! NS-75; see ABOUT.md), whose cases are the source of the tests.
+//! The terminal of an agent (NS-33): a PTY running the command the launcher prepared
+//! (`launcher::pty_command`, NS-81: `ai-jail <options> -- claude ...` when the project asks for the
+//! jail, `claude ...` otherwise, run directly; before, `bash bin/nick-agent ...`, which did the same
+//! with an exec), a vt100 parser that emulates its screen, a reader thread that drains the PTY all
+//! the time (an unread PTY fills up and blocks the child on write) and a waiter thread that reaps
+//! the child. Written from the findings of the panel prototype (NS-29, removed in the NS-75; see
+//! ABOUT.md), whose cases are the source of the tests.
 //!
-//! The only command ever started here is bash with the launcher: the API takes no other
-//! command, so there is no second launch path (tests/agent.rs checks the sources for that).
+//! The API takes the command of the launcher only: no other place of the crate builds a command
+//! for a PTY (tests/agent.rs checks the sources for that).
 
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,9 +18,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use portable_pty::{MasterPty, PtySize, native_pty_system};
-
-use crate::launch::{self, Launch};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Lines of scrollback kept by the parser.
 pub const SCROLLBACK_LINES: usize = 10_000;
@@ -123,58 +121,30 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
-    /// Opens a PTY of `rows`x`cols` (at least 2x2) and runs `bash <launcher> <arguments of
-    /// launch>` in it (`Launch::args`: a new agent, `--session-id <session_id> --name <name>
-    /// --type <kind> --prompt-file <prompt_file>`, or a resume, NS-39, `--resume <session_id>
-    /// --name <name> --stage <stage> [--opened-id <key>] --ticket-id <key>`), with the cwd at
-    /// `project`, the environment of the nick plus TERM=xterm-256color and COLORTERM=truecolor.
-    /// Events go to `tx`, as `AgentEvent`s of `agent_id` (the `id` of the row of the agent,
-    /// stored before the spawn). The launcher decides the rest of the argv of claude by the type
-    /// or the stage (the auto mode of the Dev stage): the shell never passes it.
-    #[allow(clippy::too_many_arguments)]
+    /// Opens a PTY of `rows`x`cols` (at least 2x2) and runs `command` in it: the command of the
+    /// agent, which only `launcher::pty_command` builds (NS-81: `ai-jail ... -- claude ...` or
+    /// `claude ...`, with the cwd and the PWD at the physical project, the environment of the
+    /// nick plus TERM=xterm-256color and COLORTERM=truecolor). Events go to `tx`, as
+    /// `AgentEvent`s of `agent_id` (the `id` of the row of the agent, stored before the spawn).
     pub fn spawn<E: From<AgentEvent> + Send + 'static>(
-        launcher: &Path,
-        project: &Path,
+        command: CommandBuilder,
         agent_id: i64,
-        session_id: &str,
-        name: &str,
-        launch: Launch,
         (rows, cols): (u16, u16),
         tx: Sender<E>,
     ) -> Result<AgentSession, Error> {
-        AgentSession::spawn_with_env(
-            launcher,
-            project,
-            agent_id,
-            session_id,
-            name,
-            launch,
-            (rows, cols),
-            &[],
-            tx,
-        )
+        AgentSession::spawn_with_env(command, agent_id, (rows, cols), &[], tx)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// `spawn` with `env` added to the command (the tests put the fakes in front of the PATH).
     fn spawn_with_env<E: From<AgentEvent> + Send + 'static>(
-        launcher: &Path,
-        project: &Path,
+        mut command: CommandBuilder,
         agent_id: i64,
-        session_id: &str,
-        name: &str,
-        launch: Launch,
         (rows, cols): (u16, u16),
         env: &[(&str, &str)],
         tx: Sender<E>,
     ) -> Result<AgentSession, Error> {
         let (rows, cols) = screen_size(rows, cols);
         let pair = native_pty_system().openpty(pty_size(rows, cols))?;
-        // NS-77: the builder of launch.rs, with NICK_BIN.
-        let mut command = launch::launcher_pty_command(launcher);
-        command.args(launch.args(session_id, name));
-        command.cwd(project);
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
         for (key, value) in env {
             command.env(key, value);
         }
@@ -253,7 +223,7 @@ impl AgentSession {
     }
 
     /// The pid of the child, which is also its process group (the PTY child is a session
-    /// leader; the launcher and ai-jail exec, so it ends up being claude's pid).
+    /// leader; claude runs directly, or ai-jail execs it, so it ends up being claude's pid).
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -379,10 +349,10 @@ pub fn terminate_registered() {
 mod tests {
     use super::*;
     use crate::agents::Stage;
-    use crate::launch::HolderKey;
+    use crate::launch::{HolderKey, Launch};
     use crate::stages::StageType;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn copies(input: &[u8]) -> Vec<Vec<u8>> {
         let mut parser = new_parser(24, 80);
@@ -455,9 +425,9 @@ mod tests {
         }
     }
 
-    // ---- a real PTY, with the real bin/nick-agent and the fakes of bin/tests/fixtures/bin ----
+    // ---- a real PTY, with the real launcher and the fakes of bin/tests/fixtures/bin ----
 
-    /// bin/nick-agent and the fakes of the checkout.
+    /// A file of the checkout (the fakes).
     fn repo(rel: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
     }
@@ -481,6 +451,9 @@ mod tests {
             let root = fs::canonicalize(tmp.path()).unwrap();
             fs::create_dir_all(root.join(project).join(".nick")).unwrap();
             fs::create_dir_all(root.join("home")).unwrap();
+            // A bwrap that is /bin/true, for the check of the jail of `launcher::prepare`.
+            fs::create_dir_all(root.join("bwrap")).unwrap();
+            std::os::unix::fs::symlink("/bin/true", root.join("bwrap/bwrap")).unwrap();
             fs::write(
                 root.join(project).join(".nick/nick.conf"),
                 "JAIL_ENABLED=\"false\"\n",
@@ -555,13 +528,21 @@ mod tests {
                 ("FAKE_CLAUDE_PIDS", pids.as_str()),
             ];
             env.extend_from_slice(extra);
-            AgentSession::spawn_with_env(
-                &repo("bin/nick-agent"),
+            // NS-81: the command of the launcher of the nick (`launcher::prepare`, the project of
+            // the case, jail off), with the fakes in front of the PATH of the command.
+            let host = crate::launcher::Host::from_process(PathBuf::from("/x/bin/nick-init"))
+                .with_probe_path(format!("{path}:{}", self.path("bwrap").display()));
+            let command = crate::launcher::prepare(
                 &self.path(self.project),
-                agent_id,
+                launch,
                 "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a60",
                 "proj · Dev · NS-1",
-                launch,
+                &host,
+            )
+            .expect("prepare the agent");
+            AgentSession::spawn_with_env(
+                crate::launcher::pty_command(command),
+                agent_id,
                 size,
                 &env,
                 tx,
@@ -661,7 +642,6 @@ mod tests {
         let (session, _rx) = case.spawn("exit", &[("FAKE_CLAUDE_EXIT", "3")], (24, 80));
         assert_eq!(wait_exit(&session), 3);
         wait_for_text(&session, "BYE");
-        wait_for_text(&session, "Jail (ai-jail): desligada");
     }
 
     #[test]
@@ -720,7 +700,7 @@ mod tests {
         assert_eq!(
             session.pid(),
             Some(pids[0] as u32),
-            "the launcher execs claude"
+            "the pid of the PTY is the one of claude"
         );
         assert!(pids.iter().all(|p| alive(*p)), "control: both alive before");
         session.terminate();
@@ -946,8 +926,8 @@ mod tests {
         wait_for_text(&session, "COPIADO");
     }
 
-    /// A resume (NS-39): the real launcher gets `--resume <id> --name <name> --stage <stage>
-    /// [--opened-id <key>] --ticket-id <key>`, and claude gets `--resume` with no prompt.
+    /// A resume (NS-39): the real launcher gets a `Launch::Resume` (the stage, the key at the
+    /// opening, the key of the ticket), and claude gets `--resume` with no prompt.
     #[test]
     fn a_resume_runs_claude_with_resume_and_no_prompt() {
         let case = Case::new();
@@ -1007,8 +987,8 @@ mod tests {
         );
     }
 
-    /// NS-40: the resume of an agent of an epic, by the real launcher: `--epic-id`, and the notice
-    /// of the new ID of an epic.
+    /// NS-40: the resume of an agent of an epic, by the real launcher (`HolderKey::Epic`), and the
+    /// notice of the new ID of an epic.
     #[test]
     fn a_resume_of_an_epic_agent_tells_the_new_folder_of_the_epic() {
         let case = Case::new();
@@ -1034,7 +1014,7 @@ mod tests {
         );
     }
 
-    /// NS-57: a resume out of the jail reaches the real launcher with `--no-jail`. The project has
+    /// NS-57: a resume out of the jail reaches the real launcher with `jail_off`. The project has
     /// the jail on (the fake ai-jail of the fixtures, in front of the PATH): the check of the jail
     /// runs, and then claude runs directly, without the notice of the jail. The control, without
     /// `jail_off`, goes through the fake ai-jail with the notice.
@@ -1056,12 +1036,11 @@ mod tests {
             assert_eq!(wait_exit(&session), 0, "{jail_off}: {}", contents(&session));
             session.wait();
             let argv = fs::read_to_string(case.path("claude.argv")).expect("the fake claude ran");
+            // NS-81, C2: no status line of the jail in the PTY any more; the argv tells.
             if jail_off {
-                wait_for_text(&session, "Jail (ai-jail): desligada");
                 assert!(!case.path("jail.argv").exists(), "no launch by the ai-jail");
                 assert!(!argv.contains("ai-jail"), "no notice of the jail: {argv}");
             } else {
-                wait_for_text(&session, "Jail (ai-jail): ativa");
                 assert!(case.path("jail.argv").exists(), "control: by the ai-jail");
                 assert!(
                     argv.contains("ai-jail"),

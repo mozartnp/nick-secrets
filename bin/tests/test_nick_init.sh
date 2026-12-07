@@ -11,7 +11,6 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NICK_INIT="$ROOT_DIR/bin/nick-init"
 CONFIG_SH="$ROOT_DIR/lib/config/config.sh"
 KEYS_SH="$ROOT_DIR/lib/config/keys.sh"
-BRIDGE_SH="$ROOT_DIR/lib/config/bridge.sh"
 
 failures=0
 
@@ -22,11 +21,6 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 
 # shellcheck source=SCRIPTDIR/../../lib/tests/assert.sh
 source "$ROOT_DIR/lib/tests/assert.sh"
-# shellcheck source=SCRIPTDIR/../../tests/nick_bin.sh
-source "$ROOT_DIR/tests/nick_bin.sh"
-# O nick deste checkout, que lê o nick.conf gerado (`nick __bridge config load`, NS-77), como o
-# bin/nick-agent.
-NICK_BIN_PATH="$(nick_test_bin)"
 
 # code_lines <file>: imprime as linhas de <file> que não são comentário de linha inteira.
 code_lines() {
@@ -140,14 +134,9 @@ assert_eq "3" "$(head -n3 "$skeleton_expected" | grep -c 'nick' || true)" "amost
 assert_eq "true" "$([ "$(wc -l < "$skeleton_expected")" -gt 10 ] && echo true || echo false)" "amostra: o esqueleto esperado tem o corpo (não vazio)"
 assert_eq "0" "$(grep -c 'auto_scrum' <(head -n3 "$TEST_TMP/happy_bash/cwd/.nick/nick.conf" 2>/dev/null) || true)" "o cabeçalho do nick.conf não cita mais o auto_scrum"
 
-echo
-echo "== esqueleto do nick-init: lido pela ponte (o leitor do nick-agent), sem nenhum aviso =="
-load_file="$TEST_TMP/happy_bash/cwd/.nick/nick.conf"
-load_rc=0
-load_out="$(timeout 2 bash -c "set -euo pipefail; source '$CONFIG_SH'; source '$KEYS_SH'; source '$BRIDGE_SH'; config_register_nick_keys; config_bridge_load '$NICK_BIN_PATH' '$load_file'; printf '%s|%s|%s' \"\$TDD_ENABLED\" \"\$JAIL_ENABLED\" \"\$STACK_DESCRIPTION\"" 2> "$TEST_TMP/load.err")" || load_rc=$?
-assert_eq "0" "$load_rc" "a leitura do nick.conf gerado retorna 0"
-assert_eq "true|false|" "$load_out" "a leitura do nick.conf gerado: as chaves ficam com o padrão (TDD_ENABLED \"true\", JAIL_ENABLED \"false\", STACK_DESCRIPTION vazio)"
-assert_eq "" "$(cat "$TEST_TMP/load.err" 2>/dev/null || echo 'sem stderr gravado')" "a leitura do nick.conf gerado: nenhum aviso"
+# O nick.conf gerado é lido pelo nick (Rust) sem nenhum aviso, com os padrões e com a JIRA_URL
+# respondida: testado no nick/tests/config_registry.rs (NS-81: antes, aqui, pela ponte que saiu
+# com o bin/nick-agent).
 
 echo
 echo "== não depende do auto_scrum: numa cópia só com bin/ e lib/, funciona igual =="
@@ -198,10 +187,6 @@ jira_url_expected "https://j/browse/" > "$ju_dir/fresh.expected"
 assert_eq "igual" "$(cmp -s "$ju_dir/fresh.expected" "$ju_dir/fresh/.nick/nick.conf" && echo igual || echo diferente)" "cwd vazio, URL no stdin: grava JIRA_URL=\"https://j/browse/\" e o resto é o esqueleto"
 assert_eq "$(init_expected_output "$(cd "$ju_dir/fresh" && pwd)")" "$(cat "$ju_dir/fresh_run.out" 2>/dev/null || true)" "cwd vazio, URL no stdin: stdout de sempre"
 assert_eq "" "$(cat "$ju_dir/fresh_run.err" 2>/dev/null || echo 'sem stderr gravado')" "cwd vazio, URL no stdin: nada no stderr"
-ju_load_rc=0
-ju_load_out="$(timeout 2 bash -c "set -euo pipefail; source '$CONFIG_SH'; source '$KEYS_SH'; source '$BRIDGE_SH'; config_register_nick_keys; config_bridge_load '$NICK_BIN_PATH' '$ju_dir/fresh/.nick/nick.conf'; printf '%s' \"\$JIRA_URL\"" 2> "$ju_dir/load.err")" || ju_load_rc=$?
-assert_eq "0|https://j/browse/" "$ju_load_rc|$ju_load_out" "o nick.conf com a URL carrega com o valor"
-assert_eq "" "$(cat "$ju_dir/load.err" 2>/dev/null || echo 'sem stderr gravado')" "o nick.conf com a URL carrega sem aviso"
 mkdir -p "$ju_dir/over/.nick"
 printf '%s\n' 'STACK_DESCRIPTION="antigo"' > "$ju_dir/over/.nick/nick.conf"
 assert_eq "0" "$(run_init "$ju_dir/over" $'s\nhttps://j/browse/' "$ju_dir/over_run")" "nick.conf existente, s e depois a URL: termina com código 0"

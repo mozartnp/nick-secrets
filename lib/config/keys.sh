@@ -12,7 +12,7 @@
 # and registers nothing. The tool decides when to register. No shebang, no executable bit,
 # no set of its own, no exit, source, . nor eval; the function is prefixed config_ and no
 # global is created. The registry never initializes the key globals: each tool owns the ones
-# it reads (bin/nick-agent initializes them; bin/nick-init doesn't read the config at all).
+# it reads (bin/nick-init doesn't read the config at all; the nick reads it in Rust, NS-77/NS-81).
 #
 # config_register_key <name> <default> <note> <skeleton comment> [<init question>]
 # A toggle key ("true"/"false") must end in _ENABLED (config_is_toggle_key) and default to
@@ -54,8 +54,8 @@ opt-in: vazio ou "false" tira essa pergunta do prompt do PO.' || return 1
 projeto alvo) — só então a opção "PO - Criar ticket a partir do Jira" aparece no menu
 principal. Padrão é opt-in: vazio ou "false" esconde a opção do menu.' || return 1
   # JIRA_URL is a text key, independent of JIRA_ENABLED: the nick shell builds each Jira link as
-  # base + ID (tickets::jira_link) and gets the value only from bin/nick-agent (--jira-url and
-  # the 4th line of --check). Never validated.
+  # base + ID (tickets::jira_link) and gets the value only from its launcher (launcher::jira_url
+  # and launcher::check, NS-81). Never validated.
   config_register_key JIRA_URL "" "" \
 'JIRA_URL: base dos links do Jira (ex: https://empresa.atlassian.net/jira/browse/). O nick
 monta o link de cada ticket e épico com ID do Jira como base + ID e o mostra no painel e
@@ -84,7 +84,7 @@ filtrada, e ela libera os MCPs remotos: mcp.atlassian.com quando JIRA_ENABLED="t
 mcp.sentry.dev quando SENTRY_ENABLED="true". Padrão é opt-in: vazio ou "false" roda o
 claude direto, como antes.' || return 1
   # JAIL_CLIPBOARD is a text key (three levels), so lib/config/config.sh doesn't check its value:
-  # the check of the jail does (`nick __bridge jail check`, NS-80), and only with
+  # the check of the jail does (jail::check, NS-80), and only with
   # JAIL_ENABLED="true", where it has an effect.
   config_register_key JAIL_CLIPBOARD "" "" \
 'JAIL_CLIPBOARD: só vale com JAIL_ENABLED="true". Quanto do terminal e do clipboard a jail
@@ -96,8 +96,8 @@ libera; o nick mostra o nível a cada execução:
   agente pode LER o seu clipboard (senhas, tokens) e abrir janelas na sua tela.
 Nos três, cole com o botão direito → Colar. Outro valor faz o nick recusar o agente com erro.
 Veja a seção "Sandbox (ai-jail)" do README.' || return 1
-  # JAIL_FORWARD_PORTS is a text key too (a list of ports), checked by the check of the jail (`nick
-  # __bridge jail check`, NS-80).
+  # JAIL_FORWARD_PORTS is a text key too (a list of ports), checked by the check of the jail
+  # (jail::check, NS-80).
   config_register_key JAIL_FORWARD_PORTS "" "" \
 'JAIL_FORWARD_PORTS: só vale com JAIL_ENABLED="true". Portas de localhost da sua máquina
 que o claude alcança de dentro da jail (--forward-port do ai-jail), separadas por espaço —
@@ -107,8 +107,8 @@ Cada porta liberada dá ao agente acesso total ao serviço dela. Este arquivo é
 com o projeto, então o time inteiro herda a lista. Vazio: nenhuma porta (o localhost da
 máquina fica inalcançável). Outro formato faz o nick recusar o agente com erro. Veja a seção
 "Sandbox (ai-jail)" do README.' || return 1
-  # JAIL_ALLOW_HOSTS is a text key too (a list of hosts), checked by the check of the jail (`nick
-  # __bridge jail check`, NS-80).
+  # JAIL_ALLOW_HOSTS is a text key too (a list of hosts), checked by the check of the jail
+  # (jail::check, NS-80).
   config_register_key JAIL_ALLOW_HOSTS "" "" \
 'JAIL_ALLOW_HOSTS: só vale com JAIL_ENABLED="true". Hosts que o claude alcança de dentro
 da jail (--allow-host do ai-jail), separados por espaço — ex: a documentação da stack do

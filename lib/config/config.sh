@@ -1,15 +1,17 @@
 # shellcheck shell=bash
 #
 # config.sh: the generic part of the nick project config library (lib/config/), for the
-# project config file (.nick/nick.conf in the cwd) shared by the nick tools — bin/nick-agent and
-# bin/nick-init. The keys are registered through config_register_key (every key of the nick lives
+# project config file (.nick/nick.conf in the cwd), now used only by bin/nick-init (bin/nick-agent
+# used it too, until the NS-81, when it moved into the nick binary). The keys are registered through config_register_key (every key of the nick lives
 # in lib/config/keys.sh, config_register_nick_keys) and this file does the rest: the toggle rule
 # (*_ENABLED), where the cwd file lives (config_cwd_file), the skeleton format
 # (config_print_skeleton), the .nick/ tree in the cwd (config_dir_prepare) and the init that
 # creates it with the skeleton (config_init). Changed in the NS-77: the reader of the file (with
-# its three warnings) and the check of the old .nick.conf are in Rust (nick/src/config.rs), reached
-# through the binary (lib/config/bridge.sh); the registry stays here, for the skeleton and the
-# init, and nick/tests/config_registry.rs keeps it equal to the one of the Rust until the R6. This
+# its three warnings) and the check of the old .nick.conf are in Rust (nick/src/config.rs; reached
+# through the binary by lib/config/bridge.sh until the NS-81, which removed it); the registry stays
+# here, for the skeleton and the init, and nick/tests/config_registry.rs keeps it equal to the one
+# of the Rust until the R6. Changed in the NS-81: config_dir_prepare has a copy in Rust
+# (docs::prepare_nick_dir), kept equal by nick/tests/config_registry.rs until the R6. This
 # file knows no concrete key and no tool: the tool name comes as a parameter.
 #
 # Rules (see ABOUT.md, "Código compartilhado entre ferramentas (lib/)"):
@@ -26,15 +28,15 @@
 #     attribute checked when registering (config_register_key) are shell state, not caller
 #     globals.
 # Registering only writes to the CONFIG_* arrays and never initializes the key globals: the
-# caller owns them (the bridge, lib/config/bridge.sh, writes them with printf -v — the one
-# documented exception of the library).
+# caller owns them (until the NS-81 the bridge, lib/config/bridge.sh, wrote them with printf -v,
+# the one documented exception of the library; the rules on the names below come from it).
 
 # All relative to the cwd (the target project). The nick dir holds the project config, the
 # exchange dir (where the user and the agents trade files) and the per-ticket docs
 # (docs/<ID>/, created by the agent when it writes there). Inside the project, so it stays
 # writable with the jail on. Spelled out, not built from each other: a test checks that
 # CONFIG_CWD_FILE_NAME is $CONFIG_NICK_DIR_NAME/nick.conf. The legacy name is never read:
-# config_init only warns about it (the check of bin/nick-agent is in Rust since the NS-77).
+# config_init only warns about it (the check of the nick is in Rust since the NS-77).
 CONFIG_NICK_DIR_NAME=".nick"
 CONFIG_EXCHANGE_DIR_NAME=".nick/troca"
 CONFIG_DOCS_DIR_NAME=".nick/docs"
@@ -64,7 +66,7 @@ CONFIG_KEY_PROMPTS=()
 # without exit — a caller under set -e stops right there, on purpose: a bad registration is
 # a programming error):
 #   - <name> matches ^[A-Z][A-Z0-9_]*$. Every key is uppercase and every local of this
-#     library is lowercase, so the printf -v of the bridge (config_bridge_load) can't hit a
+#     library is lowercase, so a printf -v of a caller (the bridge did it until the NS-81) can't hit a
 #     local, and a name like a[$(cmd)] never reaches printf -v. The letters are spelled out
 #     instead of A-Z, so the check doesn't depend on the locale's collation;
 #   - <name> doesn't start with CONFIG_ (this library's namespace) and isn't registered yet;
@@ -73,7 +75,7 @@ CONFIG_KEY_PROMPTS=()
 #     variable that is already readonly. The config file may be edited by another team, so a
 #     key with one of those names would let it change how the caller's shell runs commands
 #     (PATH="/evil", BASH_ENV, LD_PRELOAD), and printf -v on a readonly variable would stop a
-#     caller under set -e — the bridge never exits;
+#     caller under set -e;
 #   - <default> is "true" or "false" for a toggle key (config_is_toggle_key) and "" for a
 #     text key;
 #   - <comment> isn't empty and no line of it ends in a space, a tab or a \r, so the

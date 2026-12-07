@@ -7,7 +7,8 @@
 //! off: a project with `JAIL_ENABLED="true"` keeps the error of the check of the jail
 //! (`jail::check`).
 //!
-//! The jail is also judged by `bin/nick-agent --jail-requirements` (NS-75, run once by main.rs):
+//! The jail is also judged by `launcher::jail_requirements` (NS-75; `bin/nick-agent
+//! --jail-requirements` until the NS-81; run once by main.rs):
 //! when it says something is missing or out of date, the status bar shows the detected system
 //! and each such line with its command (`JailState::Broken`) in the place of the generic phrase,
 //! which also catches an ai-jail in the PATH but out of the supported version. When the launcher
@@ -58,7 +59,7 @@ impl Default for Deps {
     }
 }
 
-/// What `bin/nick-agent --jail-requirements` said about the jail of this machine (NS-75).
+/// What `launcher::jail_requirements` said about the jail of this machine (NS-75).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JailState {
     /// No answer, or not the one of `jail::requirements`: the PATH decides.

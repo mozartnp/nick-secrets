@@ -70,8 +70,8 @@ pub fn fake_init() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin/nick-init")
 }
 
-/// The fake claude and ai-jail of the bin/nick-agent tests (bin/tests/fixtures/bin), the same
-/// ones the bash suite of the launcher uses.
+/// The fake claude and ai-jail of the tests of the launcher (bin/tests/fixtures/bin; the same ones
+/// the bash suite of the old bin/nick-agent used, until the NS-81).
 pub fn fake_bin() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/tests/fixtures/bin")
 }

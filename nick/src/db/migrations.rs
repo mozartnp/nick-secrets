@@ -183,7 +183,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
 
 /// Migration 8 (NS-50): the session a stopped agent is resumed by. claude may go on with a
 /// conversation in another session (a `continued-in` record in the file of the old one, followed by
-/// `bin/nick-agent --has-conversation`); the resume then stores that session here. `session_id`
+/// `launcher::has_conversation`); the resume then stores that session here. `session_id`
 /// never changes: it is the `--session-id` of the opening, its UNIQUE and the key of the lock. The
 /// effective session of an agent is `resume_session_id`, or `session_id` when NULL (every row of
 /// before). The UNIQUE index keeps two agents from resuming the same conversation; in SQLite many

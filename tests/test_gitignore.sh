@@ -46,7 +46,7 @@ git_dir="$TEST_TMP/git_proof"
 mkdir -p "$git_dir/cwd/.nick"
 git_isolated -C "$git_dir/cwd" init -q 2> /dev/null || true
 # A árvore de um projeto com o agente aberto: o nick.conf (o bin/nick-init grava) e o resto
-# pelo config_dir_prepare (o bin/nick-agent roda antes de lançar).
+# pelo config_dir_prepare (que o nick, em Rust, repete antes de lançar: NS-81).
 printf '%s\n' 'JAIL_ENABLED="false"' > "$git_dir/cwd/.nick/nick.conf"
 prepare_rc=0
 (cd "$git_dir/cwd" && timeout 2 bash -c "source '$CONFIG_SH'; config_dir_prepare" > /dev/null 2>&1) || prepare_rc=$?

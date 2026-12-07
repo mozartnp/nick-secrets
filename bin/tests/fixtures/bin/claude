@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 #
-# Fake claude of the bin/nick-agent tests (NS-33), used by the bash suite
-# (bin/tests/test_nick_agent.sh) and by the Rust tests of the nick shell (nick/src/agent_session.rs
-# and nick/tests/agent.rs), in front of the PATH. It always writes its own argv (one argument per
-# line) to $FAKE_CLAUDE_LOG, its environment to $FAKE_CLAUDE_ENV and appends "claude" to
-# $FAKE_ORDER_LOG (each only if set). Then, by $FAKE_CLAUDE_MODE:
+# Fake claude of the tests of the launcher (NS-33; of bin/nick-agent and its bash suite until the
+# NS-81), used by the Rust tests of the nick shell (nick/src/launcher/, nick/src/agent_session.rs,
+# nick/tests/agent.rs and the others), in front of the PATH. It always writes its own argv (one argument per
+# line) to $FAKE_CLAUDE_LOG, its environment to $FAKE_CLAUDE_ENV (as this bash sees it, with the
+# PWD, SHLVL and _ it sets itself), the environment it was run with (/proc/$$/environ, before this
+# bash touches it: NS-81) to $FAKE_CLAUDE_EXEC_ENV and appends "claude" to $FAKE_ORDER_LOG (each
+# only if set). Then, by $FAKE_CLAUDE_MODE:
 #   (empty)  prints the marker OK in red (\e[31mOK\e[0m) and exits with 0;
 #   echo     puts the terminal in raw mode (as the real claude does), prints READY, reads
 #            $FAKE_CLAUDE_READ_BYTES bytes and prints each one in hexadecimal (GOT <hex>);
@@ -44,6 +46,9 @@ if [ -n "${FAKE_CLAUDE_LOG:-}" ]; then
 fi
 if [ -n "${FAKE_CLAUDE_ENV:-}" ]; then
   env > "$FAKE_CLAUDE_ENV"
+fi
+if [ -n "${FAKE_CLAUDE_EXEC_ENV:-}" ]; then
+  tr '\0' '\n' < "/proc/$$/environ" > "$FAKE_CLAUDE_EXEC_ENV"
 fi
 if [ -n "${FAKE_CLAUDE_LOG_DIR:-}" ]; then
   printf '%s\n' "$@" > "$FAKE_CLAUDE_LOG_DIR/$project.argv"

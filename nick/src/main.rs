@@ -3,12 +3,10 @@
 //! dead nick, the panic hook, and the loop of the TUI. Only this file reads the environment
 //! (HOME, XDG_STATE_HOME, NICK_INIT_BIN, EDITOR, COLORTERM, PATH and the test hooks
 //! NICK_TEST_PANIC, NICK_TEST_MASCOT and NICK_TEST_MARQUEE) and asks where the binary is
-//! (`current_exe`, NS-52) — the path also goes to bin/nick-agent as NICK_BIN (NS-77,
-//! `launch::set_nick_bin`). The hidden `nick __bridge ...` (bridge.rs, NS-77) takes everything in
-//! its arguments, but `__bridge prompt logs-dir` (NS-78), which reads NICK_PROMPT_LOGS_DIR,
-//! `__bridge prompt legacy-plan`, which looks at the cwd, and the piece `__bridge jail` (NS-80),
-//! which reads HOME, PLAYWRIGHT_BROWSERS_PATH, TMPDIR, PATH and NO_COLOR (`jail::Env`,
-//! `jail::Probe`, `bridge::status_color`), as the bash they replace did.
+//! (`current_exe`, NS-52), but the launcher (NS-81), whose `launcher::Host` takes, once, here, what
+//! the old bin/nick-agent inherited: HOME, CLAUDE_CONFIG_DIR, PLAYWRIGHT_BROWSERS_PATH, TMPDIR and
+//! PATH (`jail::Env`, `jail::Probe`); and the collation of the warnings of an old plan, read from
+//! LC_ALL, LC_COLLATE or LANG by `newlocale` (prompt.rs).
 //!
 //! The loop is driven by a channel (finding of NS-29): an input thread reads the terminal
 //! (paused by its gate while bin/nick-init runs), a signal thread turns SIGTERM and SIGHUP into
@@ -37,7 +35,8 @@ use nick::deps::{Deps, JailState};
 use nick::editor::TerminalEditorRunner;
 use nick::init::{self, TerminalInitRunner};
 use nick::keys::TermModes;
-use nick::launch::{self, TerminalAgentLauncher};
+use nick::launch::TerminalAgentLauncher;
+use nick::launcher::{self, Host};
 use nick::marquee::Marquee;
 use nick::mascot::Mascot;
 use nick::paths::{self, DB_FILE_NAME};
@@ -105,30 +104,32 @@ fn main() -> ExitCode {
     // where this binary is (never by a variable).
     let exe = std::env::current_exe().ok();
     let resources = resources::locate(exe.as_deref());
-    // NS-77: bin/nick-agent reads the config through this same binary (NICK_BIN, launch.rs).
-    if let Some(exe) = exe {
-        launch::set_nick_bin(exe);
-    }
     // The programs of the PATH (NS-52), checked once: a missing one never stops the nick. The
-    // jail is also judged by its requirements (NS-75, bin/nick-agent --jail-requirements, once):
-    // the status bar then says what to install or update, and how.
+    // jail is also judged by its requirements (NS-75; NS-81: `launcher::jail_requirements`, once,
+    // with a time limit): the status bar then says what to install or update, and how.
     let deps = Deps::check(std::env::var_os("PATH").as_deref());
-    let jail = JailState::from_requirements(launch::run_jail_requirements(&resources.launcher()));
+    let jail = JailState::from_requirements(launcher::jail_requirements());
     let cleanup = agents::cleanup(&db, &agents_dir);
+    let init = init::init_path(
+        std::env::var_os("NICK_INIT_BIN").as_deref(),
+        resources.root(),
+    );
+    // What the launcher reads from the environment (NS-81: the jail, the claude folder, the
+    // bin/nick-init of its messages), taken once here.
+    let host = Host::from_process(init.clone());
+    let reader_host = host.clone();
     let mut app = App::new(
         db,
         home.filter(|home| !home.is_empty()).map(PathBuf::from),
         std::env::current_dir().ok(),
-        init::init_path(
-            std::env::var_os("NICK_INIT_BIN").as_deref(),
-            resources.root(),
-        ),
+        init,
     )
-    .with_agents(resources.launcher(), agents_dir)
-    // The JIRA_URL of each project (NS-53), by `bin/nick-agent --jira-url`: the TUI never reads
-    // the config itself (the reader in Rust, config.rs, runs only behind the bridge the launcher
-    // calls, NS-77).
-    .with_jira_url_reader(Box::new(launch::run_jira_url))
+    .with_agents(agents_dir)
+    // The JIRA_URL of each project (NS-53), by the launcher (`launcher::jira_url`, NS-81): the
+    // TUI never reads the config itself.
+    .with_jira_url_reader(Box::new(move |project| {
+        launcher::jira_url(project, &reader_host)
+    }))
     .with_prompt_logs(state_dir.clone())
     .with_deps(deps);
     // The reserved shortcut of the database (NS-34): an invalid one, or an error, falls back
@@ -157,7 +158,7 @@ fn main() -> ExitCode {
     // The editor of the long texts of the stage forms (NS-35): ${EDITOR:-nano}.
     let editor = std::env::var_os("EDITOR");
     terminal::install_panic_hook();
-    match run(app, editor) {
+    match run(app, editor, host) {
         Ok(None) => ExitCode::SUCCESS,
         // Ended by a signal: 128 + the signal, like a shell reports it (143, 129).
         Ok(Some(signal)) => ExitCode::from(u8::try_from(128 + signal).unwrap_or(1)),
@@ -169,13 +170,11 @@ fn main() -> ExitCode {
 }
 
 /// `--version` alone prints the version and the commit (NS-52); any other argument is refused
-/// with the usage, in the pattern of bin/nick-init. `__bridge` as the first argument is the hidden
-/// subcommand of bin/nick-agent (NS-77, bridge.rs), left out of the usage. Returns the exit code
-/// when the program must end here.
+/// with the usage, in the pattern of bin/nick-init (NS-81: the hidden `__bridge` of the old
+/// bin/nick-agent is gone with it). Returns the exit code when the program must end here.
 fn handle_args(args: &[OsString]) -> Option<ExitCode> {
     match args {
         [] => None,
-        [first, rest @ ..] if first == "__bridge" => Some(nick::bridge::run(rest)),
         [only] if only == "--version" => {
             println!("nick {}", nick::version::long());
             Some(ExitCode::SUCCESS)
@@ -234,7 +233,7 @@ fn spawn_signals(tx: Sender<LoopEvent>) -> io::Result<()> {
 }
 
 /// The loop of the TUI. Returns the signal that ended it, if any.
-fn run(app: App, editor: Option<OsString>) -> io::Result<Option<i32>> {
+fn run(app: App, editor: Option<OsString>, host: Host) -> io::Result<Option<i32>> {
     // `enter` asks the terminal about the kitty keyboard protocol and reads the answer
     // (NS-49): it must come before `spawn_input`, or the input thread would take the bytes.
     let mut guard = TerminalGuard::enter()?;
@@ -252,6 +251,7 @@ fn run(app: App, editor: Option<OsString>) -> io::Result<Option<i32>> {
         mouse_mode: false,
         exit_error: None,
         editor,
+        host,
     };
     let result = shell.event_loop(&mut guard, &gate, &rx);
     // The error of the database when the agents were ended on the way out goes to the normal
@@ -281,6 +281,8 @@ struct Shell {
     exit_error: Option<String>,
     /// The value of EDITOR (the editor of the long texts of the stage forms).
     editor: Option<OsString>,
+    /// The environment the launcher reads (NS-81).
+    host: Host,
 }
 
 impl Shell {
@@ -422,7 +424,11 @@ impl Shell {
     /// A launcher for the runs outside the PTY (`--check` and `--render`): the size of a PTY is
     /// never asked.
     fn offline_launcher(&self) -> TerminalAgentLauncher<LoopEvent> {
-        TerminalAgentLauncher::new(self.tx.clone(), Box::new(|_: &str| (0, 0)))
+        TerminalAgentLauncher::new(
+            self.tx.clone(),
+            Box::new(|_: &str| (0, 0)),
+            self.host.clone(),
+        )
     }
 
     /// The session of the agent `id`.
@@ -529,6 +535,7 @@ impl Shell {
         Ok(TerminalAgentLauncher::new(
             self.tx.clone(),
             Box::new(size_of),
+            self.host.clone(),
         ))
     }
 

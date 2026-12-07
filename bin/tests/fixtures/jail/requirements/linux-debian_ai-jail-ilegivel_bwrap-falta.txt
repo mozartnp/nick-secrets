@@ -1,0 +1,7 @@
+Requisitos da jail (JAIL_ENABLED="true") — sistema detectado: Linux (Debian/Ubuntu)
+  [atualizar] ai-jail (versão não identificada)  →  cargo install --locked ai-jail  (ou o binário dos Releases: https://github.com/akitaonrails/ai-jail/releases)
+  [falta] bwrap (bubblewrap)  →  sudo apt install bubblewrap
+Versão suportada do ai-jail: 3.2.0 ou mais nova da série 3.x.
+O nick não instala nada: rode os comandos acima você mesmo.
+Ubuntu 24.04+ e Debian 13+ podem bloquear user namespaces sem privilégio (AppArmor): veja os problemas comuns na seção "Sandbox (ai-jail)" do README.
+Depois de instalar, confira com: ai-jail --dry-run claude (na raiz do projeto alvo; não grava nada).

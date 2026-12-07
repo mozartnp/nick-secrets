@@ -1,0 +1,3 @@
+▸ Landlock: ro map /x
+▸ Landlock: ~/.cache rw
+▸ Landlock: Wayland socket

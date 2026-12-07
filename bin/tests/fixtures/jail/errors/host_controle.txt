@@ -1,0 +1,2 @@
+Erro: JAIL_ALLOW_HOSTS em /proj/um projeto/.nick/nick.conf tem um host inválido: "x.io?[2J".
+Use só nomes de host (letras minúsculas, números, ponto e hífen), sem https://, porta ou caminho, separados por espaço, ex: JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com". Cada host libera também os subdomínios dele.

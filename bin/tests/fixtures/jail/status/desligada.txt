@@ -1,0 +1,1 @@
+Jail (ai-jail): desligada — o agente roda direto no seu shell.

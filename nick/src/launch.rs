@@ -554,7 +554,7 @@ pub struct Rendered {
     pub log: PathBuf,
     /// Its content: the prompt, as bash built it.
     pub prompt: String,
-    /// The jail status (`jail_print_status`), the lines after `log=`.
+    /// The jail status (`jail::status_line`), the lines after `log=`.
     pub status: String,
     /// What the render wrote on stderr (the warnings of the config, the plan in the old place).
     pub warning: Option<String>,
@@ -1091,8 +1091,9 @@ mod tests {
         );
     }
 
-    /// NS-75: a jail that fails in the jail_check ends its stderr with the requirements of the
-    /// jail; the error is that whole text (the alert of the `g` shows it), not just its 1st line.
+    /// NS-75: a jail that fails in the check of the jail (`jail::check`) ends its stderr with the
+    /// requirements of the jail; the error is that whole text (the alert of the `g` shows it), not
+    /// just its 1st line.
     #[test]
     fn a_jail_failure_keeps_the_requirements_of_the_jail() {
         let stderr = "Erro: JAIL_ENABLED=\"true\" em /p/.nick/nick.conf, mas a jail (ai-jail) não \
@@ -1334,21 +1335,49 @@ mod tests {
 
     /// An ai-jail that hangs on `--version` never holds the nick on its way up (review of the
     /// NS-75): past the time limit the launcher and its children are killed and the answer is
-    /// None (the status bar keeps the warning of the PATH).
+    /// None (the status bar keeps the warning of the PATH). Since the NS-80 the path is nick →
+    /// bash nick-agent → `nick __bridge jail requirements` → `ai-jail --version`, none of them
+    /// leaving the group: the killpg takes the bridge and the ai-jail too.
     #[test]
     fn run_jail_requirements_gives_up_after_the_time_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let path = requirements_path(tmp.path());
+        let pid_file = tmp.path().join("ai-jail.pids");
         let start = std::time::Instant::now();
         let answer = run_jail_requirements_with_env(
             &launcher_path(),
-            &[("PATH", path.as_str()), ("FAKE_JAIL_SLEEP", "30")],
+            &[
+                ("PATH", path.as_str()),
+                ("FAKE_JAIL_SLEEP", "30"),
+                ("FAKE_JAIL_PID_FILE", pid_file.to_str().unwrap()),
+            ],
             Duration::from_millis(500),
         );
         let elapsed = start.elapsed();
         assert_eq!(answer, None);
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
+        // The fake ai-jail and its parent, the bridge, were reached and none survives (a short
+        // wait for the reaper of the orphans: a zombie still answers kill(pid, 0)).
+        let written = std::fs::read_to_string(&pid_file).expect("the fake ai-jail ran");
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].contains("__bridge jail requirements"),
+            "the parent of ai-jail is the bridge: {lines:?}"
+        );
+        let pids: Vec<i32> = lines[..2].iter().map(|pid| pid.parse().unwrap()).collect();
+        let gone = |pid: i32| {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                == Err(nix::errno::Errno::ESRCH)
+        };
+        let wait_until = std::time::Instant::now() + Duration::from_secs(3);
+        while !pids.iter().all(|pid| gone(*pid)) && std::time::Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for pid in &pids {
+            assert!(gone(*pid), "the process {pid} survived the time limit");
+        }
         // The limit of the nick is a few seconds, never the 30 of the fake.
         assert!(JAIL_REQUIREMENTS_TIMEOUT <= Duration::from_secs(5));
         assert!(JAIL_REQUIREMENTS_TIMEOUT >= Duration::from_secs(1));
@@ -1412,7 +1441,7 @@ mod tests {
             run_jira_url(&launcher_path(), &proj),
             Some("https://j/browse/".into())
         );
-        // The jail on and broken (an invalid clipboard level, which jail_check refuses before
+        // The jail on and broken (an invalid clipboard level, which `jail::check` refuses before
         // anything else): the URL all the same, while --check fails.
         fs::write(
             proj.join(".nick/nick.conf"),

@@ -19,6 +19,7 @@ pub mod docs;
 pub mod editor;
 pub mod epics;
 pub mod init;
+pub mod jail;
 pub mod keys;
 pub mod launch;
 pub mod marquee;

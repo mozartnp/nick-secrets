@@ -42,6 +42,23 @@
 //!   - `conversation-cwd <file>`: the cwd and a line break, or only the line break when it is
 //!     unknown.
 //!
+//! - `__bridge jail ...` (NS-80): the piece of the jail (src/jail/), in the place of the old
+//!   lib/jail/ of bash. A stdout that can't be written gives 1 (`write_out`):
+//!   - `mcp-hosts <jira> <sentry>`: the hosts of the MCPs and a line break, exit 0;
+//!   - `check <enabled> <clipboard> <hosts> <ports> <conf_path> <shared>`: with the jail on and
+//!     the check passing, the Landlock state and a line break on stdout, exit 0; with the jail
+//!     off, nothing, exit 0; otherwise the error on stderr, exit 1. It runs the ai-jail of the
+//!     PATH of the environment and reads its HOME, PLAYWRIGHT_BROWSERS_PATH and TMPDIR;
+//!   - `status <enabled> <clipboard> <landlock>`: the status line, exit 0; the brando level in
+//!     red only when the stdout is a terminal and NO_COLOR is unset or empty;
+//!   - `notice <hosts> <ports>`: the notice to the agent, exit 0 (reads HOME and
+//!     PLAYWRIGHT_BROWSERS_PATH);
+//!   - `options <clipboard> <hosts> <ports>`: each option of ai-jail followed by a NUL (decision
+//!     B2: a path with a line break stays one argument), exit 0 (reads HOME and
+//!     PLAYWRIGHT_BROWSERS_PATH);
+//!   - `requirements`: what the jail needs on this machine, exit 0 (the PATH of the environment,
+//!     `uname(2)` and /etc/os-release).
+//!
 //! Called by `handle_args` of main.rs before anything of the TUI (no database, no state dir).
 
 use std::ffi::{OsStr, OsString};
@@ -52,6 +69,7 @@ use std::process::ExitCode;
 
 use crate::claude;
 use crate::config::{self, Legacy};
+use crate::jail;
 use crate::prompt::{self, Answers, Flags, Holder};
 use crate::stages::StageType;
 use crate::tickets;
@@ -62,8 +80,11 @@ const USAGE: &str = "esperado __bridge config load <arquivo>, __bridge config le
      __bridge prompt resume-notice <antigo> <novo> ticket|epic, __bridge prompt logs-dir, \
      __bridge prompt legacy-plan <id>, __bridge claude settings, __bridge claude \
      permission-notice, __bridge claude conversation-file <config> <diretório> <sessão>, \
-     __bridge claude conversation-latest <config> <diretório> <sessão> ou __bridge claude \
-     conversation-cwd <arquivo>.";
+     __bridge claude conversation-latest <config> <diretório> <sessão>, __bridge claude \
+     conversation-cwd <arquivo>, __bridge jail mcp-hosts <jira> <sentry>, __bridge jail check \
+     <enabled> <clipboard> <hosts> <portas> <conf> <shared>, __bridge jail status <enabled> \
+     <clipboard> <landlock>, __bridge jail notice <hosts> <portas>, __bridge jail options \
+     <clipboard> <hosts> <portas> ou __bridge jail requirements.";
 
 /// The options of `prompt render`, all required.
 const RENDER_OPTIONS: [&str; 12] = [
@@ -141,8 +162,72 @@ pub fn run(args: &[OsString]) -> ExitCode {
         [b"claude", b"conversation-cwd", file] => write_line(
             claude::conversation_cwd(Path::new(OsStr::from_bytes(file))).unwrap_or_default(),
         ),
+        [b"jail", b"mcp-hosts", jira, sentry] => {
+            let mut hosts = jail::mcp_hosts(jira, sentry);
+            hosts.push(b'\n');
+            write_out(&hosts)
+        }
+        [
+            b"jail",
+            b"check",
+            enabled,
+            clipboard,
+            hosts,
+            ports,
+            conf_path,
+            shared,
+        ] => {
+            let input = jail::CheckInput {
+                enabled,
+                clipboard,
+                hosts,
+                ports,
+                conf_path,
+                shared,
+            };
+            match jail::check(
+                &input,
+                &jail::Env::from_process(),
+                &jail::Probe::from_process(),
+            ) {
+                Ok(landlock) if landlock.is_empty() => ExitCode::SUCCESS,
+                Ok(landlock) => write_out(format!("{landlock}\n").as_bytes()),
+                Err(message) => {
+                    write_err(&message);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [b"jail", b"status", enabled, clipboard, landlock] => write_out(&jail::status_line(
+            enabled,
+            clipboard,
+            landlock,
+            status_color(),
+        )),
+        [b"jail", b"notice", hosts, ports] => write_out(&jail::agent_notice(
+            hosts,
+            ports,
+            &jail::Env::from_process(),
+        )),
+        [b"jail", b"options", clipboard, hosts, ports] => {
+            let mut out = Vec::new();
+            for option in jail::options(clipboard, hosts, ports, &jail::Env::from_process()) {
+                out.extend_from_slice(option.as_bytes());
+                out.push(0);
+            }
+            write_out(&out)
+        }
+        [b"jail", b"requirements"] => write_out(&jail::Probe::from_process().requirements()),
         _ => usage_error(),
     }
+}
+
+/// Whether `jail status` paints the brando level red: its stdout is a terminal and NO_COLOR is
+/// unset or empty (the no-color.org convention), so pipes and logs stay plain.
+fn status_color() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 /// `value` and a line break, by `write_out`.

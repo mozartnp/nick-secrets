@@ -4,9 +4,13 @@
 # (bin/tests/test_nick_agent.sh) and by the Rust tests of the nick shell (nick/src/agent_session.rs
 # and nick/tests/agent.rs), in front of the PATH. It never opens a sandbox.
 #   --version        prints "ai-jail ${FAKE_JAIL_VERSION:-3.2.0}" and exits with 0 (after
-#                    sleeping $FAKE_JAIL_SLEEP seconds, if set: an ai-jail that hangs, NS-75);
-#   ... -- true      the check of jail_check: appends "ai-jail -- true" to $FAKE_ORDER_LOG (if
-#                    set) and exits with 0, writing nothing else;
+#                    sleeping $FAKE_JAIL_SLEEP seconds, if set: an ai-jail that hangs, NS-75;
+#                    before the sleep, its own pid, the pid of its parent, the process that ran
+#                    it — since the NS-80 the nick binary, `nick __bridge jail requirements` —
+#                    and the command line of the parent (/proc), one per line in
+#                    $FAKE_JAIL_PID_FILE, if set);
+#   ... -- true      the check of the jail (jail::check, src/jail/): appends "ai-jail -- true" to
+#                    $FAKE_ORDER_LOG (if set) and exits with 0, writing nothing else;
 #   ... -- <command> the launch: writes the whole argv (one argument per line) to
 #                    $FAKE_JAIL_LOG, appends "ai-jail" to $FAKE_ORDER_LOG (each only if set) and
 #                    execs what comes after the "--".
@@ -14,6 +18,9 @@ set -euo pipefail
 
 if [ "${1:-}" = "--version" ]; then
   if [ -n "${FAKE_JAIL_SLEEP:-}" ]; then
+    if [ -n "${FAKE_JAIL_PID_FILE:-}" ]; then
+      printf '%s\n' "$$" "$PPID" "$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2> /dev/null || true)" > "$FAKE_JAIL_PID_FILE"
+    fi
     sleep "$FAKE_JAIL_SLEEP"
   fi
   printf 'ai-jail %s\n' "${FAKE_JAIL_VERSION:-3.2.0}"

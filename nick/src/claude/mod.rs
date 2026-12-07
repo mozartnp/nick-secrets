@@ -277,7 +277,8 @@ fn is_text(bytes: &[u8]) -> bool {
     true
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// The position of the first `needle` in `haystack` (also the one of src/jail/, NS-80).
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)

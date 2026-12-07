@@ -1652,7 +1652,13 @@ fn launch_violations(source: &str) -> (usize, Vec<String>) {
 fn the_only_process_in_a_pty_is_bash_with_the_launcher() {
     let mut pty = 0;
     for (name, source) in sources() {
-        let (count, violations) = launch_violations(&source);
+        // NS-80 (decision of the analyst): the jail checks the machine itself, running ai-jail by
+        // the path found in the PATH; its own rule, narrower (`jail_launch_violations`).
+        let (count, violations) = if Path::new(&name).ends_with("src/jail/mod.rs") {
+            (0, jail_launch_violations(&source))
+        } else {
+            launch_violations(&source)
+        };
         pty += count;
         assert_eq!(violations, Vec::<String>::new(), "{name}");
         // The prototype of the NS-29 was removed in the NS-75 (comments may cite it); no code
@@ -1679,6 +1685,67 @@ fn the_only_process_in_a_pty_is_bash_with_the_launcher() {
     }
     let good = "let mut command = CommandBuilder::new(\"bash\");\n        command.arg(launcher);";
     assert_eq!(launch_violations(good), (1, Vec::new()));
+    // The exception of src/jail/ is only there: the same code anywhere else is still caught.
+    let jail = "let o = Command::new(path).arg(\"--version\").output();\n\
+                let mut c = Command::new(&ai_jail);\nc.args(options).args([\"--\", \"true\"]);";
+    assert_eq!(jail_launch_violations(jail), Vec::<String>::new());
+    assert!(!launch_violations(jail).1.is_empty());
+    // Positive control of the rule of src/jail/.
+    for bad in [
+        // A third run.
+        &format!("{jail}\nCommand::new(&other);"),
+        // A program named in the code, not the one found in the PATH.
+        "Command::new(\"ai-jail\").arg(\"--version\");\nCommand::new(&p).args([\"--\", \"true\"]);",
+        // The check running anything but true.
+        "Command::new(path).arg(\"--version\");\nCommand::new(&p).args([\"--\", \"claude\"]);",
+        // A PTY, a replacement of the process, a permission mode.
+        &format!("{jail}\nCommandBuilder::new(&p);"),
+        &format!("{jail}\nc.exec();"),
+        &format!("{jail}\nc.arg(\"--permission-mode\");"),
+    ] {
+        assert!(!jail_launch_violations(bad).is_empty(), "{bad}");
+    }
+    // Its tests are cut (they run fakes on purpose).
+    assert_eq!(
+        jail_launch_violations(&format!(
+            "{jail}\n#[cfg(test)]\nmod tests {{ Command::new(\"sh\"); }}"
+        )),
+        Vec::<String>::new()
+    );
+}
+
+/// The violations of the launch rule in src/jail/mod.rs (NS-80, decision of the analyst), in its
+/// production code: the jail runs ai-jail itself to check the machine (`--version` and
+/// `<options> -- true`), so exactly two `Command::new`, each of a path found in the PATH (never a
+/// program named in the code), the check ending in `-- true` (never the agent), no PTY, no
+/// `exec` and no `--permission-mode`.
+fn jail_launch_violations(source: &str) -> Vec<String> {
+    let code = production(source);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut violations = Vec::new();
+    let runs: Vec<&str> = compact
+        .match_indices("Command::new(")
+        .map(|(at, _)| &compact[at + "Command::new(".len()..])
+        .collect();
+    if runs.len() != 2 {
+        violations.push(format!("{} Command::new (2 expected)", runs.len()));
+    }
+    for arg in &runs {
+        if arg.starts_with('"') {
+            violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
+        }
+    }
+    if compact.matches(".args([\"--\",\"true\"])").count() != 1
+        || compact.matches("\"--\"").count() != 1
+    {
+        violations.push("the check does not end in -- true".into());
+    }
+    for forbidden in ["CommandBuilder", ".exec(", "--permission-mode"] {
+        if compact.contains(forbidden) {
+            violations.push(forbidden.to_string());
+        }
+    }
+    violations
 }
 
 /// The violations of the prompt rule (NS-35) in `source`, comments left out: a piece of the
@@ -1816,6 +1883,241 @@ fn only_src_prompt_rs_builds_the_prompt_and_no_source_reads_the_config() {
         prompt_violations("let log = \"logs/x_1.md\"; let p = \"plan.md\";"),
         Vec::<String>::new()
     );
+}
+
+// ---- structure: the jail (NS-80, in the place of the guards of lib/tests/test_jail.sh) ----
+
+/// The options of ai-jail that only src/jail/ builds.
+const JAIL_OPTIONS: [&str; 6] = [
+    "--no-save-config",
+    "--allow-host",
+    "--forward-port",
+    "--no-inherit-env",
+    "--map",
+    "--terminal-passthrough",
+];
+
+/// The options every level gets (the base of `jail::options`).
+const JAIL_BASE_OPTIONS: [&str; 13] = [
+    "--no-save-config",
+    "--no-status-bar",
+    "--clean",
+    "--agent-state",
+    "--toolchains",
+    "--no-github",
+    "--no-ssh",
+    "--no-aws",
+    "--no-kube",
+    "--no-gcloud",
+    "--no-docker-config",
+    "--no-docker",
+    "--no-inherit-env",
+];
+
+/// The options of ai-jail the nick never passes: the ones that open a credential or an authority
+/// of the host (the opposite of the --no-* of the base), --no-agent-state and --no-network (which
+/// drops the default list of hosts).
+const JAIL_FORBIDDEN: [&str; 17] = [
+    "--bootstrap",
+    "--init",
+    "--rw-map",
+    "--overlay-map",
+    "--network",
+    "--no-private-home",
+    "--exec",
+    "--github",
+    "--ssh",
+    "--aws",
+    "--kube",
+    "--gcloud",
+    "--docker-config",
+    "--docker",
+    "--inherit-env",
+    "--no-agent-state",
+    "--no-network",
+];
+
+/// How many times `token` is in `code` as a whole option: not part of a longer one (`--github` is
+/// not in `--no-github`, `--docker` is not in `--docker-config`).
+fn token_count(code: &str, token: &str) -> usize {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    code.match_indices(token)
+        .filter(|(at, _)| {
+            let before = code[..*at].chars().next_back();
+            let after = code[at + token.len()..].chars().next();
+            !before.is_some_and(part) && !after.is_some_and(part)
+        })
+        .count()
+}
+
+/// Whether `name` (a path of `sources`) is under src/jail/.
+fn in_jail(name: &str) -> bool {
+    Path::new(name)
+        .parent()
+        .is_some_and(|dir| dir.ends_with("src/jail"))
+}
+
+/// The violations of the jail rules in the production code of `name`: out of src/jail/, an option
+/// of `JAIL_OPTIONS` or the allow_hosts.txt; anywhere, a forbidden option or a `.ai-jail` (the nick
+/// never writes the config of ai-jail); in src/jail/, a change of process group.
+fn jail_violations(name: &str, source: &str) -> Vec<String> {
+    let code = production(source);
+    let mut violations = Vec::new();
+    if !in_jail(name) {
+        for option in JAIL_OPTIONS {
+            if token_count(&code, option) > 0 {
+                violations.push(option.to_string());
+            }
+        }
+        if code.contains("allow_hosts.txt") {
+            violations.push("allow_hosts.txt".into());
+        }
+    }
+    for option in JAIL_FORBIDDEN {
+        if token_count(&code, option) > 0 {
+            violations.push(option.to_string());
+        }
+    }
+    if code.contains(".ai-jail") {
+        violations.push(".ai-jail".into());
+    }
+    if in_jail(name) {
+        for call in ["process_group", "setsid", "pre_exec"] {
+            if source.contains(call) {
+                violations.push(call.to_string());
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden() {
+    let sources = sources();
+    let jail: Vec<&(String, String)> = sources.iter().filter(|(name, _)| in_jail(name)).collect();
+    assert!(
+        jail.iter()
+            .any(|(name, _)| name.ends_with("src/jail/mod.rs")),
+        "guard: src/jail/mod.rs was read"
+    );
+    for (name, source) in &sources {
+        assert_eq!(
+            jail_violations(name, source),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
+    // In src/jail/, each option of the base once, --allow-host and --forward-port once, --map twice
+    // (the toolchains and the browsers of Playwright, read-only) and --env once
+    // (PLAYWRIGHT_BROWSERS_PATH), all in the production code.
+    let code: String = jail
+        .iter()
+        .map(|(_, source)| production(source))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for option in JAIL_BASE_OPTIONS {
+        assert_eq!(token_count(&code, option), 1, "{option}");
+    }
+    for (option, count) in [
+        ("--allow-host", 1),
+        ("--forward-port", 1),
+        ("--map", 2),
+        ("--env", 1),
+    ] {
+        assert_eq!(token_count(&code, option), count, "{option}");
+    }
+    // Positive control: each kind of violation is seen, the tokens are whole options and the tests
+    // of a file are cut.
+    let elsewhere = "src/launch.rs";
+    for (bad, violation) in [
+        ("let o = [\"--allow-host\", h];", "--allow-host"),
+        ("args([\"--map\", dir])", "--map"),
+        ("include_str!(\"jail/allow_hosts.txt\")", "allow_hosts.txt"),
+        ("args([\"--github\"])", "--github"),
+        ("fs::write(dir.join(\".ai-jail\"), x)", ".ai-jail"),
+    ] {
+        assert_eq!(jail_violations(elsewhere, bad), [violation], "{bad}");
+    }
+    assert_eq!(
+        jail_violations(
+            "src/jail/mod.rs",
+            "args([\"--map\", d]); c.process_group(0);"
+        ),
+        ["process_group"]
+    );
+    assert_eq!(
+        jail_violations("src/jail/mod.rs", "args([\"--rw-map\", d]);"),
+        ["--rw-map"]
+    );
+    assert_eq!(
+        token_count("\"--no-github\", \"--docker-config\"", "--github"),
+        0
+    );
+    assert_eq!(
+        token_count("\"--no-github\", \"--docker-config\"", "--docker"),
+        0
+    );
+    assert_eq!(token_count("\"--docker\"", "--docker"), 1);
+    assert_eq!(
+        jail_violations(
+            elsewhere,
+            "fn a() {}\n#[cfg(test)]\nmod tests { const X: &str = \"--allow-host\"; }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+/// The README and the INSTALL.md, read from the disk.
+fn docs() -> (String, String) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    (
+        fs::read_to_string(root.join("README.md")).unwrap(),
+        fs::read_to_string(root.join("INSTALL.md")).unwrap(),
+    )
+}
+
+#[test]
+fn every_install_command_of_the_requirements_is_in_the_readme_and_the_install() {
+    let (readme, install) = docs();
+    for command in nick::jail::INSTALL_COMMANDS {
+        assert!(readme.contains(command), "README.md: {command}");
+        assert!(install.contains(command), "INSTALL.md: {command}");
+    }
+}
+
+#[test]
+fn the_readme_tells_the_levels_and_the_options_of_the_jail() {
+    let (readme, _) = docs();
+    let home = tempfile::tempdir().unwrap();
+    let env = nick::jail::Env {
+        home: Some(home.path().as_os_str().to_owned()),
+        ..nick::jail::Env::default()
+    };
+    for level in ["restrito", "medio", "brando"] {
+        assert!(readme.contains(&format!("\"{level}\"")), "{level}");
+        let options: Vec<String> = nick::jail::options(level.as_bytes(), b"x.io", b"1", &env)
+            .into_iter()
+            .map(|option| option.into_string().unwrap())
+            .filter(|option| option.starts_with("--"))
+            .collect();
+        // Guard: the base, --allow-host and --forward-port at least.
+        assert!(options.len() >= JAIL_BASE_OPTIONS.len() + 2, "{options:?}");
+        for option in options {
+            assert!(readme.contains(&option), "{level}: {option}");
+        }
+    }
+    let min = nick::jail::VERSION_MIN;
+    let series = min.split('.').next().unwrap();
+    assert!(readme.contains(&format!("{min} ou mais nova da série {series}.x")));
+    // The error of the check points to these sections.
+    assert!(readme.contains("## Sandbox (ai-jail)"));
+    assert!(readme.contains("### Problemas comuns"));
+    // ai-jail 3.x.
+    assert!(!readme.contains("trust_project_config = "));
+    assert!(readme.contains("~/.config/ai-jail/projects/"));
+    assert!(readme.contains("ai-jail configure claude"));
+    assert!(readme.contains("~/.config/ai-jail/config.toml"));
+    assert!(readme.contains("validação de binário confiável"));
 }
 
 // ---- structure: the stage of a ticket and the writes in a project (NS-36) ----
@@ -4185,6 +4487,42 @@ fn without_the_jail_a_project_with_the_jail_on_keeps_the_error() {
     assert_eq!(common::snapshot(&proj), before);
     nick.send(ESC);
     nick.wait_for_flat("g abrir agente");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// An ai-jail that hangs on `--version` never holds the nick on its way up (NS-75, NS-80): the
+/// requirements of the jail (nick → bash nick-agent --jail-requirements → `nick __bridge jail
+/// requirements` → `ai-jail --version`) give up at the time limit, and the bar falls back to the
+/// warning of the PATH (`JailState::Unknown`), never the text of a broken jail. Here only bwrap is
+/// missing, so that warning is visible.
+#[test]
+fn an_ai_jail_that_hangs_never_holds_the_nick_on_its_way_up() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let jail_dir = world.root.join("hanging_jail");
+    fs::create_dir_all(&jail_dir).unwrap();
+    symlink(common::fake_bin().join("ai-jail"), jail_dir.join("ai-jail")).unwrap();
+    let path = format!(
+        "{}:{}",
+        jail_dir.display(),
+        path_without(&world, &["ai-jail", "bwrap"], true)
+    );
+    let start = std::time::Instant::now();
+    let mut nick = spawn(
+        &world,
+        "exit",
+        &[("PATH", &path), ("FAKE_JAIL_SLEEP", "30")],
+    );
+    nick.wait_for_flat("Faltam no PATH: bwrap.");
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    let flat = nick.flat_screen();
+    assert!(!flat.contains("A jail não funciona"), "{flat}");
+    assert!(
+        flat.contains("Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\"."),
+        "{flat}"
+    );
+    nick.keep_screen("NS-80: ai-jail travado no --version, a barra no aviso do PATH");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }

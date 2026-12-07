@@ -1,0 +1,13 @@
+Erro: JAIL_ENABLED="true" em /proj/um projeto/.nick/nick.conf, mas a jail (ai-jail) não funciona nesta máquina.
+  Saída do ai-jail:
+    bwrap: setting up uid map: Permission denied
+    
+      outra linha
+Para continuar, escolha uma das saídas:
+  1. corrija o problema acima (veja "Problemas comuns" na seção "Sandbox (ai-jail)"
+     do README) ou instale o que falta (lista abaixo);
+  2. ou defina JAIL_ENABLED="false" em /proj/um projeto/.nick/nick.conf pra rodar sem jail.
+Atenção: /proj/um projeto/.nick/nick.conf é compartilhado com o time do projeto. Desligar a jail nele vale para
+todos se a mudança for commitada; prefira instalar o que falta.
+
+<requisitos>

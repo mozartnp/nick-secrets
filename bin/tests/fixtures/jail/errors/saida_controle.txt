@@ -1,0 +1,10 @@
+Erro: JAIL_ENABLED="true" em /proj/um projeto/.nick/nick.conf, mas a jail (ai-jail) não funciona nesta máquina.
+  Saída do ai-jail:
+    primeira ?[2J linha
+    segunda ?[2J linha
+Para continuar, escolha uma das saídas:
+  1. corrija o problema acima (veja "Problemas comuns" na seção "Sandbox (ai-jail)"
+     do README) ou instale o que falta (lista abaixo);
+  2. ou defina JAIL_ENABLED="false" em /proj/um projeto/.nick/nick.conf pra rodar sem jail.
+
+<requisitos>

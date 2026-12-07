@@ -1,12 +1,15 @@
 //! The differential of the stages (NS-35): for the 8 types, the answers built the way the App
 //! builds them (stages.rs, from raw values with spaces around them) and sent by the real
-//! `launch::run_render` give the same log as `render_prompt` of auto_scrum/prompt.sh with the
-//! answers as the read of the old menu left them, byte for byte, and the real `AgentSession::spawn`
-//! with that log gives the argv of claude of before (a literal skeleton), but for `--session-id
-//! <uuid> --name <name>`. Until the NS-75 the oracle was the old command-line script of the
-//! auto_scrum, run side by side; it left the repository (ABOUT.md). It covers the mapping field →
-//! argument that the bash differential (bin/tests/test_nick_agent.sh) does not see. The fake claude
-//! of bin/tests/fixtures/bin records the argv; nothing real is launched, and the logs go to a
+//! `launch::run_render` give the prompt captured from the bash oracle (the `render_prompt` of the
+//! old auto_scrum/prompt.sh with the answers as the read of the old menu left them, NS-78), byte
+//! for byte, and the real `AgentSession::spawn` with that log gives the argv of claude of before (a
+//! literal skeleton), but for `--session-id <uuid> --name <name>`. Until the NS-75 the oracle was
+//! the old command-line script of the auto_scrum, run side by side, and until the NS-78 the
+//! prompt.sh through bin/tests/fixtures/render_oracle.sh; both left the repository (ABOUT.md), and
+//! the captured prompts are in bin/tests/fixtures/prompts/stages_<scenario>/<type>.md (by a capture
+//! script removed with the bash, NS-78). It covers the mapping field → argument that the bash
+//! differential (bin/tests/test_nick_agent.sh) does not see. The fake claude of
+//! bin/tests/fixtures/bin records the argv; nothing real is launched, and the logs go to a
 //! temporary dir (NICK_PROMPT_LOGS_DIR). Since the NS-40 it covers the epic too: the 6 types of PO
 //! and Tech Leader with the ID of an epic, as the App fills it; since the NS-53, the two types with
 //! the Jira link filled by the App.
@@ -57,12 +60,6 @@ fn read_by_the_script(kind: StageType, flag: &str) -> Option<&'static str> {
         .map(|(_, _, value)| *value)
 }
 
-/// Whether the script reads the field with `read` (a line on its stdin): the line fields of the
-/// nick and the ones of `READ_BY_THE_SCRIPT`.
-fn script_reads(kind: StageType, field: &stages::Field) -> bool {
-    field.input == Input::Line || read_by_the_script(kind, field.flag).is_some()
-}
-
 /// The raw answers of `kind`, as typed (spaces and tabs around them, which the read of the script
 /// and the trim of the App take away, and a no-break space, which both keep), one per field; the
 /// editor ones as the editor gives them (`READ_BY_THE_SCRIPT`: one line, read alike by both).
@@ -88,52 +85,15 @@ fn raw_values(kind: StageType) -> Vec<String> {
         .collect()
 }
 
-/// The variable of prompt.sh each flag of the answers fills.
-fn variable_of(flag: &str) -> &'static str {
-    match flag {
-        "--title" => "TITLE",
-        "--description" => "DESCRIPTION",
-        "--jira-id" => "JIRA_ID",
-        "--jira-link" => "JIRA_LINK",
-        "--sentry-link" => "SENTRY_LINK",
-        "--plan-path" => "PLAN_PATH",
-        other => panic!("a flag with no variable: {other}"),
-    }
-}
-
-/// The oracle of the log (NS-75, in the place of `main()` of the removed script): the fixture
-/// bin/tests/fixtures/render_oracle.sh, the same of bin/tests/test_nick_agent.sh, with the cwd at
-/// `project` and the answers of `values` as the read of the old menu left them (a line answer
-/// without the spaces, tabs and line breaks at its ends; the editor text as it is), writing the
-/// prompt into `root`. It loads the config by the bridge (with this nick, ORACLE_NICK_BIN), fills the default plan of before and
-/// runs `render_prompt` of prompt.sh: never the code of the App nor the one of the launcher.
-fn oracle_log(project: &Path, kind: StageType, values: &[String], root: &Path) -> PathBuf {
-    let log = root.join(format!("oracle_{}.md", kind.key()));
-    let mut command = Command::new("bash");
-    command
-        .arg(repo("bin/tests/fixtures/render_oracle.sh"))
-        .arg(kind.key())
-        .arg(&log)
-        .current_dir(project)
-        .env_remove("NICK_PROMPT_LOGS_DIR")
-        .env("ORACLE_NICK_BIN", env!("CARGO_BIN_EXE_nick"))
-        .stdin(Stdio::null());
-    for (field, value) in kind.fields().iter().zip(values) {
-        let answer = if script_reads(kind, field) {
-            value.trim_matches([' ', '\t', '\n'])
-        } else {
-            value.as_str()
-        };
-        command.env(format!("ORACLE_{}", variable_of(field.flag)), answer);
-    }
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}: the oracle failed: {}",
-        kind.key(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    log
+/// The prompt captured from the bash oracle for `kind` in `scenario` (main, epic or link):
+/// bin/tests/fixtures/prompts/stages_<scenario>/<type>.md (NS-78, captured before the bash left,
+/// with the answers of `raw_values` as the read of the old menu left them).
+fn captured(scenario: &str, kind: StageType) -> Vec<u8> {
+    let file = repo(&format!(
+        "bin/tests/fixtures/prompts/stages_{scenario}/{}.md",
+        kind.key()
+    ));
+    fs::read(&file).unwrap_or_else(|err| panic!("{}: {err}", file.display()))
 }
 
 /// The argv of claude of before, but for `--session-id <uuid> --name <name>`, with the jail off:
@@ -236,11 +196,10 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             },
         )
         .unwrap_or_else(|err| panic!("{}: {err}", kind.key()));
-        let oracle = oracle_log(&project, kind, &values, &root);
         assert_eq!(
             fs::read(&rendered.log).unwrap(),
-            fs::read(&oracle).unwrap(),
-            "{}: the log of the shell is the one of render_prompt, byte for byte",
+            captured("main", kind),
+            "{}: the log of the shell is the prompt captured from the bash oracle, byte for byte",
             kind.key()
         );
         // A guard of the sample: the answers reached the prompt, trimmed (and the editor text
@@ -319,9 +278,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     );
     // The epic (NS-40): for the 6 types of PO and Tech Leader, the answers the App builds from
     // `initial_values("EPIC-1")` (the ID of the epic in the field of the Jira ID, as the App fills
-    // it) give the log of render_prompt with `EPIC-1` typed, byte for byte.
-    let epic_root = root.join("epic");
-    fs::create_dir_all(&epic_root).unwrap();
+    // it) give the captured prompt with `EPIC-1` typed, byte for byte.
     for kind in StageType::epic_menu(true, true) {
         let initial = kind.initial_values("EPIC-1", None);
         let values: Vec<String> = raw_values(kind)
@@ -344,11 +301,10 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             },
         )
         .unwrap_or_else(|err| panic!("{} of an epic: {err}", kind.key()));
-        let oracle = oracle_log(&project, kind, &values, &epic_root);
         assert_eq!(
             fs::read(&rendered.log).unwrap(),
-            fs::read(&oracle).unwrap(),
-            "{} of an epic: the log of the shell is the one of render_prompt, byte for byte",
+            captured("epic", kind),
+            "{} of an epic: the log of the shell is the captured prompt, byte for byte",
             kind.key()
         );
         if kind == StageType::TechLeader {
@@ -361,7 +317,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     }
     // The Jira link (NS-53): with a JIRA_URL in the config (which no template uses), for the two
     // types with the link, the answers the App builds from `initial_values` with the link of
-    // `tickets::jira_link`, not edited, give the log of render_prompt with the same link typed,
+    // `tickets::jira_link`, not edited, give the captured prompt with the same link typed,
     // byte for byte.
     let base = "https://empresa.atlassian.net/jira/browse/";
     let conf = fs::read_to_string(project.join(".nick/nick.conf")).unwrap();
@@ -370,8 +326,6 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         format!("{conf}JIRA_URL=\"{base}\"\n"),
     )
     .unwrap();
-    let link_root = root.join("link");
-    fs::create_dir_all(&link_root).unwrap();
     for kind in [StageType::PoJira, StageType::TechLeaderJira] {
         let link = nick::tickets::jira_link(Some(base), "NS-1", false);
         assert_eq!(
@@ -403,11 +357,10 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
             },
         )
         .unwrap_or_else(|err| panic!("{} with the link: {err}", kind.key()));
-        let oracle = oracle_log(&project, kind, &values, &link_root);
         assert_eq!(
             fs::read(&rendered.log).unwrap(),
-            fs::read(&oracle).unwrap(),
-            "{} with the link: the log of the shell is the one of render_prompt, byte for byte",
+            captured("link", kind),
+            "{} with the link: the log of the shell is the captured prompt, byte for byte",
             kind.key()
         );
         assert!(

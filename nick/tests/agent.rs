@@ -22,6 +22,8 @@ use common::{
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
+use nick::prompt::{self, Holder};
+
 const ALT_OFF: &str = "\x1b[?1049l";
 const CURSOR_ON: &str = "\x1b[?25h";
 const MOUSE_ON: &str = "\x1b[?1000h";
@@ -1680,7 +1682,8 @@ fn the_only_process_in_a_pty_is_bash_with_the_launcher() {
 
 /// The violations of the prompt rule (NS-35) in `source`, comments left out: a piece of the
 /// prompt assembly (templates/, envsubst, exchange_block, build_*, *_BLOCK), the name of a
-/// template, or a read of the config of the project. The prompt is built by bash only.
+/// template, or a read of the config of the project. Until the NS-78 the prompt was built by bash
+/// only; since then only by src/prompt.rs (see `is_prompt_assembly`).
 fn prompt_violations(source: &str) -> Vec<String> {
     let code: String = source
         .lines()
@@ -1733,24 +1736,33 @@ fn prompt_violations(source: &str) -> Vec<String> {
     violations
 }
 
+/// The violations that are the prompt assembly itself, which src/prompt.rs does (NS-78): every
+/// one but `envsubst` (never in src/, the substitution is Rust) and the read of the config (the
+/// flags come by parameter: prompt.rs reads no file of the config either).
+fn is_prompt_assembly(violation: &str) -> bool {
+    violation != "envsubst" && !violation.ends_with(" of the config")
+}
+
 #[test]
-fn no_rust_source_builds_the_prompt_nor_reads_the_config() {
+fn only_src_prompt_rs_builds_the_prompt_and_no_source_reads_the_config() {
     for (name, source) in sources() {
         let mut violations = prompt_violations(&source);
+        // NS-78: src/prompt.rs is the one place of the prompt assembly (the templates, the blocks,
+        // the substitution and the exchange block).
+        if Path::new(&name).ends_with("src/prompt.rs") {
+            violations.retain(|v| !is_prompt_assembly(v));
+        }
         // NS-36 (decision of the user): src/docs.rs names the artifact of the ticket,
         // `.nick/docs/<ID>/review.md`, not the template of the Review; only that name is
         // exempt there, every other rule still applies to it.
         if Path::new(&name).ends_with("src/docs.rs") {
             violations.retain(|v| v != "review.md");
         }
-        // NS-52 (decision of the user): src/deps.rs looks envsubst up in the PATH, to warn when
-        // it is missing; it never runs it. Only that word is exempt there.
-        if Path::new(&name).ends_with("src/deps.rs") {
-            violations.retain(|v| v != "envsubst");
-        }
+        // Until the NS-78 src/deps.rs looked envsubst up in the PATH (exempt then); no more.
         assert_eq!(violations, Vec::<String>::new(), "{name}");
     }
-    // The exemptions are only of docs.rs and deps.rs: the same names elsewhere are still caught.
+    // The exemptions are only of docs.rs and prompt.rs: the same names elsewhere are still caught,
+    // and deps.rs has no exemption anymore.
     assert_eq!(
         prompt_violations("pub const REVIEW_FILE_NAME: &str = \"review.md\";"),
         ["review.md"]
@@ -1758,6 +1770,28 @@ fn no_rust_source_builds_the_prompt_nor_reads_the_config() {
     assert_eq!(
         prompt_violations("let found = find_in_path(\"envsubst\", path);"),
         ["envsubst"]
+    );
+    // Positive control of the exemption of prompt.rs: the assembly of prompt.rs, anywhere else
+    // (launch.rs included), is caught; in prompt.rs, envsubst and a read of the config still are.
+    let assembly = "const T: &[u8] = include_bytes!(\"../auto_scrum/templates/po.md\");\n\
+        let b = TDD_BLOCK_TL; let e = exchange_block(); build_blocks();";
+    assert_eq!(
+        prompt_violations(assembly),
+        ["templates/", "exchange_block", "build_", "_BLOCK", "po.md"]
+    );
+    assert!(
+        prompt_violations(assembly)
+            .iter()
+            .all(|v| is_prompt_assembly(v))
+    );
+    assert!(!is_prompt_assembly("envsubst"));
+    assert!(!is_prompt_assembly("read_to_string( of the config"));
+    let launch_rs =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/launch.rs")).unwrap();
+    assert_eq!(
+        prompt_violations(&format!("{launch_rs}\n{assembly}")).len(),
+        5,
+        "launch.rs with the assembly of prompt.rs"
     );
     // Positive control: the filter sees each kind of violation, and not a comment.
     for bad in [
@@ -3015,19 +3049,21 @@ fn production_sources() -> Vec<(String, String)> {
         .collect()
 }
 
-/// A fixed piece of the notice of the new ID (NS-39): the text is prompt, only in bash.
+/// A fixed piece of the notice of the new ID (NS-39): the text is prompt, only in src/prompt.rs
+/// (in bash until the NS-78).
 const ID_NOTICE_PIECE: &str = "depois que esta conversa começou";
 
 #[test]
-fn the_notice_of_the_new_id_is_only_in_bash() {
+fn the_notice_of_the_new_id_is_only_in_src_prompt_rs() {
     for (name, code) in production_sources() {
+        if Path::new(&name).ends_with("src/prompt.rs") {
+            continue;
+        }
         assert!(!code.contains(ID_NOTICE_PIECE), "{name}");
     }
-    // Positive control: the piece is the text of the notice, in auto_scrum/prompt.sh.
-    let prompt =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../auto_scrum/prompt.sh"))
-            .unwrap();
-    assert!(prompt.contains(ID_NOTICE_PIECE));
+    // Positive control: the piece is the text of the notice of prompt.rs.
+    let notice = prompt::resume_id_notice(b"NS-1", b"NS-9", Holder::Ticket);
+    assert!(String::from_utf8(notice).unwrap().contains(ID_NOTICE_PIECE));
 }
 
 /// `"ended"`/`'ended'` in `code`.
@@ -3368,18 +3404,25 @@ fn opening_new_agents_advances_the_stage_and_each_stage_has_its_color() {
     );
 }
 
-/// A fixed piece of the notice of the new ID of an epic (NS-40): prompt, so only in bash.
+/// A fixed piece of the notice of the new ID of an epic (NS-40): prompt, so only in
+/// src/prompt.rs (in bash until the NS-78).
 const EPIC_NOTICE_PIECE: &str = "A pasta do épico agora é";
 
 #[test]
-fn the_notice_of_the_new_id_of_an_epic_is_only_in_bash() {
+fn the_notice_of_the_new_id_of_an_epic_is_only_in_src_prompt_rs() {
     for (name, code) in production_sources() {
+        if Path::new(&name).ends_with("src/prompt.rs") {
+            continue;
+        }
         assert!(!code.contains(EPIC_NOTICE_PIECE), "{name}");
     }
-    let prompt =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../auto_scrum/prompt.sh"))
-            .unwrap();
-    assert!(prompt.contains(EPIC_NOTICE_PIECE), "positive control");
+    let notice = prompt::resume_id_notice(b"E-1", b"E-2", Holder::Epic);
+    assert!(
+        String::from_utf8(notice)
+            .unwrap()
+            .contains(EPIC_NOTICE_PIECE),
+        "positive control"
+    );
 }
 
 /// The writes of `tickets.epic_id` and the calls of `set_ticket_epic` in `code` (NS-40).
@@ -3971,7 +4014,7 @@ fn the_fast_marquee_sends_no_sigwinch_to_claude() {
 }
 
 /// NS-52: the log of the prompt goes to `<XDG_STATE_HOME>/nick/logs/<name>-<id>/`, not to the
-/// NICK_PROMPT_LOGS_DIR of the environment nor to the checkout (NS-75: prompt.sh has no default
+/// NICK_PROMPT_LOGS_DIR of the environment nor to the checkout (NS-75: the prompt has no default
 /// dir of logs, and auto_scrum/logs/ no longer exists, before nor after).
 #[test]
 fn the_log_of_the_prompt_goes_to_the_state_dir_of_the_project() {
@@ -4035,8 +4078,9 @@ fn path_without(world: &World, without: &[&str], fake_claude: bool) -> String {
     bin.display().to_string()
 }
 
-/// An empty PATH (the nick needs nothing from it to open): the TUI opens with the four missing
-/// on the bar, `g` is refused without calling the launcher, and `q` quits with 0.
+/// An empty PATH (the nick needs nothing from it to open): the TUI opens with the three missing
+/// (four until the NS-78, with envsubst) on the bar, `g` is refused without calling the launcher,
+/// and `q` quits with 0.
 #[test]
 fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
     let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
@@ -4045,16 +4089,18 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
     let empty = empty.display().to_string();
     let before = common::snapshot(&proj);
     let mut nick = spawn(&world, "exit", &[("PATH", &empty)]);
-    nick.wait_for_flat("Faltam no PATH: claude, envsubst, ai-jail, bwrap.");
+    nick.wait_for_flat("Faltam no PATH: claude, ai-jail, bwrap.");
     let flat = nick.flat_screen();
     for text in [
         "Sem o claude, o nick não abre agentes.",
-        "Sem o envsubst (pacote gettext), o prompt não é montado.",
         "Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\".",
         "Veja o INSTALL.md.",
     ] {
         assert!(flat.contains(text), "{text}: {flat}");
     }
+    // NS-78: the prompt is built by the nick binary; envsubst is no longer warned about.
+    assert!(!flat.contains("envsubst"), "{flat}");
+    assert!(!flat.contains("gettext"), "{flat}");
     nick.keep_screen("NS-52: PATH vazio, aviso ao abrir");
     open_tickets(&mut nick, "proj");
     nick.send("g");

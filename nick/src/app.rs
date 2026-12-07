@@ -7,8 +7,9 @@
 //! and none of them touches a file of the project. From a ticket, `g` opens an agent (NS-33) by the
 //! flow of the auto_scrum stages (NS-35): the check of the launcher (`Action::CheckAgent`), the
 //! menu of the stage types its flags offer, the form of the type (stages.rs; the long text in
-//! `$EDITOR`, `Action::EditDescription`), the prompt built by bash (`Action::RenderPrompt`), its
-//! preview with the `(s/N)` confirmation, and `Action::OpenAgent`, which the loop hands to
+//! `$EDITOR`, `Action::EditDescription`), the prompt built by the launcher
+//! (`Action::RenderPrompt`; by prompt.rs through the bridge since the NS-78), its preview with the
+//! `(s/N)` confirmation, and `Action::OpenAgent`, which the loop hands to
 //! `open_agent` with the real `AgentLauncher` (launch.rs). Several agents run at once (NS-34): the
 //! tree stays on the left, and the agent selected on it is shown on the right (NS-38); the reserved
 //! shortcut (`keys::Shortcut`, kept in the database) toggles the focus between them; with the focus
@@ -3447,9 +3448,9 @@ impl App {
         Action::None
     }
 
-    /// `Action::RenderPrompt`: `bin/nick-agent --render` with the answers of the form (the
-    /// prompt is built by bash, into its log). A failure becomes the alert, with `Nada foi
-    /// aberto.` on top; a success opens the preview.
+    /// `Action::RenderPrompt`: `bin/nick-agent --render` with the answers of the form (the prompt
+    /// is built by the launcher, into its log: by prompt.rs through the bridge, NS-78). A failure
+    /// becomes the alert, with `Nada foi aberto.` on top; a success opens the preview.
     pub fn render_prompt(&mut self, launcher: &mut dyn AgentLauncher) {
         let Some(Dialog::StageForm {
             project,

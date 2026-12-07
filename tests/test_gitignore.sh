@@ -11,7 +11,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG_SH="$REPO_ROOT/lib/config/config.sh"
-PROMPT_SH="$REPO_ROOT/auto_scrum/prompt.sh"
 
 failures=0
 
@@ -29,9 +28,12 @@ git_isolated() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git "$@"
 }
 
-echo "== consistência: NICK_DIR do prompt.sh, CONFIG_CWD_FILE_NAME e a exceção !nick.conf do .nick/.gitignore =="
-nick_consistency="$(timeout 2 bash -c "source '$CONFIG_SH'; source '$PROMPT_SH'; printf '%s|%s|%s' \"\$NICK_DIR/nick.conf\" \"\$CONFIG_CWD_FILE_NAME\" \"\$(basename \"\$CONFIG_CWD_FILE_NAME\")\"" 2> /dev/null || true)"
-assert_eq "$(cut -d'|' -f2 <<< "$nick_consistency")" "$(cut -d'|' -f1 <<< "$nick_consistency")" "\$NICK_DIR/nick.conf = CONFIG_CWD_FILE_NAME"
+# O NICK_DIR vem do CONFIG_NICK_DIR_NAME do config.sh (até o NS-78, do NICK_DIR do
+# auto_scrum/prompt.sh, que saiu; o lado Rust, docs::NICK_DIR_NAME, é conferido contra ele em
+# nick/tests/config_registry.rs).
+echo "== consistência: CONFIG_NICK_DIR_NAME, CONFIG_CWD_FILE_NAME e a exceção !nick.conf do .nick/.gitignore =="
+nick_consistency="$(timeout 2 bash -c "source '$CONFIG_SH'; printf '%s|%s|%s' \"\$CONFIG_NICK_DIR_NAME/nick.conf\" \"\$CONFIG_CWD_FILE_NAME\" \"\$(basename \"\$CONFIG_CWD_FILE_NAME\")\"" 2> /dev/null || true)"
+assert_eq "$(cut -d'|' -f2 <<< "$nick_consistency")" "$(cut -d'|' -f1 <<< "$nick_consistency")" "\$CONFIG_NICK_DIR_NAME/nick.conf = CONFIG_CWD_FILE_NAME"
 nick_consistency_dir="$TEST_TMP/nick_consistency"
 mkdir -p "$nick_consistency_dir"
 (cd "$nick_consistency_dir" && timeout 2 bash -c "source '$CONFIG_SH'; config_dir_prepare" > /dev/null 2>&1 || true)
@@ -68,7 +70,7 @@ for ignored_path in .nick/nick.conf .nick/.gitignore .nick/docs/1/plan.md .nick.
   ignored_source="$(git_isolated -C "$REPO_ROOT" check-ignore -v --no-index "$ignored_path" 2> /dev/null || true)"
   assert_eq ".gitignore:" "${ignored_source%%[0-9]*}" "$ignored_path: a regra vem do .gitignore da raiz"
 done
-assert_eq "não ignorado" "$(git_isolated -C "$REPO_ROOT" check-ignore -q --no-index auto_scrum/prompt.sh 2> /dev/null && echo ignorado || echo 'não ignorado')" "controle: auto_scrum/prompt.sh não é ignorado"
+assert_eq "não ignorado" "$(git_isolated -C "$REPO_ROOT" check-ignore -q --no-index auto_scrum/templates/po.md 2> /dev/null && echo ignorado || echo 'não ignorado')" "controle: auto_scrum/templates/po.md não é ignorado"
 # auto_scrum/projects/ saiu do repositório (NS-30): nada mais o lê, e o .gitignore não o cita.
 assert_eq "" "$(grep -n 'auto_scrum/projects' "$REPO_ROOT/.gitignore" || true)" "o .gitignore da raiz não tem nenhuma linha com auto_scrum/projects"
 assert_eq "" "$(git_isolated -C "$REPO_ROOT" ls-files -- auto_scrum/projects 2> /dev/null || echo 'git falhou')" "auto_scrum/projects/ (inclusive o .gitkeep) não é versionado"

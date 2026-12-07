@@ -16,13 +16,14 @@ use std::process::{Command, Output};
 use common::menu::{choose_type, open_menu};
 use common::{DOWN, ENTER, Nick, World};
 
-/// What `make install` needs of the repository, from its root.
-const COPIED: [&str; 7] = [
+/// What `make install` needs of the repository, from its root. The templates of
+/// auto_scrum/templates/ are embedded in the binary at build time (NS-78), so they are copied for
+/// the build, and nothing of auto_scrum/ is installed.
+const COPIED: [&str; 6] = [
     "Makefile",
     "install",
     "bin",
     "lib",
-    "auto_scrum/prompt.sh",
     "auto_scrum/templates",
     "nick",
 ];
@@ -183,14 +184,14 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
         "the prompt reached claude"
     );
     assert!(
-        !prefix.join("share/nick/auto_scrum/logs").exists(),
-        "no log in the prefix"
+        !prefix.join("share/nick/auto_scrum").exists(),
+        "nothing of auto_scrum/ in the prefix (NS-78: the prompt is built by the binary), no log"
     );
     nick.keep_screen("NS-52: nick instalado, agente aberto sem o checkout");
 
     // 5. Positive control: a file missing from the prefix is an error with the path in the
     // prefix (no fallback to any checkout).
-    let missing = prefix.join("share/nick/auto_scrum/prompt.sh");
+    let missing = prefix.join("share/nick/lib/config/config.sh");
     fs::remove_file(&missing).unwrap();
     fs::remove_file(&claude_log).unwrap();
     // The selection stayed on the node of the agent: up to its ticket.
@@ -199,9 +200,10 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     nick.send("g");
     nick.wait_for("Agente não aberto");
     let flat = nick.flat_screen();
-    // bash names it from bin/nick-agent: <prefix>/share/nick/bin/../auto_scrum/prompt.sh.
+    // bash names it from bin/nick-agent: <prefix>/share/nick/bin/../lib/config/config.sh (until
+    // the NS-78 the file was auto_scrum/prompt.sh, which is no longer installed).
     let named = format!(
-        "{}/share/nick/bin/../auto_scrum/prompt.sh",
+        "{}/share/nick/bin/../lib/config/config.sh",
         prefix.display()
     );
     assert!(flat.contains(&named), "{named} in {flat}");

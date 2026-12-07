@@ -305,3 +305,461 @@ fn the_bridge_is_hidden() {
     let out = nick(&["--version"]);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("bridge"));
 }
+
+// ---- the piece `prompt` of the bridge (NS-78): render, jira-id-valid, resume-notice, logs-dir,
+// legacy-plan ----
+
+use std::os::unix::ffi::OsStrExt;
+
+/// Runs the bridge with `args`, the cwd at `cwd` and `env` added to the clean environment.
+fn bridge_in(
+    args: &[&std::ffi::OsStr],
+    cwd: &std::path::Path,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nick"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_STATE_HOME", dir.path().join("state"));
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+/// The 12 options of `render`, in the order of the usage, with a value each.
+const RENDER_OPTIONS: [&str; 12] = [
+    "--title",
+    "--description",
+    "--jira-id",
+    "--jira-link",
+    "--sentry-link",
+    "--plan-path",
+    "--review-path",
+    "--stack-description",
+    "--sentry-enabled",
+    "--permission-enabled",
+    "--production-enabled",
+    "--tdd-enabled",
+];
+
+/// `__bridge prompt render <kind>` with `values` for the 12 options, in order.
+fn render_args(kind: &str, values: &[&[u8]; 12]) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["__bridge", "prompt", "render", kind]
+        .iter()
+        .map(|a| a.into())
+        .collect();
+    for (option, value) in RENDER_OPTIONS.iter().zip(values) {
+        args.push(option.into());
+        args.push(std::ffi::OsStr::from_bytes(value).into());
+    }
+    args
+}
+
+fn refs(args: &[std::ffi::OsString]) -> Vec<&std::ffi::OsStr> {
+    args.iter().map(|a| a.as_os_str()).collect()
+}
+
+#[test]
+fn bridge_prompt_render_prints_the_prompt_of_prompt_rs() {
+    use nick::prompt::{Answers, Flags};
+    use nick::stages::StageType;
+    let dir = tempfile::tempdir().unwrap();
+    let values: [&[u8]; 12] = [
+        "Título $HOME ${DESCRIPTION} \u{e1}".as_bytes(),
+        b"linha 1\n\nlinha 3\r\n\t%s \\ `x` $(rm -rf x)\xff",
+        b"SC-1",
+        b"https://j/SC-1",
+        b"https://s/1",
+        b".nick/docs/SC-1/plan.md",
+        b".nick/docs/SC-1/review.md",
+        b"Bash e Rust",
+        b"true",
+        b"true",
+        b"true",
+        b"false",
+    ];
+    for kind in StageType::ALL {
+        let out = bridge_in(&refs(&render_args(kind.key(), &values)), dir.path(), &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", kind.key());
+        assert!(out.stderr.is_empty(), "{}", kind.key());
+        let answers = Answers {
+            title: values[0].to_vec(),
+            description: values[1].to_vec(),
+            jira_id: values[2].to_vec(),
+            jira_link: values[3].to_vec(),
+            sentry_link: values[4].to_vec(),
+            plan_path: values[5].to_vec(),
+            review_path: values[6].to_vec(),
+        };
+        let flags = Flags {
+            stack_description: values[7].to_vec(),
+            sentry_enabled: values[8].to_vec(),
+            permission_enabled: values[9].to_vec(),
+            production_enabled: values[10].to_vec(),
+            tdd_enabled: values[11].to_vec(),
+        };
+        assert_eq!(
+            out.stdout,
+            nick::prompt::render(kind, &answers, &flags),
+            "{}",
+            kind.key()
+        );
+    }
+    // Any order, and empty values.
+    let mut args = render_args("po_discussion", &[b""; 12]);
+    let tail = args.split_off(4);
+    let mut pairs: Vec<_> = tail.chunks(2).map(|c| c.to_vec()).collect();
+    pairs.reverse();
+    args.extend(pairs.into_iter().flatten());
+    let out = bridge_in(&refs(&args), dir.path(), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.stdout,
+        nick::prompt::render(
+            StageType::PoDiscussion,
+            &Answers::default(),
+            &Flags::default()
+        )
+    );
+}
+
+/// A wrong use of `render` is an internal error (code 2), with nothing on stdout: an option
+/// missing, repeated, unknown or without a value, and a type that doesn't exist.
+#[test]
+fn a_wrong_render_exits_with_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = render_args("po", &[b"x"; 12]);
+    let mut cases: Vec<Vec<std::ffi::OsString>> = Vec::new();
+    // Each option missing.
+    for i in 0..12 {
+        let mut args = full.clone();
+        args.drain(4 + 2 * i..6 + 2 * i);
+        cases.push(args);
+    }
+    // Repeated, unknown, without a value, the type unknown or missing.
+    let mut repeated = full.clone();
+    repeated.extend(["--title".into(), "y".into()]);
+    cases.push(repeated);
+    let mut unknown = full.clone();
+    unknown.extend(["--outra".into(), "y".into()]);
+    cases.push(unknown);
+    let mut no_value = full.clone();
+    no_value.pop();
+    cases.push(no_value);
+    let mut bad_type = full.clone();
+    bad_type[3] = "nenhum".into();
+    cases.push(bad_type);
+    let mut upper_type = full.clone();
+    upper_type[3] = "PO".into();
+    cases.push(upper_type);
+    cases.push(full[..3].to_vec());
+    let mut no_type = full[..3].to_vec();
+    no_type.extend(full[4..].iter().cloned());
+    cases.push(no_type);
+    for args in cases {
+        let out = bridge_in(&refs(&args), dir.path(), &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("Erro: uso interno do nick: "),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+}
+
+#[test]
+fn bridge_prompt_jira_id_valid_is_the_rule_of_tickets_rs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&[u8], i32); 9] = [
+        (b"SC-123", 0),
+        ("SÃO-1".as_bytes(), 0),
+        (b"v1.2", 0),
+        (b"a/b", 1),
+        (b"a b", 1),
+        (b".", 1),
+        (b"", 1),
+        ("a\u{a0}b".as_bytes(), 1),
+        // An ID that is not UTF-8 is refused.
+        (b"a\xffb", 1),
+    ];
+    for (id, code) in cases {
+        let out = bridge_in(
+            &[
+                os("__bridge"),
+                os("prompt"),
+                os("jira-id-valid"),
+                std::ffi::OsStr::from_bytes(id),
+            ],
+            dir.path(),
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(code), "{id:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{id:?}");
+    }
+}
+
+#[test]
+fn bridge_prompt_resume_notice_prints_the_notice_and_a_line_break() {
+    let dir = tempfile::tempdir().unwrap();
+    for (holder, kind) in [
+        ("ticket", nick::prompt::Holder::Ticket),
+        ("epic", nick::prompt::Holder::Epic),
+    ] {
+        let old: &[u8] = "SÃO-$1".as_bytes();
+        let new: &[u8] = b"N\xff-2";
+        let out = bridge_in(
+            &[
+                os("__bridge"),
+                os("prompt"),
+                os("resume-notice"),
+                std::ffi::OsStr::from_bytes(old),
+                std::ffi::OsStr::from_bytes(new),
+                os(holder),
+            ],
+            dir.path(),
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{holder}");
+        assert!(out.stderr.is_empty());
+        let mut expected = nick::prompt::resume_id_notice(old, new, kind);
+        expected.push(b'\n');
+        assert_eq!(out.stdout, expected, "{holder}");
+    }
+    for args in [
+        &["__bridge", "prompt", "resume-notice", "A", "B"][..],
+        &["__bridge", "prompt", "resume-notice", "A", "B", "Ticket"],
+        &["__bridge", "prompt", "resume-notice", "A", "B", ""],
+        &[
+            "__bridge",
+            "prompt",
+            "resume-notice",
+            "A",
+            "B",
+            "ticket",
+            "x",
+        ],
+    ] {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| os(a)).collect();
+        let out = bridge_in(&args, dir.path(), &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn bridge_prompt_logs_dir_reads_nick_prompt_logs_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = [os("__bridge"), os("prompt"), os("logs-dir")];
+    for ok in ["/tmp/x", "/com espaço/logs/", "/"] {
+        let out = bridge_in(&args, dir.path(), &[("NICK_PROMPT_LOGS_DIR", os(ok))]);
+        assert_eq!(out.status.code(), Some(0), "{ok}");
+        assert_eq!(out.stdout, format!("{ok}\n").into_bytes());
+        assert!(out.stderr.is_empty());
+    }
+    let error = format!("{}\n", nick::prompt::LOGS_DIR_ERROR);
+    let unset = bridge_in(&args, dir.path(), &[]);
+    let mut outs = vec![unset];
+    for bad in ["", "logs", "./logs", "~/logs"] {
+        outs.push(bridge_in(
+            &args,
+            dir.path(),
+            &[("NICK_PROMPT_LOGS_DIR", os(bad))],
+        ));
+    }
+    for out in outs {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&out.stderr), error);
+    }
+    let extra = bridge_in(
+        &[os("__bridge"), os("prompt"), os("logs-dir"), os("x")],
+        dir.path(),
+        &[],
+    );
+    assert_eq!(extra.status.code(), Some(2));
+}
+
+#[test]
+fn bridge_prompt_legacy_plan_warns_on_stderr_from_the_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("docs/plans")).unwrap();
+    std::fs::write(dir.path().join("docs/plans/SC-1_algo.md"), "").unwrap();
+    let args = [os("__bridge"), os("prompt"), os("legacy-plan"), os("SC-1")];
+    let out = bridge_in(&args, dir.path(), &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        nick::prompt::legacy_plan_warnings(dir.path(), b"SC-1")
+    );
+    assert!(!out.stderr.is_empty());
+    for args in [
+        &["__bridge", "prompt", "legacy-plan"][..],
+        &["__bridge", "prompt", "legacy-plan", "a", "b"],
+        &["__bridge", "prompt", "jira-id-valid"],
+        &["__bridge", "prompt", "jira-id-valid", "a", "b"],
+        &["__bridge", "prompt"],
+        &["__bridge", "prompt", "outra"],
+    ] {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| os(a)).collect();
+        let out = bridge_in(&args, dir.path(), &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+/// Whether the locale `name` exists on this machine (`locale -a`, which writes `utf8` for
+/// `UTF-8`).
+fn locale_exists(name: &str) -> bool {
+    let wanted = name.to_lowercase().replace("utf-8", "utf8");
+    Command::new("locale")
+        .arg("-a")
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.to_lowercase() == wanted)
+        })
+        .unwrap_or(false)
+}
+
+/// Decision of the analyst in the NS-78 (paridade.md, difference 4): the warnings of
+/// `legacy-plan` follow the collation of the locale of the environment, as the glob of bash
+/// did; in C and C.UTF-8 that is the order of the bytes.
+#[test]
+fn bridge_prompt_legacy_plan_follows_the_collation_of_the_locale() {
+    let dir = tempfile::tempdir().unwrap();
+    let plans = dir.path().join("docs/plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    let names = [
+        "SC-1_b.md",
+        "SC-1_B.md",
+        "SC-1_a.md",
+        "SC-1_A.md",
+        "SC-1_á.md",
+        "SC-1_Á.md",
+        "SC-1_z.md",
+        "SC-1_.md",
+        "SC-1_ação.md",
+        "SC-1_acao.md",
+    ];
+    for name in names {
+        std::fs::write(plans.join(name), "").unwrap();
+    }
+    let order = |locale: &str| -> Vec<String> {
+        let out = bridge_in(
+            &[os("__bridge"), os("prompt"), os("legacy-plan"), os("SC-1")],
+            dir.path(),
+            &[("LC_ALL", os(locale))],
+        );
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let start = line.find("docs/plans/").unwrap() + "docs/plans/".len();
+                let end = line.find(" — ").unwrap();
+                line[start..end].to_string()
+            })
+            .collect()
+    };
+    let mut bytes: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    bytes.sort();
+    assert_eq!(order("C"), bytes);
+    if locale_exists("C.UTF-8") {
+        assert_eq!(order("C.UTF-8"), bytes);
+    }
+    if locale_exists("pt_BR.UTF-8") {
+        // The order the glob of bash gave in pt_BR.UTF-8 (the parity of the NS-78,
+        // .nick/docs/NS-78/paridade.md).
+        assert_eq!(
+            order("pt_BR.UTF-8"),
+            [
+                "SC-1_acao.md",
+                "SC-1_ação.md",
+                "SC-1_a.md",
+                "SC-1_A.md",
+                "SC-1_á.md",
+                "SC-1_Á.md",
+                "SC-1_b.md",
+                "SC-1_B.md",
+                "SC-1_.md",
+                "SC-1_z.md",
+            ]
+        );
+    } else {
+        eprintln!("PULADO: o locale pt_BR.UTF-8 não existe nesta máquina");
+    }
+}
+
+/// Runs the bridge with `args` and the stdout on /dev/full (every write fails with ENOSPC, as a
+/// full disk under the dir of the logs would).
+fn bridge_to_full(
+    args: &[&std::ffi::OsStr],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nick"));
+    command
+        .args(args)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .stdout(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+/// NS-78 (review, item 1): an output that can't be written is an error, never a silent 0, so the
+/// launcher (`... > "$log_file" || exit 1`) never opens an agent with an empty or cut prompt, as
+/// envsubst did ("erro de escrita", exit 1). The same for the other operations with stdout.
+#[test]
+fn a_bridge_output_that_cant_be_written_exits_with_1_and_the_error() {
+    let render = render_args("development", &[b"x"; 12]);
+    let resume: Vec<&std::ffi::OsStr> = [
+        "__bridge",
+        "prompt",
+        "resume-notice",
+        "NS-1",
+        "NS-9",
+        "ticket",
+    ]
+    .iter()
+    .map(std::ffi::OsStr::new)
+    .collect();
+    let logs: Vec<&std::ffi::OsStr> = ["__bridge", "prompt", "logs-dir"]
+        .iter()
+        .map(std::ffi::OsStr::new)
+        .collect();
+    let logs_env = [("NICK_PROMPT_LOGS_DIR", std::ffi::OsStr::new("/tmp/logs"))];
+    for (label, args, env) in [
+        ("render", refs(&render), &[][..]),
+        ("resume-notice", resume, &[][..]),
+        ("logs-dir", logs, &logs_env[..]),
+    ] {
+        let out = bridge_to_full(&args, env);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.starts_with("Erro: não consegui escrever a saída: ") && err.ends_with(".\n"),
+            "{label}: {err:?}"
+        );
+        assert_eq!(err.lines().count(), 1, "{label}: {err:?}");
+    }
+}

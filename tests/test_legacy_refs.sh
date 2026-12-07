@@ -9,6 +9,12 @@
 # strings proibidas sem acusar a si mesma. A varredura recebe a raiz por parâmetro
 # (legacy_refs_scan), e o controle positivo a roda contra uma cópia montada num mktemp -d, com
 # arquivos plantados. Achada pelo tests/run_all.sh (make test) sozinha.
+# NS-78: o auto_scrum/prompt.sh e o envsubst também saíram, mas só são proibidos nos documentos e
+# no Makefile (o que o usuário lê e roda): no código e nos testes, os dois nomes aparecem como
+# histórico ("no lugar do antigo prompt.sh"), na doc técnica da substituição (nick/src/prompt.rs
+# repete o envsubst) e em testes que precisam do nome (a reinstalação por cima de uma instalação
+# antiga, as guardas estruturais), e o código já é guardado pelas guardas estruturais (decisão do
+# analista, ABOUT.md).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,18 +34,35 @@ LEGACY_REFS=(auto_scrum.sh --requisitos-jail)
 # O escopo, relativo à raiz: arquivos e pastas (as pastas com tudo o que há dentro).
 LEGACY_SCOPE=(README.md INSTALL.md Makefile lib bin install nick/src)
 
-# legacy_refs_scan <root>: imprime, uma por linha (<caminho relativo>:<linha>:<texto>), cada
-# citação de uma string proibida no escopo de <root>. Sem nenhuma, não imprime nada. Um item do
-# escopo que não existe em <root> é pulado (a cópia do controle positivo não tem todos).
-legacy_refs_scan() {
-  local root="$1" item ref args=()
-  for ref in "${LEGACY_REFS[@]}"; do
-    args+=(-e "$ref")
+# As strings proibidas só nos documentos (NS-78) e o escopo delas.
+DOC_REFS=(prompt.sh envsubst)
+DOC_SCOPE=(README.md INSTALL.md Makefile)
+
+# refs_scan <root> <refs...> -- <scope...>: imprime, uma por linha (<caminho relativo>:<linha>:
+# <texto>), cada citação de uma das <refs> em <scope> de <root>. Sem nenhuma, não imprime nada. Um
+# item do escopo que não existe em <root> é pulado (a cópia do controle positivo não tem todos).
+refs_scan() {
+  local root="$1" item args=()
+  shift
+  while [ "$1" != "--" ]; do
+    args+=(-e "$1")
+    shift
   done
-  for item in "${LEGACY_SCOPE[@]}"; do
+  shift
+  for item in "$@"; do
     [ -e "$root/$item" ] || continue
     (cd "$root" && grep -rnHIF "${args[@]}" -- "$item") || true
   done
+}
+
+# legacy_refs_scan <root>: refs_scan das LEGACY_REFS no LEGACY_SCOPE.
+legacy_refs_scan() {
+  refs_scan "$1" "${LEGACY_REFS[@]}" -- "${LEGACY_SCOPE[@]}"
+}
+
+# doc_refs_scan <root>: refs_scan das DOC_REFS no DOC_SCOPE (NS-78).
+doc_refs_scan() {
+  refs_scan "$1" "${DOC_REFS[@]}" -- "${DOC_SCOPE[@]}"
 }
 
 echo "== referências mortas: nada no escopo cita o auto_scrum.sh nem o --requisitos-jail =="
@@ -80,6 +103,27 @@ assert_eq "8" "$(grep -c . <<< "$planted" || true)" "controle: oito citações, 
 for outside in ABOUT.md .nick/ nick/target/ tests/; do
   assert_eq "" "$(grep -F -- "$outside" <<< "$planted" | grep -vE '^(lib|bin|install)/tests/' || true)" "controle: $outside fica fora da varredura"
 done
+
+echo
+echo "== NS-78: os documentos e o Makefile não citam o prompt.sh nem o envsubst =="
+for scope_item in "${DOC_SCOPE[@]}"; do
+  assert_exists "$ROOT_DIR/$scope_item" "guarda: $scope_item existe"
+done
+assert_eq "" "$(doc_refs_scan "$ROOT_DIR")" "nenhuma citação de ${DOC_REFS[*]} em ${DOC_SCOPE[*]}"
+# Controle positivo: numa cópia, os documentos plantados são acusados, e o código e os testes não.
+doc_copy="$TEST_TMP/doc_copy"
+mkdir -p "$doc_copy/nick/src" "$doc_copy/bin/tests"
+: > "$doc_copy/Makefile"
+printf '%s\n' 'Requer o envsubst.' > "$doc_copy/INSTALL.md"
+printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' > "$doc_copy/README.md"
+printf '%s\n' 'test: bash auto_scrum/prompt.sh' > "$doc_copy/Makefile"
+printf '%s\n' '// repete o envsubst' > "$doc_copy/nick/src/prompt.rs"
+printf '%s\n' 'echo auto_scrum/prompt.sh' > "$doc_copy/bin/tests/test_x.sh"
+doc_planted="$(doc_refs_scan "$doc_copy")"
+for planted_line in "INSTALL.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
+  assert_contains "$doc_planted" "$planted_line" "controle: a guarda dos documentos acusa $planted_line"
+done
+assert_eq "3" "$(grep -c . <<< "$doc_planted" || true)" "controle: três citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
 
 echo
 echo "== shellcheck -x nesta suíte =="

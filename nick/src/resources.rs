@@ -1,6 +1,7 @@
 //! Where the nick finds its files (NS-52): bin/nick-init, bin/nick-agent and, through them, lib/
-//! and auto_scrum/. Decided by where the binary itself is (`std::env::current_exe`, read by
-//! main.rs and passed here), never by a variable:
+//! (auto_scrum/ too until the NS-78: the prompt templates are in the binary now, prompt.rs).
+//! Decided by where the binary itself is (`std::env::current_exe`, read by main.rs and passed
+//! here), never by a variable:
 //! - installed (`make install`): `<dir of the binary>/../share/nick/.nick-install` exists, and
 //!   the root is that `share/nick/`. Never falls back to the checkout: the binary and a checkout
 //!   may be of different versions, and the Rust of one with the bash of the other would break
@@ -45,7 +46,7 @@ impl Resources {
         Resources::Checkout(normalize(Path::new(CHECKOUT_ROOT)))
     }
 
-    /// The root the files hang from (bin/, lib/, auto_scrum/).
+    /// The root the files hang from (bin/, lib/).
     pub fn root(&self) -> &Path {
         match self {
             Resources::Installed(root) | Resources::Checkout(root) => root,

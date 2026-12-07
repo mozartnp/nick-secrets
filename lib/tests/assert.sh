@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 #
 # assert.sh: the assert_* helpers shared by every test suite in this repository
-# (auto_scrum/tests/test_prompt.sh, lib/tests/test_config.sh and the others). Each assert prints
+# (lib/tests/test_config.sh, bin/tests/test_nick_agent.sh and the others). Each assert prints
 # "  OK: <description>" or "  FAIL: <description> (...)" — the OK count is the suite's
 # baseline, so the printed text must not change.
 # Contract with the suite that loads it: the asserts increment the global failures, which

@@ -3,18 +3,20 @@
 //! of the nick), and the shell never builds that command itself. The path is under the root of
 //! the files of the nick (resources.rs, NS-52: found by where the binary is, as bin/nick-init)
 //! and, unlike the init, no variable swaps it: one would let something else run in place of the
-//! path that guarantees the jail and the rules. Before the PTY, the shell runs
-//! `bash <launcher> --check` (outside the PTY, so an error of the config or of the jail reaches
-//! the TUI) and learns from its four
-//! lines whether the agent runs in the jail, which stage types the project offers (Jira,
-//! Sentry) and the base of the Jira links (NS-53). `bash <launcher> --jira-url` (NS-53) gives only
-//! that base, without the jail, for the panels of the list. Then `bash <launcher> --render <type> <answers>` (NS-35) builds the prompt by bash,
-//! into its log, and the shell only reads that log for the preview: no Rust of the TUI builds a
-//! prompt or reads a template, and the config of the project is read by the launcher — through
-//! this same binary since the NS-77 (`nick __bridge config ...`, bridge.rs and config.rs), whose
-//! path every process of the launcher gets as NICK_BIN (`launcher_command` and
-//! `launcher_pty_command`, the only two builders). The launch goes through the `AgentLauncher`
-//! trait, so the TUI state (app.rs) is tested with a fake one that only records the calls.
+//! path that guarantees the jail and the rules. Before the PTY, the shell runs `bash <launcher>
+//! --check` (outside the PTY, so an error of the config or of the jail reaches the TUI) and learns
+//! from its four lines whether the agent runs in the jail, which stage types the project offers
+//! (Jira, Sentry) and the base of the Jira links (NS-53). `bash <launcher> --jira-url` (NS-53)
+//! gives only that base, without the jail, for the panels of the list. Then `bash <launcher>
+//! --render <type> <answers>` (NS-35) builds the prompt into its log (by bash until the NS-78;
+//! since then by prompt.rs, which the launcher calls through the bridge, `nick __bridge prompt
+//! render`), and the shell only reads that log for the preview: no Rust of the TUI builds a prompt
+//! or reads a template (only src/prompt.rs does, called by the launcher), and the config of the
+//! project is read by the launcher — through this same binary since the NS-77 (`nick __bridge
+//! config ...`, bridge.rs and config.rs), whose path every process of the launcher gets as NICK_BIN
+//! (`launcher_command` and `launcher_pty_command`, the only two builders). The launch goes through
+//! the `AgentLauncher` trait, so the TUI state (app.rs) is tested with a fake one that only records
+//! the calls.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;

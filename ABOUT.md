@@ -31,6 +31,10 @@ conteúdo voltado a ele, e trocar isso pra inglês só atrapalharia sem ganho re
 
 ## Qualidade de código bash
 
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): o `bin/nick-init` e a
+> `lib/config/` saíram, com as suítes deles. As ferramentas em bash são o instalador, a ferramenta
+> de paridade (`tests/parity/`) e as suítes; o `bin/` e a `lib/` só têm testes e fixtures.
+
 > **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `bin/nick-agent`, a
 > `lib/config/bridge.sh` e as suítes deles saíram. As ferramentas em bash são o `bin/nick-init`, a
 > `lib/config/` e o instalador. A cópia de sabotagem continua levando o `bin/` (o `nick-init` e os
@@ -150,6 +154,12 @@ Se o agente ignorar a regra e tentar `rm -rf`, o deny recusa e a instrução do 
 parar e perguntar ("Instrução de não contornar uma recusa (NS-41)").
 
 ## Testes: `make test` e `tests/run_all.sh`
+
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): saíram as suítes
+> `bin/tests/test_nick_init.sh`, `lib/tests/test_config.sh` e `lib/tests/test_keys.sh` (os casos
+> viraram testes Rust, na tabela do `.nick/docs/NS-82/paridade.md`) e o init falso
+> (`nick/tests/fixtures/bin/nick-init`). O `tests/test_gitignore.sh` ficou só com o `.gitignore` da
+> raiz: a prova do `.nick/.gitignore` com o git real está em Rust (`docs.rs`, módulo `config_tests`).
 
 > **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): a suíte
 > `auto_scrum/tests/test_prompt.sh` saiu com o `prompt.sh`. Os casos dela viraram testes Rust
@@ -289,6 +299,11 @@ dependam do `set -e`.
 - aceitar `sair`, `quit`, `qq` ou `q` com espaços em volta.
 
 ## README genérico: sem repetir detalhe que muda com o código
+
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): a fonte única da
+> lista de chaves é o `config::NICK_KEYS` (`nick/src/config.rs`), de onde saem o esqueleto, o
+> formulário e os avisos. O exemplo completo é o `nick.conf` que o nick cria (o mesmo que o
+> `bin/nick-init` gerava). Onde esta seção diz `bin/nick-init` e `lib/config/keys.sh`, leia isso.
 
 O `README.md` descreve uso e comportamento estável: como rodar, de onde vem a configuração e em
 que ordem, a regra de formato, o que é versionado onde, notas de migração. Listas que crescem a
@@ -790,6 +805,11 @@ cada ticket (seção "Pasta `.nick/` no projeto alvo").
 
 ## Pasta `.nick/` no projeto alvo (configuração, troca e docs)
 
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): a árvore e o
+> `nick.conf` são criados pelo formulário da TUI (`docs::create_config`, que chama o
+> `docs::prepare_nick_dir`), e não mais pelo `bin/nick-init`. O texto da árvore (o que é
+> versionado) aparece no formulário de criação. A prova com o git real está em Rust.
+
 Tudo o que o nick guarda no projeto alvo fica em `.nick/`, no cwd:
 
 ```
@@ -898,6 +918,11 @@ pasta de troca é criada e o agente lê e grava arquivos nela. A verificação d
 o roteiro `.nick/troca/24_teste_manual.md`.
 
 ## Configuração do projeto: só `.nick/nick.conf` no cwd
+
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): a configuração é
+> criada, editada e atualizada pelo formulário da TUI (tecla `c` no projeto ou botão "Criar
+> configuração"), nunca sobrescrita na criação. Sem `.nick/nick.conf`, o launcher diz
+> `Erro: não há configuração do projeto em <arquivo>. Crie-a pelo nick, na configuração do projeto.`
 
 > **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): quem lê o
 > `.nick/nick.conf` e confere o `.nick.conf` antigo é o leitor em Rust (`nick/src/config.rs`),
@@ -1074,6 +1099,10 @@ do `=`.
 
 ## Validação da configuração do projeto: chave ausente e valor inválido
 
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): uma chave
+> ausente também deixa o projeto em vermelho na árvore (`· atualizar configuração`) e no painel, e
+> a tecla `c` acrescenta as que faltam. Valor inválido e linha mal formada continuam só avisos.
+
 > **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): os três avisos
 > (formato, valor inválido e chave ausente) saíram do `config_load` em bash e são escritos pelo
 > leitor em Rust, com o mesmo texto byte a byte. O `config_load`, os `config_warn_*`, o
@@ -1189,6 +1218,10 @@ checagens.
   prontas pra colar.
 
 ## Código compartilhado entre ferramentas (`lib/`)
+
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): a `lib/config/`
+> saiu inteira (o `config.sh` e o `keys.sh`), e com ela a última biblioteca de produção da `lib/`.
+> Fica só a `lib/tests/assert.sh`, usada pelas suítes bash.
 
 > **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): a `lib/jail/` saiu inteira, com a
 > suíte `lib/tests/test_jail.sh`. A verificação, as opções, o aviso, o status e os requisitos da
@@ -1391,6 +1424,15 @@ projeto: a casca `nick` (NS-31)") e `bash prototype/panel/tests/test_launch_sess
 launcher do protótipo do painel; ver "Rust no projeto: protótipo do painel (NS-29)").
 
 ## Registro de chaves da configuração
+
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): o registro é só o
+> `config::NICK_KEYS`. Uma chave nova entra só nele, com nome, padrão, nota, comentário
+> (`comment`, o texto acima da chave no esqueleto) e rótulo (`label`, o do campo do formulário).
+> O esqueleto (`config::skeleton`), o formulário e os avisos saem dele. As regras que só existiam
+> por causa do shell (variável especial, `readonly`, prefixo `CONFIG_`) saíram; as outras são
+> testes sobre o `NICK_KEYS` (nome em `^[A-Z][A-Z0-9_]*$` sem repetir, padrões, comentário não
+> vazio e sem espaço no fim de linha, rótulo em toda chave). Um projeto com `nick.conf` antigo
+> fica em vermelho sozinho quando a chave nova entra.
 
 > **Mudou no NS-77** (seção "Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)"): até a R6 há dois
 > registros, o `lib/config/keys.sh` (nome, padrão, nota, comentário e pergunta: esqueleto e init)
@@ -5661,6 +5703,12 @@ README não mudou (regra "README genérico").
 
 ## Rust no projeto: instalador local (NS-52)
 
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): não há mais arquivo a
+> copiar para o `share/nick/` (o `bin/nick-init` e a `lib/config/` saíram), que fica só com o
+> manifesto. O `install.sh` cria a pasta antes de gravá-lo (o único ajuste nele), e uma reinstalação
+> por cima de uma de antes remove os dois pelo manifesto. O `resources.rs`, que achava os arquivos
+> do nick pelo manifesto, saiu (nada mais o usava).
+
 > **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `share/nick/` não tem mais
 > `bin/nick-agent` nem `lib/config/bridge.sh`, e reinstalar por cima de uma instalação antiga os
 > remove pelo manifesto. O nick instalado só usa do prefixo o `bin/nick-init` e a `lib/config/`.
@@ -7959,6 +8007,9 @@ README × helper confere os dois).
 
 ## Rust no projeto: tabela única de teclas (NS-59)
 
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): entrou o comando
+> `ProjectConfig`, `c` "configuração" no nó do projeto, com rótulo fixo no rodapé.
+
 História filha do épico NS-28. Antes, a tecla era tratada no `app.rs` (`key_tree`, `key_node`,
 `key_ticket_node`, `key_epic_node`, `key_settings`, `key_agent`, `is_quit`) e o texto da ajuda
 era escrito à parte no `ui.rs` (`help_text_for`, com o lugar calculado por conta própria em
@@ -8114,6 +8165,9 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
   que cite tecla entra nesse teste.
 
 ## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
+
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): os "Dois registros
+> de chaves até a R6" acabaram: o `keys.sh` saiu, e o guarda que comparava os dois saiu com ele.
 
 > **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): a ponte saiu inteira (`nick
 > __bridge`, `bridge.rs`, `lib/config/bridge.sh`), com o `NICK_BIN` e o `tests/nick_bin.sh`. O
@@ -8699,6 +8753,10 @@ Nenhuma diferença veio do locale `C`. O erro do B1 não tem caso (inalcançáve
 
 ## Migração para Rust: o launcher (NS-81)
 
+> **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): o C1 terminou: o
+> `config_dir_prepare` saiu, e o `docs::prepare_nick_dir` é a única versão, sem o guarda de duas
+> versões. O `Host` perdeu o `init` e o `bash` como programa ficou só no `editor.rs`.
+
 Quinta fatia (R5) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
 `.nick/docs/NS-81/plan.md`). O `bin/nick-agent` (bash) virou o módulo `nick/src/launcher/`, chamado
 em processo pela TUI. Saíram o script, a suíte dele (`bin/tests/test_nick_agent.sh`), a ponte
@@ -8854,3 +8912,141 @@ criada só pelo `docs.rs`.
   não lê o stdin.
 - As diferenças da paridade, acima (D1 a D6).
 - O `config_dir_prepare` existe em duas versões até a R6, presas pelo guarda.
+
+## Migração para Rust: o init e o fim da `lib/config` (NS-82)
+
+Sexta fatia (R6) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
+`.nick/docs/NS-82/plan.md`). O que o `bin/nick-init` e a `lib/config/` faziam passou para o Rust: a
+árvore `.nick/`, o `.gitignore` dela e o esqueleto do `nick.conf`, com os comentários das chaves.
+Saíram o `bin/nick-init`, a `lib/config/config.sh`, a `lib/config/keys.sh`, as suítes deles
+(`bin/tests/test_nick_init.sh`, `lib/tests/test_config.sh`, `lib/tests/test_keys.sh`), o init falso
+dos testes, o `init.rs`, o `resources.rs` e o `paths::normalize` (sem uso depois deles). Esta fatia
+também traz funções novas, a pedido do analista.
+
+### Decisões do analista (A1 a A5)
+
+- **A1: sem caminho manual.** O `bin/nick-init` sai sem substituto de linha de comando; o nick
+  continua aceitando só `--version`. A configuração é criada pela TUI.
+- **A2: direto na TUI, sem suspender.** O botão "Criar configuração" abre um formulário na própria
+  TUI, e a criação roda em processo. O `terminal::run_suspended` ficou só para o `editor.rs`.
+- **A3: tudo no NS-82:** o formulário com todas as chaves, o Editar e o Atualizar.
+- **A4: Editar e Atualizar trocam só as linhas** `CHAVE="valor"` dos campos alterados, e as chaves
+  que faltam são acrescentadas no fim, com o comentário. Comentários e linhas do time ficam.
+- **A5: tecla no nó do projeto** (`c`, na tabela do NS-59) e aviso vermelho no nó e no painel.
+
+### O desenho
+
+- **O registro (`config::Key`)** ganhou `comment` (copiado byte a byte do `keys.sh`) e `label` (o
+  rótulo do campo, que aparece como `<rótulo> (<CHAVE>)`).
+- **Funções puras em `config.rs`:** `skeleton(values)` (o esqueleto: 3 linhas de cabeçalho e, por
+  chave, `# <linha>` do comentário e `CHAVE="<valor>"`), `answer(raw)` (a regra das respostas,
+  D4), `locate(bytes)` (onde está a linha válida e a mal formada de cada chave, e quais faltam, no
+  mesmo laço do leitor, `scan`) e `update(bytes, changes, add_missing)` (troca a última linha
+  válida da chave, ou a última mal formada, mantendo o `\r`; acrescenta as que faltam no fim, com
+  um `\n` antes se preciso).
+- **A gravação, só no `docs.rs`:** `create_config(projeto, valores)` (nunca sobrescreve: se o
+  `nick.conf` é arquivo, devolve `CreateConfigError::Exists`, com `Já existe <arquivo>. Nada foi
+  alterado.`; uma falha é `CreateConfigError::Failed`, e o `app.rs` separa os dois pela variante,
+  nunca pelo texto; senão
+  `prepare_nick_dir` e `fs::write` do esqueleto, mais o aviso do `.nick.conf` antigo) e
+  `update_config(projeto, bytes_esperados, mudanças, add_missing)` (relê; se o arquivo mudou desde
+  a abertura do formulário, não grava nada; sem mudança, não regrava). A gravação no projeto
+  continua só no `docs.rs`, sem exceção nova no guarda.
+- **A leitura, só no launcher:** o leitor da TUI virou `with_config_reader` →
+  `launcher::project_config(projeto)` (sem o `Host`: lê só a configuração), que devolve os bytes,
+  os valores, as chaves que faltam e a `JIRA_URL`. Ele é lido quando o projeto entra na lista ou
+  fica disponível e depois de um Salvar. A `Row` do projeto guarda as chaves que faltam.
+- **O formulário (`Dialog::Config`, `ConfigForm`)** tem três modos. **Criar** (o botão de uma
+  pasta nova, ou `c` num projeto sem `nick.conf`) começa com os padrões e mostra a árvore de
+  `.nick/` com os textos do bash. **Editar** (`c` num projeto com `nick.conf`) começa com o último
+  valor válido de cada chave; numa liga/desliga com `""` ou valor inválido, mostra o valor efetivo
+  sem marcá-lo como alterado. **Atualizar** é o Editar quando faltam chaves: elas ficam em
+  vermelho, e Salvar sempre as acrescenta. Texto é campo de uma linha, e liga/desliga é escolha
+  `true`/`false` (Espaço ou ←/→). ↑/↓ e Tab/Shift+Tab movem o foco, Enter num campo vai para o
+  próximo e Esc cancela. Abaixo dos botões fica o comentário da chave em foco, com até 4 linhas
+  guardadas antes dos campos (a verificação nas telas do PTY mostrou que, sem isso, num terminal
+  de 30 linhas os campos tomavam tudo e o comentário sumia). O comentário é refluído na largura
+  do formulário: as linhas sem recuo do `comment` do registro formam parágrafos, e cada linha
+  recuada (exemplo, item de lista) começa a sua linha, com o recuo. Cortado, ele termina em "…".
+  A validação fora da jail mostrou que, quebrado nas linhas do código, ele deixava uma palavra
+  sozinha numa linha ("… O" / "nick" / "monta …") e era cortado sem aviso. Os campos rolam em
+  campos inteiros (nunca o rótulo sem o valor), e o formulário deixa uma linha de margem para os
+  painéis continuarem emoldurados.
+- **A tecla `c` no projeto** abre o Criar (`ConfigMissing`), o Editar ou o Atualizar
+  (disponível). Num projeto sem a pasta (`DirMissing`), recusa na barra:
+  `Projeto indisponível: [indisponível: pasta não encontrada]. A configuração só é criada ou
+  editada com a pasta do projeto no lugar.`
+- **"Desatualizado" = faltam chaves do registro.** O nó ganha o sufixo `· atualizar configuração`
+  e o painel a linha `Configuração desatualizada: faltam <CHAVE>, <CHAVE>. Tecla c: atualizar.`,
+  os dois no vermelho que a `ui.rs` já usa. Valor inválido e linha mal formada não contam.
+- **O rótulo do rodapé é fixo (`c configuração`):** a ajuda é desenhada como um texto só, esmaecido,
+  a partir da tabela do NS-59, que não tem rótulo por estado do projeto nem cor por linha. Um
+  rótulo vermelho dinâmico pediria mudar a tabela e o desenho da ajuda; o vermelho fica no nó e
+  no painel, que já mostram o estado.
+
+### Diferenças de comportamento decididas (D1 a D7)
+
+- **D1:** não há mais init à mão. Saíram o `NICK_INIT_BIN`, o `Action::RunInit`, o
+  `TerminalInitRunner` e as mensagens do init (`Não encontrei o bin/nick-init em ...`, `O nick-init
+  falhou ...`, `O nick-init foi interrompido ...`). O alerta "Esta pasta não tem a configuração do
+  nick" perdeu a nota do desfecho do init.
+- **D2:** a mensagem do launcher sem configuração passou a ser `Erro: não há configuração do
+  projeto em <arquivo>. Crie-a pelo nick, na configuração do projeto.`, e o `Host::init` saiu.
+- **D3:** a criação nunca sobrescreve. Se o `nick.conf` aparece entre a abertura do formulário e o
+  Salvar, nada é gravado nem completado, o formulário fecha e a barra diz `Já existe <arquivo>.
+  Nada foi alterado.`. Uma pasta ainda não cadastrada é cadastrada mesmo assim (decisão do analista
+  no review, P1: como depois do `N` do `bin/nick-init`, o operador não digita o caminho de novo), e
+  a barra começa com `Projeto cadastrado: ...`.
+- **D4:** a pergunta virou campo. O valor é aparado só de espaço, tab e `\n`; com `"` ou caractere de
+  controle (`is_utf8_cntrl`), é recusado com o texto de antes, na nota, sem ecoar o valor, e o foco
+  vai para o campo.
+- **D5:** a saída do init virou TUI: a árvore no formulário de criação; no sucesso, a barra diz
+  `Projeto cadastrado: <nome> (<caminho>). Projeto criado em <arquivo> — edite antes de usar.`
+  (num projeto já cadastrado, só a parte do `Projeto criado ...`), com o aviso do `.nick.conf`
+  antigo no fim; uma falha fica na nota, com ` Nada foi cadastrado.` ou ` Nada foi alterado.`.
+- **D6:** as regras do registro que só existiam por causa do shell saíram (o `printf -v`, o
+  `readonly`, o prefixo `CONFIG_`, as contagens de argumentos). As outras são testes do `NICK_KEYS`.
+- **D7:** as funções novas: o formulário, o Editar, o Atualizar e o aviso vermelho.
+
+### A paridade
+
+Antes da remoção do bash, um teste temporário (`parity_of_the_creation_with_bin_nick_init`, no
+`config_registry.rs`) rodou o `bin/nick-init` e o `docs::create_config` lado a lado, em 15 casos:
+13 iguais (árvore, arquivos e mensagens), 2 diferenças decididas (D3) e nenhuma fora de D1 a D6. A
+saída está em `.nick/docs/NS-82/paridade_saida.log`, o código do teste em
+`.nick/docs/NS-82/paridade_teste_removido.rs` e a tabela de cada caso do bash em
+`.nick/docs/NS-82/paridade.md`. Os gabaritos `nick/tests/fixtures/config/` (`nick.conf` com os
+padrões e `nick.conf.jira_url` com a `JIRA_URL` respondida) foram capturados do `bin/nick-init` e
+são conferidos contra o `config::skeleton` por teste.
+
+### Regras estruturais
+
+- **`bash` como programa só uma vez,** no `editor.rs` (sai na R7): `BASH_RUNS` em
+  `nick/tests/agent.rs`, com controle positivo de que o `init.rs` não é mais exceção.
+- **Nada de `nick-init`, `NICK_INIT_BIN` nem `lib/config`** no código de produção de `nick/src`
+  (`no_source_names_bin_nick_init_nor_lib_config`; comentário de histórico e teste podem citar), com
+  controle positivo.
+- **`nick-init` fica fora do `README.md`, do `INSTALL.md` e do `Makefile`**
+  (`tests/test_legacy_refs.sh`), com controle positivo.
+- **Duas guardas ajustadas por decisão do analista:**
+  - a da jail (`only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden`) ignora, só no
+    `config.rs`, o texto dos `comment: r#"..."#` do `NICK_KEYS`: a ajuda do `nick.conf` cita as
+    opções do `ai-jail` que explica (`--allow-host`, `--forward-port`, `--terminal-passthrough`,
+    `allow_hosts.txt`) e não monta nenhuma. O resto do `config.rs` continua vigiado (controle
+    positivo);
+  - a do prompt (`only_src_prompt_rs_builds_the_prompt_and_no_source_reads_the_config`) procura a
+    leitura do `nick.conf` só no código de produção (os testes leem o arquivo que gravaram, como
+    na regra da jail), e o `docs.rs` tem uma isenção nomeada (`is_config_check_of_docs`) para a
+    releitura em bytes do `update_config`. Os valores da configuração continuam lidos só pelo
+    launcher.
+
+### Impactos negativos (aceitos)
+
+- **Sem init de linha de comando** (D1): para criar a configuração sem cadastrar o projeto, é
+  preciso cadastrá-lo ou copiar o `nick.conf` de outro projeto.
+- **A criação nunca sobrescreve** (D3): para mudar um `nick.conf` existente, o Editar ou um editor.
+- **O Editar grava num arquivo versionado do time.** A troca só de linhas (A4) e a recusa de
+  arquivo mudado limitam o estrago, mas um Salvar com o arquivo aberto noutro editor pode criar
+  conflito nele.
+- **A fatia mistura migração com função nova** (A3): a paridade cobre só a criação com os valores
+  do bash; o Editar e o Atualizar têm testes próprios.

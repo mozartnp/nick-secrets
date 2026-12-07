@@ -1,15 +1,15 @@
 //! The state of the TUI and its transitions by key, with no terminal I/O: `handle_key` takes a key
-//! and returns an `Action`, which the loop (main.rs) carries out. The only action that runs
-//! bin/nick-init is `Action::RunInit`, and only the "Criar configuração" button of the
-//! missing-config alert produces it (plan D7 of NS-31). The navigation is a tree (NS-38, the model
-//! in tree.rs): Module > Project > Ticket > Agent, the keys of the selected node and its panel on
-//! the right; "Configurações" is the only other screen. The rules of the tickets are in tickets.rs,
-//! and none of them touches a file of the project. From a ticket, `g` opens an agent (NS-33) by the
-//! flow of the auto_scrum stages (NS-35): the check of the launcher (`Action::CheckAgent`), the
-//! menu of the stage types its flags offer, the form of the type (stages.rs; the long text in
-//! `$EDITOR`, `Action::EditDescription`), the prompt built by the launcher
-//! (`Action::RenderPrompt`; by prompt.rs through the bridge since the NS-78), its preview with the
-//! `(s/N)` confirmation, and `Action::OpenAgent`, which the loop hands to
+//! and returns an `Action`, which the loop (main.rs) carries out. The config of a project is
+//! created and edited by the config form (`Dialog::Config`, NS-82: the old bin/nick-init ran by the
+//! "Criar configuração" button until then), in the process: the writes are docs.rs's. The
+//! navigation is a tree (NS-38, the model in tree.rs): Module > Project > Ticket > Agent, the keys
+//! of the selected node and its panel on the right; "Configurações" is the only other screen. The
+//! rules of the tickets are in tickets.rs, and none of them touches a file of the project. From a
+//! ticket, `g` opens an agent (NS-33) by the flow of the auto_scrum stages (NS-35): the check of
+//! the launcher (`Action::CheckAgent`), the menu of the stage types its flags offer, the form of
+//! the type (stages.rs; the long text in `$EDITOR`, `Action::EditDescription`), the prompt built by
+//! the launcher (`Action::RenderPrompt`; by prompt.rs through the bridge since the NS-78), its
+//! preview with the `(s/N)` confirmation, and `Action::OpenAgent`, which the loop hands to
 //! `open_agent` with the real `AgentLauncher` (launch.rs). Several agents run at once (NS-34): the
 //! tree stays on the left, and the agent selected on it is shown on the right (NS-38); the reserved
 //! shortcut (`keys::Shortcut`, kept in the database) toggles the focus between them; with the focus
@@ -28,6 +28,7 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::agents::{self, Agent, AgentState, Holder, OpenAgent, Owner};
 use crate::bindings::{self, Command, Place, Query};
+use crate::config;
 use crate::db::{
     Db, Epic, SETTING_RESERVED_SHORTCUT, SETTING_TREE_HIDE_DONE, SETTING_TREE_SHOW_HIDDEN,
     SessionSwap, StageChangeRow,
@@ -36,12 +37,12 @@ use crate::deps::{self, Deps};
 use crate::docs::{self, Artifacts};
 use crate::editor::{EditorOutcome, EditorRunner};
 use crate::epics;
-use crate::init::{InitOutcome, InitRunner};
 use crate::keys::{self, Shortcut, TermModes};
 use crate::launch::{
     self, AgentLauncher, HolderKey, Launch, LinkCheck, Precheck, RenderRequest, Rendered,
     SpawnError,
 };
+use crate::launcher::ProjectConfig;
 use crate::marquee::Marquee;
 use crate::mascot::{Mascot, Palette, SystemDice};
 use crate::modules::ModuleKind;
@@ -93,18 +94,105 @@ pub enum TicketField {
     JiraId,
 }
 
+/// What the config form does on Salvar (NS-82).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigMode {
+    /// A project with no nick.conf: the defaults, and Salvar creates the tree and the file
+    /// (`docs::create_config`).
+    Create,
+    /// A nick.conf with every key: the values of now, and Salvar writes only the fields changed.
+    Edit,
+    /// The Edit of a nick.conf without some key of the registry: Salvar always appends them.
+    Update,
+}
+
+/// The config form of a project (NS-82): a field per key of `config::NICK_KEYS`, in its order,
+/// then `[ Salvar ]` and `[ Cancelar ]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigForm {
+    /// The project: the canonical path of `projects::check` (the button of the alert) or the one
+    /// of the registry (the key on its node).
+    pub dir: PathBuf,
+    /// The project registered; None when Salvar registers it (the button of the alert).
+    pub project_id: Option<i64>,
+    pub mode: ConfigMode,
+    /// The value of each field, as typed (a toggle is "true" or "false").
+    pub values: Vec<String>,
+    /// The values the form opened with: a field is changed when it differs.
+    pub initial: Vec<String>,
+    /// The keys missing from the file (`ConfigMode::Update`), shown in red.
+    pub missing: Vec<&'static str>,
+    /// The bytes of the file when the form opened (Edit and Update): Salvar refuses a file that
+    /// changed meanwhile.
+    pub expected: Vec<u8>,
+    /// The field in focus (`0..len`), `len` for Salvar and `len + 1` for Cancelar.
+    pub focus: usize,
+    /// Why the last Salvar wrote nothing (a refused answer, a failure).
+    pub note: Option<String>,
+}
+
+impl ConfigForm {
+    /// A form of `mode` for `dir` with `values` (one per key).
+    pub fn new(
+        dir: PathBuf,
+        project_id: Option<i64>,
+        mode: ConfigMode,
+        values: Vec<String>,
+        missing: Vec<&'static str>,
+        expected: Vec<u8>,
+    ) -> ConfigForm {
+        ConfigForm {
+            dir,
+            project_id,
+            mode,
+            initial: values.clone(),
+            values,
+            missing,
+            expected,
+            focus: 0,
+            note: None,
+        }
+    }
+
+    /// Salvar.
+    pub fn save_index(&self) -> usize {
+        config::NICK_KEYS.len()
+    }
+
+    /// The key of the field in focus (None on a button).
+    pub fn focused_key(&self) -> Option<&'static config::Key> {
+        config::NICK_KEYS.get(self.focus)
+    }
+}
+
+/// The value a field shows for the value of a key in the file (NS-82): a text as it is; a toggle
+/// as its effective value ("true" only with "true", or with anything but "false" in the
+/// TDD_ENABLED, which is on by default), so `""` or an invalid one is never marked changed.
+fn field_value(key: &config::Key, value: Option<&[u8]>) -> String {
+    let Some(value) = value else {
+        return key.default.to_string();
+    };
+    if !config::is_toggle(key.name) {
+        return String::from_utf8_lossy(value).into_owned();
+    }
+    let on = match value {
+        b"true" => true,
+        b"false" => false,
+        _ => key.default == "true",
+    };
+    on.to_string()
+}
+
 /// A dialog over the list. While one is open, `q` does not quit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     /// The text field of a new project's path.
     AddPath { input: String },
-    /// The directory has no `.nick/nick.conf` (plan D6). `note` is why the last attempt did
-    /// not register it.
-    NeedsConfig {
-        dir: PathBuf,
-        focus: Button,
-        note: Option<String>,
-    },
+    /// The directory has no `.nick/nick.conf` (plan D6). Until the NS-82 it had the note of why
+    /// the last run of bin/nick-init did not register it; the form has its own now.
+    NeedsConfig { dir: PathBuf, focus: Button },
+    /// The config form of a project (NS-82).
+    Config(Box<ConfigForm>),
     /// The `(s/N)` confirmation of a removal, with how many tickets and agent records go with
     /// the project, and how many of its agents this nick runs (they are ended first, NS-38).
     /// Since the NS-40 also how many epics go with it.
@@ -277,6 +365,7 @@ impl Dialog {
     pub fn takes_text(&self) -> bool {
         match self {
             Dialog::AddPath { .. }
+            | Dialog::Config(_)
             | Dialog::NewTicket { .. }
             | Dialog::EditTitle { .. }
             | Dialog::EditEpicTitle { .. }
@@ -333,6 +422,13 @@ impl Dialog {
                 TicketField::Title => title,
                 TicketField::JiraId => jira_id,
             }),
+            Dialog::Config(form) => {
+                let key = form.focused_key()?;
+                if config::is_toggle(key.name) {
+                    return None;
+                }
+                form.values.get_mut(form.focus)
+            }
             Dialog::StageForm {
                 kind,
                 values,
@@ -384,6 +480,7 @@ impl Dialog {
             // back; the others are forms, choices and alerts.
             Dialog::AddPath { .. }
             | Dialog::NeedsConfig { .. }
+            | Dialog::Config(_)
             | Dialog::NewTicket { .. }
             | Dialog::EditTitle { .. }
             | Dialog::ConfirmHide { .. }
@@ -422,6 +519,7 @@ impl Dialog {
             Dialog::ConfirmJailToggle { .. } => true,
             Dialog::AddPath { .. }
             | Dialog::NeedsConfig { .. }
+            | Dialog::Config(_)
             | Dialog::ConfirmRemove { .. }
             | Dialog::NewTicket { .. }
             | Dialog::EditTitle { .. }
@@ -493,10 +591,6 @@ pub const INVALID_LINK_ID_MESSAGE: &str =
 pub enum Action {
     None,
     Quit,
-    /// Run the init with the cwd at this directory (only from the button).
-    RunInit {
-        project: PathBuf,
-    },
     /// Check the launcher before the menu of the types (`g` on a ticket or an epic); the loop
     /// calls `check_agent`.
     CheckAgent {
@@ -661,8 +755,8 @@ pub struct EpicDetail {
 pub struct Row {
     pub project: Project,
     pub availability: Availability,
-    /// The JIRA_URL of its config (NS-53), from `launcher::jira_url` (the reader of
-    /// `with_jira_url_reader`) or from the last `--check` of a `g`; None when empty, unknown or
+    /// The JIRA_URL of its config (NS-53), from `launcher::project_config` (the reader of
+    /// `with_config_reader`) or from the last `--check` of a `g`; None when empty, unknown or
     /// when the project is not available. Read only when the project enters the list or becomes
     /// available (decision of the user in the NS-53: the refresh runs after every key, and a
     /// bash per project per key would slow the tree down); kept from the row of before otherwise.
@@ -672,24 +766,28 @@ pub struct Row {
     /// project not available). There is no reader on the list: a stopped agent has the `l` only
     /// when this is `Some(true)`.
     pub jail: Option<bool>,
+    /// The keys of the registry its config lacks (NS-82: the red warning to update it), read with
+    /// the `jira_url`, at the same moments; empty when unknown or when the project is not
+    /// available.
+    pub missing: Vec<&'static str>,
 }
 
-/// Reads the JIRA_URL of a project (NS-53): the project dir, as `launcher::jira_url`.
-pub type JiraUrlReader = Box<dyn FnMut(&Path) -> Option<String>>;
+/// Reads the config of a project (NS-53, NS-82): the project dir, as `launcher::project_config`.
+/// The TUI never reads a nick.conf itself.
+pub type ConfigReader = Box<dyn FnMut(&Path) -> Result<ProjectConfig, String>>;
 
 /// The state of the TUI.
 pub struct App {
     db: Db,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
-    init: PathBuf,
     pub(crate) screen: Screen,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) status: Option<String>,
     /// The projects of the module, with their availability.
     pub(crate) rows: Vec<Row>,
-    /// Reads the JIRA_URL of a project (NS-53); the one of `new` reads nothing (None).
-    jira_url_reader: JiraUrlReader,
+    /// Reads the config of a project (NS-53, NS-82); the one of `new` reads nothing (an error).
+    config_reader: ConfigReader,
     /// Where the locks of the agents live (agents.rs); None until `with_agents`.
     pub(crate) agents_dir: Option<PathBuf>,
     /// The state directory the prompt logs go under (NS-52: `paths::prompt_logs_dir`); None
@@ -744,19 +842,17 @@ pub struct App {
 
 impl App {
     /// A new TUI on the tree, with the module selected and every branch closed. `home` expands `~`
-    /// and `cwd` resolves a relative path typed by the operator; `init` is the bin/nick-init to run
-    /// from the button.
-    pub fn new(db: Db, home: Option<PathBuf>, cwd: Option<PathBuf>, init: PathBuf) -> App {
+    /// and `cwd` resolves a relative path typed by the operator.
+    pub fn new(db: Db, home: Option<PathBuf>, cwd: Option<PathBuf>) -> App {
         let mut app = App {
             db,
             home,
             cwd,
-            init,
             screen: Screen::Tree,
             dialog: None,
             status: None,
             rows: Vec::new(),
-            jira_url_reader: Box::new(|_| None),
+            config_reader: Box::new(|_| Err(String::new())),
             agents_dir: None,
             prompt_logs: None,
             deps: Deps::default(),
@@ -869,36 +965,61 @@ impl App {
     /// their locks (in the state directory).
     pub fn with_agents(mut self, agents_dir: PathBuf) -> App {
         self.agents_dir = Some(agents_dir);
-        self.read_all_jira_urls();
+        self.read_all_configs();
         self
     }
 
-    /// The reader of the JIRA_URL of a project (NS-53; the `main.rs` gives
-    /// `launch::run_jira_url`). The available projects are read now, and then each one when it
-    /// enters the list or becomes available.
-    pub fn with_jira_url_reader(mut self, reader: JiraUrlReader) -> App {
-        self.jira_url_reader = reader;
-        self.read_all_jira_urls();
+    /// The reader of the config of a project (NS-53, NS-82; the `main.rs` gives
+    /// `launcher::project_config`). The available projects are read now, and then each one when it
+    /// enters the list or becomes available, and after a Salvar of its config form.
+    pub fn with_config_reader(mut self, reader: ConfigReader) -> App {
+        self.config_reader = reader;
+        self.read_all_configs();
         self
     }
 
-    /// The JIRA_URL of the project at `path` by the reader (NS-53).
-    fn read_jira_url(&mut self, path: &Path) -> Option<String> {
-        (self.jira_url_reader)(path)
+    /// The JIRA_URL and the missing keys of the config of the project at `path` by the reader
+    /// (NS-53, NS-82): none of them when it can't be read (the real error shows up in the check
+    /// of the `g`).
+    fn read_config(&mut self, path: &Path) -> (Option<String>, Vec<&'static str>) {
+        match (self.config_reader)(path) {
+            Ok(config) => (config.jira_url, config.missing),
+            Err(_) => (None, Vec::new()),
+        }
     }
 
-    /// Reads again the JIRA_URL of every available project (when the reader or the launcher
+    /// Reads again the config of every available project (when the reader or the launcher
     /// changes), and the details that show it.
-    fn read_all_jira_urls(&mut self) {
+    fn read_all_configs(&mut self) {
         for index in 0..self.rows.len() {
-            let row = &self.rows[index];
-            let url = if row.availability == Availability::Available {
-                let path = row.project.path.clone();
-                self.read_jira_url(&path)
-            } else {
-                None
-            };
-            self.rows[index].jira_url = url;
+            self.read_row_config(index);
+        }
+        self.read_ticket_detail();
+        self.read_epic_detail();
+    }
+
+    /// Reads again the config of the row `index` (none when the project is not available).
+    fn read_row_config(&mut self, index: usize) {
+        let row = &self.rows[index];
+        let (url, missing) = if row.availability == Availability::Available {
+            let path = row.project.path.clone();
+            self.read_config(&path)
+        } else {
+            (None, Vec::new())
+        };
+        self.rows[index].jira_url = url;
+        self.rows[index].missing = missing;
+    }
+
+    /// Reads again the config of the project `project_id` (after a Salvar of its form, NS-82),
+    /// and the details that show its JIRA_URL.
+    fn read_config_of(&mut self, project_id: Option<i64>) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| Some(row.project.id) == project_id)
+        {
+            self.read_row_config(index);
         }
         self.read_ticket_detail();
         self.read_epic_detail();
@@ -1047,41 +1168,6 @@ impl App {
         ModuleKind::ALL[0]
     }
 
-    /// The init the button runs.
-    pub fn init_path(&self) -> &Path {
-        &self.init
-    }
-
-    /// Handles a key and runs the init when the key asks for it. Returns true to quit.
-    pub fn on_key(&mut self, key: KeyEvent, runner: &mut dyn InitRunner) -> bool {
-        match self.handle_key(key) {
-            Action::Quit | Action::QuitEndingAgents => true,
-            Action::RunInit { project } => {
-                let outcome = runner.run(&self.init, &project);
-                self.after_init(outcome);
-                false
-            }
-            // The agents are carried out by the loop (main.rs).
-            Action::None
-            | Action::CheckAgent { .. }
-            | Action::EditDescription
-            | Action::RenderPrompt
-            | Action::OpenAgent { .. }
-            | Action::CheckLink { .. }
-            | Action::OpenLinked { .. }
-            | Action::Send(_)
-            | Action::ScrollPageUp
-            | Action::ScrollPageDown
-            | Action::ScrollLines(_)
-            | Action::ToggleJail { .. }
-            | Action::EndAgent(_)
-            | Action::DeleteAgent(_)
-            | Action::RemoveProject { .. }
-            | Action::CheckResume { .. }
-            | Action::EndRejectedAgents { .. } => false,
-        }
-    }
-
     /// The transition of a key.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
@@ -1122,9 +1208,8 @@ impl App {
         };
         let action = match self.dialog.take() {
             Some(Dialog::AddPath { input }) => self.key_add_path(key, input),
-            Some(Dialog::NeedsConfig { dir, focus, note }) => {
-                self.key_needs_config(key, dir, focus, note)
-            }
+            Some(Dialog::NeedsConfig { dir, focus }) => self.key_needs_config(key, dir, focus),
+            Some(Dialog::Config(form)) => self.key_config(key, *form),
             Some(Dialog::ConfirmRemove { project, .. }) => self.key_confirm_remove(key, project),
             Some(Dialog::NewTicket {
                 project_id,
@@ -1890,6 +1975,13 @@ impl App {
                     && let Some(project) = self.project_row(id).map(|row| row.project.clone())
                 {
                     self.ask_removal(project);
+                }
+            }
+            Command::ProjectConfig => {
+                if let NodeId::Project(id) = self.selected
+                    && let Some(project) = self.project_row(id).map(|row| row.project.clone())
+                {
+                    self.open_project_config(project);
                 }
             }
             Command::NewTicketInEpic => {
@@ -4081,7 +4173,6 @@ impl App {
                         self.dialog = Some(Dialog::NeedsConfig {
                             dir,
                             focus: Button::Cancel,
-                            note: None,
                         });
                     }
                     Err(message) => {
@@ -4099,13 +4190,7 @@ impl App {
         Action::None
     }
 
-    fn key_needs_config(
-        &mut self,
-        key: KeyEvent,
-        dir: PathBuf,
-        mut focus: Button,
-        mut note: Option<String>,
-    ) -> Action {
+    fn key_needs_config(&mut self, key: KeyEvent, dir: PathBuf, mut focus: Button) -> Action {
         match key.code {
             KeyCode::Esc => {
                 self.status = None;
@@ -4122,24 +4207,15 @@ impl App {
                     self.status = None;
                     return Action::None;
                 }
-                Button::CreateConfig if !self.init.is_file() => {
-                    note = Some(format!(
-                        "Não encontrei o bin/nick-init em {}. Nada foi feito.",
-                        self.init.display()
-                    ));
-                }
                 Button::CreateConfig => {
-                    self.dialog = Some(Dialog::NeedsConfig {
-                        dir: dir.clone(),
-                        focus,
-                        note: None,
-                    });
-                    return Action::RunInit { project: dir };
+                    // NS-82 (A2): the form, in the TUI; Salvar creates and registers.
+                    self.open_create_form(dir, None);
+                    return Action::None;
                 }
             },
             _ => {}
         }
-        self.dialog = Some(Dialog::NeedsConfig { dir, focus, note });
+        self.dialog = Some(Dialog::NeedsConfig { dir, focus });
         Action::None
     }
 
@@ -4280,7 +4356,8 @@ impl App {
 
     /// Reads the projects of the module again and computes their availability. The JIRA_URL of
     /// an available project (NS-53) is kept from the row of before when it was available then
-    /// too, and read (`read_jira_url`) when it enters the list or becomes available.
+    /// too, and read (`read_config`, with the missing keys of NS-82) when it enters the list or
+    /// becomes available.
     fn refresh(&mut self) {
         match self.db.list_projects(self.module().key()) {
             Ok(list) => {
@@ -4293,18 +4370,20 @@ impl App {
                             && row.project.path == project.path
                             && row.availability == Availability::Available
                     });
-                    let (jira_url, jail) = if availability != Availability::Available {
-                        (None, None)
+                    let (jira_url, jail, missing) = if availability != Availability::Available {
+                        (None, None, Vec::new())
                     } else if let Some(old) = old {
-                        (old.jira_url.clone(), old.jail)
+                        (old.jira_url.clone(), old.jail, old.missing.clone())
                     } else {
                         // NS-57: the jail has no reader; it waits for a check.
-                        (self.read_jira_url(&project.path), None)
+                        let (jira_url, missing) = self.read_config(&project.path);
+                        (jira_url, None, missing)
                     };
                     rows.push(Row {
                         availability,
                         jira_url,
                         jail,
+                        missing,
                         project,
                     });
                 }
@@ -4317,38 +4396,235 @@ impl App {
         }
     }
 
-    /// Back from the init (plan D6): checks the config again and registers the project only if
-    /// it exists now; otherwise the alert says why.
-    pub fn after_init(&mut self, outcome: InitOutcome) {
-        let Some(Dialog::NeedsConfig { dir, focus, .. }) = self.dialog.take() else {
+    /// `c` on the node of a project (NS-82, 5.4), by its state now: without its folder, the
+    /// refusal; without its nick.conf, the create form; with it, the edit form (the update when
+    /// keys are missing) with the values read by the reader (`launcher::project_config`), never
+    /// by the TUI itself.
+    fn open_project_config(&mut self, project: Project) {
+        let availability = projects::availability(&project.path);
+        if availability == Availability::DirMissing {
+            let mark = projects::unavailable_text(availability).unwrap_or_default();
+            self.status = Some(format!(
+                "Projeto indisponível: {mark}. A configuração só é criada ou editada com a pasta \
+                 do projeto no lugar."
+            ));
             return;
-        };
-        let note = match outcome {
-            InitOutcome::SpawnFailed(err) => {
-                format!("Não consegui rodar o nick-init: {err}. Nada foi cadastrado.")
+        }
+        if availability == Availability::ConfigMissing {
+            self.open_create_form(project.path, Some(project.id));
+            return;
+        }
+        let read = match (self.config_reader)(&project.path) {
+            Ok(read) => read,
+            Err(message) => {
+                self.status = Some(message);
+                return;
             }
-            _ if projects::config_file(&dir).is_file() => {
-                match projects::register(&self.db, self.module(), &dir) {
-                    Ok(project) => {
-                        self.registered(&project);
-                        return;
-                    }
-                    Err(message) => message,
+        };
+        let values = config::NICK_KEYS
+            .iter()
+            .map(|key| {
+                let value = read
+                    .values
+                    .iter()
+                    .find(|(name, _)| *name == key.name)
+                    .map(|(_, value)| value.as_slice());
+                field_value(key, value)
+            })
+            .collect();
+        let mode = if read.missing.is_empty() {
+            ConfigMode::Edit
+        } else {
+            ConfigMode::Update
+        };
+        // The row is up to date with what the form shows.
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.project.id == project.id)
+        {
+            self.rows[index].missing = read.missing.clone();
+            self.rows[index].jira_url = read.jira_url.clone();
+        }
+        self.status = None;
+        self.dialog = Some(Dialog::Config(Box::new(ConfigForm::new(
+            project.path,
+            Some(project.id),
+            mode,
+            values,
+            read.missing,
+            read.bytes,
+        ))));
+    }
+
+    /// The create form of the config of `dir` (NS-82): the defaults of the registry. `project_id`
+    /// is the project registered (the key on its node), or None when Salvar registers it.
+    fn open_create_form(&mut self, dir: PathBuf, project_id: Option<i64>) {
+        let values = config::NICK_KEYS
+            .iter()
+            .map(|key| key.default.to_string())
+            .collect();
+        self.status = None;
+        self.dialog = Some(Dialog::Config(Box::new(ConfigForm::new(
+            dir,
+            project_id,
+            ConfigMode::Create,
+            values,
+            Vec::new(),
+            Vec::new(),
+        ))));
+    }
+
+    /// A key on the config form (NS-82).
+    fn key_config(&mut self, key: KeyEvent, mut form: ConfigForm) -> Action {
+        let len = config::NICK_KEYS.len();
+        let total = len + 2;
+        let toggle = form
+            .focused_key()
+            .is_some_and(|key| config::is_toggle(key.name));
+        match key.code {
+            KeyCode::Esc => {
+                self.status = None;
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::BackTab => form.focus = (form.focus + total - 1) % total,
+            KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1) % total,
+            KeyCode::Enter if form.focus < len => form.focus += 1,
+            KeyCode::Enter if form.focus == len => return self.save_config(form),
+            KeyCode::Enter => {
+                self.status = None;
+                return Action::None;
+            }
+            KeyCode::Left | KeyCode::Right if form.focus >= len => {
+                form.focus = if form.focus == len { len + 1 } else { len };
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if toggle => {
+                let value = &mut form.values[form.focus];
+                *value = (value != "true").to_string();
+            }
+            _ if form.focus < len && !toggle => {
+                edit_text(&mut form.values[form.focus], key);
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Config(Box::new(form)));
+        Action::None
+    }
+
+    /// Salvar of the config form (NS-82): checks the answers of the text fields (D4: in Create
+    /// every one, otherwise the changed ones), then creates (`docs::create_config`, and registers
+    /// the project of the alert) or saves the changed lines (`docs::update_config`). A refusal or
+    /// a failure stays in the note of the form, which stays open; nothing is written then.
+    fn save_config(&mut self, mut form: ConfigForm) -> Action {
+        let mut answers: Vec<String> = Vec::with_capacity(form.values.len());
+        for (i, key) in config::NICK_KEYS.iter().enumerate() {
+            let value = &form.values[i];
+            let checked = config::is_toggle(key.name)
+                || (form.mode != ConfigMode::Create && *value == form.initial[i]);
+            if checked {
+                answers.push(value.clone());
+                continue;
+            }
+            match config::answer(value) {
+                Ok(answer) => answers.push(answer),
+                Err(refusal) => {
+                    form.note = Some(refusal.to_string());
+                    form.focus = i;
+                    self.dialog = Some(Dialog::Config(Box::new(form)));
+                    return Action::None;
                 }
             }
-            InitOutcome::Exited(0) => "O nick-init terminou sem criar a configuração \
-                 (sobrescrita recusada?). Nada foi cadastrado."
-                .to_string(),
-            InitOutcome::Exited(code) => {
-                format!("O nick-init falhou (código {code}). Nada foi cadastrado.")
+        }
+        match form.mode {
+            ConfigMode::Create => self.save_created_config(form, &answers),
+            ConfigMode::Edit | ConfigMode::Update => self.save_updated_config(form, &answers),
+        }
+        Action::None
+    }
+
+    /// Salvar of the create form, with the answers checked (D3, D5).
+    fn save_created_config(&mut self, mut form: ConfigForm, answers: &[String]) {
+        let values: Vec<(&str, &str)> = config::NICK_KEYS
+            .iter()
+            .zip(answers)
+            .map(|(key, value)| (key.name, value.as_str()))
+            .collect();
+        let created = match docs::create_config(&form.dir, &values) {
+            Ok(created) => created,
+            Err(docs::CreateConfigError::Exists(message)) => {
+                // D3: the file appeared after the form opened; nothing written nor completed. The
+                // project is registered all the same (review NS-82, P1, decision of the analyst:
+                // as after the `N` of the old bin/nick-init), or its row read again.
+                self.config_found(form.project_id, &form.dir, message);
+                return;
             }
-            InitOutcome::Signaled => "O nick-init foi interrompido. Nada foi cadastrado.".into(),
+            Err(docs::CreateConfigError::Failed(message)) => {
+                let nothing = if form.project_id.is_none() {
+                    "Nada foi cadastrado."
+                } else {
+                    "Nada foi alterado."
+                };
+                form.note = Some(format!("{message} {nothing}"));
+                self.dialog = Some(Dialog::Config(Box::new(form)));
+                return;
+            }
         };
-        self.dialog = Some(Dialog::NeedsConfig {
-            dir,
-            focus,
-            note: Some(note),
-        });
+        let mut message = format!(
+            "Projeto criado em {} — edite antes de usar.",
+            projects::config_file(&form.dir).display()
+        );
+        if let Some(warning) = created.legacy {
+            message = format!("{message} {warning}");
+        }
+        self.config_found(form.project_id, &form.dir, message);
+    }
+
+    /// After the create form found the config of `dir` in place (created by it, or already there,
+    /// D3): `message` on the bar, after the one of the registration when the project was not
+    /// registered (`project_id` None), or with the tree read again when it was.
+    fn config_found(&mut self, project_id: Option<i64>, dir: &Path, message: String) {
+        match project_id {
+            Some(_) => {
+                self.status = Some(message);
+                self.refresh_tree();
+            }
+            None => match projects::register(&self.db, self.module(), dir) {
+                Ok(project) => {
+                    self.registered(&project);
+                    let registered = self.status.take().unwrap_or_default();
+                    self.status = Some(format!("{registered} {message}"));
+                }
+                Err(error) => self.status = Some(format!("{message} {error}")),
+            },
+        }
+    }
+
+    /// Salvar of the edit (or update) form, with the answers checked (A4, 5.3).
+    fn save_updated_config(&mut self, mut form: ConfigForm, answers: &[String]) {
+        let changes: Vec<(&str, &str)> = config::NICK_KEYS
+            .iter()
+            .zip(answers)
+            .zip(&form.initial)
+            .filter(|((_, answer), initial)| answer != initial)
+            .map(|((key, answer), _)| (key.name, answer.as_str()))
+            .collect();
+        let add_missing = form.mode == ConfigMode::Update;
+        match docs::update_config(&form.dir, &form.expected, &changes, add_missing) {
+            Ok(docs::UpdatedConfig::Saved) => {
+                self.status = Some(format!(
+                    "Configuração salva em {}.",
+                    projects::config_file(&form.dir).display()
+                ));
+                self.read_config_of(form.project_id);
+            }
+            Ok(docs::UpdatedConfig::Unchanged) => {
+                self.status = Some(docs::unchanged_config_message(&form.dir));
+            }
+            Err(message) => {
+                form.note = Some(message);
+                self.dialog = Some(Dialog::Config(Box::new(form)));
+            }
+        }
     }
 }
 
@@ -4481,35 +4757,6 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
 
-    /// A fake runner: records each call and, before returning the scripted outcome, creates
-    /// the config when `creates` is set (what the real init does).
-    struct FakeRunner {
-        calls: Vec<(PathBuf, PathBuf)>,
-        outcome: InitOutcome,
-        creates: bool,
-    }
-
-    impl FakeRunner {
-        fn new(outcome: InitOutcome, creates: bool) -> FakeRunner {
-            FakeRunner {
-                calls: Vec::new(),
-                outcome,
-                creates,
-            }
-        }
-    }
-
-    impl InitRunner for FakeRunner {
-        fn run(&mut self, init: &Path, project: &Path) -> InitOutcome {
-            self.calls.push((init.to_path_buf(), project.to_path_buf()));
-            if self.creates {
-                fs::create_dir_all(project.join(".nick")).unwrap();
-                fs::write(projects::config_file(project), "").unwrap();
-            }
-            self.outcome.clone()
-        }
-    }
-
     struct Fixture {
         _tmp: tempfile::TempDir,
         root: PathBuf,
@@ -4520,11 +4767,8 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let db = Db::open(&root.join("nick.db")).unwrap();
-        let init = root.join("bin/nick-init");
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(&init, "#!/usr/bin/env bash\n").unwrap();
         fs::create_dir_all(root.join("cwd")).unwrap();
-        let app = App::new(db, Some(root.join("home")), Some(root.join("cwd")), init);
+        let app = App::new(db, Some(root.join("home")), Some(root.join("cwd")));
         Fixture {
             _tmp: tmp,
             root,
@@ -4592,13 +4836,6 @@ pub(crate) mod tests {
 
         fn status(&self) -> Option<&str> {
             self.app.status.as_deref()
-        }
-
-        fn note(&self) -> Option<&str> {
-            match &self.app.dialog {
-                Some(Dialog::NeedsConfig { note, .. }) => note.as_deref(),
-                other => panic!("not in the alert: {other:?}"),
-            }
         }
     }
 
@@ -4748,29 +4985,23 @@ pub(crate) mod tests {
     fn a_directory_without_config_opens_the_alert_on_cancel_and_stores_nothing() {
         let mut f = fixture();
         let bare = f.dir("bare", false);
-        let mut runner = FakeRunner::new(InitOutcome::Exited(0), true);
         f.key(KeyCode::Enter);
         f.ch('a');
         f.type_text(bare.to_str().unwrap());
-        assert!(!f.app.on_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut runner
-        ));
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
         assert_eq!(
             f.app.dialog,
             Some(Dialog::NeedsConfig {
                 dir: bare.clone(),
                 focus: Button::Cancel,
-                note: None,
             })
         );
-        assert!(runner.calls.is_empty(), "the init did not run");
         assert_eq!(f.stored(), Vec::<PathBuf>::new());
         assert!(!projects::config_file(&bare).exists());
     }
 
     #[test]
-    fn esc_and_cancel_close_the_alert_without_run_init() {
+    fn esc_and_cancel_close_the_alert_without_the_form() {
         let mut f = fixture();
         let bare = f.dir("bare", false);
         f.add(bare.to_str().unwrap());
@@ -4832,11 +5063,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_create_button_returns_run_init() {
+    fn only_the_create_button_opens_the_form() {
         let mut f = fixture();
         let bare = f.dir("bare", false);
         f.add(bare.to_str().unwrap());
-        // Every other key of the alert returns Action::None.
+        // Every other key of the alert changes nothing.
         for key in [
             KeyCode::Char('s'),
             KeyCode::Char('c'),
@@ -4846,125 +5077,551 @@ pub(crate) mod tests {
             KeyCode::Backspace,
         ] {
             assert_eq!(f.key(key), Action::None, "{key:?}");
+            assert!(matches!(f.app.dialog, Some(Dialog::NeedsConfig { .. })));
         }
         f.key(KeyCode::Left);
-        assert_eq!(
-            f.key(KeyCode::Enter),
-            Action::RunInit {
-                project: bare.clone()
-            }
+        // NS-82 (A2): the form, in the TUI, with nothing written yet.
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        let form = f.config_form();
+        assert_eq!(form.mode, ConfigMode::Create);
+        assert_eq!(form.dir, bare);
+        assert_eq!(form.project_id, None);
+        assert_eq!(form.focus, 0);
+        assert_eq!(form.note, None);
+        let defaults: Vec<&str> = config::NICK_KEYS.iter().map(|k| k.default).collect();
+        assert_eq!(form.values, defaults);
+        assert!(
+            !bare.join(".nick").exists(),
+            "nothing created before Salvar"
         );
     }
 
-    #[test]
-    fn a_missing_init_shows_the_path_and_never_calls_the_runner() {
+    /// The fields of the config form (NS-82).
+    fn key_index(name: &str) -> usize {
+        config::NICK_KEYS
+            .iter()
+            .position(|k| k.name == name)
+            .unwrap()
+    }
+
+    /// The fixture on the create form of `bare` (a dir with no config).
+    fn create_form() -> (Fixture, PathBuf) {
         let mut f = fixture();
-        let missing = f.root.join("nao/existe/nick-init");
-        f.app.init = missing.clone();
         let bare = f.dir("bare", false);
         f.add(bare.to_str().unwrap());
         f.key(KeyCode::Left);
-        let mut runner = FakeRunner::new(InitOutcome::Exited(0), true);
-        assert!(!f.app.on_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut runner
-        ));
-        assert!(runner.calls.is_empty());
+        f.key(KeyCode::Enter);
+        (f, bare)
+    }
+
+    impl Fixture {
+        fn config_form(&self) -> &ConfigForm {
+            match &self.app.dialog {
+                Some(Dialog::Config(form)) => form,
+                other => panic!("not in the config form: {other:?}"),
+            }
+        }
+
+        /// Moves the focus of the form down to the field of `name`.
+        fn focus_field(&mut self, name: &str) {
+            let wanted = key_index(name);
+            for _ in 0..=config::NICK_KEYS.len() + 2 {
+                if self.config_form().focus == wanted {
+                    return;
+                }
+                self.key(KeyCode::Down);
+            }
+            panic!("{name} never got the focus");
+        }
+
+        /// Moves the focus of the form to `[ Salvar ]` and presses Enter.
+        fn save_form(&mut self) -> Action {
+            let save = config::NICK_KEYS.len();
+            while self.config_form().focus != save {
+                self.key(KeyCode::Down);
+            }
+            self.key(KeyCode::Enter)
+        }
+    }
+
+    /// ↑/↓ and Tab/Shift+Tab move the focus around the fields and the two buttons; Enter on a
+    /// field goes to the next one.
+    #[test]
+    fn the_focus_of_the_form_moves_over_the_fields_and_the_buttons() {
+        let (mut f, _) = create_form();
+        let n = config::NICK_KEYS.len();
+        f.key(KeyCode::Up);
         assert_eq!(
-            f.note(),
+            f.config_form().focus,
+            n + 1,
+            "↑ from the first field: Cancelar"
+        );
+        f.key(KeyCode::Up);
+        assert_eq!(f.config_form().focus, n, "Salvar");
+        f.key(KeyCode::Tab);
+        f.key(KeyCode::Tab);
+        assert_eq!(f.config_form().focus, 0, "Tab wraps around");
+        f.key(KeyCode::BackTab);
+        assert_eq!(f.config_form().focus, n + 1);
+        f.key(KeyCode::Down);
+        assert_eq!(f.config_form().focus, 0);
+        for expected in 1..=n {
+            assert_eq!(f.key(KeyCode::Enter), Action::None);
+            assert_eq!(
+                f.config_form().focus,
+                expected,
+                "Enter on a field goes to the next one"
+            );
+        }
+        // Left/Right on the buttons go between them.
+        f.key(KeyCode::Right);
+        assert_eq!(f.config_form().focus, n + 1);
+        f.key(KeyCode::Left);
+        assert_eq!(f.config_form().focus, n);
+    }
+
+    /// A text field takes the typing and the paste; a toggle takes Space and ←/→, and no
+    /// typing (nor a paste). `q` is typed, never quits.
+    #[test]
+    fn the_fields_take_typing_paste_and_toggles() {
+        let (mut f, _) = create_form();
+        f.focus_field("JIRA_URL");
+        f.type_text("https://q/");
+        f.key(KeyCode::Backspace);
+        f.app.handle_paste("x\ny");
+        assert_eq!(
+            f.config_form().values[key_index("JIRA_URL")],
+            "https://qx y"
+        );
+        f.focus_field("TDD_ENABLED");
+        assert_eq!(f.config_form().values[key_index("TDD_ENABLED")], "true");
+        f.key(KeyCode::Char(' '));
+        assert_eq!(f.config_form().values[key_index("TDD_ENABLED")], "false");
+        f.key(KeyCode::Left);
+        assert_eq!(f.config_form().values[key_index("TDD_ENABLED")], "true");
+        f.key(KeyCode::Right);
+        assert_eq!(f.config_form().values[key_index("TDD_ENABLED")], "false");
+        assert_eq!(f.ch('q'), Action::None);
+        f.app.handle_paste("abc");
+        assert_eq!(f.config_form().values[key_index("TDD_ENABLED")], "false");
+        assert!(f.app.dialog.as_ref().unwrap().takes_text());
+    }
+
+    /// D4: a refused answer keeps the form open with the note and the focus on its field, and
+    /// writes nothing; the next Salvar, fixed, goes through.
+    #[test]
+    fn a_refused_answer_keeps_the_form_with_the_note() {
+        let (mut f, bare) = create_form();
+        f.focus_field("JAIL_ALLOW_HOSTS");
+        f.type_text("a\"b");
+        assert_eq!(f.save_form(), Action::None);
+        let form = f.config_form();
+        assert_eq!(form.note.as_deref(), Some(config::ANSWER_REFUSAL));
+        assert_eq!(form.focus, key_index("JAIL_ALLOW_HOSTS"));
+        assert!(!bare.join(".nick").exists(), "nothing written");
+        assert_eq!(f.stored(), Vec::<PathBuf>::new());
+        f.key(KeyCode::Backspace);
+        f.key(KeyCode::Backspace);
+        f.save_form();
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(f.stored(), [bare]);
+    }
+
+    /// Salvar creates the tree and the nick.conf in the process (no suspension, no init) and
+    /// registers the project, with the message of D5; the answers trimmed.
+    #[test]
+    fn save_creates_the_config_and_registers_the_project() {
+        let (mut f, bare) = create_form();
+        f.focus_field("JIRA_URL");
+        f.type_text("  https://j/browse/ \t");
+        f.focus_field("JAIL_ENABLED");
+        f.key(KeyCode::Char(' '));
+        assert_eq!(f.save_form(), Action::None);
+        assert_eq!(f.app.dialog, None);
+        let file = bare.join(".nick/nick.conf");
+        assert_eq!(
+            f.status(),
             Some(
                 format!(
-                    "Não encontrei o bin/nick-init em {}. Nada foi feito.",
-                    missing.display()
+                    "Projeto cadastrado: bare ({}). Projeto criado em {} — edite antes de usar.",
+                    bare.display(),
+                    file.display()
                 )
                 .as_str()
             )
         );
-        // A directory in place of the init is not a file either.
-        f.app.init = f.root.clone();
-        f.app.on_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut runner,
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            config::skeleton(&[("JIRA_URL", "https://j/browse/"), ("JAIL_ENABLED", "true")])
         );
-        assert!(runner.calls.is_empty());
-        // The TUI goes on: Esc closes the alert, q quits.
-        assert_eq!(f.key(KeyCode::Esc), Action::None);
-        assert_eq!(f.ch('q'), Action::Quit);
-    }
-
-    /// Runs the button with a fake runner and returns it.
-    fn press_create(f: &mut Fixture, dir: &Path, runner: &mut FakeRunner) {
-        f.add(dir.to_str().unwrap());
-        f.key(KeyCode::Left);
-        f.app
-            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), runner);
+        assert!(bare.join(".nick/troca").is_dir());
+        assert_eq!(f.stored(), std::slice::from_ref(&bare));
+        assert_eq!(f.app.rows[0].availability, Availability::Available);
+        assert_eq!(f.app.selected, NodeId::Project(f.pid("bare")));
     }
 
     #[test]
-    fn the_init_that_creates_the_config_registers_the_project() {
-        let mut f = fixture();
-        let bare = f.dir("bare", false);
-        let mut runner = FakeRunner::new(InitOutcome::Exited(0), true);
-        press_create(&mut f, &bare, &mut runner);
-        assert_eq!(runner.calls, [(f.app.init.clone(), bare.clone())]);
-        assert_eq!(f.app.dialog, None);
+    fn save_with_the_old_file_ends_the_message_with_its_warning() {
+        let (mut f, bare) = create_form();
+        fs::write(bare.join(".nick.conf"), "x").unwrap();
+        f.save_form();
+        let file = bare.join(".nick/nick.conf");
         assert_eq!(
             f.status(),
-            Some(format!("Projeto cadastrado: bare ({}).", bare.display()).as_str())
+            Some(
+                format!(
+                    "Projeto cadastrado: bare ({b}). Projeto criado em {c} — edite antes de usar. \
+                     Aviso: o arquivo antigo {b}/.nick.conf não foi lido nem alterado — copie os \
+                     valores dele para {c} e apague o antigo.",
+                    b = bare.display(),
+                    c = file.display()
+                )
+                .as_str()
+            )
         );
-        assert_eq!(f.stored(), [bare]);
-        assert_eq!(f.app.rows[0].availability, Availability::Available);
+        assert_eq!(fs::read_to_string(bare.join(".nick.conf")).unwrap(), "x");
     }
 
+    /// D3: a nick.conf that appeared after the form opened is never touched nor completed: the
+    /// form closes with the note, and nothing is registered.
     #[test]
-    fn each_init_failure_registers_nothing_and_says_why() {
-        let cases = [
-            (
-                InitOutcome::Exited(0),
-                "O nick-init terminou sem criar a configuração (sobrescrita recusada?). \
-                 Nada foi cadastrado.",
-            ),
-            (
-                InitOutcome::Exited(1),
-                "O nick-init falhou (código 1). Nada foi cadastrado.",
-            ),
-            (
-                InitOutcome::Exited(42),
-                "O nick-init falhou (código 42). Nada foi cadastrado.",
-            ),
-            (
-                InitOutcome::Signaled,
-                "O nick-init foi interrompido. Nada foi cadastrado.",
-            ),
-            (
-                InitOutcome::SpawnFailed("No such file or directory (os error 2)".into()),
-                "Não consegui rodar o nick-init: No such file or directory (os error 2). \
-                 Nada foi cadastrado.",
-            ),
-        ];
-        for (outcome, message) in cases {
-            let mut f = fixture();
-            let bare = f.dir("bare", false);
-            let mut runner = FakeRunner::new(outcome.clone(), false);
-            press_create(&mut f, &bare, &mut runner);
-            assert_eq!(runner.calls.len(), 1);
-            assert_eq!(f.note(), Some(message), "{outcome:?}");
-            assert_eq!(f.stored(), Vec::<PathBuf>::new(), "{outcome:?}");
-            // The alert stays, and Esc closes it.
-            assert_eq!(f.key(KeyCode::Esc), Action::None);
+    fn a_config_that_appeared_meanwhile_is_not_touched() {
+        let (mut f, bare) = create_form();
+        fs::create_dir_all(bare.join(".nick")).unwrap();
+        fs::write(bare.join(".nick/nick.conf"), "JIRA_URL=\"x\"\n").unwrap();
+        f.save_form();
+        assert_eq!(f.app.dialog, None);
+        // Review NS-82, P1 (decision of the analyst): the project is registered, as after the `N`
+        // of the old bin/nick-init; the file is not touched (D3).
+        assert_eq!(
+            f.status(),
+            Some(
+                format!(
+                    "Projeto cadastrado: bare ({}). Já existe {}. Nada foi alterado.",
+                    bare.display(),
+                    bare.join(".nick/nick.conf").display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(bare.join(".nick/nick.conf")).unwrap(),
+            "JIRA_URL=\"x\"\n"
+        );
+        assert!(!bare.join(".nick/troca").exists(), "not completed");
+        assert_eq!(f.stored(), std::slice::from_ref(&bare));
+        assert_eq!(f.app.selected, NodeId::Project(f.pid("bare")));
+    }
+
+    /// A failure of the tree or of the write stays in the note of the form, with "Nada foi
+    /// cadastrado.", and nothing is registered.
+    #[test]
+    fn a_failure_of_the_creation_stays_in_the_note() {
+        let (mut f, bare) = create_form();
+        fs::create_dir_all(bare.join(".nick")).unwrap();
+        fs::write(bare.join(".nick/troca"), "arquivo").unwrap();
+        f.save_form();
+        assert_eq!(
+            f.config_form().note.as_deref(),
+            Some(
+                format!(
+                    "Erro: não foi possível criar a estrutura .nick/ (.gitignore, troca/ e docs/) \
+                     em {}. Nada foi cadastrado.",
+                    bare.display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(f.stored(), Vec::<PathBuf>::new());
+        let (mut f, bare) = create_form();
+        fs::create_dir_all(bare.join(".nick/nick.conf")).unwrap();
+        f.save_form();
+        assert_eq!(
+            f.config_form().note.as_deref(),
+            Some(
+                format!(
+                    "Erro: não foi possível gravar {}. Nada foi cadastrado.",
+                    bare.join(".nick/nick.conf").display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(f.stored(), Vec::<PathBuf>::new());
+        // Esc closes it, writing nothing more.
+        assert_eq!(f.key(KeyCode::Esc), Action::None);
+        assert_eq!(f.app.dialog, None);
+    }
+
+    /// Esc, and Enter on Cancelar, close the form writing nothing.
+    #[test]
+    fn esc_and_cancel_write_nothing() {
+        for cancel in [KeyCode::Esc, KeyCode::Enter] {
+            let (mut f, bare) = create_form();
+            f.focus_field("JIRA_URL");
+            f.type_text("https://x/");
+            f.app.status = Some("velha".into());
+            if cancel == KeyCode::Enter {
+                while f.config_form().focus != config::NICK_KEYS.len() + 1 {
+                    f.key(KeyCode::Up);
+                }
+            }
+            assert_eq!(f.key(cancel), Action::None);
             assert_eq!(f.app.dialog, None);
+            assert_eq!(f.status(), None);
+            assert!(!bare.join(".nick").exists());
+            assert_eq!(f.stored(), Vec::<PathBuf>::new());
         }
     }
 
+    // ---- the key of the config of a project (NS-82) ----
+
+    /// A fixture with the reader of the `main.rs` (`launcher::project_config`) and the project
+    /// `proj` registered with `text` in its nick.conf, selected on the tree.
+    fn with_config(text: &str) -> (Fixture, PathBuf) {
+        let f = fixture();
+        let Fixture { _tmp, root, app } = f;
+        let mut f = Fixture {
+            _tmp,
+            root,
+            app: app.with_config_reader(Box::new(crate::launcher::project_config)),
+        };
+        let p = f.dir("proj", true);
+        fs::write(projects::config_file(&p), text).unwrap();
+        f.add(p.to_str().unwrap());
+        assert_eq!(f.app.selected, NodeId::Project(f.pid("proj")));
+        f.app.status = None;
+        (f, p)
+    }
+
+    /// DirMissing: the refusal on the bar, in the mold of the others of a project not available.
     #[test]
-    fn a_failing_init_that_still_created_the_config_registers() {
-        // The file is what counts (plan D6: "seja qual for o resultado", it is checked again).
-        let mut f = fixture();
-        let bare = f.dir("bare", false);
-        let mut runner = FakeRunner::new(InitOutcome::Exited(1), true);
-        press_create(&mut f, &bare, &mut runner);
-        assert_eq!(f.stored(), [bare]);
+    fn c_on_a_project_without_its_folder_is_refused() {
+        let (mut f, p) = with_config(&config::skeleton(&[]));
+        fs::remove_dir_all(&p).unwrap();
+        f.app.refresh_tree();
+        assert_eq!(f.ch('c'), Action::None);
         assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "Projeto indisponível: [indisponível: pasta não encontrada]. A configuração só é \
+                 criada ou editada com a pasta do projeto no lugar."
+            )
+        );
+        assert!(!p.exists(), "nothing created");
+    }
+
+    /// ConfigMissing: the create form of the project registered; Salvar says only "Projeto
+    /// criado ..." and the project becomes available.
+    #[test]
+    fn c_on_a_project_without_its_config_creates_it() {
+        let (mut f, p) = with_config(&config::skeleton(&[]));
+        fs::remove_file(projects::config_file(&p)).unwrap();
+        f.app.refresh_tree();
+        assert_eq!(f.app.rows[0].availability, Availability::ConfigMissing);
+        f.ch('C');
+        let form = f.config_form();
+        assert_eq!(form.mode, ConfigMode::Create);
+        assert_eq!(form.project_id, Some(f.pid("proj")));
+        f.focus_field("JIRA_URL");
+        f.type_text("https://j/browse/");
+        f.save_form();
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some(
+                format!(
+                    "Projeto criado em {} — edite antes de usar.",
+                    projects::config_file(&p).display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(projects::config_file(&p)).unwrap(),
+            include_str!("../tests/fixtures/config/nick.conf.jira_url")
+        );
+        assert_eq!(f.app.rows[0].availability, Availability::Available);
+        assert_eq!(f.app.rows[0].jira_url.as_deref(), Some("https://j/browse/"));
+        assert_eq!(f.stored(), [p], "registered once");
+        // A failure in a project registered says "Nada foi alterado.".
+        let (mut f, p) = with_config("");
+        fs::remove_file(projects::config_file(&p)).unwrap();
+        fs::write(p.join(".nick/troca"), "arquivo").unwrap();
+        f.app.refresh_tree();
+        f.ch('c');
+        f.save_form();
+        assert_eq!(
+            f.config_form().note.as_deref(),
+            Some(
+                format!(
+                    "Erro: não foi possível criar a estrutura .nick/ (.gitignore, troca/ e docs/) \
+                     em {}. Nada foi alterado.",
+                    p.display()
+                )
+                .as_str()
+            )
+        );
+    }
+
+    /// Available: the Edit, with the value of now of each key (the last accepted line); a toggle
+    /// shows its effective value, never marked changed.
+    #[test]
+    fn c_on_a_project_with_its_config_opens_the_edit() {
+        let text = config::skeleton(&[("JIRA_URL", "https://a/"), ("TDD_ENABLED", "")])
+            .replace("SENTRY_ENABLED=\"false\"", "SENTRY_ENABLED=\"talvez\"")
+            + "JIRA_URL=\"https://b/\"\n";
+        let (mut f, _) = with_config(&text);
+        assert_eq!(f.ch('c'), Action::None);
+        let form = f.config_form();
+        assert_eq!(form.mode, ConfigMode::Edit);
+        assert_eq!(form.expected, text.as_bytes());
+        assert_eq!(form.missing, Vec::<&str>::new());
+        assert_eq!(form.values[key_index("JIRA_URL")], "https://b/");
+        assert_eq!(
+            form.values[key_index("TDD_ENABLED")],
+            "true",
+            "\"\" keeps TDD on"
+        );
+        assert_eq!(
+            form.values[key_index("SENTRY_ENABLED")],
+            "false",
+            "invalid is off"
+        );
+        assert_eq!(form.values, form.initial);
+    }
+
+    /// Salvar writes only the lines of the fields changed (A4).
+    #[test]
+    fn the_edit_saves_only_the_changed_fields() {
+        let text = format!("# do time\r\n{}", config::skeleton(&[("TDD_ENABLED", "")]));
+        let (mut f, p) = with_config(&text);
+        f.ch('c');
+        f.focus_field("JIRA_URL");
+        f.type_text("https://n/");
+        f.focus_field("JAIL_ENABLED");
+        f.key(KeyCode::Char(' '));
+        f.save_form();
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some(
+                format!(
+                    "Configuração salva em {}.",
+                    projects::config_file(&p).display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            fs::read(projects::config_file(&p)).unwrap(),
+            config::update(
+                text.as_bytes(),
+                &[("JIRA_URL", "https://n/"), ("JAIL_ENABLED", "true")],
+                false
+            )
+        );
+        // The row is read again: the JIRA_URL of the links.
+        assert_eq!(f.app.rows[0].jira_url.as_deref(), Some("https://n/"));
+    }
+
+    /// The file changed since the form opened: nothing written, the note; nothing changed:
+    /// `Nada mudou`, nothing written.
+    #[test]
+    fn the_edit_refuses_a_changed_file_and_says_when_nothing_changed() {
+        let text = config::skeleton(&[]);
+        let (mut f, p) = with_config(&text);
+        f.ch('c');
+        f.focus_field("JIRA_URL");
+        f.type_text("https://n/");
+        let changed = format!("{text}# outro\n");
+        fs::write(projects::config_file(&p), &changed).unwrap();
+        f.save_form();
+        assert_eq!(
+            f.config_form().note.as_deref(),
+            Some(
+                format!(
+                    "O {} mudou desde que o formulário abriu. Nada foi gravado: abra de novo.",
+                    projects::config_file(&p).display()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(projects::config_file(&p)).unwrap(),
+            changed
+        );
+        f.key(KeyCode::Esc);
+        // Opened again: nothing changed, nothing written.
+        f.ch('c');
+        f.focus_field("TDD_ENABLED");
+        f.key(KeyCode::Char(' '));
+        f.key(KeyCode::Char(' '));
+        f.save_form();
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some(format!("Nada mudou em {}.", projects::config_file(&p).display()).as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(projects::config_file(&p)).unwrap(),
+            changed
+        );
+    }
+
+    /// A refused answer in the edit: nothing written, the note, the focus on its field.
+    #[test]
+    fn the_edit_refuses_a_bad_answer() {
+        let text = config::skeleton(&[]);
+        let (mut f, p) = with_config(&text);
+        f.ch('c');
+        f.focus_field("STACK_DESCRIPTION");
+        f.type_text("a\u{7}b");
+        f.save_form();
+        assert_eq!(
+            f.config_form().note.as_deref(),
+            Some(config::ANSWER_REFUSAL)
+        );
+        assert_eq!(f.config_form().focus, key_index("STACK_DESCRIPTION"));
+        assert_eq!(fs::read_to_string(projects::config_file(&p)).unwrap(), text);
+    }
+
+    /// A config without some key: the row lacks it (the red warning), the key opens the Update
+    /// with the missing keys, and Salvar appends them, even with no field changed; the warning
+    /// goes. An invalid value or a malformed line is no missing key.
+    #[test]
+    fn the_update_appends_the_missing_keys_and_the_warning_goes() {
+        let text = "STACK_DESCRIPTION=\"x\"\nTDD_ENABLED=talvez\nJAIL_ENABLED=\"sim\"\n";
+        let (mut f, p) = with_config(text);
+        let missing: Vec<&str> = config::NICK_KEYS
+            .iter()
+            .map(|k| k.name)
+            .filter(|n| !["STACK_DESCRIPTION", "TDD_ENABLED", "JAIL_ENABLED"].contains(n))
+            .collect();
+        assert_eq!(f.app.rows[0].missing, missing);
+        f.ch('c');
+        assert_eq!(f.config_form().mode, ConfigMode::Update);
+        assert_eq!(f.config_form().missing, missing);
+        f.focus_field("JIRA_URL");
+        f.type_text("https://u/");
+        f.save_form();
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            fs::read(projects::config_file(&p)).unwrap(),
+            config::update(text.as_bytes(), &[("JIRA_URL", "https://u/")], true)
+        );
+        assert_eq!(
+            f.app.rows[0].missing,
+            Vec::<&str>::new(),
+            "the warning goes"
+        );
+        // With no field changed, Salvar still appends.
+        let (mut f, p) = with_config("JIRA_URL=\"a\"\n");
+        f.ch('c');
+        f.save_form();
+        let saved = fs::read(projects::config_file(&p)).unwrap();
+        assert_eq!(saved, config::update(b"JIRA_URL=\"a\"\n", &[], true));
+        assert!(config::locate(&saved).missing.is_empty());
     }
 
     // ---- removing ----
@@ -8424,7 +9081,7 @@ pub(crate) mod tests {
         let p = f.dir("p", true);
         f.add(p.to_str().unwrap());
         let db = Db::open(&f.root.join("nick.db")).unwrap();
-        let app = App::new(db, None, None, f.root.join("bin/nick-init"));
+        let app = App::new(db, None, None);
         assert_eq!(app.selected, MODULE);
         assert_eq!(app.visible().len(), 1);
         assert!(app.visible()[0].expandable && !app.visible()[0].open);
@@ -10137,7 +10794,7 @@ pub(crate) mod tests {
         drop(app);
         let db = Db::open(&root.join("nick.db")).unwrap();
         assert_eq!(agents::cleanup(&db, &agents_dir), Ok(0));
-        let mut app = App::new(db, None, None, root.join("bin/nick-init")).with_agents(agents_dir);
+        let mut app = App::new(db, None, None).with_agents(agents_dir);
         assert!(app.agents().is_empty());
         // Every node of the tree, opened and walked: no action asks for a launch.
         for _ in 0..12 {
@@ -10990,8 +11647,19 @@ pub(crate) mod tests {
             Dialog::NeedsConfig {
                 dir: path.clone(),
                 focus: Button::CreateConfig,
-                note: None,
             },
+            // NS-82: the config form (here the create one, with the defaults).
+            Dialog::Config(Box::new(ConfigForm::new(
+                path.clone(),
+                Some(project.id),
+                ConfigMode::Create,
+                config::NICK_KEYS
+                    .iter()
+                    .map(|key| key.default.to_string())
+                    .collect(),
+                Vec::new(),
+                Vec::new(),
+            ))),
             Dialog::ConfirmRemove {
                 project,
                 tickets: 2,
@@ -11146,7 +11814,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_the_nine_dialogs_with_a_text_field_take_text() {
+    fn only_the_ten_dialogs_with_a_text_field_take_text() {
         let dialogs = one_of_each_dialog();
         let text: Vec<String> = dialogs
             .iter()
@@ -11157,6 +11825,7 @@ pub(crate) mod tests {
             text,
             [
                 "AddPath",
+                "Config",
                 "NewTicket",
                 "EditTitle",
                 "EditEpicTitle",
@@ -11167,12 +11836,13 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Every variant is in the list (the 31 of the enum, NS-68; 29 since the NS-62), each once.
+        // Every variant is in the list (the 32 of the enum, NS-82: the config form; 31 since the
+        // NS-68, 29 since the NS-62), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 31);
-        assert_eq!(dialogs.len(), 31);
+        assert_eq!(names.len(), 32);
+        assert_eq!(dialogs.len(), 32);
     }
 
     /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
@@ -11192,12 +11862,13 @@ pub(crate) mod tests {
                 "ConfirmDeleteAgentAgain"
             ]
         );
-        // Every variant is in the list (the 31 of the enum, NS-68; 29 since the NS-62), each once.
+        // Every variant is in the list (the 32 of the enum, NS-82: the config form; 31 since the
+        // NS-68, 29 since the NS-62), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 31);
-        assert_eq!(dialogs.len(), 31);
+        assert_eq!(names.len(), 32);
+        assert_eq!(dialogs.len(), 32);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -11729,21 +12400,26 @@ pub(crate) mod tests {
     fn recording_reader(
         calls: &Rc<RefCell<Vec<PathBuf>>>,
         url: Option<&'static str>,
-    ) -> JiraUrlReader {
+    ) -> ConfigReader {
         let calls = Rc::clone(calls);
         Box::new(move |project| {
             calls.borrow_mut().push(project.to_path_buf());
-            url.map(str::to_string)
+            Ok(ProjectConfig {
+                bytes: Vec::new(),
+                values: Vec::new(),
+                missing: Vec::new(),
+                jira_url: url.map(str::to_string),
+            })
         })
     }
 
-    /// The fixture with `reader` installed by `with_jira_url_reader`, as the `main.rs` does.
-    fn with_reader(f: Fixture, reader: JiraUrlReader) -> Fixture {
+    /// The fixture with `reader` installed by `with_config_reader`, as the `main.rs` does.
+    fn with_reader(f: Fixture, reader: ConfigReader) -> Fixture {
         let Fixture { _tmp, root, app } = f;
         Fixture {
             _tmp,
             root,
-            app: app.with_jira_url_reader(reader),
+            app: app.with_config_reader(reader),
         }
     }
 
@@ -11850,7 +12526,7 @@ pub(crate) mod tests {
             f,
             Box::new(move |project| {
                 record.borrow_mut().push(project.to_path_buf());
-                None
+                Err(String::new())
             }),
         );
         assert_eq!(*seen.borrow(), [p]);
@@ -12324,7 +13000,7 @@ pub(crate) mod tests {
         f.ch('d');
         f.ch('f');
         let db = Db::open(&f.root.join("nick.db")).unwrap();
-        let mut again = App::new(db, None, None, f.root.join("bin/nick-init"));
+        let mut again = App::new(db, None, None);
         assert_eq!(again.load_filters(), None);
         assert!(again.tree.hide_done && again.tree.show_hidden);
         assert!(!again.tree.only_active, "the v is not remembered");
@@ -13751,7 +14427,6 @@ pub(crate) mod tests {
             Dialog::NeedsConfig {
                 dir: p.to_path_buf(),
                 focus: Button::Cancel,
-                note: None,
             },
             Dialog::ConfirmRemove {
                 project,

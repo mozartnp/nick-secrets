@@ -65,11 +65,6 @@ pub fn assert_in_order(raw: &str, from: usize, seq: &[&str]) -> usize {
     at
 }
 
-/// The fake bin/nick-init (tests/fixtures/bin/nick-init).
-pub fn fake_init() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin/nick-init")
-}
-
 /// The fake claude and ai-jail of the tests of the launcher (bin/tests/fixtures/bin; the same ones
 /// the bash suite of the old bin/nick-agent used, until the NS-81).
 pub fn fake_bin() -> PathBuf {
@@ -85,8 +80,8 @@ pub fn fake_path() -> String {
     )
 }
 
-/// The temporary world of a case: HOME, the XDG state directory and the marker of the fake
-/// init, under one canonical root that is removed at the end.
+/// The temporary world of a case: HOME and the XDG state directory (the marker of the fake
+/// bin/nick-init too, until the NS-82), under one canonical root that is removed at the end.
 pub struct World {
     _tmp: tempfile::TempDir,
     pub root: PathBuf,
@@ -113,10 +108,6 @@ impl World {
         self.state().join("nick/nick.db")
     }
 
-    pub fn marker(&self) -> PathBuf {
-        self.root.join("init-marker")
-    }
-
     /// A directory under the root, with `.nick/nick.conf` when `config`.
     pub fn dir(&self, rel: &str, config: bool) -> PathBuf {
         let dir = self.root.join(rel);
@@ -133,17 +124,9 @@ impl World {
     pub fn project(&self, rel: &str, lines: &[&str]) -> PathBuf {
         let dir = self.dir(rel, false);
         fs::create_dir_all(dir.join(".nick")).unwrap();
-        let keys = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(
-                "source lib/config/config.sh; source lib/config/keys.sh; \
-                 config_register_nick_keys; printf '%s\\n' \"${CONFIG_KEYS[@]}\"",
-            )
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
-            .output()
-            .unwrap();
+        // The keys of the registry (NS-82: of the Rust; the keys.sh of the bash until then).
         let mut conf = String::new();
-        for key in String::from_utf8(keys.stdout).unwrap().lines() {
+        for key in nick::config::NICK_KEYS.iter().map(|key| key.name) {
             if !lines.iter().any(|l| l.starts_with(&format!("{key}="))) {
                 conf.push_str(&format!("{key}=\"\"\n"));
             }
@@ -301,16 +284,12 @@ impl World {
             .collect()
     }
 
-    /// The default environment of a case: HOME, XDG_STATE_HOME, the fake init and its marker.
+    /// The default environment of a case: HOME and XDG_STATE_HOME (until the NS-82, the fake
+    /// bin/nick-init and its marker too).
     pub fn env(&self) -> Vec<(String, String)> {
         vec![
             ("HOME".into(), self.home().display().to_string()),
             ("XDG_STATE_HOME".into(), self.state().display().to_string()),
-            ("NICK_INIT_BIN".into(), fake_init().display().to_string()),
-            (
-                "FAKE_INIT_MARKER".into(),
-                self.marker().display().to_string(),
-            ),
         ]
     }
 

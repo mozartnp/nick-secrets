@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 #
 # install.sh: the local installer of the nick (NS-52), called by make install and make uninstall
-# (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and the files it runs
-# (bin/nick-init and lib/) in $PREFIX/share/nick/, in the same tree as the checkout, so no script
-# changes how it finds lib/. The prompt templates are in the binary (NS-78, nick/src/prompt.rs):
+# (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and, in
+# $PREFIX/share/nick/ (the same tree as the checkout), the files of bin/ and lib/ other than their
+# tests: none since the NS-82, when bin/nick-init and lib/config/ went into the binary, so
+# share/nick/ holds only the manifest. The prompt templates are in the binary (NS-78, nick/src/prompt.rs):
 # nothing of auto_scrum/ is installed; so is the launcher of the agents (NS-81, nick/src/launcher/):
-# bin/nick-agent is gone. The nick knows it is installed by the
-# manifest $PREFIX/share/nick/.nick-install beside its binary (nick/src/resources.rs). The default
+# bin/nick-agent is gone. The manifest is $PREFIX/share/nick/.nick-install, beside the binary
+# (until the NS-82 the nick also found its files by it, nick/src/resources.rs). The default
 # prefix is $HOME/.local: no sudo, no password. The uninstall removes only what the manifest lists
 # (never rm -r) and never touches the state directory (the database, the agents and the logs). Its
 # suite is install/tests/test_install.sh.
@@ -201,6 +202,9 @@ do_install() {
     remove_installed "$prefix" 1
   fi
   mapfile -t files < <(share_files)
+  # NS-82: with bin/nick-init and lib/config/ gone there may be no file to copy, and share/nick/
+  # holds only the manifest; it is made here, not by the install -D of a file.
+  mkdir -p "$share"
   for file in "${files[@]}"; do
     mode=0644
     case "$file" in

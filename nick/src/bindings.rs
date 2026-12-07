@@ -247,6 +247,8 @@ pub enum Command {
     NewTicketInProject,
     NewEpic,
     RemoveProject,
+    /// NS-82: the config form of the project (create, edit or update).
+    ProjectConfig,
     NewTicketInEpic,
     EditEpicTitle,
     HideOrRestoreEpic,
@@ -289,6 +291,7 @@ impl Command {
         Command::NewTicketInProject,
         Command::NewEpic,
         Command::RemoveProject,
+        Command::ProjectConfig,
         Command::NewTicketInEpic,
         Command::EditEpicTitle,
         Command::HideOrRestoreEpic,
@@ -485,6 +488,12 @@ pub const BINDINGS: &[Binding] = &[
         "r",
         "remover",
         letter!('r', Command::RemoveProject),
+    ),
+    shown(
+        &[Place::Project],
+        "c",
+        "configuração",
+        letter!('c', Command::ProjectConfig),
     ),
     shown(
         &[Place::Epic],
@@ -851,31 +860,32 @@ mod tests {
             Command::NewTicketInProject => 14,
             Command::NewEpic => 15,
             Command::RemoveProject => 16,
-            Command::NewTicketInEpic => 17,
-            Command::EditEpicTitle => 18,
-            Command::HideOrRestoreEpic => 19,
-            Command::CompleteOrReopenEpic => 20,
-            Command::OpenEpicAgent => 21,
-            Command::EditEpicId => 22,
-            Command::EditTicketTitle => 23,
-            Command::HideOrRestoreTicket => 24,
-            Command::OpenTicketAgent => 25,
-            Command::ChooseTicketStage => 26,
-            Command::EditTicketId => 27,
-            Command::MoveTicket => 28,
-            Command::EndAgent => 29,
-            Command::ResumeAgent => 30,
-            Command::ArchiveAgent => 31,
-            Command::ToggleJail => 32,
-            Command::DeleteAgent => 33,
-            Command::CaptureShortcut => 34,
-            Command::ResetShortcut => 35,
-            Command::CloseSettings => 36,
+            Command::ProjectConfig => 17,
+            Command::NewTicketInEpic => 18,
+            Command::EditEpicTitle => 19,
+            Command::HideOrRestoreEpic => 20,
+            Command::CompleteOrReopenEpic => 21,
+            Command::OpenEpicAgent => 22,
+            Command::EditEpicId => 23,
+            Command::EditTicketTitle => 24,
+            Command::HideOrRestoreTicket => 25,
+            Command::OpenTicketAgent => 26,
+            Command::ChooseTicketStage => 27,
+            Command::EditTicketId => 28,
+            Command::MoveTicket => 29,
+            Command::EndAgent => 30,
+            Command::ResumeAgent => 31,
+            Command::ArchiveAgent => 32,
+            Command::ToggleJail => 33,
+            Command::DeleteAgent => 34,
+            Command::CaptureShortcut => 35,
+            Command::ResetShortcut => 36,
+            Command::CloseSettings => 37,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 37;
+    const COMMANDS: usize = 38;
 
     #[test]
     fn all_has_every_command_once() {
@@ -993,6 +1003,8 @@ mod tests {
                     ('a', C::NewTicketInProject),
                     ('n', C::NewEpic),
                     ('r', C::RemoveProject),
+                    // NS-82: the config of the project.
+                    ('c', C::ProjectConfig),
                 ],
             ),
             (
@@ -1165,6 +1177,35 @@ mod tests {
         );
     }
 
+    /// NS-82: `c` on the node of a project is its config (Create, Edit or Update by its state,
+    /// `App::open_project_config`), on its help after `r`; no other key of the project is `c`.
+    #[test]
+    fn c_on_a_project_is_its_config() {
+        let at = |c: char| {
+            command(
+                Query::Place(Place::Project),
+                &key(ch(c), NONE),
+                &Shortcut::DEFAULT,
+            )
+        };
+        assert_eq!(at('c'), Some(Command::ProjectConfig));
+        let labels: Vec<(&str, Text)> = BINDINGS
+            .iter()
+            .filter(|b| b.context.covers(Query::Place(Place::Project)) && b.text != Text::Hidden)
+            .map(|b| (b.label, b.text))
+            .collect();
+        let at = labels.iter().position(|(l, _)| *l == "c").unwrap();
+        assert_eq!(labels[at], ("c", Text::Static("configuração")));
+        assert_eq!(labels[at - 1].0, "r");
+        // Only on the project: the module (configurações) and the epic (concluir) keep their `c`.
+        for place in TREE_PLACES {
+            let got = command(Query::Place(place), &key(ch('c'), NONE), &Shortcut::DEFAULT);
+            if got == Some(Command::ProjectConfig) {
+                assert_eq!(place, Place::Project);
+            }
+        }
+    }
+
     /// The help of the terminal: the way back is a row; the notes are no key of the nick.
     #[test]
     fn the_terminal_has_one_row_on_its_help_and_the_two_notes() {
@@ -1226,6 +1267,7 @@ mod tests {
             partly,
             [
                 (Query::Place(Place::Module), Command::OpenSettings),
+                (Query::Place(Place::Project), Command::ProjectConfig),
                 (Query::Place(Place::Epic), Command::CompleteOrReopenEpic),
             ]
         );

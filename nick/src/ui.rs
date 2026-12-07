@@ -14,13 +14,15 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::agents::{self, Agent, AgentState, Holder, Owner};
 use crate::app::{
-    App, Button, Dialog, EpicDetail, NewItem, Row, RunningAgent, Screen, TicketDetail, TicketField,
+    App, Button, ConfigForm, ConfigMode, Dialog, EpicDetail, NewItem, Row, RunningAgent, Screen,
+    TicketDetail, TicketField,
 };
 /// `Place` lives in bindings.rs since the NS-59 (the place of a key and of its help).
 pub(crate) use crate::bindings::Place;
 use crate::bindings::{
     BINDINGS, Binding, Context, Filter, Query, TERMINAL_NOTES, TREE_PLACES, Text,
 };
+use crate::config;
 use crate::db::{Epic, StageChangeRow};
 use crate::docs;
 use crate::launch::{Precheck, Rendered};
@@ -478,6 +480,10 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddPath { .. } => "Enter confirmar · Esc cancelar",
         Dialog::NeedsConfig { .. } => "←/→/Tab escolher · Enter acionar · Esc cancelar",
+        Dialog::Config(_) => {
+            "↑/↓/Tab trocar de campo · Espaço/←/→ alternar true/false · Enter próximo/acionar · \
+             Esc cancelar"
+        }
         Dialog::ConfirmRemove { .. } => "s remover · qualquer outra tecla cancela",
         Dialog::NewTicket { .. } => "Tab trocar de campo · Enter confirmar · Esc cancelar",
         Dialog::EditTitle { .. } => "Enter confirmar · Esc cancelar",
@@ -889,6 +895,13 @@ fn project_spans(row: &Row) -> (Vec<Span<'static>>, Style) {
         spans.push(Span::raw(mark));
         style = style.add_modifier(Modifier::DIM);
     }
+    // NS-82: its config lacks keys of the registry; `c` updates it.
+    if !row.missing.is_empty() {
+        spans.push(Span::styled(
+            " · atualizar configuração",
+            Style::new().fg(Color::Red),
+        ));
+    }
     (spans, style)
 }
 
@@ -1190,8 +1203,18 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                     printable(&row.project.path.to_string_lossy())
                 )),
                 Line::from(format!("Situação: {situation}")),
-                Line::from(count),
             ];
+            // NS-82: the keys its config lacks, in red, and the key that adds them.
+            if !row.missing.is_empty() {
+                lines.push(Line::styled(
+                    format!(
+                        "Configuração desatualizada: faltam {}. Tecla c: atualizar.",
+                        row.missing.join(", ")
+                    ),
+                    Style::new().fg(Color::Red),
+                ));
+            }
+            lines.push(Line::from(count));
             if tickets.is_empty() {
                 lines.push(Line::from(""));
                 lines.push(Line::from(
@@ -1720,6 +1743,18 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
     let field = |input: &str| input_tail(&printable(input), inner_width);
     // The cursor is (row inside the box, column), after the text of the focused field.
     let (title, lines, cursor) = match dialog {
+        Dialog::Config(form) => {
+            // The rows inside the box: the body less its borders and a row of margin above and
+            // below, so the panes stay framed behind it (it scrolls instead).
+            let budget = usize::from(area.height.saturating_sub(4));
+            let (lines, cursor) = config_form_lines(form, inner_width, budget);
+            let title = match form.mode {
+                ConfigMode::Create => " Criar configuração ",
+                ConfigMode::Edit => " Editar configuração ",
+                ConfigMode::Update => " Atualizar configuração ",
+            };
+            (title, lines, cursor)
+        }
         Dialog::AddPath { input } => {
             let typed = field(input);
             let cursor = typed.chars().count();
@@ -1836,7 +1871,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             }
             (" Mover ticket ", lines, None)
         }
-        Dialog::NeedsConfig { dir, focus, note } => {
+        Dialog::NeedsConfig { dir, focus } => {
             let button = |label: &'static str, button: Button| {
                 let style = if *focus == button {
                     Style::new().add_modifier(Modifier::REVERSED)
@@ -1851,10 +1886,6 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 Line::from(printable(&projects::config_file(dir).to_string_lossy())),
                 Line::from(""),
             ];
-            if let Some(note) = note {
-                lines.push(Line::from(printable(note)));
-                lines.push(Line::from(""));
-            }
             lines.push(Line::from(vec![
                 button("[ Criar configuração ]", Button::CreateConfig),
                 Span::raw("   "),
@@ -2154,6 +2185,211 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
     }
 }
 
+/// The rows of the tree the old bin/nick-init printed after it created the config (NS-82, D5: the
+/// create form shows them above its buttons), with the texts of the bash.
+pub const CONFIG_TREE_LINES: [&str; 5] = [
+    "  .gitignore   versionado: ignora tudo em .nick/ menos ele e o nick.conf",
+    "  nick.conf    versionado: configuração do projeto",
+    "  troca/       não versionada: troca de arquivos com os agentes",
+    "  docs/        não versionada: plano, review e prints de cada ticket (docs/<ID>/)",
+    "Versione .nick/nick.conf e .nick/.gitignore junto com o projeto.",
+];
+
+/// The rows the comment of the key in focus keeps below the buttons of the config form, its blank
+/// row included, before the fields take the rest (they scroll).
+const COMMENT_ROWS: usize = 5;
+
+/// The rows of the config form (NS-82) in a box `width` wide with `budget` rows inside: the file
+/// on top (and, in the update, the keys missing, in red); the fields, two rows each (`<label>
+/// (<KEY>)`, bold when in focus and red when missing, and its value: the text, or the choice
+/// `true`/`false` of a toggle), scrolled so the field in focus is always shown; the tree of the
+/// create form; the note; the buttons; and the comment of the key in focus (`comment_rows`), cut
+/// with a "…" when it does not fit (never a field nor a button). The cursor at the end of the text field in focus.
+fn config_form_lines(
+    form: &ConfigForm,
+    width: u16,
+    budget: usize,
+) -> (Vec<Line<'static>>, Option<(u16, usize)>) {
+    let red = Style::new().fg(Color::Red);
+    let wrapped = |text: &str| wrap_words(&printable(text), width.max(1));
+    let file = projects::config_file(&form.dir);
+    let mut top: Vec<Line<'static>> = wrapped(&file.to_string_lossy())
+        .into_iter()
+        .map(Line::from)
+        .collect();
+    if form.mode == ConfigMode::Update {
+        let warning = format!(
+            "Faltam chaves: {}. Salvar as acrescenta no fim do arquivo.",
+            form.missing.join(", ")
+        );
+        top.extend(
+            wrapped(&warning)
+                .into_iter()
+                .map(|row| Line::styled(row, red)),
+        );
+    }
+    top.push(Line::from(""));
+    // The fields, two rows each.
+    let mut fields: Vec<Line<'static>> = Vec::new();
+    let mut cursor_row = None;
+    for (i, key) in config::NICK_KEYS.iter().enumerate() {
+        let mut style = Style::new();
+        if form.missing.contains(&key.name) {
+            style = style.fg(Color::Red);
+        }
+        if i == form.focus {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        let label = format!("{} ({}):", key.label, key.name);
+        fields.push(Line::styled(input_tail(&label, width), style));
+        let value = &form.values[i];
+        if config::is_toggle(key.name) {
+            let choice = |text: &'static str| {
+                let mark = if value == text { "(•) " } else { "( ) " };
+                Span::raw(format!("{mark}{text}"))
+            };
+            fields.push(Line::from(vec![
+                Span::raw("  "),
+                choice("true"),
+                Span::raw("   "),
+                choice("false"),
+            ]));
+        } else {
+            let typed = input_tail(&printable(value), width);
+            if i == form.focus {
+                cursor_row = Some((fields.len(), typed.chars().count()));
+            }
+            fields.push(Line::from(typed));
+        }
+    }
+    let mut bottom: Vec<Line<'static>> = vec![Line::from("")];
+    if form.mode == ConfigMode::Create {
+        bottom.push(Line::from("Estrutura do nick em .nick/:"));
+        bottom.extend(CONFIG_TREE_LINES.iter().map(|row| Line::from(*row)));
+        bottom.push(Line::from(""));
+    }
+    if let Some(note) = &form.note {
+        bottom.extend(wrapped(note).into_iter().map(|row| Line::styled(row, red)));
+        bottom.push(Line::from(""));
+    }
+    let len = config::NICK_KEYS.len();
+    let button = |label: &'static str, at: usize| {
+        let style = if form.focus == at {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        Span::styled(label, style)
+    };
+    bottom.push(Line::from(vec![
+        button("[ Salvar ]", len),
+        Span::raw("   "),
+        button("[ Cancelar ]", len + 1),
+    ]));
+    let mut comment: Vec<Line<'static>> = Vec::new();
+    if let Some(key) = form.focused_key() {
+        comment.push(Line::from(""));
+        comment.extend(
+            comment_rows(key.comment, width)
+                .into_iter()
+                .map(|row| Line::styled(row, Style::new().add_modifier(Modifier::DIM))),
+        );
+    }
+    // The window of the fields: what is left after a few rows of the comment (`COMMENT_ROWS`, or
+    // less when it is shorter), in whole fields (two rows each, never a label without its value),
+    // at least one; the comment then takes what is left after the fields.
+    let fixed = top.len() + bottom.len();
+    let reserved = comment.len().min(COMMENT_ROWS);
+    let window = budget
+        .saturating_sub(fixed + reserved)
+        .clamp(2, fields.len())
+        / 2
+        * 2;
+    // A comment cut ends in "…" (its first row is the blank one: a cut to it shows no text).
+    let room = budget.saturating_sub(fixed + window);
+    if room < comment.len() {
+        comment.truncate(room);
+        if room > 1
+            && let Some(last) = comment.last_mut()
+        {
+            let text: String = last
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            *last = Line::styled(
+                ending_in_ellipsis(&text, width),
+                Style::new().add_modifier(Modifier::DIM),
+            );
+        }
+    }
+    let focus_end = if form.focus < len {
+        2 * form.focus + 2
+    } else {
+        fields.len()
+    };
+    let scroll = focus_end.saturating_sub(window);
+    let mut lines = top;
+    let first = lines.len();
+    lines.extend(fields.into_iter().skip(scroll).take(window));
+    lines.extend(bottom);
+    lines.extend(comment);
+    let cursor = cursor_row.and_then(|(row, column)| {
+        let row = row.checked_sub(scroll).filter(|row| *row < window)?;
+        Some((u16::try_from(first + row).ok()?, column))
+    });
+    (lines, cursor)
+}
+
+/// The rows of the comment of a key of the registry in the config form, `width` wide. The lines
+/// of its source not indented are paragraphs, joined and broken again at the width of the form
+/// (validation of the NS-82: broken at the lines of the source, a long line left a word alone on
+/// a row); an indented line (an example, an item of a list) starts a row of its own and keeps
+/// its indentation; a blank line stays.
+fn comment_rows(comment: &str, width: u16) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut paragraph = String::new();
+    let flush = |paragraph: &mut String, rows: &mut Vec<String>| {
+        if !paragraph.is_empty() {
+            rows.extend(wrap_words(&std::mem::take(paragraph), width));
+        }
+    };
+    for line in comment.split('\n') {
+        let line = printable(line);
+        if line.trim().is_empty() {
+            flush(&mut paragraph, &mut rows);
+            rows.push(String::new());
+        } else if line.starts_with(' ') {
+            flush(&mut paragraph, &mut rows);
+            rows.extend(
+                wrap_keeping_spaces(&line, width)
+                    .into_iter()
+                    .map(|row| row.trim_end().to_string()),
+            );
+        } else {
+            if !paragraph.is_empty() {
+                paragraph.push(' ');
+            }
+            paragraph.push_str(&line);
+        }
+    }
+    flush(&mut paragraph, &mut rows);
+    rows
+}
+
+/// `row` ending in "…" within `width` columns: the sign that the text goes on past the rows
+/// shown.
+fn ending_in_ellipsis(row: &str, width: u16) -> String {
+    let mut text = row.trim_end().to_string();
+    while !text.is_empty() && Span::raw(text.as_str()).width() + 1 > usize::from(width) {
+        text.pop();
+    }
+    let mut text = text.trim_end().to_string();
+    text.push('…');
+    text
+}
+
 /// An editor field in the form: `(vazio — Enter abre o editor)`, or its first line and how
 /// many lines it has.
 fn editor_summary(text: &str) -> String {
@@ -2414,7 +2650,7 @@ mod tests {
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
-        let app = App::new(db, None, None, PathBuf::from("/repo/bin/nick-init"));
+        let app = App::new(db, None, None);
         Fixture { _tmp: tmp, app }
     }
 
@@ -2594,6 +2830,317 @@ mod tests {
         assert!(find(terminal.backend().buffer(), "…").is_none());
     }
 
+    /// A config form (NS-82) of `mode` for `/w/p`, with the defaults of the registry.
+    fn config_form(mode: ConfigMode, missing: Vec<&'static str>) -> ConfigForm {
+        let values = config::NICK_KEYS
+            .iter()
+            .map(|k| k.default.to_string())
+            .collect();
+        ConfigForm::new(
+            PathBuf::from("/w/p"),
+            None,
+            mode,
+            values,
+            missing,
+            Vec::new(),
+        )
+    }
+
+    fn render_sized(app: &App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The create form: the file, each field as `<label> (<KEY>)` (bold in focus), a toggle as
+    /// the choice true/false, the tree of `.nick/` (D5), the buttons, the comment of the key in
+    /// focus and the help of the form.
+    #[test]
+    fn the_create_form_shows_the_fields_the_tree_the_buttons_and_the_comment() {
+        let mut f = fixture();
+        f.app.dialog = Some(Dialog::Config(Box::new(config_form(
+            ConfigMode::Create,
+            Vec::new(),
+        ))));
+        let buffer = render_sized(&f.app, 120, 80);
+        assert_has(&buffer, " Criar configuração ");
+        assert_has(&buffer, "/w/p/.nick/nick.conf");
+        let first = &config::NICK_KEYS[0];
+        let label = format!("{} ({}):", first.label, first.name);
+        let (y, x) = find(&buffer, &label).unwrap();
+        assert!(
+            buffer[(x, y)].modifier.contains(Modifier::BOLD),
+            "focus in bold"
+        );
+        let second = &config::NICK_KEYS[1];
+        let (y, x) = find(&buffer, &format!("{} ({}):", second.label, second.name)).unwrap();
+        assert!(!buffer[(x, y)].modifier.contains(Modifier::BOLD));
+        assert_has(&buffer, "(•) true   ( ) false");
+        assert_has(&buffer, "( ) true   (•) false");
+        for row in CONFIG_TREE_LINES {
+            assert_has(&buffer, row.trim_start());
+        }
+        assert_has(&buffer, "[ Salvar ]");
+        assert_has(&buffer, "[ Cancelar ]");
+        let comment = first.comment.lines().next().unwrap();
+        assert_has(
+            &buffer,
+            comment.chars().take(40).collect::<String>().as_str(),
+        );
+        assert_eq!(
+            last_line(&buffer).trim(),
+            "↑/↓/Tab trocar de campo · Espaço/←/→ alternar true/false · Enter próximo/acionar · \
+             Esc cancelar"
+        );
+    }
+
+    /// The update form: the missing keys on top and their labels in red; the edit has none.
+    #[test]
+    fn the_update_form_shows_the_missing_keys_in_red() {
+        let mut f = fixture();
+        let missing = vec!["JIRA_URL", "SENTRY_ENABLED"];
+        f.app.dialog = Some(Dialog::Config(Box::new(config_form(
+            ConfigMode::Update,
+            missing.clone(),
+        ))));
+        let buffer = render_sized(&f.app, 120, 80);
+        assert_has(&buffer, " Atualizar configuração ");
+        let warning = "Faltam chaves: JIRA_URL, SENTRY_ENABLED.";
+        let (y, x) = find(&buffer, warning).unwrap();
+        assert_eq!(buffer[(x, y)].fg, Color::Red);
+        for key in config::NICK_KEYS {
+            let (y, x) = find(&buffer, &format!("({}):", key.name)).unwrap();
+            let red = buffer[(x, y)].fg == Color::Red;
+            assert_eq!(red, missing.contains(&key.name), "{}", key.name);
+        }
+        assert!(
+            find(&buffer, "Estrutura do nick em .nick/:").is_none(),
+            "only on create"
+        );
+        let mut f = fixture();
+        f.app.dialog = Some(Dialog::Config(Box::new(config_form(
+            ConfigMode::Edit,
+            Vec::new(),
+        ))));
+        let buffer = render_sized(&f.app, 120, 80);
+        assert_has(&buffer, " Editar configuração ");
+        assert!(find(&buffer, "Faltam chaves").is_none());
+    }
+
+    /// A small terminal scrolls the fields: the field in focus, the note and the buttons are
+    /// always shown, with the cursor at the end of the text in focus.
+    #[test]
+    fn a_small_terminal_scrolls_to_the_field_in_focus() {
+        let mut f = fixture();
+        let mut form = config_form(ConfigMode::Create, Vec::new());
+        let last_text = config::NICK_KEYS
+            .iter()
+            .rposition(|k| !config::is_toggle(k.name))
+            .unwrap();
+        form.focus = last_text;
+        form.values[last_text] = "abc".into();
+        form.note = Some(config::ANSWER_REFUSAL.into());
+        f.app.dialog = Some(Dialog::Config(Box::new(form)));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &f.app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let key = &config::NICK_KEYS[last_text];
+        let (y, x) = find(&buffer, &format!("({}):", key.name)).unwrap();
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+        let first = &config::NICK_KEYS[0];
+        assert!(
+            find(&buffer, &format!("({}):", first.name)).is_none(),
+            "scrolled"
+        );
+        assert_has(&buffer, "[ Salvar ]");
+        assert_has(
+            &buffer,
+            config::ANSWER_REFUSAL
+                .chars()
+                .take(30)
+                .collect::<String>()
+                .as_str(),
+        );
+        let (vy, vx) = find(&buffer, "abc").unwrap();
+        assert_eq!((vy, vx), (y + 1, vx));
+        terminal.backend_mut().assert_cursor_position((vx + 3, vy));
+        // Focus on a button: the buttons stay.
+        if let Some(Dialog::Config(form)) = f.app.dialog.as_mut() {
+            form.focus = form.save_index() + 1;
+        }
+        let buffer = render(&f.app);
+        let (y, x) = find(&buffer, "[ Cancelar ]").unwrap();
+        assert!(buffer[(x, y)].modifier.contains(Modifier::REVERSED));
+    }
+
+    /// The comment of the key in focus is shown on a common terminal too (100x30): the fields
+    /// scroll to leave it some rows, never the other way round.
+    #[test]
+    fn the_comment_of_the_field_in_focus_is_shown_on_a_common_terminal() {
+        let mut f = fixture();
+        f.app.dialog = Some(Dialog::Config(Box::new(config_form(
+            ConfigMode::Create,
+            Vec::new(),
+        ))));
+        let buffer = render(&f.app);
+        let first = config::NICK_KEYS[0].comment.lines().next().unwrap();
+        assert_has(&buffer, first.chars().take(40).collect::<String>().as_str());
+        assert_has(&buffer, "[ Salvar ]");
+        assert_has(&buffer, &format!("({}):", config::NICK_KEYS[0].name));
+    }
+
+    /// The text of each row of `lines`.
+    fn row_texts(lines: &[Line]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The key of the registry named `name`.
+    fn registry_key(name: &str) -> &'static config::Key {
+        config::NICK_KEYS.iter().find(|k| k.name == name).unwrap()
+    }
+
+    /// The comment flows as paragraphs at the width of the form, not at the line breaks of its
+    /// source (validation of the NS-82: the JIRA_URL showed "… O" / "nick" / "monta …").
+    #[test]
+    fn the_comment_is_reflowed_to_the_width_of_the_form() {
+        let jira = registry_key("JIRA_URL");
+        let joined = jira.comment.split('\n').collect::<Vec<_>>().join(" ");
+        let rows = comment_rows(jira.comment, 88);
+        assert_eq!(rows, wrap_words(&joined, 88));
+        assert!(!rows.iter().any(|row| row == "nick"), "{rows:?}");
+    }
+
+    /// An indented line (an example, an item of a list) starts a row of its own and keeps its
+    /// indentation; the next line not indented starts a new paragraph.
+    #[test]
+    fn an_indented_line_of_the_comment_keeps_its_row_and_its_indentation() {
+        assert_eq!(
+            comment_rows("Exemplo:\n  A=\"x y\"\nDepois\ncontinua.", 40),
+            ["Exemplo:", "  A=\"x y\"", "Depois continua."]
+        );
+    }
+
+    /// Every comment of the registry, at any width: all its text, in order (a word wider than the
+    /// form is split in rows), and no row wider than the form.
+    #[test]
+    fn every_comment_fits_the_form_with_all_its_words() {
+        for key in config::NICK_KEYS {
+            for width in [30u16, 60, 88, 120] {
+                let rows = comment_rows(key.comment, width);
+                for row in &rows {
+                    assert!(
+                        Span::raw(row.as_str()).width() <= usize::from(width),
+                        "{} at {width}: {row:?}",
+                        key.name
+                    );
+                }
+                let shown: String = rows.concat().split_whitespace().collect();
+                let source: String = key.comment.split_whitespace().collect();
+                assert_eq!(shown, source, "{} at {width}", key.name);
+            }
+        }
+    }
+
+    /// A comment that does not fit ends with "…" (validation of the NS-82: the JAIL_ALLOW_HOSTS
+    /// was cut at 4 of its rows with no sign); one that fits has no "…".
+    #[test]
+    fn a_comment_cut_ends_with_an_ellipsis() {
+        let mut form = config_form(ConfigMode::Create, Vec::new());
+        form.focus = config::NICK_KEYS
+            .iter()
+            .position(|k| k.name == "JAIL_ALLOW_HOSTS")
+            .unwrap();
+        let (lines, _) = config_form_lines(&form, 88, 26);
+        let rows = row_texts(&lines);
+        let last = rows.last().unwrap();
+        assert!(last.ends_with('…'), "{rows:#?}");
+        assert!(Span::raw(last.as_str()).width() <= 88, "{last:?}");
+        let (lines, _) = config_form_lines(&form, 88, 200);
+        let rows = row_texts(&lines);
+        assert!(!rows.last().unwrap().ends_with('…'), "{rows:#?}");
+        assert!(rows.last().unwrap().contains("README."), "{rows:#?}");
+    }
+
+    /// The window of the fields holds whole fields at any height: a label on the screen always
+    /// has its value below it (a toggle, its choice).
+    #[test]
+    fn the_form_never_cuts_a_field_in_half() {
+        let mut f = fixture();
+        f.app.dialog = Some(Dialog::Config(Box::new(config_form(
+            ConfigMode::Create,
+            Vec::new(),
+        ))));
+        for height in 16..60 {
+            let buffer = render_sized(&f.app, 100, height);
+            let rows: Vec<String> = text(&buffer).lines().map(String::from).collect();
+            for key in config::NICK_KEYS
+                .iter()
+                .filter(|k| config::is_toggle(k.name))
+            {
+                if let Some((y, _)) = find(&buffer, &format!("({}):", key.name)) {
+                    assert!(
+                        rows[usize::from(y) + 1].contains("true   ("),
+                        "height {height}: {} cut\n{}",
+                        key.name,
+                        text(&buffer)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A project whose config lacks keys: the red suffix on its node and the red line of its
+    /// panel; none without missing keys.
+    #[test]
+    fn a_config_with_missing_keys_is_red_on_the_node_and_the_panel() {
+        let mut f = fixture();
+        f.app.rows = vec![Row {
+            project: project(1, "alfa", "/w/alfa"),
+            availability: Availability::Available,
+            jira_url: None,
+            jail: None,
+            missing: vec!["JIRA_URL", "TDD_ENABLED"],
+        }];
+        f.app.tree.open(MODULE);
+        f.app.relayout();
+        f.app.select(NodeId::Project(1));
+        let buffer = render(&f.app);
+        let (y, x) = find(&buffer, "· atualizar configuração").unwrap();
+        assert_eq!(buffer[(x, y)].fg, Color::Red);
+        // The panel may wrap it: compare the screen without line breaks nor borders.
+        let (y, x) = find(&buffer, "Configuração desatualizada").unwrap();
+        assert_eq!(buffer[(x, y)].fg, Color::Red);
+        let flat: String = text(&buffer)
+            .lines()
+            .map(|l| {
+                l.replace(['│', '┃'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            flat.contains(
+                "Configuração desatualizada: faltam JIRA_URL, TDD_ENABLED. Tecla c: atualizar."
+            ),
+            "{}",
+            text(&buffer)
+        );
+        f.app.rows[0].missing.clear();
+        let buffer = render(&f.app);
+        assert!(find(&buffer, "atualizar configuração").is_none());
+        assert!(find(&buffer, "desatualizada").is_none());
+    }
+
     #[test]
     fn the_alert_shows_the_full_config_path_and_both_buttons() {
         let mut f = fixture();
@@ -2601,7 +3148,6 @@ mod tests {
         f.app.dialog = Some(Dialog::NeedsConfig {
             dir: PathBuf::from(&dir),
             focus: Button::Cancel,
-            note: Some("O nick-init falhou (código 1). Nada foi cadastrado.".into()),
         });
         let buffer = render(&f.app);
         assert_has(&buffer, "Esta pasta não tem a configuração do nick.");
@@ -2614,10 +3160,6 @@ mod tests {
             flat.contains(&format!("{dir}/.nick/nick.conf")),
             "full path:\n{}",
             text(&buffer)
-        );
-        assert_has(
-            &buffer,
-            "O nick-init falhou (código 1). Nada foi cadastrado.",
         );
         assert_has(&buffer, "Criar configuração");
         assert_has(&buffer, "Cancelar");
@@ -2843,6 +3385,7 @@ mod tests {
             availability: Availability::DirMissing,
             jira_url: None,
             jail: None,
+            missing: Vec::new(),
         }];
         f.app.tree.open(MODULE);
         f.app.relayout();
@@ -2865,7 +3408,6 @@ mod tests {
         f.app.dialog = Some(Dialog::NeedsConfig {
             dir: PathBuf::from("/x"),
             focus: Button::CreateConfig,
-            note: None,
         });
         for (w, h) in [(1, 1), (5, 3), (20, 4)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -3634,13 +4176,8 @@ mod tests {
     fn with_running(names: &[&str]) -> (Fixture, PathBuf) {
         let mut f = fixture();
         let root = std::fs::canonicalize(f._tmp.path()).unwrap();
-        f.app = App::new(
-            Db::open(&root.join("nick.db")).unwrap(),
-            None,
-            None,
-            PathBuf::from("/repo/bin/nick-init"),
-        )
-        .with_agents(root.join("agents"));
+        f.app = App::new(Db::open(&root.join("nick.db")).unwrap(), None, None)
+            .with_agents(root.join("agents"));
         // A second connection to the same database, to store the projects and tickets.
         let db = Db::open(&root.join("nick.db")).unwrap();
         for name in names {
@@ -5178,7 +5715,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
+             r remover · c configuração · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
         );
         f.app.screen = Screen::Settings;
         assert_eq!(
@@ -6245,7 +6782,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             r remover · c configuração · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // NS-57: 89 (the 3 places of the `l`); 65 before.
         assert_eq!(HELP_STATES.len(), 89);

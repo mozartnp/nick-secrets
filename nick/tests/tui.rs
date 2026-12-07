@@ -1,6 +1,6 @@
 //! Integration tests of the TUI: the real `nick` binary in a PTY (tests/common), with a
-//! temporary HOME and XDG_STATE_HOME (never the operator's database) and NICK_INIT_BIN
-//! pointing at the fake init of tests/fixtures/bin.
+//! temporary HOME and XDG_STATE_HOME (never the operator's database). Until the NS-82 the
+//! NICK_INIT_BIN pointed at a fake bin/nick-init; the config is created by the form now.
 
 mod common;
 
@@ -126,11 +126,7 @@ fn without_xdg_state_home_the_database_is_born_in_home() {
 #[test]
 fn without_home_it_does_not_open_and_exits_with_1() {
     let world = World::new();
-    let env = [(
-        "NICK_INIT_BIN".to_string(),
-        common::fake_init().display().to_string(),
-    )];
-    let mut nick = common::Nick::spawn(&world.root, &env);
+    let mut nick = common::Nick::spawn(&world.root, &[]);
     assert_eq!(nick.wait_exit(), Some(1));
     let raw = nick.raw();
     assert!(
@@ -180,35 +176,6 @@ fn the_bracketed_paste_is_on_from_the_opening_and_off_at_the_end() {
         "off at the end: {raw:?}"
     );
     assert!(!raw.contains(MOUSE_ON), "{raw:?}");
-    assert_restored_at_the_end(&raw);
-}
-
-/// D1: off while the init runs on the normal terminal, and on again after it.
-#[test]
-fn the_bracketed_paste_is_off_during_the_init_and_on_after() {
-    let world = World::new();
-    let bare = world.dir("bare", false);
-    let mut nick = world.spawn(&world.root, &[("FAKE_INIT_MODE", "create")]);
-    press_create(&mut nick, &bare);
-    nick.wait_for("Criar a configuração? (s/N)");
-    nick.send("s\r");
-    nick.wait_for("Pressione Enter para voltar ao nick.");
-    nick.send(ENTER);
-    nick.wait_for(&format!("Projeto cadastrado: bare ({}).", bare.display()));
-    nick.send("q");
-    assert_eq!(nick.wait_exit(), Some(0));
-    let raw = nick.raw();
-    let back = assert_in_order(
-        &raw,
-        0,
-        &[
-            PASTE_ON,
-            PASTE_OFF,
-            "init falso: configuração criada",
-            PASTE_ON,
-        ],
-    );
-    assert_in_order(&raw, back, &[PASTE_OFF]);
     assert_restored_at_the_end(&raw);
 }
 
@@ -402,37 +369,6 @@ fn with_keyboard_enhancement_a_panic_in_a_secondary_thread_turns_the_mode_off() 
     assert_panic_turns_the_mode_off("thread");
 }
 
-/// Off while the init runs on the normal terminal, on again when the TUI is back, without a
-/// second query.
-#[test]
-fn with_keyboard_enhancement_the_mode_is_off_during_the_init_and_on_after() {
-    let world = World::new();
-    let bare = world.dir("bare", false);
-    let mut nick = world.spawn_kitty(&world.root, &[("FAKE_INIT_MODE", "create")]);
-    press_create(&mut nick, &bare);
-    nick.wait_for("Criar a configuração? (s/N)");
-    nick.send("s\r");
-    nick.wait_for("Pressione Enter para voltar ao nick.");
-    nick.send(ENTER);
-    nick.wait_for(&format!("Projeto cadastrado: bare ({}).", bare.display()));
-    nick.send("q");
-    assert_eq!(nick.wait_exit(), Some(0));
-    let raw = nick.raw();
-    assert_in_order(
-        &raw,
-        0,
-        &[
-            KITTY_ON,
-            KITTY_OFF,
-            "init falso: configuração criada",
-            KITTY_ON,
-            KITTY_OFF,
-        ],
-    );
-    assert_eq!(raw.matches(KITTY_QUERY).count(), 1, "asked once: {raw:?}");
-    assert_restored_at_the_end(&raw);
-}
-
 // ---- adding through the TUI ----
 
 #[test]
@@ -459,118 +395,138 @@ fn press_create(nick: &mut common::Nick, dir: &Path) {
     nick.send(ENTER);
 }
 
+/// The index of the field of `name` in the form (the order of the registry).
+fn field(name: &str) -> usize {
+    nick::config::NICK_KEYS
+        .iter()
+        .position(|key| key.name == name)
+        .unwrap()
+}
+
+/// In the form with the focus on its first field: goes to the field of `name`, types `text` and
+/// goes to Salvar (↓ past the last field) and presses it.
+fn fill_and_save(nick: &mut common::Nick, name: &str, text: &str) {
+    nick.send(&DOWN.repeat(field(name)));
+    nick.send(text);
+    nick.wait_for(text);
+    let to_save = nick::config::NICK_KEYS.len() - field(name);
+    nick.send(&DOWN.repeat(to_save));
+    nick.send(ENTER);
+}
+
+/// NS-82: "Criar configuração" opens the form; Salvar writes the files of the old bin/nick-init
+/// (the nick.conf equal to the one captured from it, with the JIRA_URL typed) and registers.
 #[test]
-fn the_button_runs_the_init_in_the_project_and_registers_it() {
+fn the_form_creates_the_config_and_registers_the_project() {
     let world = World::new();
     let bare = world.dir("bare", false);
-    let mut nick = world.spawn(&world.root, &[("FAKE_INIT_MODE", "create")]);
+    let mut nick = world.spawn(&world.root, &[]);
     press_create(&mut nick, &bare);
-    // The TUI is suspended: the init runs on the normal screen, with a cooked terminal (the
-    // fake init reads a line; in raw mode the Enter would never end it).
-    nick.wait_for("Criar a configuração? (s/N)");
-    assert!(!nick.on_alternate_screen());
-    assert!(nick.screen().contains(&format!(
-        "Rodando {} em {}...",
-        common::fake_init().display(),
-        bare.display()
-    )));
-    nick.send("s\r");
-    nick.wait_for("Pressione Enter para voltar ao nick.");
-    assert!(nick.screen().contains("init falso: configuração criada"));
-    assert_eq!(
-        fs::read_to_string(world.marker()).unwrap().trim_end(),
-        bare.display().to_string(),
-        "the init ran with the cwd at the project"
+    nick.wait_for(" Criar configuração ");
+    nick.wait_for("Estrutura do nick em .nick/:");
+    assert!(nick.on_alternate_screen(), "the form is in the TUI");
+    nick.keep_screen("NS-82: o formulário de criação da configuração");
+    fill_and_save(&mut nick, "JIRA_URL", "https://j/browse/");
+    nick.wait_for_flat(&format!("Projeto cadastrado: bare ({}).", bare.display()));
+    assert!(
+        nick.flat_screen().contains(&format!(
+            "Projeto criado em {} — edite antes de usar.",
+            bare.join(".nick/nick.conf").display()
+        )),
+        "{}",
+        nick.screen()
     );
-    assert!(!nick.on_alternate_screen(), "it waits for the Enter");
-    nick.send(ENTER);
-    nick.wait_for(&format!("Projeto cadastrado: bare ({}).", bare.display()));
-    assert!(nick.on_alternate_screen(), "the TUI is back");
-    assert_eq!(nick.raw().matches(ALT_ON).count(), 2);
+    assert_eq!(
+        fs::read_to_string(bare.join(".nick/nick.conf")).unwrap(),
+        include_str!("fixtures/config/nick.conf.jira_url")
+    );
+    assert_eq!(
+        fs::read_to_string(bare.join(".nick/.gitignore")).unwrap(),
+        "*\n!.gitignore\n!nick.conf\n"
+    );
+    assert!(bare.join(".nick/troca").is_dir());
+    assert!(bare.join(".nick/docs").is_dir());
     assert_eq!(world.stored(), [bare]);
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
     assert_restored_at_the_end(&nick.raw());
 }
 
-fn assert_init_failure(mode: &str, message: &str) {
+/// NS-82: `c` on a project with its config opens the edit; Salvar changes only the line of the
+/// field changed.
+#[test]
+fn c_on_a_project_edits_one_key() {
     let world = World::new();
-    let bare = world.dir("bare", false);
-    let mut nick = world.spawn(&world.root, &[("FAKE_INIT_MODE", mode)]);
-    press_create(&mut nick, &bare);
-    nick.wait_for("Pressione Enter para voltar ao nick.");
-    assert!(world.marker().is_file(), "{mode}: the init ran");
-    nick.send(ENTER);
-    nick.wait_for(message);
-    assert!(nick.on_alternate_screen());
-    assert_eq!(world.stored(), Vec::<std::path::PathBuf>::new(), "{mode}");
-    assert!(!bare.join(".nick/nick.conf").exists());
-    nick.send(ESC);
-    // The help of the module, and not a text of the tree (visible behind the alert): an ESC
-    // sent together with the next key would be read as Alt+key (NS-32).
-    nick.wait_for_flat("a adicionar projeto");
+    let before = nick::config::skeleton(&[]);
+    let proj = world.dir("proj", false);
+    fs::create_dir_all(proj.join(".nick")).unwrap();
+    fs::write(proj.join(".nick/nick.conf"), &before).unwrap();
+    world.register(&proj);
+    let mut nick = world.spawn(&world.root, &[]);
+    open_projects(&mut nick);
+    nick.select("proj");
+    nick.wait_for_flat("c configuração");
+    nick.send("c");
+    nick.wait_for(" Editar configuração ");
+    fill_and_save(&mut nick, "JIRA_URL", "https://e/browse/");
+    nick.wait_for_flat("Configuração salva em");
+    assert_eq!(
+        fs::read(proj.join(".nick/nick.conf")).unwrap(),
+        nick::config::update(
+            before.as_bytes(),
+            &[("JIRA_URL", "https://e/browse/")],
+            false
+        )
+    );
     nick.send("q");
-    assert_eq!(nick.wait_exit(), Some(0), "{mode}");
-}
-
-#[test]
-fn an_init_that_exits_with_0_without_config_registers_nothing() {
-    assert_init_failure("zero", "sem criar a configuração");
-}
-
-#[test]
-fn an_init_that_fails_registers_nothing() {
-    assert_init_failure(
-        "fail",
-        "O nick-init falhou (código 1). Nada foi cadastrado.",
-    );
-}
-
-#[test]
-fn an_init_killed_by_a_signal_registers_nothing() {
-    assert_init_failure(
-        "signal",
-        "O nick-init foi interrompido. Nada foi cadastrado.",
-    );
-}
-
-/// Ctrl+C while the init runs (the natural way to cancel it) reaches the whole foreground
-/// group, the nick included, since the TUI is suspended out of raw mode. The nick ignores it
-/// while the init runs and while it waits for the Enter (review NS-31, P1): only the init dies,
-/// and the alert says so.
-#[test]
-fn ctrl_c_during_the_init_only_interrupts_the_init() {
-    let world = World::new();
-    let bare = world.dir("bare", false);
-    let mut nick = world.spawn(&world.root, &[("FAKE_INIT_MODE", "create")]);
-    press_create(&mut nick, &bare);
-    nick.wait_for("Criar a configuração? (s/N)");
-    nick.send("\x03");
-    nick.wait_for("Pressione Enter para voltar ao nick.");
-    // Ctrl+C on the Enter prompt is ignored too: the nick keeps waiting.
-    nick.send("\x03");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(!nick.on_alternate_screen(), "still waiting for the Enter");
-    nick.send(ENTER);
-    nick.wait_for("O nick-init foi interrompido. Nada foi cadastrado.");
-    assert!(nick.on_alternate_screen(), "the TUI is back");
-    assert_eq!(world.stored(), Vec::<std::path::PathBuf>::new());
-    assert!(!bare.join(".nick/nick.conf").exists());
-    // Back in raw mode, Ctrl+C is a key again and quits (plan D9).
-    nick.send("\x03");
     assert_eq!(nick.wait_exit(), Some(0));
-    assert_restored_at_the_end(&nick.raw());
 }
 
+/// NS-82: a nick.conf without some keys is red on the node of the project; `c` opens the update,
+/// Salvar appends the keys and the red goes.
 #[test]
-fn the_init_only_runs_from_the_button() {
+fn a_config_without_keys_is_red_and_the_update_solves_it() {
+    let world = World::new();
+    let before = "STACK_DESCRIPTION=\"x\"\n";
+    let proj = world.dir("proj", false);
+    fs::create_dir_all(proj.join(".nick")).unwrap();
+    fs::write(proj.join(".nick/nick.conf"), before).unwrap();
+    world.register(&proj);
+    let mut nick = world.spawn(&world.root, &[]);
+    open_projects(&mut nick);
+    nick.wait_for("atualizar configuração");
+    nick.select("proj");
+    nick.wait_for_flat("Configuração desatualizada: faltam");
+    nick.keep_screen("NS-82: projeto com nick.conf sem chaves, em vermelho");
+    nick.send("c");
+    nick.wait_for(" Atualizar configuração ");
+    nick.keep_screen("NS-82: o formulário de atualização com as chaves que faltam");
+    // Salvar with no field changed: ↑ twice from the first field (Cancelar, then Salvar).
+    nick.send(UP);
+    nick.send(UP);
+    nick.send(ENTER);
+    nick.wait_for_flat("Configuração salva em");
+    nick.wait_screen("the red is gone", |screen| {
+        !screen.contents().contains("atualizar configuração")
+    });
+    assert_eq!(
+        fs::read(proj.join(".nick/nick.conf")).unwrap(),
+        nick::config::update(before.as_bytes(), &[], true)
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// The config is only written by Salvar: Esc on the alert and its Cancelar create nothing.
+#[test]
+fn the_config_is_only_created_from_the_form() {
     let world = World::new();
     let bare = world.dir("bare", false);
     fs::write(bare.join("README.md"), "# bare\n").unwrap();
     fs::create_dir_all(bare.join("src")).unwrap();
     fs::write(bare.join("src/main.rs"), "fn main() {}\n").unwrap();
     let before = common::snapshot(&bare);
-    let mut nick = world.spawn(&world.root, &[("FAKE_INIT_MODE", "create")]);
+    let mut nick = world.spawn(&world.root, &[]);
     open_projects(&mut nick);
     add(&mut nick, &bare);
     nick.wait_for("Esta pasta não tem a configuração do nick.");
@@ -585,39 +541,12 @@ fn the_init_only_runs_from_the_button() {
     nick.wait_for("Nenhum projeto cadastrado");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
-    assert!(!world.marker().exists(), "the init never ran");
     assert_eq!(
         common::snapshot(&bare),
         before,
         "no file created in the project"
     );
     assert_eq!(world.stored(), Vec::<std::path::PathBuf>::new());
-}
-
-#[test]
-fn a_missing_init_shows_the_path_and_the_tui_goes_on() {
-    let world = World::new();
-    let bare = world.dir("bare", false);
-    let missing = world.root.join("nao/existe/nick-init");
-    let missing_text = missing.display().to_string();
-    let mut nick = world.spawn(&world.root, &[("NICK_INIT_BIN", missing_text.as_str())]);
-    press_create(&mut nick, &bare);
-    nick.wait_for("Não encontrei o bin/nick-init em");
-    let flat = nick.flat_screen();
-    assert!(
-        flat.contains(&format!(
-            "Não encontrei o bin/nick-init em {missing_text}. Nada foi feito."
-        )),
-        "{}",
-        nick.screen()
-    );
-    nick.send(ESC);
-    // The help of the module, and not a text of the tree (visible behind the alert): an ESC
-    // sent together with the next key would be read as Alt+key (NS-32).
-    nick.wait_for_flat("a adicionar projeto");
-    nick.send("q");
-    assert_eq!(nick.wait_exit(), Some(0));
-    assert!(!world.marker().exists());
 }
 
 // ---- removing and availability ----

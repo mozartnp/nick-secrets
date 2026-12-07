@@ -1,82 +1,165 @@
 //! The project config of the nick (`.nick/nick.conf` in the cwd of the project), read in Rust
-//! (NS-77).
+//! (NS-77): the registry of the keys, the reader, and, since the NS-82 (the end of bin/nick-init
+//! and of lib/config/), what is written there, pure: the skeleton of a new config (`skeleton`),
+//! the rule of an answer of the form (`answer`) and the change of the lines of an existing one
+//! (`locate`, `update`). The file is written only by docs.rs.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// One key of the nick config: its name, the default the skeleton writes and the missing-key
-/// warning suggests, and the key-specific text of the warnings (empty when it has none).
+/// warning suggests, the key-specific text of the warnings (empty when it has none) and, since
+/// the NS-82 (the end of lib/config/keys.sh), the comment of the skeleton and the label of its
+/// field in the form of the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key {
     pub name: &'static str,
     pub default: &'static str,
     pub note: &'static str,
+    /// The comment above the key in the skeleton, without the `# ` of each line (`skeleton` adds
+    /// it). Copied byte by byte from the keys.sh of before the NS-82; no line ends in a space, a
+    /// tab or a CR (the text hooks of the target team).
+    pub comment: &'static str,
+    /// The label of its field in the form (PT-BR): the form shows `<label> (<KEY>)`.
+    pub label: &'static str,
 }
 
-/// Every key of the nick config, in the order of the skeleton (lib/config/keys.sh, which keeps
-/// the skeleton comments and the init question until the R6; nick/tests/config_registry.rs
-/// guards that both have the same names, defaults and notes, in the same order). A toggle key
-/// ends in _ENABLED (`is_toggle`) and defaults to "false" ("true" only TDD_ENABLED); a text key
-/// defaults to "". Only two keys have a note, each because the generic text would mislead:
+/// Every key of the nick config, in the order of the skeleton: the one registry of the keys since
+/// the NS-82 (until then lib/config/keys.sh had them too, with the skeleton comments, and
+/// nick/tests/config_registry.rs guarded both). A new key goes in here only, with its name,
+/// default, note, comment and label; the skeleton, the form and the warnings come from it. A
+/// toggle key ends in _ENABLED (`is_toggle`) and defaults to "false" ("true" only TDD_ENABLED); a
+/// text key defaults to "". Only two keys have a note, each because the generic text would mislead:
 /// PRODUCTION_ENABLED (its off default removes a PO question) and TDD_ENABLED (on by default).
 pub const NICK_KEYS: &[Key] = &[
     Key {
         name: "STACK_DESCRIPTION",
         default: "",
         note: "",
+        comment: r#"STACK_DESCRIPTION: stack técnica usada no prompt do Tech Leader/Desenvolvimento
+(texto livre, sem ponto final no fim — o template já adiciona).
+Exemplo: STACK_DESCRIPTION="Django avançado, django-tenants, Django ORM, PostgreSQL, pytest e TDD""#,
+        label: "Stack técnica",
     },
     Key {
         name: "SENTRY_ENABLED",
         default: "false",
         note: "",
+        comment: r#"SENTRY_ENABLED: "true" se esse projeto usa Sentry — a opção "PO - Criar ticket a partir
+do Sentry" aparece no menu principal (o PO busca o issue pelo MCP do Sentry do .mcp.json
+do projeto alvo), e os prompts de PO e Tech Leader passam a mencionar links de erro
+externo. Padrão é opt-in: vazio ou "false" esconde a opção e tira a menção dos prompts."#,
+        label: "Usa Sentry",
     },
     Key {
         name: "PERMISSION_ENABLED",
         default: "false",
         note: "",
+        comment: r#"PERMISSION_ENABLED: "true" se esse projeto tem um sistema de permissões — o PO passa a
+avaliar, pra cada pedido, se será necessário adicionar uma nova permissão. Padrão é
+opt-in: vazio ou "false" tira essa pergunta do prompt do PO."#,
+        label: "Tem sistema de permissões",
     },
     Key {
         name: "JIRA_ENABLED",
         default: "false",
         note: "",
+        comment: r#"JIRA_ENABLED: "true" se esse projeto tem o MCP do Jira configurado (.mcp.json do
+projeto alvo) — só então a opção "PO - Criar ticket a partir do Jira" aparece no menu
+principal. Padrão é opt-in: vazio ou "false" esconde a opção do menu."#,
+        label: "Tem o MCP do Jira",
     },
     Key {
         name: "JIRA_URL",
         default: "",
         note: "",
+        comment: r#"JIRA_URL: base dos links do Jira (ex: https://empresa.atlassian.net/jira/browse/). O nick
+monta o link de cada ticket e épico com ID do Jira como base + ID e o mostra no painel e
+nos formulários das etapas. Guardada exatamente como digitada. Vazio: sem link."#,
+        label: "URL base dos links do Jira",
     },
     Key {
         name: "PRODUCTION_ENABLED",
         default: "false",
         note: "a pergunta de impacto em produção está desligada no prompt do PO. Use \"true\" \
                para ligá-la ou \"false\" para mantê-la desligada.",
+        comment: r#"PRODUCTION_ENABLED: "true" se esse projeto já está em produção — o PO passa a avaliar,
+pra cada pedido, se existe impacto em produção. Padrão é opt-in: vazio ou "false" tira
+essa pergunta do prompt do PO. Ligue ("true") quando o projeto entrar em produção."#,
+        label: "Está em produção",
     },
     Key {
         name: "TDD_ENABLED",
         default: "true",
         note: "a metodologia TDD continua ligada nos prompts de Tech Leader, Desenvolvimento e \
                Review. Use \"false\" só em projeto sem testes automatizados.",
+        comment: r#"TDD_ENABLED: "true" mantém a metodologia TDD nos prompts de Tech Leader, Desenvolvimento
+e Review. Use "false" só em projeto sem testes automatizados (ex: site em HTML estático):
+o plano passa a dizer como cada critério de aceite será verificado, e a suíte só roda se
+existir. Ao contrário das outras chaves *_ENABLED, vazio ou valor inválido mantêm a TDD
+ligada — só "false" desliga."#,
+        label: "Metodologia TDD",
     },
     Key {
         name: "JAIL_ENABLED",
         default: "false",
         note: "",
+        comment: r#"JAIL_ENABLED: "true" roda o claude de todas as etapas dentro do sandbox ai-jail: escrita
+só no diretório do projeto, o resto do sistema somente leitura e ~/.ssh, ~/.gnupg, ~/.aws
+e dados de navegador escondidos. Precisa do ai-jail e, no Linux, do bubblewrap (bwrap),
+instalados por você — veja a seção "Requisitos da jail (opcional)" do INSTALL.md (o nick
+avisa ao abrir se falta algo) e a seção "Sandbox (ai-jail)" do README. Se ligada e a jail
+não funcionar nesta máquina, o nick não abre o agente e mostra o erro. A rede da jail é
+filtrada, e ela libera os MCPs remotos: mcp.atlassian.com quando JIRA_ENABLED="true" e
+mcp.sentry.dev quando SENTRY_ENABLED="true". Padrão é opt-in: vazio ou "false" roda o
+claude direto, como antes."#,
+        label: "Rodar o agente na jail (ai-jail)",
     },
     Key {
         name: "JAIL_CLIPBOARD",
         default: "",
         note: "",
+        comment: r#"JAIL_CLIPBOARD: só vale com JAIL_ENABLED="true". Quanto do terminal e do clipboard a jail
+libera; o nick mostra o nível a cada execução:
+  "restrito": não dá pra copiar de dentro do claude;
+  "medio" (ou vazio, o padrão): copia (--terminal-passthrough do ai-jail), mas o agente
+  pode escrever no seu clipboard e mandar sequências de controle ao terminal;
+  "brando": copia e o Ctrl+V do claude cola (--terminal-passthrough --display), mas o
+  agente pode LER o seu clipboard (senhas, tokens) e abrir janelas na sua tela.
+Nos três, cole com o botão direito → Colar. Outro valor faz o nick recusar o agente com erro.
+Veja a seção "Sandbox (ai-jail)" do README."#,
+        label: "Clipboard na jail (restrito, medio ou brando)",
     },
     Key {
         name: "JAIL_FORWARD_PORTS",
         default: "",
         note: "",
+        comment: r#"JAIL_FORWARD_PORTS: só vale com JAIL_ENABLED="true". Portas de localhost da sua máquina
+que o claude alcança de dentro da jail (--forward-port do ai-jail), separadas por espaço —
+ex: o PostgreSQL do Docker que os testes usam. Exemplo:
+  JAIL_FORWARD_PORTS="54320 6379"
+Cada porta liberada dá ao agente acesso total ao serviço dela. Este arquivo é commitado
+com o projeto, então o time inteiro herda a lista. Vazio: nenhuma porta (o localhost da
+máquina fica inalcançável). Outro formato faz o nick recusar o agente com erro. Veja a seção
+"Sandbox (ai-jail)" do README."#,
+        label: "Portas liberadas na jail",
     },
     Key {
         name: "JAIL_ALLOW_HOSTS",
         default: "",
         note: "",
+        comment: r#"JAIL_ALLOW_HOSTS: só vale com JAIL_ENABLED="true". Hosts que o claude alcança de dentro
+da jail (--allow-host do ai-jail), separados por espaço — ex: a documentação da stack do
+projeto. Exemplo:
+  JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"
+Cada host libera também os subdomínios dele. Já são liberados os hosts dos MCPs ligados
+acima e os da lista padrão do nick (nick/src/jail/allow_hosts.txt, com a documentação
+do Claude, de Python, Django etc.), embutida no binário: mudá-la exige recompilar (make
+install); esta chave não. Este arquivo é commitado com o projeto, então o time
+inteiro herda a lista. Vazio: nenhum host além desses. Outro formato (com https://, porta
+ou caminho) faz o nick recusar o agente com erro. Veja a seção "Sandbox (ai-jail)" do README."#,
+        label: "Hosts liberados na jail",
     },
 ];
 
@@ -122,8 +205,37 @@ pub struct Loaded {
 /// pt_BR.UTF-8 have the same ones), with its fallback: a line that is not valid multibyte text
 /// is matched byte by byte, where only ASCII spaces and controls count.
 pub fn load(path: &[u8], bytes: &[u8]) -> Loaded {
+    scan(path, bytes).0
+}
+
+/// The lines of one key in a config file (`locate`): the index (from 0, in the lines split at
+/// `\n`) of its last accepted line, the one whose value counts, and of its last malformed line,
+/// the one with the format warning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyLines {
+    pub valid: Option<usize>,
+    pub malformed: Option<usize>,
+}
+
+/// Where the keys are in a config file (NS-82): the lines of each key, in the order of
+/// `NICK_KEYS`, and the missing keys (never seen: no accepted line and no malformed one), in the
+/// order of the registry, the keys of the missing-key warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub lines: Vec<KeyLines>,
+    pub missing: Vec<&'static str>,
+}
+
+/// The `Layout` of the bytes of a config file, by the same code that `load` matches a line with a
+/// key (`scan`), so both always agree.
+pub fn locate(bytes: &[u8]) -> Layout {
+    scan(b"", bytes).1
+}
+
+/// The reading of `load` (see it), which also gives where each key is (`locate`).
+fn scan(path: &[u8], bytes: &[u8]) -> (Loaded, Layout) {
     let mut values: Vec<Option<Vec<u8>>> = vec![None; NICK_KEYS.len()];
-    let mut seen = vec![false; NICK_KEYS.len()];
+    let mut lines = vec![KeyLines::default(); NICK_KEYS.len()];
     let mut warnings = Vec::new();
     for (index, raw) in read_lines(bytes).iter().enumerate() {
         let location = [path, b":", (index + 1).to_string().as_bytes()].concat();
@@ -132,17 +244,18 @@ pub fn load(path: &[u8], bytes: &[u8]) -> Loaded {
         'keys: for (i, key) in NICK_KEYS.iter().enumerate() {
             let name = key.name.as_bytes();
             if let Some(rest) = line.strip_prefix(name).and_then(|r| r.strip_prefix(b"=")) {
-                seen[i] = true;
                 if let Some(value) = quoted(rest) {
                     if is_toggle(key.name) && !matches!(value, b"true" | b"false" | b"") {
                         warn_invalid_toggle(&mut warnings, &location, key, &text.sanitize(value));
                     }
                     values[i] = Some(value.to_vec());
+                    lines[i].valid = Some(index);
                     break 'keys;
                 }
+                lines[i].malformed = Some(index);
                 warn_malformed_line(&mut warnings, &location, key.name);
             } else if text.near_form(line, name) {
-                seen[i] = true;
+                lines[i].malformed = Some(index);
                 warn_malformed_line(&mut warnings, &location, key.name);
                 break 'keys;
             }
@@ -150,21 +263,80 @@ pub fn load(path: &[u8], bytes: &[u8]) -> Loaded {
     }
     let missing: Vec<&Key> = NICK_KEYS
         .iter()
-        .zip(&seen)
-        .filter(|(_, seen)| !**seen)
+        .zip(&lines)
+        .filter(|(_, lines)| lines.valid.is_none() && lines.malformed.is_none())
         .map(|(key, _)| key)
         .collect();
     if !missing.is_empty() {
         warn_missing_keys(&mut warnings, path, &missing);
     }
-    Loaded {
+    let layout = Layout {
+        missing: missing.iter().map(|key| key.name).collect(),
+        lines,
+    };
+    let loaded = Loaded {
         values: NICK_KEYS
             .iter()
             .zip(values)
             .filter_map(|(key, value)| Some((key.name, value?)))
             .collect(),
         warnings,
+    };
+    (loaded, layout)
+}
+
+/// The edition of a config file by lines (NS-82, A4: what the form saves in an existing nick.conf).
+/// For each `(KEY, value)` of `changes` (the fields the operator changed), the line that counts of
+/// the key (its last accepted line; without one, its last malformed line) becomes `KEY="<value>"`,
+/// keeping the `\r` of a CRLF line; a key with no line changes nothing here. With `add_missing`,
+/// each missing key (`locate`) is appended at the end, in the order of the registry, as in the
+/// skeleton: its comment and `KEY="<value>"` (the value of `changes`, or the default), with a `\n`
+/// before when the file doesn't end in one. Every other byte stays as it is: comments, unknown
+/// lines, the duplicates that don't count, the NUL bytes. No change and nothing to add gives the
+/// same bytes.
+pub fn update(bytes: &[u8], changes: &[(&str, &str)], add_missing: bool) -> Vec<u8> {
+    let layout = locate(bytes);
+    let value_of = |name: &str| {
+        changes
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+    };
+    let mut replaced: Vec<(usize, &Key, &str)> = Vec::new();
+    for (key, lines) in NICK_KEYS.iter().zip(&layout.lines) {
+        if let (Some(value), Some(line)) = (value_of(key.name), lines.valid.or(lines.malformed)) {
+            replaced.push((line, key, value));
+        }
     }
+    let mut out = Vec::with_capacity(bytes.len());
+    for (index, line) in bytes.split(|b| *b == b'\n').enumerate() {
+        if index > 0 {
+            out.push(b'\n');
+        }
+        match replaced.iter().find(|(at, _, _)| *at == index) {
+            Some((_, key, value)) => {
+                out.extend_from_slice(format!("{}=\"{value}\"", key.name).as_bytes());
+                if line.ends_with(b"\r") {
+                    out.push(b'\r');
+                }
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    if add_missing && !layout.missing.is_empty() {
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        for key in NICK_KEYS
+            .iter()
+            .filter(|key| layout.missing.contains(&key.name))
+        {
+            let value = value_of(key.name).unwrap_or(key.default);
+            out.extend_from_slice(key_block(key, value).as_bytes());
+        }
+    }
+    out
 }
 
 /// The lines of `bytes` as `read -r` gives them (see `load`).
@@ -459,12 +631,73 @@ pub fn legacy_check(dir: &OsStr, exists: impl Fn(&Path) -> bool) -> Legacy {
     )
 }
 
+/// The skeleton of the config (the `config_print_skeleton nick` of the old lib/config/config.sh,
+/// NS-82): three header lines, then, for each key in the order of the registry, each line of its
+/// comment as `# <line>` (a blank one as `#`, with no space) and `KEY="<value>"`. The value is the
+/// one given in `values` (by name; the last one wins) or the default, literally: no expansion and
+/// no escape (checking it is `answer`'s job). LF, ending in `\n`, with no space at the end of a
+/// line: the text hooks of the target team (pre-commit) find nothing to fix.
+pub fn skeleton(values: &[(&str, &str)]) -> String {
+    let mut out = String::from(
+        "# Config do projeto pro nick. Preencha as variáveis abaixo e salve.\n\
+         # Não é executado: o nick lê só linhas CHAVE=\"valor\" (aspas duplas, sem aspas dentro \
+         do valor nem comentário no fim da linha) das chaves abaixo.\n\
+         # Mantenha todas as chaves abaixo, mesmo as que não usar (o nick avisa quando falta \
+         alguma). Nas chaves *_ENABLED, use só \"true\", \"false\" ou \"\".\n",
+    );
+    for key in NICK_KEYS {
+        let value = values
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == key.name)
+            .map_or(key.default, |(_, value)| value);
+        out.push_str(&key_block(key, value));
+    }
+    out
+}
+
+/// The block of a key in the skeleton: its comment (`# ` before each line, a blank one as `#`)
+/// and `KEY="<value>"`, each line with its `\n`. Also what `update` appends for a missing key.
+fn key_block(key: &Key, value: &str) -> String {
+    let mut out = String::new();
+    for line in key.comment.split('\n') {
+        if line.is_empty() {
+            out.push_str("#\n");
+        } else {
+            out.push_str(&format!("# {line}\n"));
+        }
+    }
+    out.push_str(&format!("{}=\"{value}\"\n", key.name));
+    out
+}
+
+/// The refusal of an answer of the form (the text of the old `config_init`, which never echoes
+/// the value).
+pub const ANSWER_REFUSAL: &str = "Erro: a resposta não pode ter aspas duplas (\") nem caracteres \
+                                  de controle. Tente de novo.";
+
+/// An answer of a text field of the form (NS-82, D4: the rule of the old `config_init`): trimmed
+/// at both ends of space, tab and `\n` only (the default IFS of `read`), then refused when it has
+/// a `"` (the reader takes no quote inside a value) or a control character of the [[:cntrl:]] of
+/// a UTF-8 locale (`is_utf8_cntrl`, as decided in the NS-77, whatever the locale). An accent is
+/// accepted.
+pub fn answer(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim_matches([' ', '\t', '\n']);
+    if trimmed
+        .chars()
+        .any(|c| c == '"' || is_utf8_cntrl(u32::from(c)))
+    {
+        return Err(ANSWER_REFUSAL);
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The keys of lib/config/keys.sh, in its order (the order of the skeleton, of the
-    /// missing-key warning and of the bridge output).
+    /// The keys, in the order of the skeleton and of the missing-key warning (the order of the
+    /// old lib/config/keys.sh and of its bridge output, until the NS-82).
     #[test]
     fn the_registry_has_the_eleven_keys_in_the_order_of_keys_sh() {
         let names: Vec<&str> = NICK_KEYS.iter().map(|key| key.name).collect();
@@ -543,6 +776,55 @@ mod tests {
                 _ => "",
             };
             assert_eq!(key.note, expected, "{}", key.name);
+        }
+    }
+
+    /// NS-82 (D6): every comment is not empty and no line of it ends in a space, a tab or a CR,
+    /// so the skeleton stays clean for the text hooks of the target team (trailing-whitespace,
+    /// mixed-line-ending); the rule of config_register_key, now on the registry.
+    #[test]
+    fn every_comment_is_not_empty_and_has_no_trailing_space() {
+        for key in NICK_KEYS {
+            assert!(!key.comment.is_empty(), "{}", key.name);
+            for line in key.comment.split('\n') {
+                assert!(!line.ends_with([' ', '\t', '\r']), "{}: {line:?}", key.name);
+            }
+            // The comment names its key first, as every comment of the skeleton did.
+            assert!(
+                key.comment.starts_with(&format!("{}: ", key.name)),
+                "{}",
+                key.name
+            );
+        }
+    }
+
+    /// NS-82 (D6: "a toggle key has no init question" became "every key has a label"): the
+    /// labels of the form, literally, in the order of the registry.
+    #[test]
+    fn every_key_has_the_label_of_the_plan() {
+        let labels: Vec<(&str, &str)> = NICK_KEYS.iter().map(|k| (k.name, k.label)).collect();
+        assert_eq!(
+            labels,
+            [
+                ("STACK_DESCRIPTION", "Stack técnica"),
+                ("SENTRY_ENABLED", "Usa Sentry"),
+                ("PERMISSION_ENABLED", "Tem sistema de permissões"),
+                ("JIRA_ENABLED", "Tem o MCP do Jira"),
+                ("JIRA_URL", "URL base dos links do Jira"),
+                ("PRODUCTION_ENABLED", "Está em produção"),
+                ("TDD_ENABLED", "Metodologia TDD"),
+                ("JAIL_ENABLED", "Rodar o agente na jail (ai-jail)"),
+                (
+                    "JAIL_CLIPBOARD",
+                    "Clipboard na jail (restrito, medio ou brando)"
+                ),
+                ("JAIL_FORWARD_PORTS", "Portas liberadas na jail"),
+                ("JAIL_ALLOW_HOSTS", "Hosts liberados na jail"),
+            ]
+        );
+        for key in NICK_KEYS {
+            assert_eq!(key.label.trim(), key.label, "{}", key.name);
+            assert!(!key.label.is_empty(), "{}", key.name);
         }
     }
 
@@ -1267,5 +1549,279 @@ mod reader_tests {
             panic!("an error");
         };
         assert!(message.windows(4).any(|w| w == b"/p\xff/"));
+    }
+}
+
+/// The skeleton and the answers of the form (NS-82): the `config_print_skeleton nick` and the
+/// rule of the answers of `config_init` of the old lib/config/config.sh, against the files the
+/// old bin/nick-init wrote (captured in nick/tests/fixtures/config/, the oracle after the bash).
+#[cfg(test)]
+mod skeleton_tests {
+    use super::*;
+
+    /// The nick.conf of the bin/nick-init with stdin empty (every default).
+    const DEFAULTS: &str = include_str!("../tests/fixtures/config/nick.conf");
+    /// The same, answering `https://j/browse/` to the question of the JIRA_URL.
+    const JIRA_URL: &str = include_str!("../tests/fixtures/config/nick.conf.jira_url");
+
+    #[test]
+    fn without_values_the_skeleton_is_the_one_of_bash() {
+        assert_eq!(skeleton(&[]), DEFAULTS);
+    }
+
+    #[test]
+    fn with_the_jira_url_the_skeleton_is_the_one_of_bash() {
+        assert_eq!(skeleton(&[("JIRA_URL", "https://j/browse/")]), JIRA_URL);
+    }
+
+    /// Values in two keys, in any order: only their lines change, with the value literal (no
+    /// expansion, no escape).
+    #[test]
+    fn only_the_lines_of_the_keys_given_change_with_the_value_literal() {
+        let value = "$HOME \\ ` = ação";
+        for values in [
+            [("STACK_DESCRIPTION", value), ("JAIL_ENABLED", "true")],
+            [("JAIL_ENABLED", "true"), ("STACK_DESCRIPTION", value)],
+        ] {
+            let expected = DEFAULTS
+                .replace(
+                    "\nSTACK_DESCRIPTION=\"\"\n",
+                    &format!("\nSTACK_DESCRIPTION=\"{value}\"\n"),
+                )
+                .replace("\nJAIL_ENABLED=\"false\"\n", "\nJAIL_ENABLED=\"true\"\n");
+            assert_ne!(expected, DEFAULTS);
+            assert_eq!(skeleton(&values), expected);
+        }
+    }
+
+    /// The text hooks of the target team: no space at the end of a line, LF, a final \n, no
+    /// shebang; and a blank line of a comment is a bare `#`.
+    #[test]
+    fn the_skeleton_is_clean_for_the_text_hooks() {
+        let text = skeleton(&[]);
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains('\r'));
+        assert!(!text.starts_with("#!"));
+        for line in text.lines() {
+            assert!(!line.ends_with([' ', '\t']), "{line:?}");
+            assert!(line.starts_with('#') || line.contains("=\""), "{line:?}");
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.contains("=\"") && !l.starts_with('#'))
+                .count(),
+            NICK_KEYS.len()
+        );
+    }
+
+    /// The skeleton is read with no warning, each key with its default.
+    #[test]
+    fn the_skeleton_is_read_with_no_warning() {
+        let loaded = load(b"/x", skeleton(&[]).as_bytes());
+        assert_eq!(String::from_utf8(loaded.warnings).unwrap(), "");
+        assert_eq!(loaded.values.len(), NICK_KEYS.len());
+    }
+
+    const REFUSAL: &str = "Erro: a resposta não pode ter aspas duplas (\") nem caracteres de \
+                           controle. Tente de novo.";
+
+    /// The rule of the answers (D4): trimmed of space, tab and \n at both ends (the IFS of
+    /// `read`); a quote or a control character (the [[:cntrl:]] of a UTF-8 locale) refused with
+    /// the text of before; an accent, `$`, `\` and an empty answer accepted.
+    #[test]
+    fn the_answers_follow_the_rule_of_the_init() {
+        for (raw, expected) in [
+            ("https://j/browse/", "https://j/browse/"),
+            ("  \t https://j/ \t\n", "https://j/"),
+            ("a b", "a b"),
+            ("", ""),
+            ("  ", ""),
+            ("ação $HOME \\ `x` =", "ação $HOME \\ `x` ="),
+            // Only space, tab and \n are trimmed: a no-break space is kept (not [[:cntrl:]]).
+            ("\u{a0}x\u{a0}", "\u{a0}x\u{a0}"),
+        ] {
+            assert_eq!(answer(raw), Ok(expected.to_string()), "{raw:?}");
+        }
+        for raw in [
+            "a\"b",
+            "\"",
+            "a\u{1b}[31mb",
+            "a\u{7f}",
+            "a\u{85}b",
+            "a\u{9b}b",
+            "a\tb",
+            "a\rb",
+            "x\r",
+            "a\u{2028}b",
+            "a\u{0}b",
+        ] {
+            assert_eq!(answer(raw), Err(REFUSAL), "{raw:?}");
+        }
+        assert_eq!(ANSWER_REFUSAL, REFUSAL);
+    }
+}
+
+/// The lines of each key and the missing keys (`locate`, NS-82), and the edition by lines
+/// (`update`, A4): what the form saves in an existing nick.conf.
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    /// A complete file: KEY="" for each key, but `except`, then `extra`.
+    fn file(except: &[&str], extra: &str) -> String {
+        let mut text: String = NICK_KEYS
+            .iter()
+            .filter(|key| !except.contains(&key.name))
+            .map(|key| format!("{}=\"\"\n", key.name))
+            .collect();
+        text.push_str(extra);
+        text
+    }
+
+    fn index(name: &str) -> usize {
+        NICK_KEYS.iter().position(|key| key.name == name).unwrap()
+    }
+
+    #[test]
+    fn locate_gives_the_last_accepted_and_the_last_malformed_line_of_each_key() {
+        let text = "# c\nJIRA_URL=\"a\"\nJIRA_URL=x\n  JIRA_URL=\"b\"\r\nJIRA_URL=y\nexport SENTRY_ENABLED=true\n";
+        let layout = locate(text.as_bytes());
+        assert_eq!(
+            layout.lines[index("JIRA_URL")],
+            KeyLines {
+                valid: Some(3),
+                malformed: Some(4)
+            }
+        );
+        assert_eq!(
+            layout.lines[index("SENTRY_ENABLED")],
+            KeyLines {
+                valid: None,
+                malformed: Some(5)
+            }
+        );
+        assert_eq!(layout.lines[index("TDD_ENABLED")], KeyLines::default());
+        // Missing: every key never seen, in the order of the registry (the same as the warning).
+        let missing: Vec<&str> = NICK_KEYS
+            .iter()
+            .map(|k| k.name)
+            .filter(|n| !["JIRA_URL", "SENTRY_ENABLED"].contains(n))
+            .collect();
+        assert_eq!(layout.missing, missing);
+    }
+
+    /// A commented line and a lookalike key are no line of the key: it is missing.
+    #[test]
+    fn locate_and_the_warning_agree_on_the_missing_keys() {
+        for text in [
+            file(&[], ""),
+            file(
+                &["JAIL_ENABLED"],
+                "# JAIL_ENABLED=\"true\"\nJAIL_ENABLED_X=\"1\"\n",
+            ),
+            file(&["TDD_ENABLED", "JIRA_URL"], "TDD_ENABLED=sim\n"),
+            String::new(),
+        ] {
+            let layout = locate(text.as_bytes());
+            let warnings = String::from_utf8(load(b"/f", text.as_bytes()).warnings).unwrap();
+            for key in NICK_KEYS {
+                let suggested = warnings.contains(&format!("\n  {}=\"", key.name));
+                assert_eq!(
+                    layout.missing.contains(&key.name),
+                    suggested,
+                    "{}: {text:?}",
+                    key.name
+                );
+            }
+        }
+        assert_eq!(locate(b"").missing.len(), NICK_KEYS.len());
+        assert_eq!(locate(file(&[], "").as_bytes()).missing, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn nothing_changed_and_nothing_missing_gives_the_same_bytes() {
+        let text = file(&[], "# fim\nOUTRA=\"x\"\r\n");
+        assert_eq!(update(text.as_bytes(), &[], false), text.as_bytes());
+        assert_eq!(update(text.as_bytes(), &[], true), text.as_bytes());
+    }
+
+    /// With duplicates only the last accepted line changes; the comments, the unknown lines and
+    /// the other duplicates stay byte by byte.
+    #[test]
+    fn a_change_replaces_only_the_line_that_counts() {
+        let text = "# Comentário do time\nJIRA_URL=\"a\"\nX=1\nJIRA_URL=\"b\"\nJIRA_URL=quebrada\n";
+        let out = update(text.as_bytes(), &[("JIRA_URL", "https://n/")], false);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "# Comentário do time\nJIRA_URL=\"a\"\nX=1\nJIRA_URL=\"https://n/\"\nJIRA_URL=quebrada\n"
+        );
+    }
+
+    #[test]
+    fn the_cr_of_crlf_is_kept_and_the_indentation_goes() {
+        let text = "A=1\r\n  TDD_ENABLED=\"true\"  \r\nB=2\r\n";
+        let out = update(text.as_bytes(), &[("TDD_ENABLED", "false")], false);
+        assert_eq!(out, b"A=1\r\nTDD_ENABLED=\"false\"\r\nB=2\r\n");
+    }
+
+    /// A key with only a malformed line: fixed only when its field changed.
+    #[test]
+    fn a_malformed_line_is_fixed_only_when_its_field_changed() {
+        let text = "JAIL_ENABLED=true\nexport JAIL_ENABLED=\"x\"\nZ=1\n";
+        assert_eq!(update(text.as_bytes(), &[], false), text.as_bytes());
+        let out = update(text.as_bytes(), &[("JAIL_ENABLED", "true")], false);
+        assert_eq!(out, b"JAIL_ENABLED=true\nJAIL_ENABLED=\"true\"\nZ=1\n");
+        // A valid line wins over a malformed one after it.
+        let text = "JAIL_ENABLED=\"false\"\nJAIL_ENABLED=true\n";
+        let out = update(text.as_bytes(), &[("JAIL_ENABLED", "true")], false);
+        assert_eq!(out, b"JAIL_ENABLED=\"true\"\nJAIL_ENABLED=true\n");
+    }
+
+    /// The missing keys go at the end, in the order of the registry, each with its comment and the
+    /// value of the field (or the default).
+    #[test]
+    fn the_missing_keys_are_appended_with_their_comment() {
+        let text = file(
+            &["JAIL_ALLOW_HOSTS", "STACK_DESCRIPTION", "TDD_ENABLED"],
+            "",
+        );
+        let out = update(text.as_bytes(), &[("JAIL_ALLOW_HOSTS", "a.b c.d")], true);
+        let key = |name: &str| NICK_KEYS[index(name)];
+        let expected = format!(
+            "{text}{}{}{}",
+            key_block(&key("STACK_DESCRIPTION"), ""),
+            key_block(&key("TDD_ENABLED"), "true"),
+            key_block(&key("JAIL_ALLOW_HOSTS"), "a.b c.d"),
+        );
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), expected);
+        // Read back: nothing missing, no warning.
+        assert_eq!(load(b"/f", &out).warnings, b"");
+        // Without add_missing, nothing is appended (a change of a missing key has no line).
+        assert_eq!(
+            update(text.as_bytes(), &[("JAIL_ALLOW_HOSTS", "x")], false),
+            text.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_final_line_break_gets_one_before_the_missing_keys() {
+        let text = file(&["JAIL_ALLOW_HOSTS"], "");
+        let text = text.trim_end_matches('\n');
+        let out = update(text.as_bytes(), &[], true);
+        let block = key_block(&NICK_KEYS[index("JAIL_ALLOW_HOSTS")], "");
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{text}\n{block}"));
+        // An empty file gets the blocks right away.
+        let out = String::from_utf8(update(b"", &[], true)).unwrap();
+        assert!(out.starts_with("# STACK_DESCRIPTION: "), "{out}");
+        assert_eq!(load(b"/f", out.as_bytes()).warnings, b"");
+    }
+
+    /// The last line without a line break changes too, still without one; the NUL bytes of the
+    /// other lines stay.
+    #[test]
+    fn the_last_line_without_a_break_and_the_nul_bytes() {
+        let text = b"A=\x001\nJIRA_URL=\"a\"";
+        let out = update(text, &[("JIRA_URL", "b")], false);
+        assert_eq!(out, b"A=\x001\nJIRA_URL=\"b\"");
     }
 }

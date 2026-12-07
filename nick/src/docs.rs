@@ -3,7 +3,9 @@
 //! at each call (nothing goes to the database, and their content is never read), the rename of
 //! the dir when the ID of the ticket is edited (`tickets::edit_id`) and, since the NS-81, the
 //! `.nick/` tree an agent needs when it opens (`prepare_nick_dir`, the old `config_dir_prepare` of
-//! bash). These are the only writes of the nick inside a project (a structural test checks that
+//! bash) and, since the NS-82, the creation and the save of the `.nick/nick.conf` of the config
+//! form (`create_config`, `update_config`: the old bin/nick-init, without the questions). These are
+//! the only writes of the nick inside a project (a structural test checks that
 //! only this file writes there). The rename uses `renameat2(RENAME_NOREPLACE)`: `rename(2)`
 //! silently replaces an empty directory at the destination, and the edition must never overwrite
 //! nor merge folders. The errors are the messages for the status bar, in PT-BR.
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 
-/// The dir of the nick in a project (bin/nick-init creates it).
+/// The dir of the nick in a project (`prepare_nick_dir` creates it; bin/nick-init until the NS-82).
 pub const NICK_DIR_NAME: &str = ".nick";
 /// The dir of the docs of the tickets, inside `NICK_DIR_NAME`.
 pub const DOCS_DIR_NAME: &str = "docs";
@@ -144,8 +146,9 @@ fn rename_with(
 const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
 
 /// Creates the `.nick/` tree of `project` before an agent opens (NS-81, C1: the
-/// `config_dir_prepare` of lib/config/config.sh, which `bin/nick-init` still runs until the R6;
-/// `nick/tests/config_registry.rs` compares both): `.nick/troca` and `.nick/docs` (both tried, as
+/// `config_dir_prepare` of the old lib/config/config.sh) and before the config is created (NS-82,
+/// `create_config`; the bin/nick-init ran the bash one until then, and
+/// `nick/tests/config_registry.rs` compared both): `.nick/troca` and `.nick/docs` (both tried, as
 /// `mkdir -p` does), then `.nick/.gitignore` only when it does not exist (`[ -e ]`, which follows a
 /// link: a broken one is written through, as the `>` of bash). An existing tree, an edited
 /// `.gitignore` and whatever troca/ and docs/ hold stay as they are. Any failure gives the message
@@ -166,6 +169,116 @@ pub fn prepare_nick_dir(project: &Path) -> Result<(), String> {
          {EXCHANGE_DIR_NAME}/ e {DOCS_DIR_NAME}/) em {}.",
         project.display()
     ))
+}
+
+/// The note of a creation that found a nick.conf there (NS-82, D3): nothing was written.
+pub fn exists_config_message(project: &Path) -> String {
+    format!(
+        "Já existe {}. Nada foi alterado.",
+        crate::projects::config_file(project).display()
+    )
+}
+
+/// What the bar says when the form saved nothing (NS-82): no field changed, no key missing.
+pub fn unchanged_config_message(project: &Path) -> String {
+    format!(
+        "Nada mudou em {}.",
+        crate::projects::config_file(project).display()
+    )
+}
+
+/// The failure to write the nick.conf (the text of the old `config_init`).
+fn write_config_error(project: &Path) -> String {
+    format!(
+        "Erro: não foi possível gravar {}.",
+        crate::projects::config_file(project).display()
+    )
+}
+
+/// Why `create_config` created nothing (NS-82): the config already there (D3: the form closes,
+/// and the project is registered when it was not), or a failure (it stays in the note). Each with
+/// its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateConfigError {
+    /// `exists_config_message`: nothing written nor completed.
+    Exists(String),
+    /// The error of the tree or of the write.
+    Failed(String),
+}
+
+/// A nick.conf created by `create_config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedConfig {
+    /// The warning of bash about the old `.nick.conf`, when the project has one (never read nor
+    /// touched).
+    pub legacy: Option<String>,
+}
+
+/// Creates the config of `project` (NS-82: the old `config_init` of bash, without its questions):
+/// when `.nick/nick.conf` is a file (`is_file`, which follows a link, as `[ -f ]`), nothing is
+/// written nor completed (D3: `CreateConfigError::Exists`); otherwise the `.nick/` tree
+/// (`prepare_nick_dir`, its error as it is), then `config::skeleton(values)` written with
+/// `fs::write`, which truncates and follows a link, as the `>` of bash. The paths of the messages
+/// are `project` as it comes (the physical one, the `getcwd` of bash).
+pub fn create_config(
+    project: &Path,
+    values: &[(&str, &str)],
+) -> Result<CreatedConfig, CreateConfigError> {
+    let file = crate::projects::config_file(project);
+    if file.is_file() {
+        return Err(CreateConfigError::Exists(exists_config_message(project)));
+    }
+    prepare_nick_dir(project).map_err(CreateConfigError::Failed)?;
+    std::fs::write(&file, crate::config::skeleton(values))
+        .map_err(|_| CreateConfigError::Failed(write_config_error(project)))?;
+    let legacy = project.join(crate::config::CWD_LEGACY_FILE_NAME);
+    Ok(CreatedConfig {
+        legacy: legacy.exists().then(|| {
+            format!(
+                "Aviso: o arquivo antigo {} não foi lido nem alterado — copie os valores dele \
+                 para {} e apague o antigo.",
+                legacy.display(),
+                file.display()
+            )
+        }),
+    })
+}
+
+/// What `update_config` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatedConfig {
+    /// The file was written.
+    Saved,
+    /// Nothing to change: nothing written (`unchanged_config_message`).
+    Unchanged,
+}
+
+/// Saves the form in the existing config of `project` (NS-82, A4): reads it again and, when its
+/// bytes are no longer `expected` (the ones the form opened with; a file gone or unreadable
+/// counts), writes nothing (`Err` with the refusal); otherwise `config::update` of the changes,
+/// written with `fs::write` only when it changed something.
+pub fn update_config(
+    project: &Path,
+    expected: &[u8],
+    changes: &[(&str, &str)],
+    add_missing: bool,
+) -> Result<UpdatedConfig, String> {
+    let file = crate::projects::config_file(project);
+    // The one read of the config out of the launcher (NS-82): the check of the form, exempt by
+    // name in the guard of tests/agent.rs (`is_config_check_of_docs`).
+    let current = std::fs::read(crate::projects::config_file(project)).ok();
+    if current.as_deref() != Some(expected) {
+        return Err(format!(
+            "O {} mudou desde que o formulário abriu. Nada foi gravado: abra de novo.",
+            file.display()
+        ));
+    }
+    let updated = crate::config::update(expected, changes, add_missing);
+    if updated == expected {
+        return Ok(UpdatedConfig::Unchanged);
+    }
+    std::fs::write(&file, updated).map_err(|_| write_config_error(project))?;
+    Ok(UpdatedConfig::Saved)
 }
 
 /// The inverse of a `rename` that moved the folder: `.nick/docs/<new>` back to
@@ -543,5 +656,390 @@ mod tests {
         let before = snapshot(&root);
         assert!(undo_rename(&root, "abcd1234", "NS-9").is_err());
         assert_eq!(snapshot(&root), before);
+    }
+}
+
+/// The creation and the edition of the nick.conf (NS-82: the old `config_init` of bash, without
+/// the questions, and the save of the form).
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use crate::projects::snapshot::snapshot;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+
+    const SKELETON_DEFAULTS: &str = include_str!("../tests/fixtures/config/nick.conf");
+    const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
+
+    fn empty_project() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap().join("p");
+        fs::create_dir_all(&root).unwrap();
+        (tmp, root)
+    }
+
+    fn conf(root: &Path) -> PathBuf {
+        root.join(".nick/nick.conf")
+    }
+
+    fn write_error(root: &Path) -> String {
+        format!("Erro: não foi possível gravar {}.", conf(root).display())
+    }
+
+    fn prepare_error(root: &Path) -> String {
+        format!(
+            "Erro: não foi possível criar a estrutura .nick/ (.gitignore, troca/ e docs/) em {}.",
+            root.display()
+        )
+    }
+
+    /// Whether this process writes in a read-only dir anyway (root): the case proves nothing.
+    fn writes_anyway(dir: &Path) -> bool {
+        fs::write(dir.join("probe"), "").is_ok_and(|()| {
+            fs::remove_file(dir.join("probe")).unwrap();
+            true
+        })
+    }
+
+    /// git without the global and the system config of the machine (a core.excludesFile that
+    /// ignores .nick/ would pass or fail the case for nothing), as the git_isolated of the bash.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The names agree (NS-82: moved from tests/test_gitignore.sh, which read them from the
+    /// config.sh): the config file is `<.nick>/nick.conf`, and the exception of the .gitignore is
+    /// its name.
+    #[test]
+    fn the_names_of_the_tree_and_of_the_config_agree() {
+        assert_eq!(
+            crate::config::CWD_FILE_NAME,
+            format!("{NICK_DIR_NAME}/nick.conf")
+        );
+        let name = Path::new(crate::config::CWD_FILE_NAME).file_name().unwrap();
+        assert_eq!(
+            GITIGNORE.lines().nth(2),
+            Some(format!("!{}", name.to_str().unwrap()).as_str())
+        );
+    }
+
+    /// With the real git (NS-82: moved from tests/test_gitignore.sh): in the tree the creation
+    /// makes, only .nick/.gitignore and .nick/nick.conf can be versioned (nothing of troca/ nor of
+    /// docs/), and `!docs/` and `!docs/**` open the docs, never the exchange.
+    #[test]
+    fn with_the_real_git_only_the_gitignore_and_the_config_are_versioned() {
+        let (_tmp, root) = empty_project();
+        git(&root, &["init", "-q"]);
+        assert_eq!(
+            create_config(&root, &[]),
+            Ok(CreatedConfig { legacy: None })
+        );
+        fs::create_dir_all(root.join(".nick/docs/SC-1")).unwrap();
+        fs::write(root.join(".nick/troca/prova.png"), "png").unwrap();
+        fs::write(root.join(".nick/docs/SC-1/plan.md"), "plano").unwrap();
+        let status = || git(&root, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(status(), "?? .nick/.gitignore\n?? .nick/nick.conf\n");
+        let mut gitignore = fs::read_to_string(root.join(".nick/.gitignore")).unwrap();
+        gitignore.push_str("!docs/\n!docs/**\n");
+        fs::write(root.join(".nick/.gitignore"), gitignore).unwrap();
+        let opened = status();
+        assert!(opened.contains("?? .nick/docs/SC-1/plan.md\n"), "{opened}");
+        assert!(!opened.contains("troca"), "{opened}");
+    }
+
+    #[test]
+    fn create_writes_the_tree_and_the_skeleton_in_an_empty_project() {
+        let (_tmp, root) = empty_project();
+        assert_eq!(
+            create_config(&root, &[]),
+            Ok(CreatedConfig { legacy: None })
+        );
+        assert_eq!(fs::read_to_string(conf(&root)).unwrap(), SKELETON_DEFAULTS);
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/.gitignore")).unwrap(),
+            GITIGNORE
+        );
+        assert!(root.join(".nick/troca").is_dir());
+        assert!(root.join(".nick/docs").is_dir());
+        // Exactly the tree: nothing out of .nick/, nothing else in it.
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&root), [".nick"]);
+        assert_eq!(
+            names(&root.join(".nick")),
+            [".gitignore", "docs", "nick.conf", "troca"]
+        );
+        assert!(names(&root.join(".nick/troca")).is_empty());
+        assert!(names(&root.join(".nick/docs")).is_empty());
+    }
+
+    #[test]
+    fn create_writes_the_values_given() {
+        let (_tmp, root) = empty_project();
+        let values = [("JIRA_URL", "https://j/browse/"), ("TDD_ENABLED", "false")];
+        assert!(create_config(&root, &values).is_ok());
+        assert_eq!(
+            fs::read_to_string(conf(&root)).unwrap(),
+            crate::config::skeleton(&values)
+        );
+    }
+
+    /// An existing tree, an edited .gitignore and the content of troca/ and docs/ stay.
+    #[test]
+    fn create_keeps_an_existing_tree() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick/troca")).unwrap();
+        fs::create_dir_all(root.join(".nick/docs/NS-1")).unwrap();
+        fs::write(root.join(".nick/troca/a.png"), "x").unwrap();
+        fs::write(root.join(".nick/docs/NS-1/plan.md"), "p").unwrap();
+        fs::write(root.join(".nick/.gitignore"), "editado\n").unwrap();
+        assert!(create_config(&root, &[]).is_ok());
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/.gitignore")).unwrap(),
+            "editado\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/troca/a.png")).unwrap(),
+            "x"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/docs/NS-1/plan.md")).unwrap(),
+            "p"
+        );
+        assert_eq!(fs::read_to_string(conf(&root)).unwrap(), SKELETON_DEFAULTS);
+    }
+
+    /// The old .nick.conf is neither read nor touched: the warning of bash comes back.
+    #[test]
+    fn create_with_the_old_file_gives_the_warning_of_bash() {
+        let (_tmp, root) = empty_project();
+        fs::write(root.join(".nick.conf"), "JIRA_ENABLED=\"true\"\n").unwrap();
+        let warning = format!(
+            "Aviso: o arquivo antigo {}/.nick.conf não foi lido nem alterado — copie os valores \
+             dele para {} e apague o antigo.",
+            root.display(),
+            conf(&root).display()
+        );
+        assert_eq!(
+            create_config(&root, &[]),
+            Ok(CreatedConfig {
+                legacy: Some(warning)
+            })
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".nick.conf")).unwrap(),
+            "JIRA_ENABLED=\"true\"\n"
+        );
+        assert_eq!(fs::read_to_string(conf(&root)).unwrap(), SKELETON_DEFAULTS);
+    }
+
+    /// D3: an existing nick.conf (a file, or a link to one) is never overwritten, and the tree is
+    /// not completed; with the old file too, nothing is said of it.
+    #[test]
+    fn create_never_overwrites_nor_completes() {
+        for legacy in [false, true] {
+            let (_tmp, root) = empty_project();
+            fs::create_dir_all(root.join(".nick")).unwrap();
+            fs::write(conf(&root), "JIRA_URL=\"x\"\n").unwrap();
+            if legacy {
+                fs::write(root.join(".nick.conf"), "").unwrap();
+            }
+            let before = snapshot(&root);
+            assert_eq!(
+                create_config(&root, &[]),
+                Err(CreateConfigError::Exists(exists_config_message(&root)))
+            );
+            assert_eq!(snapshot(&root), before);
+        }
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        fs::write(root.join("real.conf"), "x").unwrap();
+        symlink("../real.conf", conf(&root)).unwrap();
+        let before = snapshot(&root);
+        assert_eq!(
+            create_config(&root, &[]),
+            Err(CreateConfigError::Exists(exists_config_message(&root)))
+        );
+        assert_eq!(snapshot(&root), before);
+        assert_eq!(
+            exists_config_message(&root),
+            format!("Já existe {}. Nada foi alterado.", conf(&root).display())
+        );
+    }
+
+    #[test]
+    fn create_with_troca_as_a_file_is_the_error_of_the_tree() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        fs::write(root.join(".nick/troca"), "arquivo").unwrap();
+        assert_eq!(
+            create_config(&root, &[]),
+            Err(CreateConfigError::Failed(prepare_error(&root)))
+        );
+        assert!(!conf(&root).exists());
+    }
+
+    /// nick.conf as a directory: the tree is completed (as bash), the write fails.
+    #[test]
+    fn create_with_the_config_as_a_directory_is_the_error_of_the_write() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(conf(&root)).unwrap();
+        assert_eq!(
+            create_config(&root, &[]),
+            Err(CreateConfigError::Failed(write_error(&root)))
+        );
+        assert!(conf(&root).is_dir());
+        assert!(root.join(".nick/troca").is_dir());
+    }
+
+    /// A broken link as the nick.conf is no file: the skeleton is written through it (the `>` of
+    /// bash), creating its target.
+    #[test]
+    fn create_writes_through_a_broken_link() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        symlink("alvo.conf", conf(&root)).unwrap();
+        assert!(create_config(&root, &[]).is_ok());
+        assert_eq!(
+            fs::read_to_string(root.join(".nick/alvo.conf")).unwrap(),
+            SKELETON_DEFAULTS
+        );
+    }
+
+    #[test]
+    fn create_in_a_read_only_nick_dir() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o555)).unwrap();
+        if writes_anyway(&root.join(".nick")) {
+            return;
+        }
+        let first = create_config(&root, &[]);
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(first, Err(CreateConfigError::Failed(prepare_error(&root))));
+        // The tree complete, .nick/ read-only: the write of the nick.conf fails.
+        prepare_nick_dir(&root).unwrap();
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o555)).unwrap();
+        let second = create_config(&root, &[]);
+        fs::set_permissions(root.join(".nick"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(second, Err(CreateConfigError::Failed(write_error(&root))));
+    }
+
+    /// A project with a complete nick.conf and `text` in it.
+    fn configured(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let (tmp, root) = empty_project();
+        fs::create_dir_all(root.join(".nick")).unwrap();
+        fs::write(conf(&root), text).unwrap();
+        (tmp, root)
+    }
+
+    #[test]
+    fn update_saves_only_the_changed_lines() {
+        let text = format!("# meu\r\n{SKELETON_DEFAULTS}");
+        let (_tmp, root) = configured(&text);
+        assert_eq!(
+            update_config(&root, text.as_bytes(), &[("JIRA_URL", "https://n/")], false),
+            Ok(UpdatedConfig::Saved)
+        );
+        assert_eq!(
+            fs::read(conf(&root)).unwrap(),
+            crate::config::update(text.as_bytes(), &[("JIRA_URL", "https://n/")], false)
+        );
+    }
+
+    #[test]
+    fn update_appends_the_missing_keys() {
+        let text = "JIRA_URL=\"a\"\n";
+        let (_tmp, root) = configured(text);
+        assert_eq!(
+            update_config(&root, text.as_bytes(), &[], true),
+            Ok(UpdatedConfig::Saved)
+        );
+        let saved = fs::read(conf(&root)).unwrap();
+        assert_eq!(saved, crate::config::update(text.as_bytes(), &[], true));
+        assert!(crate::config::locate(&saved).missing.is_empty());
+    }
+
+    /// Nothing changed and nothing missing: the file is not written again (its mtime stays).
+    #[test]
+    fn update_with_nothing_to_do_writes_nothing() {
+        let (_tmp, root) = configured(SKELETON_DEFAULTS);
+        fs::set_permissions(conf(&root), fs::Permissions::from_mode(0o444)).unwrap();
+        let before = snapshot(&root);
+        assert_eq!(
+            update_config(&root, SKELETON_DEFAULTS.as_bytes(), &[], true),
+            Ok(UpdatedConfig::Unchanged)
+        );
+        assert_eq!(snapshot(&root), before);
+        assert_eq!(
+            unchanged_config_message(&root),
+            format!("Nada mudou em {}.", conf(&root).display())
+        );
+    }
+
+    /// The file changed since the form opened (or is gone): nothing is written.
+    #[test]
+    fn update_refuses_a_file_changed_meanwhile() {
+        let (_tmp, root) = configured("JIRA_URL=\"b\"\n");
+        let before = snapshot(&root);
+        let refusal = format!(
+            "O {} mudou desde que o formulário abriu. Nada foi gravado: abra de novo.",
+            conf(&root).display()
+        );
+        assert_eq!(
+            update_config(&root, b"JIRA_URL=\"a\"\n", &[("JIRA_URL", "c")], true),
+            Err(refusal.clone())
+        );
+        assert_eq!(snapshot(&root), before);
+        fs::remove_file(conf(&root)).unwrap();
+        assert_eq!(
+            update_config(&root, b"JIRA_URL=\"a\"\n", &[("JIRA_URL", "c")], true),
+            Err(refusal)
+        );
+        assert!(!conf(&root).exists());
+    }
+
+    #[test]
+    fn update_of_a_read_only_file_is_the_error_of_the_write() {
+        let (_tmp, root) = configured("JIRA_URL=\"a\"\n");
+        fs::set_permissions(conf(&root), fs::Permissions::from_mode(0o444)).unwrap();
+        if writes_anyway(&root.join(".nick"))
+            && fs::OpenOptions::new().write(true).open(conf(&root)).is_ok()
+        {
+            return;
+        }
+        assert_eq!(
+            update_config(&root, b"JIRA_URL=\"a\"\n", &[("JIRA_URL", "b")], false),
+            Err(write_error(&root))
+        );
+        assert_eq!(fs::read(conf(&root)).unwrap(), b"JIRA_URL=\"a\"\n");
+    }
+
+    /// nick.conf as a directory: it can't be read, so it "changed".
+    #[test]
+    fn update_of_a_directory_writes_nothing() {
+        let (_tmp, root) = empty_project();
+        fs::create_dir_all(conf(&root)).unwrap();
+        assert!(update_config(&root, b"", &[("JIRA_URL", "b")], true).is_err());
+        assert!(conf(&root).is_dir());
     }
 }

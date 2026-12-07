@@ -15,7 +15,8 @@ pub(crate) mod snapshot;
 use crate::db::{Db, is_unique_violation};
 use crate::modules::ModuleKind;
 
-/// The config of a project, relative to its directory: what bin/nick-init creates.
+/// The config of a project, relative to its directory: what the config form creates
+/// (`docs::create_config`, NS-82; bin/nick-init until then).
 pub const CONFIG_FILE: &str = ".nick/nick.conf";
 
 /// The config file of the project at `dir`.

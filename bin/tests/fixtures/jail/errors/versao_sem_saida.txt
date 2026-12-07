@@ -1,0 +1,7 @@
+Erro: JAIL_ENABLED="true" em /proj/um projeto/.nick/nick.conf, mas a jail (ai-jail) não funciona nesta máquina.
+  versão do ai-jail não suportada: não identificada ("ai-jail --version" não respondeu); suportada: 3.2.0 ou mais nova da série 3.x.
+Para continuar, escolha uma das saídas:
+  1. atualize o ai-jail para uma versão suportada (comando na lista abaixo);
+  2. ou defina JAIL_ENABLED="false" em /proj/um projeto/.nick/nick.conf pra rodar sem jail.
+
+<requisitos>

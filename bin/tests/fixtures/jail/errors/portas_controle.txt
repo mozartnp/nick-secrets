@@ -1,0 +1,2 @@
+Erro: JAIL_FORWARD_PORTS="54320?[2J" em /proj/um projeto/.nick/nick.conf não é uma lista de portas válida.
+Use números de 1 a 65535, sem repetir, separados por espaço, ex: JAIL_FORWARD_PORTS="54320 6379".

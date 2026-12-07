@@ -41,8 +41,8 @@ conteúdo voltado a ele, e trocar isso pra inglês só atrapalharia sem ganho re
 > `auto_scrum/auto_scrum.sh` e o `prototype/panel/` saíram do repositório. O Rust fica só na
 > casca `nick`, em `nick/`. A cópia de sabotagem leva `Makefile`, `tests/`, `install/`,
 > `auto_scrum/prompt.sh`, `auto_scrum/templates/`, `auto_scrum/tests/` (com o `test_prompt.sh`),
-> `bin/`, `lib/`, `README.md` e `INSTALL.md` (lidos pelo teste README e INSTALL × helper de
-> `lib/tests/test_jail.sh`), `LICENSE`, `.gitignore` (lido por `tests/test_gitignore.sh`) e
+> `bin/`, `lib/`, `README.md` e `INSTALL.md` (lidos pelo teste README e INSTALL × helper, que
+> desde o NS-80 fica em `nick/tests/agent.rs`), `LICENSE`, `.gitignore` (lido por `tests/test_gitignore.sh`) e
 > `nick/` sem `nick/target/`, com um `git init`. Não há mais `auto_scrum/logs/` para deixar de
 > fora, e nenhuma suíte usa um `LOGS_DIR` real.
 
@@ -78,8 +78,8 @@ regras. Regras a seguir em todo script novo ou alterado:
   crie outro `mktemp -d`. A cópia leva só (caminhos a partir da
   raiz) `Makefile`, `tests/`, `install/` (o instalador e a suíte dele, desde o NS-52), `auto_scrum/auto_scrum.sh`, `auto_scrum/prompt.sh` (desde o
   NS-35), `auto_scrum/templates/`,
-  `auto_scrum/tests/`, `bin/`, `lib/`, `README.md` (lido pelo teste README × helper de
-  `lib/tests/test_jail.sh`), `LICENSE` (lido pelo estrutural do hash de
+  `auto_scrum/tests/`, `bin/`, `lib/`, `README.md` (lido pelo teste README × helper, antes em
+  `lib/tests/test_jail.sh` e desde o NS-80 em `nick/tests/agent.rs`), `LICENSE` (lido pelo estrutural do hash de
   `tests/test_licenses_suite.sh`, desde o NS-74), `.gitignore` (lido pelos testes de `.gitignore` de
   `auto_scrum/tests/test_auto_scrum.sh`) e `nick/` sem `nick/target/` (a casca Rust, desde o
   NS-31), na mesma estrutura (sem copiar `auto_scrum/logs/`,
@@ -133,7 +133,8 @@ A garantia "nada a apagar com a jail" depende de o ai-jail montar um `tmpfs` pri
 que some com a sessão. Conferido com `findmnt -T /tmp` dentro da jail no ai-jail 3.5.0 (NS-47,
 2026-11-21): `tmpfs tmpfs rw,nosuid,nodev,relatime,mode=755,uid=1000,gid=1000,inode64`, com o
 `TMPDIR` vazio (o `mktemp -d` cai em `/tmp`). **Rever esta regra quando o ai-jail mudar de
-versão** (subir o `JAIL_VERSION_MIN` ou sair da série 3.x, em `lib/jail/jail.sh`). Se uma versão
+versão** (subir o `VERSION_MIN` ou sair da série 3.x, em `nick/src/jail/mod.rs`; até o NS-80, o
+`JAIL_VERSION_MIN` de `lib/jail/jail.sh`). Se uma versão
 futura deixar de usar `/tmp` privado, as cópias passam a se acumular no host sem ninguém notar.
 
 Impactos aceitos: sem jail, as cópias se acumulam no `/tmp` da máquina até o usuário apagar ou
@@ -1184,6 +1185,12 @@ checagens.
 
 ## Código compartilhado entre ferramentas (`lib/`)
 
+> **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): a `lib/jail/` saiu inteira, com a
+> suíte `lib/tests/test_jail.sh`. A verificação, as opções, o aviso, o status e os requisitos da
+> jail são Rust (`nick/src/jail/`, com o `allow_hosts.txt` embutido no binário), e o
+> `bin/nick-agent` os pede pela ponte (`nick __bridge jail ...`). Hoje a `lib/` tem uma biblioteca
+> só, a `lib/config/`. O que esta seção diz da `lib/jail/` é histórico.
+
 > **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): a `lib/claude/` saiu inteira, com a
 > suíte `lib/tests/test_claude.sh`. As regras (`nick/src/claude/permissions.json`, embutidas no
 > binário), a instrução do NS-41 e a leitura das conversas são Rust (`nick/src/claude/`), e o
@@ -1494,6 +1501,17 @@ retomada (NS-39), o tipo não é gravado, e quem decide é a etapa (`--stage dev
 mesma linha do launcher (`exec_claude`).
 
 ## Sandbox do agente com ai-jail (`JAIL_ENABLED`)
+
+> **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): o mecanismo saiu do `lib/jail/jail.sh`
+> e foi para o módulo `nick/src/jail/`, com o argv do `ai-jail` idêntico nos casos reais. As
+> funções `jail_*` citadas abaixo viraram funções Rust (`jail_check` → `jail::check`,
+> `jail_options` → `jail::options`, `jail_print_status` → `jail::status_line`,
+> `jail_agent_notice` → `jail::agent_notice`, `jail_print_requirements` → `jail::requirements`), e
+> o `jail_exec` virou o ponto único de lançamento do `exec_claude` do launcher. A lista padrão de
+> hosts mudou para `nick/src/jail/allow_hosts.txt` e vai embutida no binário: mudá-la exige
+> recompilar (`make install`), e um host inválido nela quebra a compilação. O `JAIL_ALLOW_HOSTS`
+> do projeto continua sem recompilar. As guardas estruturais do `test_jail.sh` viraram testes Rust
+> (`nick/tests/agent.rs`).
 
 > **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
 > `--requisitos-jail` do script virou o modo interno `bin/nick-agent --jail-requirements` (mesma
@@ -2933,6 +2951,16 @@ do launcher por parâmetro. A API do `agent_session.rs` só sabe abrir `bash <la
 `CommandBuilder::new` abre `claude` ou `ai-jail`, e nenhum fonte tem `--permission-mode` (com
 controle positivo do filtro). O Rust não reimplementa nada da jail, das regras nem da
 configuração: só sabe o que o `--check` devolve.
+**Exceção do NS-80 (decisão C2 do analista, no plano da fatia):** com a migração da jail para o
+Rust, o `src/jail/mod.rs` roda ele mesmo o `ai-jail` para verificar a máquina. A guarda tem uma
+regra própria e mais estreita para esse arquivo (`jail_launch_violations`), e o resto do `src/`
+segue a regra de sempre. No código de produção dele (os testes ficam de fora):
+- exatamente dois `Command::new`, o `--version` e a verificação, ambos pelo caminho achado no
+  `PATH`, nunca um programa escrito no código;
+- a verificação termina em `-- true`, ou seja, nunca lança o agente;
+- nenhum `CommandBuilder`, `.exec(` ou `--permission-mode`.
+
+Cada parte tem controle positivo, e o mesmo código fora do `src/jail/` continua reprovado.
 
 **Pré-checagem fora do PTY.** Um erro do `jail_check` ou da configuração dentro do PTY só
 apareceria numa tela que some quando o launcher termina. Por isso a casca roda antes `bash
@@ -7791,6 +7819,13 @@ que ainda não entregou o `man/nick.1`).
 
 ## Remoção do `auto_scrum.sh` e do protótipo (NS-75)
 
+> **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): o `bin/nick-agent --jail-requirements`
+> passou a exigir o `NICK_BIN`, porque os requisitos vêm de `nick __bridge jail requirements`. Pelo
+> `nick` nada muda (o `launcher_command` sempre o põe). Sem o binário, o modo sai com 1 e a barra
+> cai no `Unknown`, com o texto de antes. O prazo de 3 s continua valendo: o caminho agora é `nick`
+> → `bash nick-agent` → `nick __bridge jail requirements` → `ai-jail --version`, e nenhum deles
+> muda de grupo de processo.
+
 > **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o
 > `auto_scrum/prompt.sh`, o `auto_scrum/tests/` e o `bin/tests/fixtures/render_oracle.sh` também
 > saíram. A cópia de sabotagem não os leva mais, mas o `auto_scrum/templates/` continua
@@ -8052,6 +8087,11 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
   que cite tecla entra nesse teste.
 
 ## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
+
+> **Mudou no NS-80** (seção "Migração para Rust: a jail (NS-80)"): a ponte ganhou a peça `jail`
+> (`mcp-hosts`, `check`, `status`, `notice`, `options` e `requirements`). O `--jail-requirements`
+> passou a exigir o `NICK_BIN`, e com isso **todos** os modos do launcher exigem o binário: deixa
+> de valer o "hoje só o `--jail-requirements` funciona sem ele" das notas abaixo.
 
 > **Mudou no NS-79** (seção "Migração para Rust: regras e conversas do `claude` (NS-79)"): a ponte ganhou a peça `claude`
 > (`settings`, `permission-notice`, `conversation-file`, `conversation-latest` e
@@ -8405,7 +8445,8 @@ gravar dá código 1 com `Erro: não consegui escrever a saída: <motivo>.`, com
 
 Não há `lib/claude/bridge.sh`: o launcher chama cada operação direto, com `|| exit 1`. O
 `--has-conversation` e o `--link-check` passaram a exigir o `NICK_BIN` (`require_nick_bin`),
-depois de validar os argumentos. Hoje só o `--jail-requirements` funciona sem ele.
+depois de validar os argumentos. Até o NS-80, só o `--jail-requirements` funcionava sem ele;
+desde então, nenhum modo funciona.
 
 ### O texto capturado da instrução (NS-41)
 
@@ -8448,3 +8489,162 @@ analista:
 - Mudar uma regra de permissão exige recompilar (`make install` no uso instalado).
 - O `--has-conversation` e o `--link-check` exigem o `NICK_BIN`.
 - Diferenças A e B: os arquivos corrompidos grandes e o locale `C`, acima.
+
+## Migração para Rust: a jail (NS-80)
+
+Quarta fatia (R4) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
+`.nick/docs/NS-80/plan.md`). A `lib/jail/` virou o módulo `nick/src/jail/`. O `bin/nick-agent`
+continua em bash até a R5 e chama o Rust pela ponte. Saíram o `lib/jail/jail.sh` e a suíte
+`lib/tests/test_jail.sh`, e o `allow_hosts.txt` mudou de pasta com os mesmos bytes. É a fatia mais
+sensível do épico: o argv do `ai-jail` é o limite do que o agente alcança.
+
+### O módulo `src/jail/`
+
+- **Hosts:** `NICK_HOSTS_TEXT` (o `allow_hosts.txt` embutido com `include_str!`), `host_valid` e
+  `nick_hosts_valid` (`const fn`), `nick_hosts` e `mcp_hosts`.
+- **`options(clipboard, hosts, ports, env)`**: as opções do `ai-jail`, as únicas que o nick passa.
+  Lê o `HOME` e o `PLAYWRIGHT_BROWSERS_PATH` por um `Env`, para os testes não dependerem do
+  ambiente.
+- **`agent_notice`**, **`status_line`** e **`landlock_state`**: o aviso ao agente, a linha do
+  status e o estado do Landlock lido da saída do `ai-jail`.
+- **`requirements(sistema, os-release, ai-jail, bwrap)`**: função pura dos requisitos; o `Probe`
+  (o `PATH` e o `/etc/os-release` do processo) e o `uname(2)` fornecem a entrada real. Os comandos
+  de instalação ficam nos `CMD_*` e em `INSTALL_COMMANDS`.
+- **`check(entrada, env, probe)`**: a verificação da máquina, que devolve o estado do Landlock ou a
+  mensagem de erro em bytes.
+
+Cantos do bash que o Rust repete, cada um com teste: o `$(...)` tira as quebras de linha finais e os
+NUL; o código de morte por sinal é 128 + sinal; a verificação lê stdout e stderr do `ai-jail` num
+pipe único, na ordem em que chegam; um caractere de controle (`[[:cntrl:]]`) vira `?` pelo mesmo
+`config::sanitize_cntrl` da leitura do `nick.conf`; o arquivo temporário da verificação usa o
+`TMPDIR` ou `/tmp`, como o `mktemp`. O `ai-jail` é procurado no `PATH` pela regra do `deps.rs`
+(`which_in_path`, decisão C1 do analista, registrada no plano da fatia), a mesma que a barra de
+status já usava.
+
+### B1: a lista padrão validada na compilação
+
+**Decisão do analista**, no molde do A1 do NS-79: `const _: () = assert!(nick_hosts_valid(...))`.
+Um host inválido no `allow_hosts.txt` quebra o build, e o erro em execução "(lista padrão do nick)
+tem um host inválido" deixou de existir, porque ficou inalcançável. A prova por sabotagem, numa
+cópia e nunca no repositório, está em `.nick/docs/NS-80/sabotagem_b1.log`.
+
+**Esclarecimento:** mudar a **lista padrão** exige recompilar (`make install` no uso instalado). O
+`JAIL_ALLOW_HOSTS` do projeto **não** exige: ele é lido do `.nick/nick.conf` a cada abertura do
+agente. O `README.md` e a nota da chave no esqueleto dizem isso.
+
+### B2: as opções separadas por NUL, e a defesa das opções vazias
+
+**Decisão do analista:** a operação `options` da ponte entrega cada opção seguida de `\0`, e o
+launcher lê com `mapfile -d '' -t options < <(...)` e `wait "$!" || exit 1` (o padrão do
+`config_bridge_load`). Nos casos reais o argv é idêntico. Um `HOME` ou `PLAYWRIGHT_BROWSERS_PATH`
+com quebra de linha, que no bash partia um `--map` em vários argumentos (injeção de opção, em tese),
+passa a chegar inteiro.
+
+**Defesa (caminho de segurança):** com a jail ligada, uma lista de opções vazia ou que não começa
+por `--no-save-config` **nunca** lança o `ai-jail`. O launcher sai com 1 e com `Erro: as opções da
+jail (ai-jail) não vieram do binário nick: <NICK_BIN> __bridge jail options` e `O nick não abre o
+agente sem elas.`, com o `NICK_BIN` limpo de caracteres de controle. Sem isso, uma ponte quebrada
+abriria o `ai-jail` só com a configuração global dele, talvez com o token do GitHub. A prova por
+sabotagem (a defesa tirada numa cópia, e os testes acusando) está em
+`.nick/docs/NS-80/sabotagem_defesa_opcoes.log`.
+
+O `exec_claude` tem **um único ponto de lançamento**, com exatamente duas linhas de `exec`:
+`exec ai-jail "${options[@]}" -- claude ...` e `exec claude ...`.
+
+### A peça `jail` da ponte
+
+`nick __bridge jail <op>` (`bridge.rs`). Um uso errado dá código 2, e uma saída que não dá para
+gravar dá código 1 com `Erro: não consegui escrever a saída: <motivo>.`, como nas outras peças.
+Argumentos que não são UTF-8 passam como bytes.
+
+| Operação | Saída |
+|---|---|
+| `mcp-hosts <jira> <sentry>` | os hosts dos MCPs ligados e `\n` |
+| `check <enabled> <clipboard> <hosts> <ports> <conf_path> <shared>` | o estado do Landlock e `\n` (jail ligada e máquina ok), nada (jail desligada) ou, com código 1, o erro no stderr |
+| `status <enabled> <clipboard> <landlock>` | a linha do status, com cor só em terminal e sem `NO_COLOR` |
+| `notice <hosts> <ports>` | o aviso ao agente |
+| `options <clipboard> <hosts> <ports>` | cada opção seguida de `\0` (B2) |
+| `requirements` | os requisitos da jail |
+
+O `notice`, o `options` e o `requirements` leem o `HOME` e o `PLAYWRIGHT_BROWSERS_PATH`; o `check` e
+o `requirements` procuram o `ai-jail` no `PATH`; o `status` lê o `NO_COLOR`. Não há
+`lib/jail/bridge.sh`: o launcher chama cada operação direto, com `|| exit 1`. O status é chamado
+sem `$(...)`, para a ponte ver o terminal.
+
+### Os gabaritos capturados
+
+Antes de a lib sair, `.nick/docs/NS-80/jail_capture.sh` (arquivado, sem uso) gravou a saída do bash
+em `bin/tests/fixtures/jail/`: 153 arquivos em `options/`, `notice/`, `status/`, `landlock/`,
+`requirements/` e `errors/`, com marcadores para o que depende da máquina (`<HOME>`,
+`<hosts padrão>`, `<requisitos>`). O `nick/tests/jail_fixtures.rs` compara cada um com a função
+Rust e confere que a pasta não tem arquivo fora da tabela. O `bin/tests/test_nick_agent.sh` monta o
+argv esperado do `ai-jail` com esses arquivos, e não mais com a lib.
+
+**Quando regravar:** só quando um texto muda de propósito. O oráculo bash não existe mais, então o
+arquivo é editado à mão e o diff do git mostra a mudança. Acrescentar um host no `allow_hosts.txt`
+não muda nenhum fixture (o marcador `<hosts padrão>`).
+
+### O prazo de 3 s do `--jail-requirements`
+
+Continua valendo: `nick` → `bash nick-agent --jail-requirements` (num grupo próprio) → `nick
+__bridge jail requirements` → `ai-jail --version`. O `src/jail/` não muda de grupo de processo
+(sem `process_group`, `setsid` nem `pre_exec`, guarda estrutural), então no estouro o
+`killpg(SIGKILL)` mata o bash, a ponte e o `ai-jail` juntos. O
+`run_jail_requirements_gives_up_after_the_time_limit` (`launch.rs`) confere isso com o
+`FAKE_JAIL_PID_FILE` do `ai-jail` falso: o pai do `ai-jail` é a ponte, e nenhum dos dois sobrevive.
+O `an_ai_jail_that_hangs_never_holds_the_nick_on_its_way_up` (`nick/tests/agent.rs`) abre o nick
+com um `ai-jail` travado e confere a barra no texto do `Unknown` em menos de 5 s. O `check` continua
+sem prazo no `--version`, como antes (fora do escopo).
+
+### A paridade e as diferenças decididas
+
+O corpus (`.nick/docs/NS-80/jail_cases.sh`, arquivado) comparou a ponte com a lib bash em
+`C.UTF-8`, `pt_BR.UTF-8` e `C`, com a ferramenta do NS-77, sempre com um `ai-jail` falso. O
+relatório está em `.nick/docs/NS-80/paridade.md`. Foram 732 casos, 717 iguais e 15 diferentes (5
+por locale), todas aceitas pelo analista:
+
+- **B2, `HOME` com quebra de linha:** o `--map` chega inteiro (acima).
+- **NUL na saída do `ai-jail --version` e na saída da verificação:** o bash imprimia o aviso
+  `warning: command substitution: ignored null byte in input`; o Rust tira o NUL do mesmo jeito,
+  sem o aviso.
+- **`PATH` com entrada vazia e o `ai-jail` só no cwd, e um único `ai-jail` sem bit de execução:**
+  o `command -v` do bash achava esses arquivos e a verificação falhava ao rodá-los; a regra do
+  `deps.rs` (decisão C1) não os aceita, e o erro passa a ser "ai-jail não encontrado no PATH.". Nos dois
+  lados a jail é recusada.
+
+Nenhuma diferença veio do locale `C`. O erro do B1 não tem caso (inalcançável). Os requisitos com
+`uname` e os-release falsos ficam nos fixtures, porque a ponte usa os reais.
+
+### Regras estruturais
+
+- **Só o `src/jail/` monta opção do `ai-jail`** (`nick/tests/agent.rs`, com controle positivo):
+  fora dele, o código de produção de `nick/src` não tem `--no-save-config`, `--allow-host`,
+  `--forward-port`, `--no-inherit-env`, `--map`, `--terminal-passthrough` nem o `allow_hosts.txt`.
+  Dentro dele, cada opção de base aparece uma vez, `--allow-host` e `--forward-port` uma vez,
+  `--map` duas (as toolchains e os navegadores do Playwright) e `--env` uma.
+- **Opções proibidas** em todo o `nick/src`: `--bootstrap`, `--init`, `--rw-map`, `--overlay-map`,
+  `--network`, `--no-private-home`, `--exec`, `--github`, `--ssh`, `--aws`, `--kube`, `--gcloud`,
+  `--docker-config`, `--docker`, `--inherit-env`, `--no-agent-state` e `--no-network`. A busca é
+  por opção inteira, para o `--github` não casar com o `--no-github`.
+- **O nick não grava `.ai-jail`**, e o `src/jail/` não muda de grupo de processo.
+- **A guarda de lançamento do NS-33** tem a exceção estreita do `src/jail/mod.rs` (seção do NS-33).
+- **O README e o INSTALL × o Rust:** cada comando de `INSTALL_COMMANDS` aparece literal nos dois;
+  os níveis do `JAIL_CLIPBOARD`, as opções de `options()` e a versão de `VERSION_MIN` aparecem no
+  README.
+- **O launcher** (`bin/tests/test_nick_agent.sh`, cada guarda com controle positivo) não carrega a
+  `lib/jail` e não chama nem define função `jail_*` (a dele é a `show_jail_status`); chama as 6
+  operações da ponte; não escreve opção do `ai-jail` (a única exceção é o `--no-save-config` da
+  linha exata da defesa); lê as opções com NUL e recusa as que não começam por
+  `--no-save-config`.
+- **`lib/jail` e `jail.sh` ficam fora do `README.md`, do `INSTALL.md` e do `Makefile`**
+  (`tests/test_legacy_refs.sh`).
+- A instalação não tem mais `lib/jail/`, e uma reinstalação por cima de uma instalação de antes do
+  NS-80 a remove pelo manifesto (`install/tests/test_install.sh`).
+
+### Impactos negativos (aceitos)
+
+- Mudar a lista padrão de hosts exige recompilar (`make install` no uso instalado). O
+  `JAIL_ALLOW_HOSTS` não.
+- O `--jail-requirements` exige o `NICK_BIN`, como os outros modos.
+- As diferenças da paridade, acima: a quebra de linha no `HOME`, o aviso do NUL e o `ai-jail` que o
+  `command -v` achava mas não rodava.

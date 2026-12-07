@@ -916,3 +916,306 @@ fn a_claude_output_that_cant_be_written_exits_with_1_and_the_error() {
         assert_eq!(err.lines().count(), 1, "{args:?}: {err:?}");
     }
 }
+
+// ---- the piece `jail` of the bridge (NS-80): mcp-hosts, check, status, notice, options,
+// requirements ----
+
+/// `__bridge jail <args>` with the cwd at a temporary dir and `env` added to the clean
+/// environment.
+fn bridge_jail(
+    args: &[&std::ffi::OsStr],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let mut full = vec![os("__bridge"), os("jail")];
+    full.extend_from_slice(args);
+    bridge_in(&full, dir.path(), env)
+}
+
+/// A fake ai-jail in `dir`, written by a child sh (a file open for writing in this process could
+/// be inherited by a concurrent fork and make running it fail with ETXTBSY): `--version` prints
+/// `ai-jail 3.2.0`, the check runs `body`.
+fn fake_jail_in(dir: &std::path::Path, body: &str) {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'ai-jail 3.2.0'; exit 0; fi\n{body}\n"
+    );
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "cat > \"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"",
+            "sh",
+        ])
+        .arg(dir.join("ai-jail"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn bridge_jail_mcp_hosts_prints_the_hosts_and_a_line_break() {
+    for (jira, sentry) in [
+        ("true", "true"),
+        ("true", ""),
+        ("false", "true"),
+        ("", ""),
+        ("TRUE", "x"),
+    ] {
+        let out = bridge_jail(&[os("mcp-hosts"), os(jira), os(sentry)], &[]);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let mut expected = nick::jail::mcp_hosts(jira.as_bytes(), sentry.as_bytes());
+        expected.push(b'\n');
+        assert_eq!(out.stdout, expected, "{jira} {sentry}");
+    }
+}
+
+#[test]
+fn bridge_jail_check_prints_the_landlock_state_or_the_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    fake_jail_in(&bin, "echo '▸ Landlock: partially enforced' >&2");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = [("PATH", bin.as_os_str()), ("HOME", home.as_os_str())];
+    let check = |enabled: &str, clipboard: &[u8], ports: &str| {
+        bridge_jail(
+            &[
+                os("check"),
+                os(enabled),
+                std::ffi::OsStr::from_bytes(clipboard),
+                os("x.io"),
+                os(ports),
+                os("/p/.nick/nick.conf"),
+                os("true"),
+            ],
+            &env,
+        )
+    };
+    // Off: nothing at all (not even a look at the values).
+    let out = check("false", b"xyz", "abc");
+    assert_eq!(
+        (out.status.code(), out.stdout.len(), out.stderr.len()),
+        (Some(0), 0, 0)
+    );
+    let out = check("true", b"brando", "54320");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, "parcial\n".as_bytes());
+    // An error: on stderr, nothing on stdout, exit 1; arguments that are not UTF-8 pass as bytes.
+    for (clipboard, ports) in [(b"xyz".as_slice(), ""), (b"medio", "0"), (b"m\xffx", "")] {
+        let out = check("true", clipboard, ports);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(
+            out.stderr.starts_with(b"Erro: JAIL_"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = check("true", b"m\xffx", "");
+    assert!(
+        out.stderr
+            .starts_with(b"Erro: JAIL_CLIPBOARD=\"m\xffx\" em /p/.nick/nick.conf")
+    );
+    // ai-jail fails: the error ends with the requirements of the machine.
+    fake_jail_in(&bin, "echo 'bwrap: falhou' >&2; exit 1");
+    let out = check("true", b"", "");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("  Saída do ai-jail:\n    bwrap: falhou\n"),
+        "{err}"
+    );
+    let probe = nick::jail::Probe {
+        path: Some(bin.clone().into_os_string()),
+        os_release: "/etc/os-release".into(),
+    };
+    assert!(
+        err.ends_with(&String::from_utf8(probe.requirements()).unwrap()),
+        "{err}"
+    );
+}
+
+#[test]
+fn bridge_jail_status_is_red_only_in_a_terminal_without_no_color() {
+    let out = bridge_jail(
+        &[os("status"), os("true"), os("brando"), os("completo")],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "⚠️ Jail (ai-jail): ativa | Landlock: completo | modo de clipboard brando\n"
+    );
+    let out = bridge_jail(&[os("status"), os("false"), os("brando"), os("")], &[]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Jail (ai-jail): desligada — o agente roda direto no seu shell.\n"
+    );
+    // In a pseudo-terminal (script): red, but not with NO_COLOR set and not empty.
+    let in_tty = |no_color: Option<&str>| {
+        let mut command = Command::new("script");
+        command
+            .args(["-qec"])
+            .arg(format!(
+                "{} __bridge jail status true brando ''",
+                env!("CARGO_BIN_EXE_nick")
+            ))
+            .arg("/dev/null")
+            .env_remove("NO_COLOR");
+        if let Some(value) = no_color {
+            command.env("NO_COLOR", value);
+        }
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    assert!(
+        in_tty(None).contains("\x1b[31mmodo de clipboard brando\x1b[0m"),
+        "{:?}",
+        in_tty(None)
+    );
+    assert!(in_tty(Some("")).contains("\x1b[31m"));
+    assert!(
+        !in_tty(Some("1")).contains("\x1b["),
+        "{:?}",
+        in_tty(Some("1"))
+    );
+}
+
+#[test]
+fn bridge_jail_notice_and_options_read_the_home_of_the_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("um\nhome");
+    std::fs::create_dir_all(home.join(".pyenv")).unwrap();
+    std::fs::create_dir_all(home.join(".cache/ms-playwright")).unwrap();
+    let env = nick::jail::Env {
+        home: Some(home.clone().into_os_string()),
+        playwright_browsers_path: None,
+        tmpdir: None,
+    };
+    let vars = [("HOME", home.as_os_str())];
+    let out = bridge_jail(&[os("notice"), os("x.io"), os("1 2")], &vars);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, nick::jail::agent_notice(b"x.io", b"1 2", &env));
+    // Each option followed by a NUL (B2): the home with a line break stays one argument.
+    let out = bridge_jail(&[os("options"), os("brando"), os("x.io"), os("1")], &vars);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let mut expected = Vec::new();
+    for option in nick::jail::options(b"brando", b"x.io", b"1", &env) {
+        expected.extend_from_slice(option.as_bytes());
+        expected.push(0);
+    }
+    assert_eq!(out.stdout, expected);
+    assert!(out.stdout.starts_with(b"--no-save-config\0"));
+    let browsers = tmp.path().join("navegadores");
+    std::fs::create_dir_all(&browsers).unwrap();
+    let out = bridge_jail(
+        &[os("options"), os(""), os(""), os("")],
+        &[
+            ("HOME", home.as_os_str()),
+            ("PLAYWRIGHT_BROWSERS_PATH", browsers.as_os_str()),
+        ],
+    );
+    let env = nick::jail::Env {
+        playwright_browsers_path: Some(browsers.into_os_string()),
+        ..env
+    };
+    let expected: Vec<u8> = nick::jail::options(b"", b"", b"", &env)
+        .iter()
+        .flat_map(|option| [option.as_bytes(), b"\0"].concat())
+        .collect();
+    assert_eq!(out.stdout, expected);
+}
+
+#[test]
+fn bridge_jail_requirements_look_at_the_path_of_the_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    fake_jail_in(&bin, "exit 0");
+    for path in [Some(bin.as_os_str()), Some(tmp.path().as_os_str()), None] {
+        let vars: Vec<(&str, &std::ffi::OsStr)> = path.map(|p| ("PATH", p)).into_iter().collect();
+        let out = bridge_jail(&[os("requirements")], &vars);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        let probe = nick::jail::Probe {
+            path: path.map(|p| p.to_owned()),
+            os_release: "/etc/os-release".into(),
+        };
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(probe.requirements()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_wrong_use_of_the_jail_piece_exits_with_2() {
+    for args in [
+        &[][..],
+        &["mcp-hosts", "true"],
+        &["mcp-hosts", "true", "true", "x"],
+        &["check", "true", "", "", "", "/c"],
+        &["check", "true", "", "", "", "/c", "false", "x"],
+        &["status", "true", ""],
+        &["status", "true", "", "", "x"],
+        &["notice", "x"],
+        &["notice", "x", "y", "z"],
+        &["options", "", ""],
+        &["options", "", "", "", ""],
+        &["requirements", "x"],
+        &["other"],
+        &["Options"],
+    ] {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| os(a)).collect();
+        let out = bridge_jail(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("Erro: uso interno do nick: ") && stderr.contains("__bridge jail"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+}
+
+/// An output of the piece `jail` that can't be written is an error, never a silent 0: the
+/// launcher never opens ai-jail with options cut, nor goes on after a check it couldn't see.
+#[test]
+fn a_jail_output_that_cant_be_written_exits_with_1_and_the_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    fake_jail_in(&bin, "exit 0");
+    for args in [
+        &["mcp-hosts", "true", "true"][..],
+        &["check", "true", "", "", "", "/c", "false"],
+        &["status", "true", "", ""],
+        &["notice", "", ""],
+        &["options", "", "", ""],
+        &["requirements"],
+    ] {
+        let mut full = vec![os("__bridge"), os("jail")];
+        full.extend(args.iter().map(|a| os(a)));
+        let out = bridge_to_full(&full, &[("PATH", bin.as_os_str())]);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.starts_with("Erro: não consegui escrever a saída: ") && err.ends_with(".\n"),
+            "{args:?}: {err:?}"
+        );
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err:?}");
+    }
+}

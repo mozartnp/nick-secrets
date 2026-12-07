@@ -3,13 +3,14 @@
 # test_nick_agent: testes em bash puro (sem framework) do bin/nick-agent (NS-33, NS-35), o launcher
 # que a casca nick usa pra abrir o claude de um agente: carrega o .nick/nick.conf do cwd pelo
 # lib/config/, monta o prompt pela ponte do binário (--render, nick __bridge prompt, NS-78), pega as
-# regras e a instrução do claude pela ponte (nick __bridge claude, NS-79) e lança pelo lib/
-# (jail_check, jail_agent_notice e jail_exec), o mesmo caminho do antigo script de linha de comando
+# regras e a instrução do claude pela ponte (nick __bridge claude, NS-79), checa e lança a jail pela
+# ponte (nick __bridge jail, NS-80), o mesmo caminho do antigo script de linha de comando
 # do auto_scrum (removido no NS-75; ver ABOUT.md). Os logs do --render vão pro
 # NICK_PROMPT_LOGS_DIR de cada caso (sem ele, o --render recusa). O ai-jail e o claude reais
 # nunca são usados: os casos
 # põem à frente do PATH os falsos de bin/tests/fixtures/bin/ (os mesmos dos testes Rust da
-# casca), e o argv esperado sai da própria lib (jail_options, jail_mcp_hosts, jail_agent_notice), do
+# casca), e o argv esperado sai dos textos capturados da antiga lib bash da jail antes de ela sair
+# (bin/tests/fixtures/jail/, NS-80: options/ e notice/), dos hosts dos MCPs escritos aqui, do
 # permissions.json lido do disco e da instrução do NS-41 capturada da antiga lib bash
 # (bin/tests/fixtures/argv/aviso_permissao.txt, NS-79), nunca escrito à mão. Cada caso roda com o cwd num projeto temporário:
 # nada é escrito no repositório. Achada pelo tests/run_all.sh (make test) sozinha.
@@ -21,7 +22,9 @@ LAUNCHER="$ROOT_DIR/bin/nick-agent"
 NICK_INIT="$ROOT_DIR/bin/nick-init"
 CONFIG_SH="$ROOT_DIR/lib/config/config.sh"
 KEYS_SH="$ROOT_DIR/lib/config/keys.sh"
-JAIL_SH="$ROOT_DIR/lib/jail/jail.sh"
+# Os textos da jail capturados da antiga lib bash (NS-80) e a lista padrão de hosts do nick.
+JAIL_FIXTURES="$SCRIPT_DIR/fixtures/jail"
+JAIL_HOSTS_TXT="$ROOT_DIR/nick/src/jail/allow_hosts.txt"
 # As regras do claude, embutidas no binário (NS-79): o arquivo lido do disco é o oráculo do --settings.
 PERMISSIONS_JSON="$ROOT_DIR/nick/src/claude/permissions.json"
 # A instrução do NS-41, capturada da antiga lib bash (claude_permission_notice) antes de ela sair.
@@ -136,19 +139,65 @@ env_pwd() {
   grep '^PWD=' "$1/claude.env" 2> /dev/null || true
 }
 
-# lib_call_from <lib> <case_dir> <função> [args...]: roda uma função da biblioteca <lib> no mesmo
-# ambiente do launcher do caso (HOME do caso, sem PLAYWRIGHT_BROWSERS_PATH) e imprime a saída.
-lib_call_from() {
-  local lib="$1" case_dir="$2"
-  shift 2
-  # Aspas simples intencionais: os $1/$@ são do bash -c, não daqui.
-  # shellcheck disable=SC2016
-  env -u PLAYWRIGHT_BROWSERS_PATH HOME="$case_dir/home" "$BASH_BIN" -c 'source "$1"; shift; "$@"' _ "$lib" "$@"
+# words_of <valor>: as palavras de <valor> como o read -ra da jail as separa (só a primeira linha,
+# por espaço e tab), uma por linha.
+words_of() {
+  local words=()
+  read -ra words <<< "$1" || true
+  [ "${#words[@]}" -eq 0 ] || printf '%s\n' "${words[@]}"
 }
 
-# lib_call <case_dir> <função> [args...]: lib_call_from com lib/jail/jail.sh.
-lib_call() {
-  lib_call_from "$JAIL_SH" "$@"
+# joined <separador> <linhas>: as linhas não vazias de <linhas> unidas por <separador>.
+joined() {
+  awk -v sep="$1" 'NF { printf "%s%s", (n++ ? sep : ""), $0 }' <<< "$2"
+}
+
+# jail_notice_of <hosts> <portas>: o aviso da jail ao agente, como o $(...) do launcher o pega (sem
+# a quebra final), a partir do texto capturado da antiga lib (notice/, NS-80) do home do caso
+# (vazio: sem toolchains nem Playwright): o cenário com ou sem hosts e portas, com os hosts e as
+# portas do capturado trocados pelos do caso e o <hosts padrão> pela lista padrão.
+jail_notice_of() {
+  local hosts ports file text
+  hosts="$(joined ', ' "$(words_of "$1")")"
+  ports="$(joined ', ' "$(words_of "$2")")"
+  file="$JAIL_FIXTURES/notice/toolchains-sem_hosts-$([ -n "$hosts" ] && echo com || echo sem)_portas-$([ -n "$ports" ] && echo com || echo sem)_playwright-sem.txt"
+  text="$(cat "$file")"
+  text="${text/<hosts padrão>/"$(joined ', ' "$(default_hosts)")"}"
+  text="${text/mcp.atlassian.com, mcp.sentry.dev/"$hosts"}"
+  text="${text/54320, 6379/"$ports"}"
+  printf '%s' "$text"
+}
+
+# jail_options_of <clipboard> <hosts> <portas>: as opções do ai-jail, uma por linha, a partir do
+# texto capturado da antiga lib (options/<nível>_nada.txt, NS-80: o home do caso é vazio): a linha
+# <hosts padrão> vira os --allow-host dos hosts do caso e depois os da lista padrão, e as portas vêm
+# no fim, um --forward-port cada.
+jail_options_of() {
+  local level host port
+  case "$1" in
+    "") level=vazio ;;
+    medio | restrito | brando) level="$1" ;;
+    *) level=xyz ;;
+  esac
+  while IFS= read -r line; do
+    if [ "$line" = "<hosts padrão>" ]; then
+      while IFS= read -r host; do
+        [ -n "$host" ] && printf '%s\n' --allow-host "$host"
+      done < <(words_of "$2 $(default_hosts | tr '\n' ' ')")
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$JAIL_FIXTURES/options/${level}_nada.txt"
+  while IFS= read -r port; do
+    [ -n "$port" ] && printf '%s\n' --forward-port "$port"
+  done < <(words_of "$3")
+  return 0
+}
+
+# default_hosts: os hosts da lista padrão do nick (nick/src/jail/allow_hosts.txt), um por linha, sem
+# comentário nem linha em branco, na ordem do arquivo.
+default_hosts() {
+  sed 's/#.*//' "$JAIL_HOSTS_TXT" | awk 'NF { print $1 }'
 }
 
 # permission_notice <case_dir>: a instrução de não contornar uma recusa (NS-41), lida do fixture
@@ -159,9 +208,13 @@ permission_notice() {
 }
 
 # hosts_of <case_dir> <jira> <sentry> <allow_hosts>: os hosts extras como o launcher os monta: os
-# dos MCPs (jail_mcp_hosts), um espaço e os do JAIL_ALLOW_HOSTS.
+# dos MCPs (só com "true" exato; Jira, depois Sentry, literais: a ordem fixa da antiga
+# jail_mcp_hosts), um espaço e os do JAIL_ALLOW_HOSTS. O <case_dir> não muda nada.
 hosts_of() {
-  printf '%s %s' "$(lib_call "$1" jail_mcp_hosts "$2" "$3")" "$4"
+  local mcp=()
+  [ "$2" = "true" ] && mcp+=(mcp.atlassian.com auth.atlassian.com api.media.atlassian.com)
+  [ "$3" = "true" ] && mcp+=(mcp.sentry.dev)
+  printf '%s %s' "${mcp[*]}" "$4"
 }
 
 # expected_claude_argv <case_dir> <jail> <hosts> <ports> [type]: o argv que o claude falso deve
@@ -177,7 +230,7 @@ expected_claude_argv() {
   fi
   notice="$(permission_notice "$case_dir")"
   if [ "$jail" = "true" ]; then
-    notice+=$'\n\n'"$(lib_call "$case_dir" jail_agent_notice "$hosts" "$ports")"
+    notice+=$'\n\n'"$(jail_notice_of "$hosts" "$ports")"
   fi
   args+=(--append-system-prompt "$notice")
   args+=(--session-id "$SESSION_ID" --name "$AGENT_NAME" "$PROMPT_ARG")
@@ -210,10 +263,10 @@ launch() {
 }
 
 # expected_jail_argv <case_dir> <clipboard> <hosts> <ports>: o argv que o ai-jail falso deve
-# receber: as opções de jail_options, o "--" e o claude com o argv de expected_claude_argv.
+# receber: as opções (jail_options_of), o "--" e o claude com o argv de expected_claude_argv.
 expected_jail_argv() {
   local case_dir="$1" clipboard="$2" hosts="$3" ports="$4" options
-  mapfile -t options < <(lib_call "$case_dir" jail_options "$clipboard" "$hosts" "$ports")
+  mapfile -t options < <(jail_options_of "$clipboard" "$hosts" "$ports")
   printf '%s\n' "${options[@]}" -- claude
   expected_claude_argv "$case_dir" true "$hosts" "$ports"
 }
@@ -226,16 +279,21 @@ tree_snapshot() {
 }
 
 # claude_command_lines <file>: imprime as linhas de código de <file> que citam claude ou ai-jail
-# como palavra solta (um comando), fora a linha do jail_exec com o JAIL_ENABLED do projeto, que é
-# o único lançamento permitido. claude_* e afins não contam, nem a peça claude da ponte do binário
-# (`__bridge claude ...`, NS-79), que é um argumento do nick, nem uma mensagem de erro inteira num
-# echo para o stderr (a do A1 cita "o claude", NS-79: antes ela era da lib/claude/).
+# como palavra solta (um comando), fora as duas linhas do ponto único de lançamento (NS-80, no
+# exec_claude): `exec ai-jail "${options[@]}" -- claude "${claude_args[@]}" "$@"` e `exec claude
+# "${claude_args[@]}" "$@"`, exatas. claude_* e afins não contam, nem a peça claude da ponte do
+# binário (`__bridge claude ...`, NS-79), que é um argumento do nick, nem uma mensagem de erro
+# inteira num echo para o stderr (a do A1 cita "o claude", NS-79; a das opções da jail cita "o
+# ai-jail", NS-80), cujo único $ é o do caminho do binário sem controle
+# (${AGENT_NICK_BIN//[[:cntrl:]]/?}).
 claude_command_lines() {
-  # Aspas simples intencionais: o $JAIL_ENABLED é texto do código procurado.
+  # Aspas simples intencionais: os ${...} e "$@" são texto do código procurado.
   # shellcheck disable=SC2016
-  code_lines "$1" | grep -vE '^[[:space:]]*echo "[^"$`]*" >&2$' | sed 's/__bridge claude /__bridge-claude /g' |
+  code_lines "$1" | sed 's|\${AGENT_NICK_BIN//\[\[:cntrl:\]\]/?}|BIN|g' |
+    grep -vE '^[[:space:]]*echo "[^"$`]*" >&2$' | sed 's/__bridge claude /__bridge-claude /g' |
     grep -E '(^|[^[:alnum:]_./-])(claude|ai-jail)([^[:alnum:]_./-]|$)' |
-    grep -vE '^[[:space:]]*jail_exec "\$JAIL_ENABLED" ' || true
+    grep -vxE '[[:space:]]*exec ai-jail "\$\{options\[@\]\}" -- claude "\$\{claude_args\[@\]\}" "\$@"' |
+    grep -vxE '[[:space:]]*exec claude "\$\{claude_args\[@\]\}" "\$@"' || true
 }
 
 hosts_example="docs.example.com"
@@ -248,16 +306,17 @@ proj="$(new_project "$case_dir" "${jail_on_conf[@]}")"
 launch "$case_dir" "$proj"
 assert_eq "0" "$(file_of "$case_dir/rc")" "jail ligada: o launcher sai com 0 (o claude falso saiu com 0)"
 hosts="$(hosts_of "$case_dir" true true "$hosts_example")"
-assert_eq "mcp.atlassian.com auth.atlassian.com api.media.atlassian.com mcp.sentry.dev $hosts_example" "$hosts" "guarda: os hosts saem de jail_mcp_hosts + JAIL_ALLOW_HOSTS"
-options_count="$(lib_call "$case_dir" jail_options brando "$hosts" "$ports_example" | grep -c .)"
-if [ "$options_count" -gt 13 ]; then
-  echo "  OK: guarda: jail_options carregou da lib e gerou $options_count opções (mais que as 13 da base)"
+assert_eq "mcp.atlassian.com auth.atlassian.com api.media.atlassian.com mcp.sentry.dev $hosts_example" "$hosts" "guarda: os hosts são os dos MCPs + JAIL_ALLOW_HOSTS"
+options_count="$(jail_options_of brando "$hosts" "$ports_example" | grep -c .)"
+if [ "$options_count" -gt 13 ] && [ "$(jail_options_of brando "" "" | head -n 1)" = "--no-save-config" ]; then
+  echo "  OK: guarda: os textos capturados (options/) foram lidos e geraram $options_count opções (mais que as 13 da base)"
 else
-  echo "  FAIL: guarda: jail_options gerou só $options_count opções (a lib não carregou?)"
+  echo "  FAIL: guarda: as opções geraram só $options_count opções (os textos de $JAIL_FIXTURES não foram lidos?)"
   failures=$((failures + 1))
 fi
+assert_contains "$(jail_notice_of "x.io" "1")" "e também: x.io;" "guarda: o aviso capturado (notice/) foi lido, com os hosts do caso"
 assert_eq "$(expected_jail_argv "$case_dir" brando "$hosts" "$ports_example")" "$(file_of "$case_dir/jail.argv")" \
-  "o ai-jail recebe jail_options (brando, MCPs + JAIL_ALLOW_HOSTS, portas), --, claude --settings <regras> --append-system-prompt <instrução + aviso da jail> --session-id <uuid> --name <nome> <prompt>"
+  "o ai-jail recebe as opções da jail (brando, MCPs + JAIL_ALLOW_HOSTS, portas), --, claude --settings <regras> --append-system-prompt <instrução + aviso da jail> --session-id <uuid> --name <nome> <prompt>"
 assert_eq "$(expected_claude_argv "$case_dir" true "$hosts" "$ports_example")" "$(file_of "$case_dir/claude.argv")" \
   "o claude falso recebe exatamente o que vem depois do --"
 jail_argv="$(file_of "$case_dir/jail.argv")"
@@ -374,6 +433,88 @@ proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
 launch "$case_dir" "$proj" NICK_BIN="$rules_dir/nick_pass"
 assert_eq "0|claude" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/order")" "controle positivo: o NICK_BIN falso que repassa as regras abre o claude"
 assert_eq "$(expected_claude_argv "$case_dir" false "" "")" "$(file_of "$case_dir/claude.argv")" "controle positivo: o argv de sempre"
+
+echo
+echo "== a ponte da jail (NS-80): opções que não vêm do binário nunca lançam o ai-jail; uma operação que falha sai com 1 =="
+# Com a jail ligada, o ai-jail só é lançado com as opções da ponte (nick __bridge jail options,
+# cada uma seguida de um NUL), e a primeira tem de ser --no-save-config: sem isso ele rodaria só
+# com a configuração global dele, talvez com o token do GitHub. Um NICK_BIN falso repassa tudo ao
+# binário real, menos a operação do caso.
+jail_bridge_dir="$TEST_TMP/jail_bridge"
+mkdir -p "$jail_bridge_dir"
+# jail_bin <operação> <modo> <arquivo>: grava em <arquivo> o NICK_BIN falso que, na <operação> da
+# peça jail, faz o <modo> (fail: stderr e código 1; empty: nada e código 0; garbage: opções sem
+# o --no-save-config na frente, com NUL; lines: as opções reais uma por linha, sem NUL; pass:
+# repassa).
+jail_bin() {
+  cat > "$3" << FAKE
+#!/usr/bin/env bash
+if [ "\$1 \$2 \$3" = "__bridge jail $1" ]; then
+  case "$2" in
+    fail) echo "falha da ponte da jail de teste" >&2; exit 1 ;;
+    empty) exit 0 ;;
+    garbage) printf '%s\\0' --clean --allow-host x.io; exit 0 ;;
+    lines) '$NICK_BIN_PATH' "\$@" | tr '\\0' '\\n'; exit 0 ;;
+  esac
+fi
+exec '$NICK_BIN_PATH' "\$@"
+FAKE
+  chmod +x "$3"
+}
+jail_options_error() {
+  printf '%s\n' "Erro: as opções da jail (ai-jail) não vieram do binário nick: $1 __bridge jail options" "O nick não abre o agente sem elas."
+}
+for jb_case in empty garbage lines fail; do
+  jb_fake="$jail_bridge_dir/nick_options_$jb_case"
+  jail_bin options "$jb_case" "$jb_fake"
+  case_dir="$TEST_TMP/jail_bridge_options_$jb_case"
+  proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
+  launch "$case_dir" "$proj" NICK_BIN="$jb_fake"
+  label="ponte das opções da jail: $jb_case"
+  assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+  if [ "$jb_case" = "fail" ]; then
+    assert_eq "falha da ponte da jail de teste" "$(file_of "$case_dir/err")" "$label: o stderr é o da ponte, sem outra mensagem"
+  else
+    assert_eq "$(jail_options_error "$jb_fake")" "$(file_of "$case_dir/err")" "$label: o erro das opções, exato, citando a ponte"
+  fi
+  assert_eq "ai-jail -- true" "$(file_of "$case_dir/order")" "$label: só a checagem roda; nem o lançamento pelo ai-jail nem o claude"
+  assert_not_exists "$case_dir/jail.argv" "$label: o ai-jail falso não é lançado"
+  assert_not_exists "$case_dir/claude.argv" "$label: o claude falso não é chamado"
+done
+# O caminho do binário vai para o terminal: um caractere de controle vira "?".
+jb_ctl_dir="$jail_bridge_dir/a"$'\e'"b"
+mkdir -p "$jb_ctl_dir"
+jail_bin options empty "$jb_ctl_dir/nick"
+case_dir="$TEST_TMP/jail_bridge_options_control"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
+launch "$case_dir" "$proj" NICK_BIN="$jb_ctl_dir/nick"
+assert_eq "$(jail_options_error "$jail_bridge_dir/a?b/nick")" "$(file_of "$case_dir/err")" "ponte das opções vazia: o ESC do caminho do binário vira '?'"
+# Com a jail desligada, a ponte das opções nem é chamada: o claude abre direto.
+case_dir="$TEST_TMP/jail_bridge_options_off"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+launch "$case_dir" "$proj" NICK_BIN="$jail_bridge_dir/nick_options_empty"
+assert_eq "0|claude" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/order")" "ponte das opções vazia, jail desligada: o claude abre direto"
+# Cada outra operação da peça jail que falha: sai com 1, com o stderr dela, e nada é lançado.
+for jb_op in mcp-hosts check status notice; do
+  jb_fake="$jail_bridge_dir/nick_${jb_op}_fail"
+  jail_bin "$jb_op" fail "$jb_fake"
+  case_dir="$TEST_TMP/jail_bridge_${jb_op}_fail"
+  proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
+  launch "$case_dir" "$proj" NICK_BIN="$jb_fake"
+  label="ponte da jail: $jb_op que falha"
+  assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+  assert_contains "$(file_of "$case_dir/err")" "falha da ponte da jail de teste" "$label: o stderr da ponte"
+  assert_not_contains "$(file_of "$case_dir/order")" "claude" "$label: o claude não é lançado"
+  assert_not_exists "$case_dir/jail.argv" "$label: o ai-jail não lança o agente"
+  assert_not_exists "$case_dir/claude.argv" "$label: o claude falso não é chamado"
+done
+# Controle positivo: o falso que repassa abre o agente pelo ai-jail, com o argv de sempre.
+jail_bin options pass "$jail_bridge_dir/nick_pass"
+case_dir="$TEST_TMP/jail_bridge_control"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"true"')"
+launch "$case_dir" "$proj" NICK_BIN="$jail_bridge_dir/nick_pass"
+assert_eq "0|ai-jail -- true"$'\n'"ai-jail"$'\n'"claude" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/order")" "controle positivo: o NICK_BIN falso que repassa as opções abre o agente pelo ai-jail"
+assert_eq "$(expected_jail_argv "$case_dir" "" " " "")" "$(file_of "$case_dir/jail.argv")" "controle positivo: o argv de sempre"
 
 echo
 echo "== dois projetos: cada execução usa a configuração do próprio cwd =="
@@ -854,30 +995,64 @@ run_agent "$case_dir" "$proj" -- --render po_discussion --title "Assunto de test
 assert_eq "0|1" "$(file_of "$case_dir/rc")|$(find "$case_dir/logs" -name 'po_discussion_*.md' 2> /dev/null | wc -l)" "controle positivo: com o NICK_PROMPT_LOGS_DIR absoluto, sai com 0 e grava um log"
 
 echo
-echo "== --jail-requirements (NS-75): os requisitos da jail desta máquina, byte a byte os do jail_print_requirements =="
+echo "== --jail-requirements (NS-75): os requisitos da jail desta máquina, byte a byte os capturados da antiga lib =="
 # Os PATHs de cada caso partem do PATH mínimo (sem o ai-jail nem o bwrap reais da máquina): o
-# bwrap falso é qualquer executável (o jail_print_requirements só faz command -v nele).
+# bwrap falso é qualquer executável (os requisitos só o procuram no PATH).
 req_bin="$TEST_TMP/req_bin"
 cp -a "$min_with_jail_bin" "$req_bin"
-ln -s "$(command -v true)" "$req_bin/bwrap"
+# O caminho do executável (type -P): o command -v de um builtin, como o true, dá só o nome, e o
+# link ficaria quebrado (bwrap -> true), um [falta] que o oráculo antigo, a própria lib no mesmo
+# PATH, não via.
+ln -s "$(type -P true)" "$req_bin/bwrap"
 req_no_jail_bin="$TEST_TMP/req_no_jail_bin"
 cp -a "$min_bin" "$req_no_jail_bin"
-ln -s "$(command -v true)" "$req_no_jail_bin/bwrap"
-# req_expected <case_dir> <PATH> [VAR=valor...]: o jail_print_requirements da lib, com o mesmo
-# PATH, HOME e JAIL_OS_RELEASE_FILE (o padrão da lib, nos dois lados) do launcher do caso.
-req_expected() {
-  local case_dir="$1" path="$2"
-  shift 2
-  # Aspas simples intencionais: o $1 é do bash -c, não daqui.
-  # shellcheck disable=SC2016
-  env "$@" PATH="$path" HOME="$case_dir/home" "$BASH_BIN" -c 'source "$1"; jail_print_requirements' _ "$JAIL_SH"
+ln -s "$(type -P true)" "$req_no_jail_bin/bwrap"
+# req_platform: o prefixo dos textos capturados (requirements/, NS-80) para o sistema real desta
+# máquina (uname -s) e o seu /etc/os-release real, que é o que a ponte lê: no Linux, a família do
+# ID/ID_LIKE na ordem da regra da jail (Arch, Debian/Ubuntu, Fedora/RHEL, outra) ou sem os-release;
+# macOS; ou outro sistema. Os textos de cada família são iguais entre si (só o rótulo e os comandos
+# mudam por família), então um capturado por família basta.
+req_platform() {
+  local ids=" "
+  case "$(uname -s)" in
+    Linux)
+      if [ ! -f /etc/os-release ] || [ ! -r /etc/os-release ]; then
+        echo linux-sem-os-release
+        return 0
+      fi
+      ids+="$(sed -n 's/^\(ID\|ID_LIKE\)=//p' /etc/os-release | sed "s/^[\"']//; s/[\"']\$//" | tr '\n' ' ')"
+      case "$ids " in
+        *" arch "*) echo linux-arch ;;
+        *" debian "* | *" ubuntu "*) echo linux-debian ;;
+        *" fedora "* | *" rhel "*) echo linux-fedora ;;
+        *) echo linux-outra ;;
+      esac
+      ;;
+    Darwin) echo macos ;;
+    *) echo outro ;;
+  esac
 }
+# req_expected <ai-jail: ok|falta|antigo> <bwrap: ok|falta>: o texto capturado do cenário.
+req_expected() {
+  local platform
+  platform="$(req_platform)"
+  case "$platform" in
+    linux-*) cat "$JAIL_FIXTURES/requirements/${platform}_ai-jail-$1_bwrap-$2.txt" ;;
+    *) cat "$JAIL_FIXTURES/requirements/${platform}_ai-jail-$1.txt" ;;
+  esac
+}
+# Num sistema que não é Linux nem macOS o capturado tem o nome do uname falso da captura
+# (MINGW64_NT-10.0): a comparação byte a byte só vale no Linux e no macOS.
+req_comparable=1
+case "$(req_platform)" in
+  outro) req_comparable=0 ;;
+esac
 req_case=0
-for req in "tudo ok|$req_bin||[ok]    ai-jail 3.2.0" \
-  "sem o ai-jail|$req_no_jail_bin||[falta] ai-jail" \
-  "sem o bwrap|$min_with_jail_bin||[falta] bwrap (bubblewrap)" \
-  "ai-jail fora da versão|$req_bin|FAKE_JAIL_VERSION=2.14.0|[atualizar] ai-jail 2.14.0"; do
-  IFS='|' read -r req_label req_path req_env req_marker <<< "$req"
+for req in "tudo ok|$req_bin||[ok]    ai-jail 3.2.0|ok|ok" \
+  "sem o ai-jail|$req_no_jail_bin||[falta] ai-jail|falta|ok" \
+  "sem o bwrap|$min_with_jail_bin||[falta] bwrap (bubblewrap)|ok|falta" \
+  "ai-jail fora da versão|$req_bin|FAKE_JAIL_VERSION=2.14.0|[atualizar] ai-jail 2.14.0|antigo|ok"; do
+  IFS='|' read -r req_label req_path req_env req_marker req_jail req_bwrap <<< "$req"
   # Fora do Linux o bwrap não é requisito.
   [ "$(uname -s)" = "Linux" ] || [ "$req_label" != "sem o bwrap" ] || continue
   req_case=$((req_case + 1))
@@ -888,10 +1063,11 @@ for req in "tudo ok|$req_bin||[ok]    ai-jail 3.2.0" \
   [ -n "$req_env" ] && req_env_args+=("$req_env")
   run_agent "$case_dir" "$case_dir/cwd" "${req_env_args[@]}" -- --jail-requirements
   label="--jail-requirements ($req_label)"
-  # shellcheck disable=SC2086 # o $req_env vazio some, de propósito.
-  req_oracle="$(req_expected "$case_dir" "$req_path" $req_env; printf '<FIM>')"
   assert_eq "0" "$(file_of "$case_dir/rc")" "$label: sai com 0$(file_of "$case_dir/err")"
-  assert_eq "$req_oracle" "$(cat "$case_dir/out" 2> /dev/null; printf '<FIM>')" "$label: o stdout é byte a byte o do jail_print_requirements (mesmo PATH e JAIL_OS_RELEASE_FILE)"
+  if [ "$req_comparable" -eq 1 ]; then
+    req_oracle="$(req_expected "$req_jail" "$req_bwrap"; printf '<FIM>')"
+    assert_eq "$req_oracle" "$(cat "$case_dir/out" 2> /dev/null; printf '<FIM>')" "$label: o stdout é byte a byte o capturado da antiga lib ($(req_platform), ai-jail $req_jail, bwrap $req_bwrap)"
+  fi
   assert_contains "$(file_of "$case_dir/out")" "Requisitos da jail" "$label: o cabeçalho dos requisitos"
   assert_contains "$(file_of "$case_dir/out")" "$req_marker" "$label: a linha $req_marker"
   assert_eq "" "$(file_of "$case_dir/err")" "$label: nada no stderr"
@@ -929,8 +1105,8 @@ assert_eq "Erro: informe --check, --jira-url, --jail-requirements, --render <tip
 assert_eq "" "$(file_of "$case_dir/out")" "sem argumentos: nada no stdout"
 # O ramo do --jail-requirements no main não carrega configuração nem as regras do claude.
 req_branch="$(sed -n '/^    --jail-requirements)$/,/^      ;;$/p' "$LAUNCHER")"
-assert_contains "$req_branch" "jail_print_requirements" "o ramo do --jail-requirements chama o jail_print_requirements"
-assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|config_bridge_|__bridge claude|jail_check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda o jail_check nem lê as regras do claude"
+assert_contains "$req_branch" "__bridge jail requirements" "o ramo do --jail-requirements chama a ponte (nick __bridge jail requirements)"
+assert_eq "" "$(grep -nE 'load_and_check|load_config|config_load|config_bridge_|__bridge claude|__bridge jail check' <<< "$req_branch" || true)" "o ramo do --jail-requirements não carrega configuração, não roda a checagem da jail nem lê as regras do claude"
 assert_contains "$(sed -n '2,/^set -euo pipefail$/p' "$LAUNCHER")" "nick-agent --jail-requirements" "o cabeçalho do launcher documenta o --jail-requirements"
 
 echo
@@ -963,10 +1139,10 @@ echo "== diferencial (NS-75, NS-78): os 8 tipos e a matriz de flags; o log é o 
 # e a configuração do cenário, então o caminho do --render (o parse das respostas, o plano
 # padrão, a configuração e a montagem) continua conferido byte a byte contra algo que não é o
 # próprio Rust; (2) para o argv, o esqueleto literal que o script produzia, capturado antes da
-# remoção (.nick/docs/NS-75/literais_capturados.txt),
-# com marcadores para os valores longos: <regras> (o permissions.json), <aviso> (a instrução
-# de não contornar uma recusa e, com a jail ligada, o aviso da jail, pela lib), <prompt> (o log)
-# e <hosts padrão> (os --allow-host da lista padrão, lidos do lib/jail/allow_hosts.txt aqui).
+# remoção (.nick/docs/NS-75/literais_capturados.txt), com marcadores para os valores longos:
+# <regras> (o permissions.json), <aviso> (a instrução de não contornar uma recusa e, com a jail
+# ligada, o aviso da jail, do texto capturado), <prompt> (o log) e <hosts padrão> (os --allow-host
+# da lista padrão, lidos do nick/src/jail/allow_hosts.txt aqui).
 # Os prompts capturados do nick/tests/stages.rs ficam na mesma pasta (stages_*), e os esqueletos
 # do argv são os arquivos de bin/tests/fixtures/argv/ (o claude.txt e o claude_development.txt
 # também lidos pelo nick/tests/stages.rs). Um template mudado de propósito muda esses arquivos:
@@ -992,16 +1168,16 @@ skeleton_claude="$(cat "$ARGV_FIXTURES/claude.txt")"
 skeleton_claude_dev="$(cat "$ARGV_FIXTURES/claude_development.txt")"
 skeleton_jail="$(cat "$ARGV_FIXTURES/ai_jail_tudo_ligado.txt")"
 assert_contains "$skeleton_claude"$'\n'"$skeleton_jail" "<prompt>" "guarda: os esqueletos de bin/tests/fixtures/argv/ foram lidos"
-# <hosts padrão>: um --allow-host por host do lib/jail/allow_hosts.txt (sem comentário nem linha
-# em branco), na ordem do arquivo.
-default_hosts_args="$(sed 's/#.*//' "$ROOT_DIR/lib/jail/allow_hosts.txt" | awk 'NF { print "--allow-host"; print $1 }')"
+# <hosts padrão>: um --allow-host por host do nick/src/jail/allow_hosts.txt (sem comentário nem
+# linha em branco), na ordem do arquivo.
+default_hosts_args="$(default_hosts | awk '{ print "--allow-host"; print $1 }')"
 assert_contains "$default_hosts_args" $'--allow-host\ndocs.claude.com' "guarda: a lista padrão de hosts foi lida (tem docs.claude.com)"
 # expand_skeleton <skeleton> <case_dir> <jail> <hosts> <log>: troca os marcadores pelos valores.
 expand_skeleton() {
   local text="$1" case_dir="$2" jail="$3" hosts="$4" log="$5" notice
   notice="$(permission_notice "$case_dir")"
   if [ "$jail" = "true" ]; then
-    notice+=$'\n\n'"$(lib_call "$case_dir" jail_agent_notice "$hosts" "$ports_example")"
+    notice+=$'\n\n'"$(jail_notice_of "$hosts" "$ports_example")"
   fi
   text="${text/<regras>/"$(cat "$PERMISSIONS_JSON")"}"
   text="${text/<aviso>/"$notice"}"
@@ -1036,7 +1212,7 @@ for diff_combo in "${diff_matrix[@]}"; do
   diff_types+=(tech_leader)
   [[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && diff_types+=(tech_leader_jira)
   diff_types+=(development review)
-  diff_hosts="$(lib_call "$TEST_TMP" jail_mcp_hosts "$([[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && echo true || echo false)" "$([[ " ${diff_conf[*]} " == *' SENTRY_ENABLED="true" '* ]] && echo true || echo false)") $hosts_example"
+  diff_hosts="$(hosts_of "$TEST_TMP" "$([[ " ${diff_conf[*]} " == *' JIRA_ENABLED="true" '* ]] && echo true || echo false)" "$([[ " ${diff_conf[*]} " == *' SENTRY_ENABLED="true" '* ]] && echo true || echo false)" "$hosts_example")"
   for type in "${diff_types[@]}"; do
     diff_types_seen="$diff_types_seen $type"
     diff_cases=$((diff_cases + 1))
@@ -1427,7 +1603,7 @@ expected_resume_argv() {
   [ "$stage" = "development" ] && args+=(--permission-mode auto)
   notice="$(permission_notice "$case_dir")"
   if [ "$jail" = "true" ]; then
-    notice+=$'\n\n'"$(lib_call "$case_dir" jail_agent_notice "$hosts" "$ports")"
+    notice+=$'\n\n'"$(jail_notice_of "$hosts" "$ports")"
   fi
   if [ -n "$id_text" ]; then
     notice+=$'\n\n'"$id_text"
@@ -1902,23 +2078,30 @@ assert_eq "1" "$(file_of "$case_dir/rc")" "prompt que não dá para gravar: o --
 assert_contains "$(file_of "$case_dir/err")" "Erro: não consegui escrever a saída: " "prompt que não dá para gravar: o erro da ponte no stderr"
 assert_not_contains "$(file_of "$case_dir/out")" "log=" "prompt que não dá para gravar: sem log= (a TUI não abre a prévia)"
 assert_eq "" "$(file_of "$case_dir/order")" "prompt que não dá para gravar: nem o ai-jail nem o claude"
-# O --jail-requirements não lê a configuração nem usa a ponte: funciona sem ele, com a mesma saída.
+# NS-80: os requisitos da jail são da ponte (nick __bridge jail requirements), então o
+# --jail-requirements também exige o binário (até o NS-79 ele funcionava sem). A barra do nick, que
+# sempre informa o NICK_BIN, não muda; sem ele, o erro do binário e nada no stdout.
 nb_uuid="1a2b3c4d-0000-4000-8000-000000000000"
-nb_mode=--jail-requirements
-nb_args=("$nb_mode")
-for nb_with in with without; do
-  case_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_$nb_with"
+for nb_case in unset relative missing; do
+  case "$nb_case" in
+    unset) nb_env=(UNSET:NICK_BIN) ;;
+    relative) nb_env=(NICK_BIN=nick) ;;
+    missing) nb_env=(NICK_BIN="$nb_dir/nao-existe") ;;
+  esac
+  case_dir="$TEST_TMP/nick_bin_jail_requirements_$nb_case"
   mkdir -p "$case_dir/cwd"
-  if [ "$nb_with" = "with" ]; then
-    run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" -- "${nb_args[@]}"
-  else
-    run_agent "$case_dir" "$case_dir/cwd" CLAUDE_CONFIG_DIR="$TEST_TMP/nick_bin_cfg" UNSET:NICK_BIN -- "${nb_args[@]}"
-  fi
+  run_agent "$case_dir" "$case_dir/cwd" "${nb_env[@]}" -- --jail-requirements
+  label="--jail-requirements sem NICK_BIN ($nb_case)"
+  assert_eq "1|$nick_bin_error" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/err")" "$label: sai com 1 e o erro do binário, exato"
+  assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout"
+  assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
 done
-with_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_with"
-without_dir="$TEST_TMP/nick_bin_free_${nb_mode#--}_without"
-assert_eq "$(file_of "$with_dir/rc")|$(file_of "$with_dir/out")|$(file_of "$with_dir/err")" "$(file_of "$without_dir/rc")|$(file_of "$without_dir/out")|$(file_of "$without_dir/err")" "$nb_mode sem NICK_BIN: o mesmo código, stdout e stderr que com ele"
-assert_not_contains "$(file_of "$without_dir/err")" "NICK_BIN" "$nb_mode sem NICK_BIN: não fala do binário"
+case_dir="$TEST_TMP/nick_bin_jail_requirements_usage"
+mkdir -p "$case_dir/cwd"
+run_agent "$case_dir" "$case_dir/cwd" UNSET:NICK_BIN -- --jail-requirements extra
+assert_eq "1" "$(file_of "$case_dir/rc")" "--jail-requirements com argumento a mais e sem NICK_BIN: sai com 1"
+assert_contains "$(file_of "$case_dir/err")" "$USAGE" "--jail-requirements com argumento a mais e sem NICK_BIN: o erro de uso vem antes"
+assert_not_contains "$(file_of "$case_dir/err")" "NICK_BIN" "--jail-requirements com argumento a mais e sem NICK_BIN: não fala do binário"
 # NS-79: o --has-conversation e o --link-check leem as conversas pela ponte (nick __bridge claude),
 # então exigem o binário, depois da validação dos argumentos (o erro de uso vem antes).
 for nb_mode in --has-conversation --link-check; do
@@ -1948,11 +2131,13 @@ for nb_mode in --has-conversation --link-check; do
 done
 # A leitura é a do binário: um nick falso que responde outra JIRA_URL muda a saída do --check.
 fake_reader="$nb_dir/fake_nick"
-# NS-79: a peça claude (as regras) vai para o binário real, também registrada.
+# NS-79: a peça claude (as regras) vai para o binário real, também registrada; NS-80: a peça jail
+# também.
 cat > "$fake_reader" << FAKE
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "\${0%/*}/fake_nick.argv"
 [ "\$2" = "claude" ] && exec '$NICK_BIN_PATH' "\$@"
+[ "\$2" = "jail" ] && exec '$NICK_BIN_PATH' "\$@"
 case "\$3" in
   load) printf '%s\n' 'JIRA_URL=do-binario' ;;
 esac
@@ -1962,7 +2147,9 @@ case_dir="$TEST_TMP/nick_bin_fake_reader"
 proj="$(new_project "$case_dir" JAIL_ENABLED='"false"' 'JIRA_URL="do-arquivo"')"
 run_agent "$case_dir" "$proj" NICK_BIN="$fake_reader" -- --check
 assert_eq "0|jail=false"$'\n'"jira=false"$'\n'"sentry=false"$'\n'"jira_url=do-binario" "$(file_of "$case_dir/rc")|$(file_of "$case_dir/out")" "um NICK_BIN falso: o --check mostra o valor que o binário deu"
-assert_eq "__bridge config legacy-check $proj"$'\n'"__bridge config load $proj/.nick/nick.conf"$'\n'"__bridge claude settings" "$(file_of "$nb_dir/fake_nick.argv")" "um NICK_BIN falso: o launcher chama a checagem do antigo, a leitura e as regras do claude (NS-79), nessa ordem"
+# A leitura falsa só dá a JIRA_URL: as chaves da jail ficam vazias (o "$*" junta os argumentos por
+# espaço: os hosts são " ", os dos MCPs vazios e um espaço).
+assert_eq "__bridge config legacy-check $proj"$'\n'"__bridge config load $proj/.nick/nick.conf"$'\n'"__bridge jail mcp-hosts  "$'\n'"__bridge jail check      $proj/.nick/nick.conf true"$'\n'"__bridge claude settings" "$(file_of "$nb_dir/fake_nick.argv")" "um NICK_BIN falso: o launcher chama a checagem do antigo, a leitura, os hosts e a checagem da jail (NS-80) e as regras do claude (NS-79), nessa ordem"
 # O NICK_BIN não chega ao claude (fora e dentro da jail).
 for nb_jail in false true; do
   case_dir="$TEST_TMP/nick_bin_env_$nb_jail"
@@ -1980,12 +2167,14 @@ assert_contains "$(head -n 1 "$LAUNCHER")" "#!/usr/bin/env bash" "o launcher é 
 assert_eq "set -euo pipefail" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | sed -n 1p)" "a 1ª linha de código depois do shebang (e do cabeçalho) é set -euo pipefail"
 assert_eq "x" "$([ -x "$LAUNCHER" ] && echo x || true)" "o launcher tem bit de execução (como o bin/nick-init)"
 # shellcheck disable=SC2016
-assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"' \
-  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as quatro do lib/ (com a ponte da configuração, NS-77), na ordem de sempre (NS-78: sem o auto_scrum/prompt.sh, o prompt é da ponte; NS-79: sem a lib/claude/, o claude é da ponte)"
-assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'lib/jail/jail.sh"$' | tail -n 1)" \
+assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"' \
+  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as três da lib/config/ (com a ponte da configuração, NS-77), na ordem de sempre (NS-78: sem o auto_scrum/prompt.sh, o prompt é da ponte; NS-79: sem a lib/claude/; NS-80: sem a lib/jail/, a jail é da ponte)"
+assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'lib/config/bridge.sh"$' | tail -n 1)" \
   "config_register_nick_keys vem logo depois das linhas source, no topo (fora de função)"
-assert_eq "" "$(claude_command_lines "$LAUNCHER")" "nenhuma linha de código chama claude ou ai-jail fora do jail_exec \"\$JAIL_ENABLED\""
-assert_eq "1" "$(printf '%s\n' "$launcher_code" | grep -c 'jail_exec ' || true)" "uma única chamada de jail_exec"
+assert_eq "" "$(claude_command_lines "$LAUNCHER")" "nenhuma linha de código chama claude ou ai-jail fora das duas do ponto único de lançamento"
+# shellcheck disable=SC2016
+assert_eq "1|1" "$(printf '%s\n' "$launcher_code" | grep -cxF '    exec ai-jail "${options[@]}" -- claude "${claude_args[@]}" "$@"' || true)|$(printf '%s\n' "$launcher_code" | grep -cxF '  exec claude "${claude_args[@]}" "$@"' || true)" \
+  "o ponto único de lançamento: uma linha exec ai-jail <opções> -- claude e uma exec claude"
 # NS-57: o --no-jail só existe na retomada (resume_mode), no despacho (launch_kind) e no uso
 # (usage_error); o JAIL_ENABLED="false" do override aparece uma única vez, no resume_mode, depois
 # do load_and_check.
@@ -1994,6 +2183,15 @@ assert_eq "1" "$(printf '%s\n' "$launcher_code" | grep -c 'jail_exec ' || true)"
 code_lines_by_function() {
   awk '/^[[:space:]]*#/ { next } /^[a-z_]+\(\) \{/ { fn = $1; sub(/\(\)/, "", fn) } { print fn "|" $0 } /^\}/ { fn = "" }' "$1"
 }
+# shellcheck disable=SC2016
+assert_eq "exec_claude|exec_claude" "$(code_lines_by_function "$LAUNCHER" | grep -E '^[a-z_]*\|[[:space:]]*exec (ai-jail|claude) ' | cut -d'|' -f1 | tr '\n' '|' | sed 's/|$//')" \
+  "as duas linhas exec ficam no exec_claude"
+# NS-80: com a jail ligada, só as opções do binário lançam o ai-jail (a defesa das opções vazias).
+exec_body="$(code_lines_by_function "$LAUNCHER" | grep '^exec_claude|' | cut -d'|' -f2-)"
+# shellcheck disable=SC2016
+assert_contains "$exec_body" 'mapfile -d '"''"' -t options < <("$AGENT_NICK_BIN" __bridge jail options ' "o exec_claude lê as opções da ponte separadas por NUL (B2)"
+# shellcheck disable=SC2016
+assert_contains "$exec_body" '[ "${options[0]}" != "--no-save-config" ]' "o exec_claude recusa opções que não começam por --no-save-config"
 no_jail_functions="$(code_lines_by_function "$LAUNCHER" | grep -F -- '--no-jail' | cut -d'|' -f1 | sort -u | tr '\n' ' ')"
 assert_contains "$no_jail_functions" "resume_mode" "guarda: o --no-jail aparece no resume_mode"
 assert_eq "" "$(printf '%s' "$no_jail_functions" | tr ' ' '\n' | grep -vxE 'resume_mode|launch_kind|usage_error|' || true)" \
@@ -2016,10 +2214,10 @@ fi
 sample="$TEST_TMP/sample.sh"
 # Aspas simples intencionais: é texto de código bash, comparado literalmente.
 # shellcheck disable=SC2016
-printf '%s\n' '# claude no comentário não conta' 'claude_settings_load NICK_CLAUDE_SETTINGS' 'exec claude --settings "$x"' 'ai-jail -- claude' '  jail_exec "$JAIL_ENABLED" "" "" "" claude "${args[@]}"' '  s="$("$AGENT_NICK_BIN" __bridge claude settings)" || exit 1' '  "$AGENT_NICK_BIN" __bridge claude settings; claude -p x' '    echo "O nick não abre o claude sem essas regras." >&2' '  echo "x" >&2; claude' '  echo "$(claude)" >&2' > "$sample"
+printf '%s\n' '# claude no comentário não conta' 'claude_settings_load NICK_CLAUDE_SETTINGS' 'exec claude --settings "$x"' 'ai-jail -- claude' '    exec ai-jail "${options[@]}" -- claude "${claude_args[@]}" "$@"' '  exec claude "${claude_args[@]}" "$@"' '  exec claude "${claude_args[@]}" "$@" x' '  echo "Erro: o ai-jail de ${AGENT_NICK_BIN//[[:cntrl:]]/?} x" >&2' '  echo "Erro: o ai-jail de $x" >&2' '  s="$("$AGENT_NICK_BIN" __bridge claude settings)" || exit 1' '  "$AGENT_NICK_BIN" __bridge claude settings; claude -p x' '    echo "O nick não abre o claude sem essas regras." >&2' '  echo "x" >&2; claude' '  echo "$(claude)" >&2' > "$sample"
 # shellcheck disable=SC2016
-assert_eq 'exec claude --settings "$x"'$'\n''ai-jail -- claude'$'\n''  "$AGENT_NICK_BIN" __bridge-claude settings; claude -p x'$'\n''  echo "x" >&2; claude'$'\n''  echo "$(claude)" >&2' "$(claude_command_lines "$sample")" \
-  "controle positivo: o filtro acha claude/ai-jail chamados direto e ignora comentário, claude_*, o jail_exec, a peça claude da ponte e uma mensagem inteira num echo (mas não um claude depois deles nem num \$(...))"
+assert_eq 'exec claude --settings "$x"'$'\n''ai-jail -- claude'$'\n''  exec claude "${claude_args[@]}" "$@" x'$'\n''  echo "Erro: o ai-jail de $x" >&2'$'\n''  "$AGENT_NICK_BIN" __bridge-claude settings; claude -p x'$'\n''  echo "x" >&2; claude'$'\n''  echo "$(claude)" >&2' "$(claude_command_lines "$sample")" \
+  "controle positivo: o filtro acha claude/ai-jail chamados direto e ignora comentário, claude_*, as duas linhas exatas do lançamento, a peça claude da ponte e uma mensagem inteira num echo (mas não um claude depois deles, uma linha de lançamento com algo a mais, nem um \$(...) ou outra variável no echo)"
 # --permission-mode: uma única ocorrência no código, condicionada ao development (adaptado no
 # NS-35: até o NS-34 o launcher nunca o passava).
 # permission_lines <file>: as linhas de código de <file> com --permission-mode.
@@ -2037,7 +2235,7 @@ assert_eq 'claude_args+=(--permission-mode auto)'$'\n''  [ "$type" = "developmen
 assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -E '(^|[^A-Z_])CLAUDE_[A-Z_]*=' || true)" "nenhuma global CLAUDE_* atribuída (só NICK_CLAUDE_*)"
 # shellcheck disable=SC2016
 assert_eq "x" "$(printf '%s\n' 'CLAUDE_X=1' | grep -qE '(^|[^A-Z_])CLAUDE_[A-Z_]*=' && echo x || true)" "controle positivo: o filtro acha CLAUDE_X="
-assert_contains "$launcher_code" "jail_mcp_hosts " "os hosts dos MCPs saem da lib (jail_mcp_hosts)"
+assert_contains "$launcher_code" "__bridge jail mcp-hosts " "os hosts dos MCPs saem da ponte (nick __bridge jail mcp-hosts)"
 assert_not_contains "$launcher_code" "mcp.atlassian.com" "o launcher não repete os hosts dos MCPs"
 prompt_build_pattern="prompt\\.sh|envsubst|templates/|build_[a-z]+_blocks"
 assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "$prompt_build_pattern" || true)" "o launcher não monta prompt por conta própria (sem prompt.sh, envsubst, templates/ nem build_*_blocks: tudo pela ponte, NS-78)"
@@ -2052,6 +2250,26 @@ assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "$claude_lib_pattern" 
 assert_eq "4" "$(printf '%s\n' 'source "$SCRIPT_DIR/../lib/claude/claude.sh"' '  claude_settings_load NICK_CLAUDE_SETTINGS || exit 1' '  notice="$(claude_permission_notice)"' '  claude_conversation_file "$a" "$b" "$1" file' | grep -cE "$claude_lib_pattern" || true)" "controle positivo: o filtro acha o source da lib/claude/ e as chamadas das funções dela"
 for claude_op in settings permission-notice conversation-file conversation-latest conversation-cwd; do
   assert_contains "$launcher_code" "__bridge claude $claude_op" "o launcher chama a ponte: __bridge claude $claude_op"
+done
+# NS-80: a jail é do binário (nick/src/jail/). O launcher não carrega a lib/jail/, não chama nem
+# define função jail_* (as globais JAIL_*/AGENT_JAIL_* são maiúsculas e não casam) e não escreve
+# opção do ai-jail: as opções vêm só da ponte. A única exceção é o --no-save-config da linha exata
+# da defesa das opções, no exec_claude.
+jail_lib_pattern='lib/jail|jail\.sh|(^|[^A-Za-z0-9_])jail_[a-z_]+'
+assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "$jail_lib_pattern" || true)" "o launcher não carrega a lib/jail/ nem chama ou define função jail_*"
+# shellcheck disable=SC2016
+assert_eq "4" "$(printf '%s\n' 'source "$SCRIPT_DIR/../lib/jail/jail.sh"' '  jail_check "$JAIL_ENABLED" x' '  mapfile -t options < <(jail_options a b c)' 'jail_status() {' '  show_jail_status' 'AGENT_JAIL_HOSTS="$JAIL_ALLOW_HOSTS"' '  x --jail-requirements' | grep -cE "$jail_lib_pattern" || true)" \
+  "controle positivo: o filtro acha o source da lib/jail/ e as funções jail_* (e não o show_jail_status, as globais JAIL_* nem o --jail-requirements)"
+jail_option_pattern='(^|[^A-Za-z0-9_-])--(no-save-config|no-status-bar|clean|agent-state|toolchains|no-github|no-ssh|no-aws|no-kube|no-gcloud|no-docker-config|no-docker|no-inherit-env|allow-host|forward-port|map|env|terminal-passthrough|bootstrap|init|rw-map|overlay-map|network|no-private-home|exec|github|ssh|aws|kube|gcloud|docker-config|docker|inherit-env|no-agent-state|no-network)([^A-Za-z0-9_-]|$)'
+# shellcheck disable=SC2016
+jail_defense_line='    if [ "${#options[@]}" -eq 0 ] || [ "${options[0]}" != "--no-save-config" ]; then'
+assert_eq "1" "$(printf '%s\n' "$launcher_code" | grep -cxF -- "$jail_defense_line" || true)" "guarda: a linha exata da defesa das opções está no launcher"
+assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -vxF -- "$jail_defense_line" | grep -nE -- "$jail_option_pattern" || true)" "o launcher não escreve opção do ai-jail (só a ponte as monta), fora o --no-save-config da defesa"
+# shellcheck disable=SC2016
+assert_eq "5" "$(printf '%s\n' "$jail_defense_line" '    exec ai-jail --allow-host x "${options[@]}" -- claude' '  options+=(--map "$HOME/.cargo")' '  options+=(--github)' '  x --no-network' '  y --forward-port=5432' '  z --no-jail --jail-requirements' '  w --mapx --no-githubx' | grep -vxF -- "$jail_defense_line" | grep -cE -- "$jail_option_pattern" || true)" \
+  "controle positivo: o filtro acha opções do ai-jail inteiras (e não o --no-jail, o --jail-requirements nem uma opção mais longa), e ignora só a linha exata da defesa"
+for jail_op in mcp-hosts check status notice options requirements; do
+  assert_contains "$launcher_code" "__bridge jail $jail_op " "o launcher chama a ponte: __bridge jail $jail_op"
 done
 # Os tipos do launcher são os 8 do menu de antes (com tudo ligado), na mesma ordem: a lista
 # literal, que antes era conferida contra o menu do script removido no NS-75.

@@ -288,13 +288,15 @@ formato (vírgula, porta 0 ou acima de 65535) faz o nick recusar o agente com er
 
 A rede da jail também é filtrada: além da lista padrão do ai-jail (a API do Claude, os
 registries de pacotes e o GitHub), o nick libera sempre os MCPs ligados no projeto e a sua
-**lista padrão**, em [`lib/jail/allow_hosts.txt`](lib/jail/allow_hosts.txt):
+**lista padrão**, em [`nick/src/jail/allow_hosts.txt`](nick/src/jail/allow_hosts.txt):
 documentações de uso geral (Claude, AWS, Google Cloud, Python, Django/DRF, PostgreSQL, Rust,
 MDN, React, OpenTofu etc.).
 Pra incluir um host que vale pra todo projeto, acrescente uma linha nesse arquivo: um host por
-linha, comentários com `#`, sem mexer no código nem nos testes (eles leem o arquivo e conferem
-o formato). Outro site é recusado com "proxy refused the connection". O que é de um projeto
-só vai na chave `JAIL_ALLOW_HOSTS`, separado por espaço:
+linha, comentários com `#`, sem mexer no código nem nos testes. A lista vai embutida no
+binário, então **mudar a lista padrão exige recompilar** (`make install`); um host inválido nela
+nem compila. Outro site é recusado com "proxy refused the connection". O que é de um projeto
+só vai na chave `JAIL_ALLOW_HOSTS`, separado por espaço, que **não exige recompilar**: ela é
+lida a cada abertura do agente:
 
 ```bash
 JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"
@@ -421,7 +423,7 @@ escolher em `~/.config/ai-jail/projects/`; revise o que fica aberto antes de sal
   projeto (ex: `.env`) continuam legíveis, a menos que a sua configuração global do ai-jail
   use `mask`/`deny_paths` (ver "Como ativar").
 - A rede é filtrada, mas não fechada: a API do Claude, os registries de pacotes e a lista
-  padrão do nick (`lib/jail/allow_hosts.txt`) ficam liberados, e cada host extra liberado
+  padrão do nick (`nick/src/jail/allow_hosts.txt`) ficam liberados, e cada host extra liberado
   (ex: o de um MCP ou do `JAIL_ALLOW_HOSTS`) é mais um canal de saída.
 - O estado do `claude` (`~/.claude`, credenciais incluídas) é montado com escrita dentro da
   jail.
@@ -489,8 +491,9 @@ outro ticket.
   cache dele (`rw_maps` na configuração global do ai-jail, `~/.config/ai-jail/config.toml`).
 - **Documentação ou site recusado** ("proxy refused the connection" no WebFetch): a jail só
   libera a lista acima. Adicione o host em `JAIL_ALLOW_HOSTS` (ex:
-  `JAIL_ALLOW_HOSTS="docs.celeryq.dev"`) ou, se vale pra todo projeto, em
-  `lib/jail/allow_hosts.txt`. O agente avisa qual host faltou.
+  `JAIL_ALLOW_HOSTS="docs.celeryq.dev"`), que vale na próxima abertura do agente, ou, se vale
+  pra todo projeto, em `nick/src/jail/allow_hosts.txt`, que exige recompilar (`make install`). O
+  agente avisa qual host faltou.
 - **Ctrl+V não cola dentro da jail:** o Ctrl+V do `claude` lê o clipboard direto do sistema,
   pelo socket do Wayland/X11, que a jail só abre no nível `"brando"` do `JAIL_CLIPBOARD`. Nos
   outros níveis, cole pelo terminal, com o botão direito → Colar. O Shift+Insert não serve: no

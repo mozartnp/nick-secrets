@@ -1,0 +1,16 @@
+--no-save-config
+--no-status-bar
+--clean
+--agent-state
+--toolchains
+--no-github
+--no-ssh
+--no-aws
+--no-kube
+--no-gcloud
+--no-docker-config
+--no-docker
+--no-inherit-env
+--terminal-passthrough
+--display
+<hosts padrão>

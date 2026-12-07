@@ -3,20 +3,20 @@
 # nick-agent: opens the claude of one agent of the nick shell (NS-33, NS-35) in the project of the
 # cwd, with the prompt of an auto_scrum stage, by the same path as the old command-line script of
 # the auto_scrum (removed in the NS-75; see ABOUT.md): the project config (.nick/nick.conf of the
-# cwd, through lib/config/), jail_check, jail_agent_notice and jail_exec of lib/, the prompt
-# assembly of the nick binary (NS-78: `nick __bridge prompt ...`, prompt.rs, in the place of the old
-# auto_scrum/prompt.sh), and the claude rules, the instruction not to work around a refusal and the
-# reading of the conversations of the nick binary too (NS-79: `nick __bridge claude ...`,
-# src/claude/, in the place of the old lib/claude/). The nick
-# shell runs it as `bash <absolute path of this script> ...` with the cwd at the project: --check
-# and --render outside the PTY, then the launch in it.
+# cwd, through lib/config/), the jail of the nick binary (NS-80: `nick __bridge jail ...`,
+# src/jail/, in the place of the old lib/jail/: the check, the status line, the notice to the agent
+# and the options of ai-jail), the prompt assembly of the nick binary (NS-78: `nick __bridge prompt
+# ...`, prompt.rs, in the place of the old auto_scrum/prompt.sh), and the claude rules, the
+# instruction not to work around a refusal and the reading of the conversations of the nick binary
+# too (NS-79: `nick __bridge claude ...`, src/claude/, in the place of the old lib/claude/). The
+# nick shell runs it as `bash <absolute path of this script> ...` with the cwd at the project:
+# --check and --render outside the PTY, then the launch in it.
 #   nick-agent --check
-#       only validates (the config and the jail), launching nothing and writing nothing. On
-#       success prints exactly four lines on stdout, jail=, jira= and sentry=, each true or
-#       false (true only with "true" exactly in the config: the rule of jail_exec and of
-#       choose_type), and jira_url=<the JIRA_URL of the config, literally, maybe empty> (NS-53),
-#       and exits with 0; the warnings of the config reading go to stderr and don't change the
-#       result.
+#       only validates (the config and the jail), launching nothing and writing nothing. On success
+#       prints exactly four lines on stdout, jail=, jira= and sentry=, each true or false (true only
+#       with "true" exactly in the config: the rule of the launch of ai-jail and of choose_type),
+#       and jira_url=<the JIRA_URL of the config, literally, maybe empty> (NS-53), and exits with 0;
+#       the warnings of the config reading go to stderr and don't change the result.
 #       On failure, the message of the lib on stderr and exit 1.
 #   nick-agent --jira-url
 #       (NS-53) only the config, without the jail and the claude rules: the old .nick.conf, the
@@ -26,12 +26,13 @@
 #       the jail error shows up when an agent is opened. Writes nothing. On failure (no config,
 #       or only the old one), the message of the lib on stderr and exit 1.
 #   nick-agent --jail-requirements
-#       (NS-75) prints on stdout what the jail needs on this machine (jail_print_requirements of
-#       lib/jail/: ai-jail, its version and, on Linux, bwrap, each [ok], [falta] or [atualizar],
-#       with the install command of the detected system) and exits with 0. It needs no config
-#       (it runs in any folder, and a project config is not read), runs no jail_check, never
-#       calls claude nor ai-jail but `ai-jail --version`, and writes nothing. The nick shell runs
-#       it once when it opens, for the status bar (deps.rs). Any other argument is a usage error.
+#       (NS-75) prints on stdout what the jail needs on this machine (`nick __bridge jail
+#       requirements`, NS-80: ai-jail, its version and, on Linux, bwrap, each [ok], [falta] or
+#       [atualizar], with the install command of the detected system) and exits with 0. It needs
+#       no config (it runs in any folder, and a project config is not read), runs no check of the
+#       jail, never calls claude nor ai-jail but `ai-jail --version`, and writes nothing. Since the
+#       NS-80 it needs NICK_BIN, as every other mode. The nick shell runs it once when it opens,
+#       for the status bar (deps.rs). Any other argument is a usage error.
 #   nick-agent --render <type> [--title <v>] [--description <v>] [--jira-id <v>]
 #              [--jira-link <v>] [--sentry-link <v>] [--plan-path <v>]
 #       the same checks, then the answers of <type> (one of the 8 types of choose_type, available by
@@ -40,23 +41,23 @@
 #       <NICK_PROMPT_LOGS_DIR>/<type>_<date>.md. NICK_PROMPT_LOGS_DIR is required and must be
 #       absolute (`nick __bridge prompt logs-dir`; the nick always sets it, NS-52): without it, the
 #       message on stderr and exit 1, with no log (NS-75: there is no default dir). Prints
-#       log=<absolute path of the log> and then the jail status (jail_print_status). Writes nothing
-#       in the project and launches nothing. The answers come trimmed as read does: the nick shell
-#       trims them (stages::trim_read); here an answer that read takes, made only of spaces, tabs
-#       and line breaks, counts as empty (read would leave it empty), and the long description
-#       (read_via_editor, which takes the text as it is) only has to be non-empty.
+#       log=<absolute path of the log> and then the jail status (`nick __bridge jail status`).
+#       Writes nothing in the project and launches nothing. The answers come trimmed as read does:
+#       the nick shell trims them (stages::trim_read); here an answer that read takes, made only of
+#       spaces, tabs and line breaks, counts as empty (read would leave it empty), and the long
+#       description (read_via_editor, which takes the text as it is) only has to be non-empty.
 #   nick-agent --session-id <uuid> --name <name> --type <type> --prompt-file <file>
-#       the same checks, then config_dir_prepare (as the old script did before launching),
-#       jail_print_status and jail_exec of claude with the argv of the old script plus --session-id
-#       and --name: the deny/ask rules, --permission-mode auto only with --type development, one
-#       --append-system-prompt, always (NS-41), with the instruction not to work around a refused
-#       command (`nick __bridge claude permission-notice`) and, only with the jail on, a blank line
-#       and the jail notice, --session-id, --name and the content of <file> (the log of --render) as
-#       the last argument.
+#       the same checks, then config_dir_prepare (as the old script did before launching), the jail
+#       status and the launch of claude (exec_claude) with the argv of the old script plus
+#       --session-id and --name: the deny/ask rules, --permission-mode auto only with --type
+#       development, one --append-system-prompt, always (NS-41), with the instruction not to work
+#       around a refused command (`nick __bridge claude permission-notice`) and, only with the jail
+#       on, a blank line and the jail notice, --session-id, --name and the content of <file> (the
+#       log of --render) as the last argument.
 #   nick-agent --resume <uuid> --name <name> --stage <stage> [--opened-id <id>]
 #              (--ticket-id <id> | --epic-id <id>) [--no-jail]
 #       (NS-39) resumes the conversation <uuid> of a stopped agent, by the same path as the launch
-#       (the same checks, config_dir_prepare, jail_print_status and jail_exec, with the config of
+#       (the same checks, config_dir_prepare, the jail status and exec_claude, with the config of
 #       now): claude --settings <rules> [--permission-mode auto only with --stage development]
 #       --append-system-prompt <notice> --resume <uuid> --name <name>, with no prompt. The notice
 #       always starts with the instruction of the NS-41 (`nick __bridge claude permission-notice`);
@@ -66,14 +67,13 @@
 #       changed. The stage, and not the type, because the type of an agent is not stored. An agent
 #       of an epic (NS-40) gets --epic-id in the place of --ticket-id (exactly one of the two), and
 #       the notice of an epic. --no-jail (NS-57, a flag with no value, only here) turns the jail off
-#       for this opening only: the checks run the same, jail_check with the JAIL_ENABLED of the
-#       project included (a broken jail still fails: it is an explicit choice of the operator, not a
-#       fallback), and only after them JAIL_ENABLED becomes "false", so jail_print_status says off,
-#       there is no jail notice and jail_exec runs claude directly. There is no flag that turns the
-#       jail on: resuming without --no-jail follows the config. With the jail off in the project it
-#       changes nothing.
-#   nick-agent --has-conversation <uuid>
-#       (NS-39) whether claude keeps the conversation <uuid> of a session run with the cwd at this
+#       for this opening only: the checks run the same, the check of the jail with the JAIL_ENABLED
+#       of the project included (a broken jail still fails: it is an explicit choice of the
+#       operator, not a fallback), and only after them JAIL_ENABLED becomes "false", so the jail
+#       status says off, there is no jail notice and exec_claude runs claude directly. There is no
+#       flag that turns the jail on: resuming without --no-jail follows the config. With the jail
+#       off in the project it changes nothing. (NS-39) whether claude keeps the conversation <uuid>
+#       of a session run with the cwd at this
 #       project (`nick __bridge claude conversation-file`, under
 #       ${CLAUDE_CONFIG_DIR:-$HOME/.claude}), always with exit 0: without the file, exactly one
 #       line, conversation=false; with it, conversation=true and then session=<the last session of
@@ -104,11 +104,11 @@
 # prompt (`nick __bridge prompt ...`), and since the NS-79 holds the claude rules, the instruction
 # of the NS-41 and the reading of the conversations (`nick __bridge claude ...`). The nick always
 # sets it, over any inherited value, so in real use it swaps nothing; whoever runs this script by
-# hand with another NICK_BIN already controls the machine. It is removed from the environment at
-# the start (it never reaches claude nor ai-jail), and every mode but --jail-requirements needs
-# it: without it (empty, relative or not executable) they exit with 1 and an error on stderr
-# (--render and --resume before even the check of the ID; --has-conversation and --link-check
-# after the check of their arguments).
+# hand with another NICK_BIN already controls the machine. It is removed from the environment at the
+# start (it never reaches claude nor ai-jail), and every mode needs it (--jail-requirements too
+# since the NS-80, when the jail moved to the binary): without it (empty, relative or not
+# executable) they exit with 1 and an error on stderr (--render and --resume before even the check
+# of the ID; --has-conversation and --link-check after the check of their arguments).
 set -euo pipefail
 
 # The nick binary (NICK_BIN), out of the environment from here on.
@@ -125,8 +125,6 @@ source "$SCRIPT_DIR/../lib/config/config.sh"
 source "$SCRIPT_DIR/../lib/config/keys.sh"
 # shellcheck source=SCRIPTDIR/../lib/config/bridge.sh
 source "$SCRIPT_DIR/../lib/config/bridge.sh"
-# shellcheck source=SCRIPTDIR/../lib/jail/jail.sh
-source "$SCRIPT_DIR/../lib/jail/jail.sh"
 
 # The keys of the config (lib/config/keys.sh). A bad registration stops the script on load
 # (set -e): it is a programming error.
@@ -158,8 +156,10 @@ JAIL_ALLOW_HOSTS=""
 # The claude rules, from the binary (`nick __bridge claude settings`, NS-79). Never CLAUDE_*: Claude
 # Code reads CLAUDE_* from the environment.
 NICK_CLAUDE_SETTINGS=""
-# The extra hosts of the jail: the MCPs (jail_mcp_hosts) and then JAIL_ALLOW_HOSTS.
+# The extra hosts of the jail: the MCPs (`nick __bridge jail mcp-hosts`) and then JAIL_ALLOW_HOSTS.
 AGENT_JAIL_HOSTS=""
+# The Landlock state of the check of the jail (`nick __bridge jail check`), for the status line.
+AGENT_JAIL_LANDLOCK=""
 # The types of the stages: the $TYPE values of the templates (auto_scrum/templates/<type>.md, in the
 # nick binary since the NS-78), in the order of the old menu (bin/tests/test_nick_agent.sh holds the
 # list literally).
@@ -221,7 +221,8 @@ load_config() {
 }
 
 # load_and_check: the checks of every mode, in order — load_config (the old .nick.conf, the cwd
-# config and its reading), jail_check (the config of the cwd is always the team's shared one)
+# config and its reading), the check of the jail (`nick __bridge jail check`, NS-80: the config
+# of the cwd is always the team's shared one; its error goes straight to the terminal)
 # and the claude rules (`nick __bridge claude settings`, NS-79; the $(...) drops the final line
 # breaks, as the old $(cat) did). Any failure exits with 1, with the message on stderr: a bridge
 # that fails keeps its own stderr, never another message; a bridge that gives only whitespace
@@ -231,8 +232,9 @@ load_and_check() {
   local cwd_config
   load_config
   cwd_config="$(config_cwd_file)"
-  AGENT_JAIL_HOSTS="$(jail_mcp_hosts "$JIRA_ENABLED" "$SENTRY_ENABLED") $JAIL_ALLOW_HOSTS"
-  jail_check "$JAIL_ENABLED" "$JAIL_CLIPBOARD" "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS" "$cwd_config" "true" || exit 1
+  AGENT_JAIL_HOSTS="$("$AGENT_NICK_BIN" __bridge jail mcp-hosts "$JIRA_ENABLED" "$SENTRY_ENABLED")" || exit 1
+  AGENT_JAIL_HOSTS+=" $JAIL_ALLOW_HOSTS"
+  AGENT_JAIL_LANDLOCK="$("$AGENT_NICK_BIN" __bridge jail check "$JAIL_ENABLED" "$JAIL_CLIPBOARD" "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS" "$cwd_config" "true")" || exit 1
   NICK_CLAUDE_SETTINGS="$("$AGENT_NICK_BIN" __bridge claude settings)" || exit 1
   if [ -z "${NICK_CLAUDE_SETTINGS//[[:space:]]/}" ]; then
     echo "Erro: regras de permissão do Claude Code não encontradas ou ilegíveis: ${AGENT_NICK_BIN//[[:cntrl:]]/?} __bridge claude settings" >&2
@@ -355,7 +357,7 @@ render_mode() {
     --permission-enabled "$PERMISSION_ENABLED" --production-enabled "$PRODUCTION_ENABLED" \
     --tdd-enabled "$TDD_ENABLED" > "$log_file" || exit 1
   echo "log=$log_file"
-  jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
+  show_jail_status
 }
 
 # launch_mode <args...>: the launch (see the header).
@@ -388,35 +390,57 @@ launch_mode() {
 
   load_and_check
   config_dir_prepare || exit 1
-  jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
+  show_jail_status
   # The argv of the old script plus --session-id and --name (bin/tests/test_nick_agent.sh holds it
   # as a literal skeleton): the session id and the name the nick chose, and the prompt last, read as
   # the script reads it ($(cat), without the final line breaks).
   exec_claude "$type" "" --session-id "$session_id" --name "$name" "$(cat "$prompt_file")"
 }
 
+# show_jail_status: the status line of the jail (`nick __bridge jail status`), straight to the
+# terminal (not in a $(...): the bridge paints the brando level red only in a terminal).
+show_jail_status() {
+  "$AGENT_NICK_BIN" __bridge jail status "$JAIL_ENABLED" "$JAIL_CLIPBOARD" "$AGENT_JAIL_LANDLOCK" || exit 1
+}
+
 # exec_claude <type or stage> <notice> [args...]: the end of every launch (the launch and the
-# resume, NS-39), after load_and_check: claude by jail_exec with the rules inline, auto mode only
+# resume, NS-39), after load_and_check: claude with the rules inline, auto mode only
 # in the Development stage (ABOUT.md, "Modo auto só na etapa de Desenvolvimento"; the key of the
 # type and of the stage is the same, development), one --append-system-prompt, always (NS-41),
 # with the instruction not to work around a refused command (`nick __bridge claude
 # permission-notice`, NS-79; the $(...) drops its final line break), then the
 # jail notice (only with the jail on) and <notice> (when not empty), each after a blank line, and
-# [args]. Never returns (jail_exec ends with exec).
+# [args]. The single launch point: with JAIL_ENABLED="true" exactly, `exec ai-jail <options> --
+# claude ...`, the options from the binary (`nick __bridge jail options`), each followed by a NUL
+# (decision B2 of the NS-80); otherwise `exec claude ...`. The "--" is ai-jail's end of options, so
+# no argument is ever read as an option of ai-jail. With the jail on, options that don't come (a
+# bridge that fails, gives nothing or gives anything that doesn't start with --no-save-config)
+# never launch ai-jail: it would run with its own global config only, maybe with the GitHub token.
+# Never returns.
 exec_claude() {
-  local type="$1" extra_notice="$2" notice claude_args
+  local type="$1" extra_notice="$2" notice claude_args options=()
   shift 2
   claude_args=(--settings "$NICK_CLAUDE_SETTINGS")
   [ "$type" = "development" ] && claude_args+=(--permission-mode auto)
   notice="$("$AGENT_NICK_BIN" __bridge claude permission-notice)" || exit 1
   if [ "$JAIL_ENABLED" = "true" ]; then
-    notice+=$'\n\n'"$(jail_agent_notice "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS")"
+    notice+=$'\n\n'"$("$AGENT_NICK_BIN" __bridge jail notice "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS")" || exit 1
   fi
   if [ -n "$extra_notice" ]; then
     notice+=$'\n\n'"$extra_notice"
   fi
   claude_args+=(--append-system-prompt "$notice")
-  jail_exec "$JAIL_ENABLED" "$JAIL_CLIPBOARD" "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS" claude "${claude_args[@]}" "$@"
+  if [ "$JAIL_ENABLED" = "true" ]; then
+    mapfile -d '' -t options < <("$AGENT_NICK_BIN" __bridge jail options "$JAIL_CLIPBOARD" "$AGENT_JAIL_HOSTS" "$JAIL_FORWARD_PORTS")
+    wait "$!" || exit 1
+    if [ "${#options[@]}" -eq 0 ] || [ "${options[0]}" != "--no-save-config" ]; then
+      echo "Erro: as opções da jail (ai-jail) não vieram do binário nick: ${AGENT_NICK_BIN//[[:cntrl:]]/?} __bridge jail options" >&2
+      echo "O nick não abre o agente sem elas." >&2
+      exit 1
+    fi
+    exec ai-jail "${options[@]}" -- claude "${claude_args[@]}" "$@"
+  fi
+  exec claude "${claude_args[@]}" "$@"
 }
 
 # stage_known <stage>: whether <stage> is one of AGENT_STAGES.
@@ -482,13 +506,14 @@ resume_mode() {
   esac
 
   load_and_check
-  # NS-57: the jail off for this opening only, after jail_check ran with the one of the project
-  # (an if, not [ ] &&: a false test as the last command would fail the function under set -e).
+  # NS-57: the jail off for this opening only, after the check of the jail ran with the one of the
+  # project (an if, not [ ] &&: a false test as the last command would fail the function under set
+  # -e).
   if [ "$no_jail" = "true" ]; then
     JAIL_ENABLED="false"
   fi
   config_dir_prepare || exit 1
-  jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
+  show_jail_status
   if [ -n "$opened_id" ] && [ "$opened_id" != "$holder_id" ]; then
     notice="$("$AGENT_NICK_BIN" __bridge prompt resume-notice "$opened_id" "$holder_id" "$holder")" || exit 1
   fi
@@ -607,7 +632,8 @@ main() {
       ;;
     --jail-requirements)
       [ "$#" -eq 1 ] || usage_error "o --jail-requirements não aceita outros argumentos."
-      jail_print_requirements
+      require_nick_bin
+      "$AGENT_NICK_BIN" __bridge jail requirements || exit 1
       exit 0
       ;;
     --render)

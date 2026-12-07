@@ -1,0 +1,4 @@
+Requisitos da jail (JAIL_ENABLED="true") — sistema detectado: macOS
+  [atualizar] ai-jail (versão não identificada)  →  brew upgrade ai-jail
+Versão suportada do ai-jail: 3.2.0 ou mais nova da série 3.x.
+O nick não instala nada: rode os comandos acima você mesmo.

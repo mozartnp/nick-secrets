@@ -1,0 +1,3 @@
+Erro: JAIL_CLIPBOARD="total" em /proj/um projeto/.nick/nick.conf não é um valor aceito.
+Valores aceitos: "restrito", "medio", "brando" ou "" (vazio, que vale "medio").
+Corrija o valor: a jail não escolhe um nível sozinha.

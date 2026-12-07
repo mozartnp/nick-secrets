@@ -18,6 +18,8 @@
 # NS-79: a lib/claude/ (claude.sh e permissions.json) saiu, com o mesmo critério do NS-78: as regras
 # moram em nick/src/claude/, e os documentos e o Makefile não podem mais citar a lib/claude nem o
 # claude.sh. No código e nos testes o nome aparece como histórico e nas guardas.
+# NS-80: a lib/jail/ (jail.sh e allow_hosts.txt) saiu, com o mesmo critério: a jail mora em
+# nick/src/jail/, e os documentos e o Makefile não podem mais citar a lib/jail nem o jail.sh.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,8 +39,9 @@ LEGACY_REFS=(auto_scrum.sh --requisitos-jail)
 # O escopo, relativo à raiz: arquivos e pastas (as pastas com tudo o que há dentro).
 LEGACY_SCOPE=(README.md INSTALL.md Makefile lib bin install nick/src)
 
-# As strings proibidas só nos documentos (NS-78, e NS-79 com a lib/claude) e o escopo delas.
-DOC_REFS=(prompt.sh envsubst lib/claude claude.sh)
+# As strings proibidas só nos documentos (NS-78, NS-79 com a lib/claude e NS-80 com a lib/jail) e o
+# escopo delas.
+DOC_REFS=(prompt.sh envsubst lib/claude claude.sh lib/jail jail.sh)
 DOC_SCOPE=(README.md INSTALL.md Makefile)
 
 # refs_scan <root> <refs...> -- <scope...>: imprime, uma por linha (<caminho relativo>:<linha>:
@@ -108,7 +111,7 @@ for outside in ABOUT.md .nick/ nick/target/ tests/; do
 done
 
 echo
-echo "== NS-78 e NS-79: os documentos e o Makefile não citam o prompt.sh, o envsubst, a lib/claude nem o claude.sh =="
+echo "== NS-78, NS-79 e NS-80: os documentos e o Makefile não citam o prompt.sh, o envsubst, a lib/claude, o claude.sh, a lib/jail nem o jail.sh =="
 for scope_item in "${DOC_SCOPE[@]}"; do
   assert_exists "$ROOT_DIR/$scope_item" "guarda: $scope_item existe"
 done
@@ -118,15 +121,15 @@ doc_copy="$TEST_TMP/doc_copy"
 mkdir -p "$doc_copy/nick/src" "$doc_copy/bin/tests"
 : > "$doc_copy/Makefile"
 printf '%s\n' 'Requer o envsubst.' > "$doc_copy/INSTALL.md"
-printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' 'as regras ficam em lib/claude/permissions.json' > "$doc_copy/README.md"
+printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' 'as regras ficam em lib/claude/permissions.json' 'a lista padrão fica em lib/jail/allow_hosts.txt' > "$doc_copy/README.md"
 printf '%s\n' 'test: bash auto_scrum/prompt.sh' > "$doc_copy/Makefile"
 printf '%s\n' '// repete o envsubst' > "$doc_copy/nick/src/prompt.rs"
-printf '%s\n' 'echo auto_scrum/prompt.sh' 'source lib/claude/claude.sh' > "$doc_copy/bin/tests/test_x.sh"
+printf '%s\n' 'echo auto_scrum/prompt.sh' 'source lib/claude/claude.sh' 'source lib/jail/jail.sh' > "$doc_copy/bin/tests/test_x.sh"
 doc_planted="$(doc_refs_scan "$doc_copy")"
-for planted_line in "INSTALL.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
+for planted_line in "INSTALL.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
   assert_contains "$doc_planted" "$planted_line" "controle: a guarda dos documentos acusa $planted_line"
 done
-assert_eq "4" "$(grep -c . <<< "$doc_planted" || true)" "controle: quatro citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
+assert_eq "5" "$(grep -c . <<< "$doc_planted" || true)" "controle: cinco citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
 
 echo
 echo "== shellcheck -x nesta suíte =="

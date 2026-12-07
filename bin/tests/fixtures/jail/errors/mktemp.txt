@@ -1,0 +1,7 @@
+Erro: JAIL_ENABLED="true" em /proj/um projeto/.nick/nick.conf, mas a jail (ai-jail) não funciona nesta máquina.
+  não foi possível criar o diretório temporário da verificação (mktemp -d falhou).
+Para continuar, escolha uma das saídas:
+  1. instale o que falta (lista abaixo);
+  2. ou defina JAIL_ENABLED="false" em /proj/um projeto/.nick/nick.conf pra rodar sem jail.
+
+<requisitos>

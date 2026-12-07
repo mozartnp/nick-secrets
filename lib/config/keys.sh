@@ -84,7 +84,8 @@ filtrada, e ela libera os MCPs remotos: mcp.atlassian.com quando JIRA_ENABLED="t
 mcp.sentry.dev quando SENTRY_ENABLED="true". Padrão é opt-in: vazio ou "false" roda o
 claude direto, como antes.' || return 1
   # JAIL_CLIPBOARD is a text key (three levels), so lib/config/config.sh doesn't check its value:
-  # jail_check does, and only with JAIL_ENABLED="true", where it has an effect.
+  # the check of the jail does (`nick __bridge jail check`, NS-80), and only with
+  # JAIL_ENABLED="true", where it has an effect.
   config_register_key JAIL_CLIPBOARD "" "" \
 'JAIL_CLIPBOARD: só vale com JAIL_ENABLED="true". Quanto do terminal e do clipboard a jail
 libera; o nick mostra o nível a cada execução:
@@ -95,7 +96,8 @@ libera; o nick mostra o nível a cada execução:
   agente pode LER o seu clipboard (senhas, tokens) e abrir janelas na sua tela.
 Nos três, cole com o botão direito → Colar. Outro valor faz o nick recusar o agente com erro.
 Veja a seção "Sandbox (ai-jail)" do README.' || return 1
-  # JAIL_FORWARD_PORTS is a text key too (a list of ports), checked by jail_check.
+  # JAIL_FORWARD_PORTS is a text key too (a list of ports), checked by the check of the jail (`nick
+  # __bridge jail check`, NS-80).
   config_register_key JAIL_FORWARD_PORTS "" "" \
 'JAIL_FORWARD_PORTS: só vale com JAIL_ENABLED="true". Portas de localhost da sua máquina
 que o claude alcança de dentro da jail (--forward-port do ai-jail), separadas por espaço —
@@ -105,15 +107,17 @@ Cada porta liberada dá ao agente acesso total ao serviço dela. Este arquivo é
 com o projeto, então o time inteiro herda a lista. Vazio: nenhuma porta (o localhost da
 máquina fica inalcançável). Outro formato faz o nick recusar o agente com erro. Veja a seção
 "Sandbox (ai-jail)" do README.' || return 1
-  # JAIL_ALLOW_HOSTS is a text key too (a list of hosts), checked by jail_check.
+  # JAIL_ALLOW_HOSTS is a text key too (a list of hosts), checked by the check of the jail (`nick
+  # __bridge jail check`, NS-80).
   config_register_key JAIL_ALLOW_HOSTS "" "" \
 'JAIL_ALLOW_HOSTS: só vale com JAIL_ENABLED="true". Hosts que o claude alcança de dentro
 da jail (--allow-host do ai-jail), separados por espaço — ex: a documentação da stack do
 projeto. Exemplo:
   JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"
 Cada host libera também os subdomínios dele. Já são liberados os hosts dos MCPs ligados
-acima e os da lista padrão do nick (lib/jail/allow_hosts.txt, com a documentação do
-Claude, de Python, Django etc.). Este arquivo é commitado com o projeto, então o time
+acima e os da lista padrão do nick (nick/src/jail/allow_hosts.txt, com a documentação
+do Claude, de Python, Django etc.), embutida no binário: mudá-la exige recompilar (make
+install); esta chave não. Este arquivo é commitado com o projeto, então o time
 inteiro herda a lista. Vazio: nenhum host além desses. Outro formato (com https://, porta
 ou caminho) faz o nick recusar o agente com erro. Veja a seção "Sandbox (ai-jail)" do README.' || return 1
 }

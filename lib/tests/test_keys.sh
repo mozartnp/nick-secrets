@@ -238,8 +238,9 @@ JAIL_FORWARD_PORTS=""
 # projeto. Exemplo:
 #   JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"
 # Cada host libera também os subdomínios dele. Já são liberados os hosts dos MCPs ligados
-# acima e os da lista padrão do nick (lib/jail/allow_hosts.txt, com a documentação do
-# Claude, de Python, Django etc.). Este arquivo é commitado com o projeto, então o time
+# acima e os da lista padrão do nick (nick/src/jail/allow_hosts.txt, com a documentação
+# do Claude, de Python, Django etc.), embutida no binário: mudá-la exige recompilar (make
+# install); esta chave não. Este arquivo é commitado com o projeto, então o time
 # inteiro herda a lista. Vazio: nenhum host além desses. Outro formato (com https://, porta
 # ou caminho) faz o nick recusar o agente com erro. Veja a seção "Sandbox (ai-jail)" do README.
 JAIL_ALLOW_HOSTS=""
@@ -423,7 +424,8 @@ assert_not_contains "$clip_skeleton_comment" "Shift+Insert" "o comentário de JA
 assert_not_contains "$clip_skeleton_comment" "e o risco" "o comentário de JAIL_CLIPBOARD não promete mostrar o risco a cada execução"
 assert_contains "$clip_skeleton_comment" "mostra o nível a cada execução" "o comentário de JAIL_CLIPBOARD diz que o nick mostra o nível a cada execução"
 assert_eq "" "$(key_note JAIL_CLIPBOARD)" "JAIL_CLIPBOARD não tem nota"
-# Chave de texto: a config.sh não valida o valor (quem valida é jail_check, com a jail ligada).
+# Chave de texto: a config.sh não valida o valor (quem valida é a checagem da jail, nick __bridge
+# jail check, com a jail ligada).
 printf '%s\n' "$(config_keys_blank JAIL_CLIPBOARD)" 'JAIL_CLIPBOARD="total"' > "$jail_reg_dir/clip_invalid.conf"
 run_loader "$jail_reg_dir/clip_invalid.conf" "$jail_reg_dir/clip_invalid" >/dev/null
 assert_eq "" "$(cat "$jail_reg_dir/clip_invalid.err" 2>/dev/null || true)" "JAIL_CLIPBOARD=\"total\": a carga da configuração não avisa (a validação é da jail)"
@@ -450,7 +452,7 @@ echo
 echo "== JAIL_ALLOW_HOSTS: registrada por último, chave de texto (padrão \"\"), sem nota, com comentário no esqueleto =="
 assert_eq 'JAIL_ALLOW_HOSTS=""' "$(tail -n1 <<< "$jail_skeleton")" "o esqueleto termina com JAIL_ALLOW_HOSTS=\"\""
 hosts_skeleton_comment="$(awk '/^# JAIL_ALLOW_HOSTS:/{found=1} /^JAIL_ALLOW_HOSTS=/{found=0} found' <<< "$jail_skeleton")"
-for hosts_word in 'JAIL_ENABLED="true"' --allow-host 'JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"' "separados por espaço" "subdomínios" "lista padrão do nick" "lib/jail/allow_hosts.txt" "commitado" README; do
+for hosts_word in 'JAIL_ENABLED="true"' --allow-host 'JAIL_ALLOW_HOSTS="docs.djangoproject.com tailwindcss.com"' "separados por espaço" "subdomínios" "lista padrão do nick" "nick/src/jail/allow_hosts.txt" "exige recompilar (make" "esta chave não" "commitado" README; do
   assert_contains "$hosts_skeleton_comment" "$hosts_word" "o comentário de JAIL_ALLOW_HOSTS no esqueleto cita $hosts_word"
 done
 assert_eq "" "$(key_note JAIL_ALLOW_HOSTS)" "JAIL_ALLOW_HOSTS não tem nota"

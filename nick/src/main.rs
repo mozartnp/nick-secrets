@@ -5,8 +5,10 @@
 //! NICK_TEST_PANIC, NICK_TEST_MASCOT and NICK_TEST_MARQUEE) and asks where the binary is
 //! (`current_exe`, NS-52) — the path also goes to bin/nick-agent as NICK_BIN (NS-77,
 //! `launch::set_nick_bin`). The hidden `nick __bridge ...` (bridge.rs, NS-77) takes everything in
-//! its arguments, but `__bridge prompt logs-dir` (NS-78), which reads NICK_PROMPT_LOGS_DIR, and
-//! `__bridge prompt legacy-plan`, which looks at the cwd, as the bash they replace did.
+//! its arguments, but `__bridge prompt logs-dir` (NS-78), which reads NICK_PROMPT_LOGS_DIR,
+//! `__bridge prompt legacy-plan`, which looks at the cwd, and the piece `__bridge jail` (NS-80),
+//! which reads HOME, PLAYWRIGHT_BROWSERS_PATH, TMPDIR, PATH and NO_COLOR (`jail::Env`,
+//! `jail::Probe`, `bridge::status_color`), as the bash they replace did.
 //!
 //! The loop is driven by a channel (finding of NS-29): an input thread reads the terminal
 //! (paused by its gate while bin/nick-init runs), a signal thread turns SIGTERM and SIGHUP into

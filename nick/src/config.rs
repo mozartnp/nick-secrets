@@ -288,6 +288,13 @@ impl Text {
     }
 }
 
+/// `value` with each control character as `?`, as `${value//[[:cntrl:]]/?}` of bash did in a UTF-8
+/// locale (by characters when `value` is valid UTF-8, by bytes otherwise): the jail's messages
+/// (NS-80) use the rule of the config's.
+pub(crate) fn sanitize_cntrl(value: &[u8]) -> Vec<u8> {
+    Text::new(value).sanitize(value)
+}
+
 /// [[:space:]] of glibc in a UTF-8 locale (iswspace).
 fn is_utf8_space(code: u32) -> bool {
     matches!(

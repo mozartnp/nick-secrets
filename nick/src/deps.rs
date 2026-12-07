@@ -4,7 +4,8 @@
 //! the PATH received by parameter (only main.rs reads the environment). A missing one never
 //! stops the nick: the status bar says what is missing and what stops working. Without claude no
 //! agent opens (app.rs refuses before the launcher). Without the jail the nick does not turn it
-//! off: a project with `JAIL_ENABLED="true"` keeps the error of `jail_check`.
+//! off: a project with `JAIL_ENABLED="true"` keeps the error of the check of the jail
+//! (`jail::check`).
 //!
 //! The jail is also judged by `bin/nick-agent --jail-requirements` (NS-75, run once by main.rs):
 //! when it says something is missing or out of date, the status bar shows the detected system
@@ -15,17 +16,21 @@
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Whether `name` is a regular executable file in some directory of `path` (empty entries are
 /// skipped; no PATH finds nothing).
 pub fn find_in_path(name: &str, path: Option<&OsStr>) -> bool {
-    let Some(path) = path else {
-        return false;
-    };
-    std::env::split_paths(path)
+    which_in_path(name, path).is_some()
+}
+
+/// The first `<dir>/name` of `path` that is a regular executable file, with the rule of
+/// `find_in_path` (the jail runs ai-jail by this path, NS-80).
+pub fn which_in_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .any(|dir| is_executable(&dir.join(name)))
+        .map(|dir| dir.join(name))
+        .find(|file| is_executable(file))
 }
 
 /// A regular file (a link is followed) with some execute bit.
@@ -56,7 +61,7 @@ impl Default for Deps {
 /// What `bin/nick-agent --jail-requirements` said about the jail of this machine (NS-75).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JailState {
-    /// No answer, or not the one of `jail_print_requirements`: the PATH decides.
+    /// No answer, or not the one of `jail::requirements`: the PATH decides.
     Unknown,
     /// No line `[falta]` nor `[atualizar]`: the jail works here.
     Ok,
@@ -65,13 +70,14 @@ pub enum JailState {
     Broken(String),
 }
 
-/// The header of `jail_print_requirements` (lib/jail/jail.sh) and the system after it.
+/// The header of the requirements of the jail (`jail::requirements`, src/jail/, NS-80) and the
+/// system after it.
 const REQUIREMENTS_HEADER: &str = "Requisitos da jail";
 const REQUIREMENTS_SYSTEM: &str = "sistema detectado: ";
 
 impl JailState {
     /// Reads the lines of `--jail-requirements` (`launch::run_jail_requirements`): without them,
-    /// or without the header of `jail_print_requirements` as the first line, `Unknown`.
+    /// or without the header of `jail::requirements` as the first line, `Unknown`.
     pub fn from_requirements(lines: Option<Vec<String>>) -> JailState {
         let Some(lines) = lines else {
             return JailState::Unknown;
@@ -307,7 +313,7 @@ mod tests {
                     .into()
             )
         );
-        // An output that is not the one of jail_print_requirements is not trusted: the text of
+        // An output that is not the one of jail::requirements is not trusted: the text of
         // the PATH stays.
         for text in ["", "\n", "qualquer coisa\n", "  [falta] ai-jail  →  x\n"] {
             assert_eq!(

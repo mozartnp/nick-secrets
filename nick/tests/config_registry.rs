@@ -97,3 +97,42 @@ fn a_change_on_one_side_only_is_caught() {
     std::fs::write(&copy, &original).unwrap();
     assert_eq!(bash_registry(&copy), rust_registry());
 }
+
+/// The names of the tree of the nick in a project, of lib/config/config.sh (`CONFIG_*_NAME`,
+/// which bin/nick-agent still uses until the R6) and of nick/src/docs.rs (NS-78: the prompt is
+/// built by prompt.rs from the second): both must be the same.
+#[test]
+fn the_names_of_the_tree_are_the_same_in_config_sh_and_docs_rs() {
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(
+            "set -euo pipefail; source \"$1\"; printf '%s\\0%s\\0%s\\0' \
+             \"$CONFIG_NICK_DIR_NAME\" \"$CONFIG_EXCHANGE_DIR_NAME\" \"$CONFIG_DOCS_DIR_NAME\"",
+        )
+        .arg("_")
+        .arg(repo("lib/config/config.sh"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .expect("run bash");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bash: Vec<String> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|field| !field.is_empty())
+        .map(|field| String::from_utf8(field.to_vec()).expect("UTF-8"))
+        .collect();
+    use nick::docs::{DOCS_DIR_NAME, EXCHANGE_DIR_NAME, NICK_DIR_NAME};
+    assert_eq!(
+        bash,
+        [
+            NICK_DIR_NAME.to_string(),
+            format!("{NICK_DIR_NAME}/{EXCHANGE_DIR_NAME}"),
+            format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}"),
+        ]
+    );
+}

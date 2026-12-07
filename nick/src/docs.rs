@@ -17,6 +17,9 @@ use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 pub const NICK_DIR_NAME: &str = ".nick";
 /// The dir of the docs of the tickets, inside `NICK_DIR_NAME`.
 pub const DOCS_DIR_NAME: &str = "docs";
+/// The dir where the user and the agents trade files, inside `NICK_DIR_NAME` (NS-78: announced
+/// at the end of every prompt, prompt.rs).
+pub const EXCHANGE_DIR_NAME: &str = "troca";
 /// The plan of a ticket (the Tech Leader writes it; Dev and Review read it).
 pub const PLAN_FILE_NAME: &str = "plan.md";
 /// The review of a ticket (the Review writes it).
@@ -215,6 +218,11 @@ mod tests {
         assert_eq!(review_path("NS-1"), ".nick/docs/NS-1/review.md");
         assert_eq!(dir_text("NS-1"), ".nick/docs/NS-1/");
         assert_eq!((NICK_DIR_NAME, DOCS_DIR_NAME), (".nick", "docs"));
+    }
+
+    #[test]
+    fn the_exchange_dir_is_troca_inside_the_nick_dir() {
+        assert_eq!(EXCHANGE_DIR_NAME, "troca");
     }
 
     #[test]

@@ -12,8 +12,6 @@ Instale antes:
   nick.
 - **Claude Code** ([`claude`](https://claude.ai/code)) no `PATH`: é ele que o nick abre como
   agente.
-- **envsubst**, do pacote `gettext` (em geral já vem instalado; no Arch:
-  `sudo pacman -S gettext`). Ele monta os prompts.
 - Opcional: **ai-jail** e **bubblewrap** (`bwrap`), só para rodar o agente dentro do sandbox
   (`JAIL_ENABLED="true"` no projeto). Os comandos de instalação de cada sistema estão na seção
   [Requisitos da jail (opcional)](#requisitos-da-jail-opcional), abaixo.
@@ -31,8 +29,8 @@ make install
 
 O `make install` compila o nick e instala:
 
-- o programa em `~/.local/bin/nick`;
-- os arquivos de que ele precisa (scripts e modelos de prompt) em `~/.local/share/nick/`.
+- o programa em `~/.local/bin/nick` (com os modelos de prompt embutidos);
+- os scripts de que ele precisa em `~/.local/share/nick/`.
 
 Para instalar em outro lugar, passe o prefixo: `make install PREFIX=/outro/lugar` (o programa
 vai para `/outro/lugar/bin/nick`).

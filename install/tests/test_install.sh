@@ -115,8 +115,9 @@ run_install() {
 
 # expected_tree: a lista esperada dos arquivos instalados (relativos ao prefixo), gerada do
 # checkout pela regra do plano (escrita aqui, não lida do script): o binário, o manifesto, todo
-# arquivo regular direto em bin/, em cada lib/<dir>/ menos lib/tests/, o auto_scrum/prompt.sh e
-# os auto_scrum/templates/*.md.
+# arquivo regular direto em bin/ e em cada lib/<dir>/ menos lib/tests/. Nada do auto_scrum/ (NS-78:
+# o prompt é montado pelo binário, com os templates embutidos; até lá iam o auto_scrum/prompt.sh e
+# os auto_scrum/templates/*.md).
 expected_tree() {
   local file dir
   {
@@ -131,10 +132,6 @@ expected_tree() {
       for file in "$dir"/*; do
         [ -f "$file" ] && echo "share/nick/lib/${dir##*/}/${file##*/}"
       done
-    done
-    echo "share/nick/auto_scrum/prompt.sh"
-    for file in "$ROOT_DIR"/auto_scrum/templates/*.md; do
-      echo "share/nick/auto_scrum/templates/${file##*/}"
     done
   } | LC_ALL=C sort
 }
@@ -165,8 +162,7 @@ assert_eq "755" "$(mode_of "$prefix/bin/nick")" "bin/nick com 0755"
 assert_eq "755" "$(mode_of "$prefix/share/nick/bin/nick-agent")" "bin/nick-agent com 0755"
 assert_eq "755" "$(mode_of "$prefix/share/nick/bin/nick-init")" "bin/nick-init com 0755"
 assert_eq "644" "$(mode_of "$prefix/share/nick/lib/config/config.sh")" "lib com 0644"
-assert_eq "644" "$(mode_of "$prefix/share/nick/auto_scrum/prompt.sh")" "prompt.sh com 0644"
-assert_eq "644" "$(mode_of "$prefix/share/nick/auto_scrum/templates/po.md")" "templates com 0644"
+assert_not_exists "$prefix/share/nick/auto_scrum" "NS-78: nada do auto_scrum/ no share/nick/ (os templates estão no binário)"
 assert_eq "644" "$(mode_of "$prefix/share/nick/.nick-install")" "manifesto com 0644"
 assert_eq "true" "$(cmp -s "$FAKE_NICK" "$prefix/bin/nick" && echo true || echo false)" "bin/nick é o binário dado"
 assert_eq "true" "$(cmp -s "$ROOT_DIR/bin/nick-agent" "$prefix/share/nick/bin/nick-agent" && echo true || echo false)" "bin/nick-agent é o do checkout"
@@ -246,9 +242,8 @@ assert_eq "true" "$(cmp -s "$case_dir/target/release/nick" "$case_dir/p/bin/nick
 # gravar no nick/target/ do repositório.
 case_dir="$TEST_TMP/cargo_default_target"
 fake_root="$case_dir/repo"
-mkdir -p "$fake_root/auto_scrum" "$fake_root/nick"
+mkdir -p "$fake_root/nick"
 cp -r "$ROOT_DIR/install" "$ROOT_DIR/bin" "$ROOT_DIR/lib" "$fake_root/"
-cp -r "$ROOT_DIR/auto_scrum/prompt.sh" "$ROOT_DIR/auto_scrum/templates" "$fake_root/auto_scrum/"
 mkdir -p "$case_dir/cwd" "$case_dir/home"
 rc=0
 (cd "$case_dir/cwd" && env -u CARGO_TARGET_DIR HOME="$case_dir/home" \
@@ -397,6 +392,27 @@ assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar: sai com 0"
 assert_not_exists "$prefix/share/nick/lib/config/velho.sh" "reinstalar: o arquivo só do manifesto antigo saiu"
 assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar: a árvore é a da regra"
 assert_not_contains "$(file_of "$case_dir/out")" "Mantive" "reinstalar: sem aviso de diretório mantido"
+
+echo "== install por cima de uma instalação de antes do NS-78: o auto_scrum/ sai do share/nick/ =="
+# A instalação antiga levava o auto_scrum/prompt.sh e os templates; o manifesto dela os lista, e o
+# remove_installed da reinstalação os apaga (e a pasta que ficou vazia).
+case_dir="$TEST_TMP/reinstall_ns78"
+prefix="$case_dir/p"
+run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
+mkdir -p "$prefix/share/nick/auto_scrum/templates"
+echo "velho" > "$prefix/share/nick/auto_scrum/prompt.sh"
+echo "share/nick/auto_scrum/prompt.sh" >> "$prefix/share/nick/.nick-install"
+for file in "$ROOT_DIR"/auto_scrum/templates/*.md; do
+  echo "velho" > "$prefix/share/nick/auto_scrum/templates/${file##*/}"
+  echo "share/nick/auto_scrum/templates/${file##*/}" >> "$prefix/share/nick/.nick-install"
+done
+assert_exists "$prefix/share/nick/auto_scrum/templates/po.md" "guarda: a instalação antiga tem os templates"
+run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
+assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da antiga: sai com 0"
+assert_not_exists "$prefix/share/nick/auto_scrum/prompt.sh" "reinstalar por cima da antiga: o prompt.sh saiu"
+assert_not_exists "$prefix/share/nick/auto_scrum" "reinstalar por cima da antiga: a pasta auto_scrum/ saiu (vazia)"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga: a árvore é a da regra"
+assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "auto_scrum" "reinstalar por cima da antiga: o manifesto novo não lista o auto_scrum/"
 
 echo "== nunca chama o sudo =="
 assert_not_exists "$SUDO_MARKER" "o sudo falso nunca foi chamado em nenhum caso"

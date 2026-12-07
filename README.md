@@ -72,13 +72,14 @@ As etapas de um fluxo de trabalho com o Claude Code: **PO** (avaliar/criar ticke
 Leader** (criar plano), **Desenvolvimento** e **Review**. Em vez de copiar/colar um prompt de
 template e preencher os dados na mão toda vez, o nick pergunta os dados da etapa, monta o prompt
 final e abre o `claude` com ele (veja "Agentes", acima). Os templates ficam em
-`auto_scrum/templates/` e podem ser editados livremente; a montagem do prompt fica em
-`auto_scrum/prompt.sh`.
+`auto_scrum/templates/` e o próprio binário do nick monta o prompt a partir deles: os templates
+vão embutidos no programa quando ele é compilado. Depois de editar um template, rode o
+`make install` de novo para o nick usar o texto novo.
 
 #### Requisitos
 
-Os mesmos do nick (veja o [INSTALL.md](INSTALL.md)): o [`claude`](https://claude.ai/code) e o
-`envsubst` no PATH, e um editor de texto no `$EDITOR` (fallback: `nano`). Opcional, só para rodar
+Os mesmos do nick (veja o [INSTALL.md](INSTALL.md)): o [`claude`](https://claude.ai/code) no
+PATH e um editor de texto no `$EDITOR` (fallback: `nano`). Opcional, só para rodar
 o agente dentro do sandbox (`JAIL_ENABLED="true"`): ai-jail e, no Linux, bubblewrap — veja a
 seção [Requisitos da jail (opcional)](INSTALL.md#requisitos-da-jail-opcional) do INSTALL.md.
 

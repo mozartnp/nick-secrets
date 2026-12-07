@@ -1,0 +1,1547 @@
+//! The prompt of the auto_scrum stages (NS-78, slice R2 of the epic NS-76), in the place of the
+//! old auto_scrum/prompt.sh.
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use crate::docs::{DOCS_DIR_NAME, EXCHANGE_DIR_NAME, NICK_DIR_NAME, PLAN_FILE_NAME};
+use crate::stages::StageType;
+
+/// The raw values of the project config the blocks depend on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub stack_description: Vec<u8>,
+    pub sentry_enabled: Vec<u8>,
+    pub permission_enabled: Vec<u8>,
+    pub production_enabled: Vec<u8>,
+    pub tdd_enabled: Vec<u8>,
+}
+
+/// The blocks of the prompt built from the flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Blocks {
+    pub stack_block_dev: Vec<u8>,
+    pub stack_block_tl: Vec<u8>,
+    pub stack_block_review: Vec<u8>,
+    pub sentry_block_po: Vec<u8>,
+    pub sentry_block_tl: Vec<u8>,
+    pub permission_block_po: Vec<u8>,
+    pub production_block_po: Vec<u8>,
+    pub tdd_block_tl: Vec<u8>,
+    pub tdd_criteria_block_tl: Vec<u8>,
+    pub tdd_block_dev: Vec<u8>,
+    pub tdd_block_review: Vec<u8>,
+    pub po_validation_block: Vec<u8>,
+    pub po_ticket_format_block: Vec<u8>,
+    pub tech_leader_plan_rules_block: Vec<u8>,
+}
+
+/// Every block of the prompt from `flags`, in the order of the old `build_prompt_blocks`:
+/// PO_VALIDATION_BLOCK after the Sentry, permission and production blocks it embeds, and
+/// TECH_LEADER_PLAN_RULES_BLOCK after the TDD blocks it embeds (ABOUT.md, "DRY entre templates
+/// do mesmo papel"). Sentry, permission and production turn on only with `true` exactly; TDD
+/// turns off only with `false` exactly (any other value, empty included, keeps it on, so a typo
+/// never takes TDD away from a project that has tests).
+pub fn blocks(flags: &Flags) -> Blocks {
+    let mut b = Blocks::default();
+
+    // build_stack_blocks: an empty STACK_DESCRIPTION makes the stack sentence disappear
+    // entirely (a period), instead of a generic text: the templates have no conditionals.
+    if flags.stack_description.is_empty() {
+        b.stack_block_dev = b".".to_vec();
+        b.stack_block_tl = b".".to_vec();
+        b.stack_block_review = b".".to_vec();
+    } else {
+        let stack = &flags.stack_description;
+        b.stack_block_dev = [", com habilidades principais em:\n".as_bytes(), stack, b"."].concat();
+        b.stack_block_tl = [b", especialista em ".as_slice(), stack, b"."].concat();
+        b.stack_block_review = b.stack_block_tl.clone();
+    }
+
+    // build_sentry_blocks: SENTRY_BLOCK_PO only tells the PO to reference an external error
+    // link (it reaches every PO entry point, inside PO_VALIDATION_BLOCK); the instructions of
+    // the Sentry MCP live as fixed text in po_sentry.md.
+    if flags.sentry_enabled == b"true" {
+        b.sentry_block_po =
+            "- Se o pedido tiver relação com Sentry ou outro link de erro externo, referencie-o no
+  ticket (ou na explicação de rejeição, se for o caso)."
+                .into();
+        b.sentry_block_tl = "Se o ticket tiver relação com Sentry ou outro link de erro externo, inclua a referência
+no plano."
+            .into();
+    }
+
+    // build_permission_blocks and build_production_blocks: one question each in the PO prompt.
+    if flags.permission_enabled == b"true" {
+        b.permission_block_po =
+            "\n- É necessário adicionar uma nova permissão para esse fluxo?".into();
+    }
+    if flags.production_enabled == b"true" {
+        b.production_block_po = "\n- Existe impacto em produção?".into();
+    }
+
+    // build_po_blocks: the parts of the four PO templates that must stay identical.
+    b.po_validation_block = [
+        "Considere o pedido válido quando, ao mesmo tempo:
+- resolve um problema real de usuário ou de negócio;
+- está dentro do propósito/escopo atual do sistema;
+- o esforço e o risco envolvidos parecem proporcionais ao benefício.
+
+Se faltar informação essencial para decidir (pedido vago, sem contexto suficiente),
+pergunte antes de concluir — não presuma.
+
+Análise obrigatória, independente do resultado:"
+            .as_bytes(),
+        &b.permission_block_po,
+        &b.production_block_po,
+        "\n- Quais são os impactos negativos possíveis?\n".as_bytes(),
+        &b.sentry_block_po,
+    ]
+    .concat();
+    b.po_ticket_format_block = "## Título
+## Descrição
+## Critérios de aceite
+- [ ] ..."
+        .into();
+
+    // build_tdd_blocks: TDD_BLOCK_TL and TDD_CRITERIA_BLOCK_TL go inside
+    // TECH_LEADER_PLAN_RULES_BLOCK (TDD_CRITERIA_BLOCK_TL starts with a line break, so it
+    // leaves no blank line behind when empty); TDD_BLOCK_DEV and TDD_BLOCK_REVIEW are used by
+    // development.md and review.md.
+    if flags.tdd_enabled == b"false" {
+        b.tdd_block_tl =
+            "Quem vai executar o plano é um(a) desenvolvedor(a) IA em outra sessão — não é você. O
+plano não deve exigir testes automatizados nem planejar infraestrutura de testes que o
+ticket não peça."
+                .into();
+        b.tdd_criteria_block_tl = "
+Para cada critério, diga como ele será verificado (por exemplo, verificação manual ou
+visual, com o passo a passo) — é por essa descrição que o review vai validá-lo."
+            .into();
+        b.tdd_block_dev =
+            "Garanta que todos os critérios de aceite do plano sejam atendidos, verificando cada um
+pela forma descrita no plano.
+
+Antes de finalizar, se o projeto tiver uma suíte de testes automatizados, rode-a completa
+e confirme que passa. Se não tiver, não crie testes nem infraestrutura de testes que o
+plano não peça.
+
+No final, traga um resumo do que foi feito e, para cada critério de aceite, como ele foi
+verificado."
+                .into();
+        b.tdd_block_review = "Isso
+inclui, no mínimo: rodar a suíte de testes, se o projeto tiver uma, e confirmar que
+passam; e validar cada critério de aceite do plano pela forma de verificação descrita
+nele."
+            .into();
+    } else {
+        b.tdd_block_tl = "O plano deve ser pensado para ser executado usando a metodologia TDD. Quem vai executar o
+plano é um(a) desenvolvedor(a) IA em outra sessão — não é você."
+            .into();
+        b.tdd_block_dev =
+            "Siga a metodologia TDD e garanta que todos os critérios de aceite do plano sejam
+atendidos.
+
+Antes de finalizar, rode a suíte completa de testes (não só os novos) e confirme que
+passam.
+
+No final, traga um resumo do que foi feito, incluindo os testes criados/alterados."
+                .into();
+        b.tdd_block_review = "Isso
+inclui, no mínimo: rodar a suíte de testes e confirmar que passam, e validar se os
+critérios de aceite do plano foram cumpridos."
+            .into();
+    }
+
+    // build_tech_leader_blocks: the part of tech_leader.md and tech_leader_jira.md that must
+    // stay identical (the input data and the sentence with the name of the plan file stay in
+    // each template: tech_leader_jira.md can't use ${JIRA_ID}).
+    b.tech_leader_plan_rules_block = [
+        "Se faltar informação técnica essencial para montar o plano, pergunte antes de concluir —
+não presuma.
+
+Antes de planejar, procure no projeto o que já existe e pode ser reaproveitado: classes,
+funções, componentes e afins; bibliotecas que o projeto já usa como dependência (não planeje
+uma nova que faça o mesmo); e os padrões e convenções da base (o código novo deve ser escrito
+do mesmo jeito que o código parecido que já existe). Prefira reaproveitar a criar algo novo.
+Se o existente quase serve, prefira adaptá-lo: a adaptação entra no escopo do ticket, mas não
+pode mudar o comportamento do que já funciona. Reaproveite só quando houver reuso real — a
+semelhança superficial não justifica forçar uma abstração comum. O plano deve dizer o que
+será reaproveitado, qual adaptação no código existente é necessária e como verificar que o
+comportamento anterior se manteve; inclua essa verificação nos critérios de aceite.
+
+"
+        .as_bytes(),
+        &b.tdd_block_tl,
+        "
+
+O plano deve terminar com estas duas seções:
+## Critérios de aceite
+Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
+cada um à luz do plano técnico. Se algum não fizer mais sentido, remova e explique o
+porquê; se faltar algo que o plano exige, adicione. Essa seção é obrigatória — a etapa
+de review usa ela para validar o trabalho feito."
+            .as_bytes(),
+        &b.tdd_criteria_block_tl,
+        "
+## Habilidades necessárias
+As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço."
+            .as_bytes(),
+    ]
+    .concat();
+    b
+}
+
+/// The answers of the stage questions, already resolved (the launcher fills the default plan
+/// and the review path, as before).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answers {
+    pub title: Vec<u8>,
+    pub description: Vec<u8>,
+    pub jira_id: Vec<u8>,
+    pub jira_link: Vec<u8>,
+    pub sentry_link: Vec<u8>,
+    pub plan_path: Vec<u8>,
+    pub review_path: Vec<u8>,
+}
+
+/// The variables a template may use (the list the old `envsubst` got): a name of a template
+/// that is not here stays literal in the prompt. Each one has its value by an exhaustive
+/// `match`, so a variable listed without a value doesn't build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variable {
+    Title,
+    Description,
+    JiraId,
+    JiraLink,
+    SentryLink,
+    PlanPath,
+    ReviewPath,
+    StackBlockDev,
+    StackBlockTl,
+    StackBlockReview,
+    SentryBlockTl,
+    PoValidationBlock,
+    PoTicketFormatBlock,
+    TechLeaderPlanRulesBlock,
+    TddBlockDev,
+    TddBlockReview,
+}
+
+impl Variable {
+    pub const ALL: [Variable; 16] = [
+        Variable::Title,
+        Variable::Description,
+        Variable::JiraId,
+        Variable::JiraLink,
+        Variable::SentryLink,
+        Variable::PlanPath,
+        Variable::ReviewPath,
+        Variable::StackBlockDev,
+        Variable::StackBlockTl,
+        Variable::StackBlockReview,
+        Variable::SentryBlockTl,
+        Variable::PoValidationBlock,
+        Variable::PoTicketFormatBlock,
+        Variable::TechLeaderPlanRulesBlock,
+        Variable::TddBlockDev,
+        Variable::TddBlockReview,
+    ];
+
+    /// The name in the templates (`$NAME` or `${NAME}`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Variable::Title => "TITLE",
+            Variable::Description => "DESCRIPTION",
+            Variable::JiraId => "JIRA_ID",
+            Variable::JiraLink => "JIRA_LINK",
+            Variable::SentryLink => "SENTRY_LINK",
+            Variable::PlanPath => "PLAN_PATH",
+            Variable::ReviewPath => "REVIEW_PATH",
+            Variable::StackBlockDev => "STACK_BLOCK_DEV",
+            Variable::StackBlockTl => "STACK_BLOCK_TL",
+            Variable::StackBlockReview => "STACK_BLOCK_REVIEW",
+            Variable::SentryBlockTl => "SENTRY_BLOCK_TL",
+            Variable::PoValidationBlock => "PO_VALIDATION_BLOCK",
+            Variable::PoTicketFormatBlock => "PO_TICKET_FORMAT_BLOCK",
+            Variable::TechLeaderPlanRulesBlock => "TECH_LEADER_PLAN_RULES_BLOCK",
+            Variable::TddBlockDev => "TDD_BLOCK_DEV",
+            Variable::TddBlockReview => "TDD_BLOCK_REVIEW",
+        }
+    }
+
+    /// The value: an answer or a block.
+    pub fn value<'a>(self, answers: &'a Answers, blocks: &'a Blocks) -> &'a [u8] {
+        match self {
+            Variable::Title => &answers.title,
+            Variable::Description => &answers.description,
+            Variable::JiraId => &answers.jira_id,
+            Variable::JiraLink => &answers.jira_link,
+            Variable::SentryLink => &answers.sentry_link,
+            Variable::PlanPath => &answers.plan_path,
+            Variable::ReviewPath => &answers.review_path,
+            Variable::StackBlockDev => &blocks.stack_block_dev,
+            Variable::StackBlockTl => &blocks.stack_block_tl,
+            Variable::StackBlockReview => &blocks.stack_block_review,
+            Variable::SentryBlockTl => &blocks.sentry_block_tl,
+            Variable::PoValidationBlock => &blocks.po_validation_block,
+            Variable::PoTicketFormatBlock => &blocks.po_ticket_format_block,
+            Variable::TechLeaderPlanRulesBlock => &blocks.tech_leader_plan_rules_block,
+            Variable::TddBlockDev => &blocks.tdd_block_dev,
+            Variable::TddBlockReview => &blocks.tdd_block_review,
+        }
+    }
+}
+
+/// The prompt of `kind`, what the old `render_prompt` wrote in the log: the embedded template
+/// substituted with the answers and the blocks of `flags`, then a blank line and the exchange
+/// block.
+pub fn render(kind: StageType, answers: &Answers, flags: &Flags) -> Vec<u8> {
+    let blocks = blocks(flags);
+    let mut prompt = substitute(template(kind), |name| {
+        Variable::ALL
+            .into_iter()
+            .find(|variable| variable.name().as_bytes() == name)
+            .map(|variable| variable.value(answers, &blocks))
+    });
+    prompt.push(b'\n');
+    prompt.extend_from_slice(&exchange_block());
+    prompt
+}
+
+/// The section that closes the prompt of every stage, telling the agent where to receive and
+/// deliver files. Outside the project the agent may see nothing (the jail), so files the user
+/// mentions elsewhere (~/Downloads) are to be copied into the exchange dir.
+pub fn exchange_block() -> Vec<u8> {
+    let exchange = format!("{NICK_DIR_NAME}/{EXCHANGE_DIR_NAME}");
+    format!(
+        "## Troca de arquivos com o usuário
+
+Use a pasta `{exchange}/`, na raiz do projeto, para trocar arquivos com o usuário:
+- é lá que ele coloca o que quer que você veja (prints, anexos, exemplos); quando ele citar um
+  arquivo de fora do projeto (ex: em ~/Downloads), peça para ele copiar para essa pasta, porque
+  fora do projeto você pode não ter acesso (ex: com a jail do nick ligada);
+- é lá que você salva o que entregar para ele conferir (ex: relatórios), menos o que o prompt
+  mandar gravar em outro lugar (ex: os prints de validação de um ticket).
+O conteúdo dessa pasta não é versionado (o nick cria em `{NICK_DIR_NAME}/` um .gitignore que ignora tudo
+ali, menos a configuração).
+"
+    )
+    .into_bytes()
+}
+
+/// Whose ID changed, in `resume_id_notice`: an agent of a ticket or of an epic (NS-40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    Ticket,
+    Epic,
+}
+
+/// The notice a resumed agent gets (NS-39, by the `--append-system-prompt` of
+/// `bin/nick-agent --resume`) when the ID of its ticket or epic changed after its conversation
+/// started ("Editar ID", NS-36): the folder is now `.nick/docs/<new>/`. No line break at the end.
+pub fn resume_id_notice(old: &[u8], new: &[u8], holder: Holder) -> Vec<u8> {
+    let docs = format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}/");
+    let docs = docs.as_bytes();
+    let (who, folder, what) = match holder {
+        Holder::Ticket => (
+            "deste ticket",
+            "do ticket",
+            "o plano, o review e os artefatos",
+        ),
+        Holder::Epic => ("deste épico", "do épico", "o plano e os artefatos"),
+    };
+    [
+        format!("O ID {who} mudou de ").as_bytes(),
+        old,
+        b" para ",
+        new,
+        format!(" depois que esta conversa começou. A pasta {folder} agora é ").as_bytes(),
+        docs,
+        new,
+        b"/ (antes era ",
+        docs,
+        old,
+        format!("/): use o caminho novo para {what}.").as_bytes(),
+    ]
+    .concat()
+}
+
+/// The error of `logs_dir`, the text of the old `prompt_logs_dir`.
+pub const LOGS_DIR_ERROR: &str = "Erro: o NICK_PROMPT_LOGS_DIR, a pasta dos logs do prompt, não foi informado ou não é um caminho absoluto. Quem roda o --render é o nick, que sempre informa essa variável.";
+
+/// The dir of the prompt logs, from `NICK_PROMPT_LOGS_DIR` (`value`): only an absolute path
+/// (starting with `/`) is taken; unset, empty or relative is `LOGS_DIR_ERROR` (NS-75: there is no
+/// default dir, and the nick always sets it).
+pub fn logs_dir(value: Option<&OsStr>) -> Result<PathBuf, &'static str> {
+    match value {
+        Some(value) if value.as_bytes().first() == Some(&b'/') => Ok(PathBuf::from(value)),
+        _ => Err(LOGS_DIR_ERROR),
+    }
+}
+
+/// Sets the collation of the process from its environment (`setlocale(LC_COLLATE, "")`: LC_ALL,
+/// LC_COLLATE or LANG, as bash reads them), for `legacy_plan_warnings` to order its warnings as
+/// the glob of bash did (decision of the analyst in the NS-78, paridade.md). Only the bridge
+/// calls it, before any thread: `setlocale` is not thread-safe, and the TUI never changes its
+/// locale. An unknown locale leaves the one of before ("C").
+pub fn use_collation_of_the_environment() {
+    // SAFETY: called by the bridge (bridge.rs) at its start, with no other thread running; the
+    // argument is a valid C string, and the result (a pointer to the name) is not used.
+    unsafe {
+        nix::libc::setlocale(nix::libc::LC_COLLATE, c"".as_ptr());
+    }
+}
+
+/// The order of `strcoll` under the collation of the process, with the bytes as the tie-break
+/// (and for a name with a NUL, which no file name has).
+fn collate(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let (Ok(ca), Ok(cb)) = (std::ffi::CString::new(a), std::ffi::CString::new(b)) else {
+        return a.cmp(b);
+    };
+    // SAFETY: both are valid NUL-terminated C strings, alive for the call.
+    let order = unsafe { nix::libc::strcoll(ca.as_ptr(), cb.as_ptr()) };
+    order.cmp(&0).then_with(|| a.cmp(b))
+}
+
+/// The warnings of a plan in the old place (the old `warn_legacy_plan`, for Development and
+/// Review), relative to `cwd`: before the ticket 24 the plans lived in
+/// `docs/plans/<ID>_<summary>.md`. When `.nick/docs/<ID>/plan.md` doesn't exist (a link is
+/// followed), one line for each `docs/plans/<ID>_*.md` that exists (a broken link is skipped, a
+/// directory counts) but `<ID>_review.md`, so the user can type that path in the plan question.
+/// The ID is literal, never a pattern. The order is the one of the glob of bash: `strcoll` of the
+/// paths, under the collation the process has (`use_collation_of_the_environment`; without it,
+/// the "C" of every Rust program, the order of the bytes). Nothing is migrated.
+pub fn legacy_plan_warnings(cwd: &Path, jira_id: &[u8]) -> Vec<u8> {
+    let new_plan = [
+        format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}/").as_bytes(),
+        jira_id,
+        b"/",
+        PLAN_FILE_NAME.as_bytes(),
+    ]
+    .concat();
+    if cwd.join(OsStr::from_bytes(&new_plan)).exists() {
+        return Vec::new();
+    }
+    let plans = cwd.join("docs/plans");
+    let Ok(entries) = std::fs::read_dir(&plans) else {
+        return Vec::new();
+    };
+    let prefix = [jira_id, b"_"].concat();
+    let review = [jira_id, b"_review.md"].concat();
+    let mut names: Vec<Vec<u8>> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().as_bytes().to_vec())
+        .filter(|name| {
+            name.len() >= prefix.len() + 3
+                && name.starts_with(&prefix)
+                && name.ends_with(b".md")
+                && *name != review
+                && plans.join(OsStr::from_bytes(name)).exists()
+        })
+        .collect();
+    names.sort_by(|a, b| {
+        collate(
+            &[b"docs/plans/", a.as_slice()].concat(),
+            &[b"docs/plans/", b.as_slice()].concat(),
+        )
+    });
+    let mut out = Vec::new();
+    for name in names {
+        out.extend_from_slice(b"Aviso: ");
+        out.extend_from_slice(&new_plan);
+        out.extend_from_slice(
+            " não existe, mas há um plano no lugar antigo: docs/plans/".as_bytes(),
+        );
+        out.extend_from_slice(&name);
+        out.extend_from_slice(
+            " — para usá-lo, informe esse caminho na pergunta abaixo.\n".as_bytes(),
+        );
+    }
+    out
+}
+
+/// `include_bytes!` of auto_scrum/templates/<name>.md (cargo rebuilds when the file changes).
+macro_rules! template_file {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../auto_scrum/templates/",
+            $name,
+            ".md"
+        ))
+    };
+}
+
+/// The template of `kind`, embedded in the binary (decision D3 of the epic): the file
+/// auto_scrum/templates/<key>.md of the checkout it was built from, where the user edits it.
+pub fn template(kind: StageType) -> &'static [u8] {
+    match kind {
+        StageType::Po => template_file!("po"),
+        StageType::PoDiscussion => template_file!("po_discussion"),
+        StageType::PoJira => template_file!("po_jira"),
+        StageType::PoSentry => template_file!("po_sentry"),
+        StageType::TechLeader => template_file!("tech_leader"),
+        StageType::TechLeaderJira => template_file!("tech_leader_jira"),
+        StageType::Development => template_file!("development"),
+        StageType::Review => template_file!("review"),
+    }
+}
+
+/// What `envsubst '<list>'` (gettext) does, in one pass over the bytes of `template`: `$NAME`
+/// (the longest `[A-Za-z_][A-Za-z0-9_]*`) and `${NAME}` become `lookup(NAME)` when it gives a
+/// value (a name of the list), and stay literal otherwise. A `$` with no name after it, a `${`
+/// without the `}` right after the name, and a name out of the list stay as they are; `\` escapes
+/// nothing; a value put in is never read again. The cases, checked against the real envsubst,
+/// are the tests of this module.
+pub fn substitute<'v>(template: &[u8], lookup: impl Fn(&[u8]) -> Option<&'v [u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(dollar) = rest.iter().position(|b| *b == b'$') {
+        out.extend_from_slice(&rest[..dollar]);
+        let after = &rest[dollar + 1..];
+        let braced = after.first() == Some(&b'{');
+        let name_start = usize::from(braced);
+        let name_len = identifier_len(&after[name_start..]);
+        let name = &after[name_start..name_start + name_len];
+        let closed = !braced || after.get(name_start + name_len) == Some(&b'}');
+        let value = if name_len > 0 && closed {
+            lookup(name)
+        } else {
+            None
+        };
+        match value {
+            Some(value) => {
+                out.extend_from_slice(value);
+                rest = &after[name_start + name_len + usize::from(braced)..];
+            }
+            None => {
+                out.push(b'$');
+                rest = after;
+            }
+        }
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// The length of the identifier `[A-Za-z_][A-Za-z0-9_]*` at the start of `bytes` (0 if none).
+fn identifier_len(bytes: &[u8]) -> usize {
+    match bytes.first() {
+        Some(b) if b.is_ascii_alphabetic() || *b == b'_' => bytes
+            .iter()
+            .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            .unwrap_or(bytes.len()),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookup of the substitution tests: TITLE and DESCRIPTION listed (DESCRIPTION's value
+    /// is itself a reference, which must never be expanded again), HOME not.
+    fn sample_lookup(name: &[u8]) -> Option<&'static [u8]> {
+        match name {
+            b"TITLE" => Some(b"<T>"),
+            b"DESCRIPTION" => Some(b"${TITLE}"),
+            _ => None,
+        }
+    }
+
+    /// The edge cases of the substitution with their output, checked against the real envsubst
+    /// (gettext-runtime 1.0) with `envsubst '$TITLE $DESCRIPTION'`, TITLE=<T>,
+    /// DESCRIPTION='${TITLE}' and HOME=/h in the environment (NS-78, step 3: a temporary test
+    /// ran the real one on each case until the bash left; the outputs stay as literals).
+    const SUBSTITUTION_CASES: &[(&[u8], &[u8])] = &[
+        (b"$TITLE", b"<T>"),
+        (b"${TITLE}", b"<T>"),
+        (b"a $TITLE b ${TITLE} c", b"a <T> b <T> c"),
+        // Not listed: literal, HOME included.
+        (b"$HOME ${HOME}", b"$HOME ${HOME}"),
+        // The longest identifier: no prefix match.
+        (b"$TITLEX", b"$TITLEX"),
+        (b"$TITLE_X", b"$TITLE_X"),
+        (b"$_TITLE", b"$_TITLE"),
+        (b"$_", b"$_"),
+        (b"${_A}", b"${_A}"),
+        // The identifier ends at the first byte that can't be in it.
+        (b"$TITLE.x", b"<T>.x"),
+        (b"${TITLE}x", b"<T>x"),
+        (b"${TITLE}}", b"<T>}"),
+        (b"$TITLE$TITLE", b"<T><T>"),
+        ("$TITLEé".as_bytes(), "<T>é".as_bytes()),
+        ("$é".as_bytes(), "$é".as_bytes()),
+        // A $ with no identifier after it.
+        (b"$", b"$"),
+        (b"a$", b"a$"),
+        (b"$$", b"$$"),
+        (b"$$TITLE", b"$<T>"),
+        (b"$1", b"$1"),
+        (b"$9A", b"$9A"),
+        (b"$ x", b"$ x"),
+        // A ${ without the } right after the name.
+        (b"${TITLE", b"${TITLE"),
+        (b"${TITLE:-x}", b"${TITLE:-x}"),
+        (b"${ TITLE}", b"${ TITLE}"),
+        (b"${TITLE }", b"${TITLE }"),
+        (b"${}", b"${}"),
+        (b"${", b"${"),
+        (b"${{TITLE}", b"${{TITLE}"),
+        // The backslash escapes nothing.
+        (b"\\$TITLE", b"\\<T>"),
+        (b"\\", b"\\"),
+        // A value is never read again.
+        (b"${DESCRIPTION}", b"${TITLE}"),
+        (b"$DESCRIPTION$TITLE", b"${TITLE}<T>"),
+        // Bytes that are not UTF-8 pass as they are, and so do line breaks.
+        (b"\xff$TITLE\xfe\n\r\n", b"\xff<T>\xfe\n\r\n"),
+        (b"", b""),
+    ];
+
+    #[test]
+    fn substitute_replaces_only_the_listed_names_in_one_pass() {
+        for (template, expected) in SUBSTITUTION_CASES {
+            assert_eq!(
+                substitute(template, sample_lookup),
+                expected.to_vec(),
+                "{:?}",
+                String::from_utf8_lossy(template)
+            );
+        }
+    }
+
+    /// The dir of the templates in the repository (the ones the user edits).
+    fn templates_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../auto_scrum/templates")
+    }
+
+    #[test]
+    fn each_embedded_template_is_the_file_of_auto_scrum_templates_byte_for_byte() {
+        for kind in StageType::ALL {
+            let file = templates_dir().join(format!("{}.md", kind.key()));
+            let on_disk = std::fs::read(&file).unwrap_or_else(|err| panic!("{file:?}: {err}"));
+            assert!(!on_disk.is_empty(), "{file:?}");
+            assert_eq!(template(kind), on_disk.as_slice(), "{}", kind.key());
+        }
+    }
+
+    #[test]
+    fn the_templates_dir_has_exactly_the_files_of_the_8_types() {
+        let mut on_disk: Vec<String> = std::fs::read_dir(templates_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        on_disk.sort();
+        let mut expected: Vec<String> = StageType::ALL
+            .iter()
+            .map(|kind| format!("{}.md", kind.key()))
+            .collect();
+        expected.sort();
+        assert_eq!(on_disk, expected);
+    }
+
+    /// `Flags` with these raw values (the others empty).
+    fn flags(stack: &str, sentry: &str, permission: &str, production: &str, tdd: &str) -> Flags {
+        Flags {
+            stack_description: stack.into(),
+            sentry_enabled: sentry.into(),
+            permission_enabled: permission.into(),
+            production_enabled: production.into(),
+            tdd_enabled: tdd.into(),
+        }
+    }
+
+    /// The blocks as text, for the messages and the comparisons.
+    fn text(bytes: &[u8]) -> &str {
+        std::str::from_utf8(bytes).unwrap()
+    }
+
+    // The literal texts of the blocks, from auto_scrum/tests/test_prompt.sh (the references of
+    // before each flag), not from the code above.
+    const REUSE_TL: &str =
+        "Antes de planejar, procure no projeto o que já existe e pode ser reaproveitado: classes,
+funções, componentes e afins; bibliotecas que o projeto já usa como dependência (não planeje
+uma nova que faça o mesmo); e os padrões e convenções da base (o código novo deve ser escrito
+do mesmo jeito que o código parecido que já existe). Prefira reaproveitar a criar algo novo.
+Se o existente quase serve, prefira adaptá-lo: a adaptação entra no escopo do ticket, mas não
+pode mudar o comportamento do que já funciona. Reaproveite só quando houver reuso real — a
+semelhança superficial não justifica forçar uma abstração comum. O plano deve dizer o que
+será reaproveitado, qual adaptação no código existente é necessária e como verificar que o
+comportamento anterior se manteve; inclua essa verificação nos critérios de aceite.";
+
+    const PO_VALIDATION_ALL_ON: &str = "Considere o pedido válido quando, ao mesmo tempo:
+- resolve um problema real de usuário ou de negócio;
+- está dentro do propósito/escopo atual do sistema;
+- o esforço e o risco envolvidos parecem proporcionais ao benefício.
+
+Se faltar informação essencial para decidir (pedido vago, sem contexto suficiente),
+pergunte antes de concluir — não presuma.
+
+Análise obrigatória, independente do resultado:
+- É necessário adicionar uma nova permissão para esse fluxo?
+- Existe impacto em produção?
+- Quais são os impactos negativos possíveis?
+- Se o pedido tiver relação com Sentry ou outro link de erro externo, referencie-o no
+  ticket (ou na explicação de rejeição, se for o caso).";
+
+    const PO_VALIDATION_ONLY_PRODUCTION: &str = "Considere o pedido válido quando, ao mesmo tempo:
+- resolve um problema real de usuário ou de negócio;
+- está dentro do propósito/escopo atual do sistema;
+- o esforço e o risco envolvidos parecem proporcionais ao benefício.
+
+Se faltar informação essencial para decidir (pedido vago, sem contexto suficiente),
+pergunte antes de concluir — não presuma.
+
+Análise obrigatória, independente do resultado:
+- Existe impacto em produção?
+- Quais são os impactos negativos possíveis?
+";
+
+    const PO_TICKET_FORMAT: &str = "## Título
+## Descrição
+## Critérios de aceite
+- [ ] ...";
+
+    fn tl_rules(tdd: &str, criteria: &str) -> String {
+        format!(
+            "Se faltar informação técnica essencial para montar o plano, pergunte antes de concluir —
+não presuma.
+
+{REUSE_TL}
+
+{tdd}
+
+O plano deve terminar com estas duas seções:
+## Critérios de aceite
+Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
+cada um à luz do plano técnico. Se algum não fizer mais sentido, remova e explique o
+porquê; se faltar algo que o plano exige, adicione. Essa seção é obrigatória — a etapa
+de review usa ela para validar o trabalho feito.{criteria}
+## Habilidades necessárias
+As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço."
+        )
+    }
+
+    const TDD_TL_ON: &str =
+        "O plano deve ser pensado para ser executado usando a metodologia TDD. Quem vai executar o
+plano é um(a) desenvolvedor(a) IA em outra sessão — não é você.";
+    const TDD_TL_OFF: &str =
+        "Quem vai executar o plano é um(a) desenvolvedor(a) IA em outra sessão — não é você. O
+plano não deve exigir testes automatizados nem planejar infraestrutura de testes que o
+ticket não peça.";
+    const TDD_CRITERIA_OFF: &str = "
+Para cada critério, diga como ele será verificado (por exemplo, verificação manual ou
+visual, com o passo a passo) — é por essa descrição que o review vai validá-lo.";
+    const TDD_DEV_ON: &str =
+        "Siga a metodologia TDD e garanta que todos os critérios de aceite do plano sejam
+atendidos.
+
+Antes de finalizar, rode a suíte completa de testes (não só os novos) e confirme que
+passam.
+
+No final, traga um resumo do que foi feito, incluindo os testes criados/alterados.";
+    const TDD_DEV_OFF: &str =
+        "Garanta que todos os critérios de aceite do plano sejam atendidos, verificando cada um
+pela forma descrita no plano.
+
+Antes de finalizar, se o projeto tiver uma suíte de testes automatizados, rode-a completa
+e confirme que passa. Se não tiver, não crie testes nem infraestrutura de testes que o
+plano não peça.
+
+No final, traga um resumo do que foi feito e, para cada critério de aceite, como ele foi
+verificado.";
+    const TDD_REVIEW_ON: &str = "Isso
+inclui, no mínimo: rodar a suíte de testes e confirmar que passam, e validar se os
+critérios de aceite do plano foram cumpridos.";
+    const TDD_REVIEW_OFF: &str = "Isso
+inclui, no mínimo: rodar a suíte de testes, se o projeto tiver uma, e confirmar que
+passam; e validar cada critério de aceite do plano pela forma de verificação descrita
+nele.";
+
+    #[test]
+    fn an_empty_stack_becomes_a_period_and_a_filled_one_the_sentences() {
+        let empty = blocks(&flags("", "", "", "", ""));
+        for block in [
+            &empty.stack_block_dev,
+            &empty.stack_block_tl,
+            &empty.stack_block_review,
+        ] {
+            assert_eq!(text(block), ".");
+        }
+        let filled = blocks(&flags("Bash e Rust", "", "", "", ""));
+        assert_eq!(
+            text(&filled.stack_block_dev),
+            ", com habilidades principais em:\nBash e Rust."
+        );
+        assert_eq!(
+            text(&filled.stack_block_tl),
+            ", especialista em Bash e Rust."
+        );
+        assert_eq!(
+            text(&filled.stack_block_review),
+            ", especialista em Bash e Rust."
+        );
+        // The value is the argument of a %s: never read as a format nor expanded.
+        let literal = blocks(&flags("%s \\n $TITLE ${X} `x`", "", "", "", ""));
+        assert_eq!(
+            text(&literal.stack_block_tl),
+            ", especialista em %s \\n $TITLE ${X} `x`."
+        );
+        // Bytes that are not UTF-8 pass as they are.
+        let raw = blocks(&Flags {
+            stack_description: b"a\xffb".to_vec(),
+            ..Flags::default()
+        });
+        assert_eq!(raw.stack_block_review, b", especialista em a\xffb.");
+    }
+
+    #[test]
+    fn sentry_permission_and_production_turn_on_only_with_true_exactly() {
+        let on = blocks(&flags("", "true", "true", "true", ""));
+        assert_eq!(
+            text(&on.sentry_block_po),
+            "- Se o pedido tiver relação com Sentry ou outro link de erro externo, referencie-o no
+  ticket (ou na explicação de rejeição, se for o caso)."
+        );
+        assert_eq!(
+            text(&on.sentry_block_tl),
+            "Se o ticket tiver relação com Sentry ou outro link de erro externo, inclua a referência
+no plano."
+        );
+        assert_eq!(
+            text(&on.permission_block_po),
+            "\n- É necessário adicionar uma nova permissão para esse fluxo?"
+        );
+        assert_eq!(
+            text(&on.production_block_po),
+            "\n- Existe impacto em produção?"
+        );
+        // The PO block only references the link: the MCP and the fallback live in po_sentry.md.
+        assert!(!text(&on.sentry_block_po).contains("MCP"));
+        assert!(!text(&on.sentry_block_po).contains("traceback"));
+        for value in ["", "false", "TRUE", "True", "true ", " true", "sim", "1"] {
+            let off = blocks(&flags("", value, value, value, ""));
+            assert!(off.sentry_block_po.is_empty(), "{value:?}");
+            assert!(off.sentry_block_tl.is_empty(), "{value:?}");
+            assert!(off.permission_block_po.is_empty(), "{value:?}");
+            assert!(off.production_block_po.is_empty(), "{value:?}");
+            assert!(
+                text(&off.po_validation_block)
+                    .contains("- Quais são os impactos negativos possíveis?"),
+                "{value:?}: the block is still built"
+            );
+            assert!(!text(&off.po_validation_block).contains("Sentry"));
+        }
+    }
+
+    #[test]
+    fn po_validation_block_embeds_the_permission_production_and_sentry_blocks() {
+        assert_eq!(
+            text(&blocks(&flags("", "true", "true", "true", "")).po_validation_block),
+            PO_VALIDATION_ALL_ON
+        );
+        // With Sentry off the block ends with the line break before the empty SENTRY_BLOCK_PO.
+        assert_eq!(
+            text(&blocks(&flags("", "", "", "true", "")).po_validation_block),
+            PO_VALIDATION_ONLY_PRODUCTION
+        );
+        // Turning production off only removes its line, in the 4 combinations of the others.
+        for permission in ["", "true"] {
+            for sentry in ["", "true"] {
+                let on = blocks(&flags("", sentry, permission, "true", ""));
+                let off = blocks(&flags("", sentry, permission, "false", ""));
+                let line = "\n- Existe impacto em produção?";
+                assert!(text(&on.po_validation_block).contains(line));
+                assert_eq!(
+                    text(&on.po_validation_block).replacen(line, "", 1),
+                    text(&off.po_validation_block),
+                    "permission {permission:?}, sentry {sentry:?}"
+                );
+            }
+        }
+        assert_eq!(
+            text(&blocks(&Flags::default()).po_ticket_format_block),
+            PO_TICKET_FORMAT
+        );
+    }
+
+    #[test]
+    fn tdd_turns_off_only_with_false_exactly() {
+        for value in [
+            "true", "", "TRUE", "True", "sim", " false", "FALSE", "False", "0",
+        ] {
+            let on = blocks(&flags("", "", "", "", value));
+            assert_eq!(text(&on.tdd_block_tl), TDD_TL_ON, "{value:?}");
+            assert!(on.tdd_criteria_block_tl.is_empty(), "{value:?}");
+            assert_eq!(text(&on.tdd_block_dev), TDD_DEV_ON, "{value:?}");
+            assert_eq!(text(&on.tdd_block_review), TDD_REVIEW_ON, "{value:?}");
+            assert_eq!(
+                text(&on.tech_leader_plan_rules_block),
+                tl_rules(TDD_TL_ON, ""),
+                "{value:?}"
+            );
+        }
+        let off = blocks(&flags("", "", "", "", "false"));
+        assert_eq!(text(&off.tdd_block_tl), TDD_TL_OFF);
+        assert_eq!(text(&off.tdd_criteria_block_tl), TDD_CRITERIA_OFF);
+        assert_eq!(text(&off.tdd_block_dev), TDD_DEV_OFF);
+        assert_eq!(text(&off.tdd_block_review), TDD_REVIEW_OFF);
+        assert_eq!(
+            text(&off.tech_leader_plan_rules_block),
+            tl_rules(TDD_TL_OFF, TDD_CRITERIA_OFF)
+        );
+        for block in [
+            &off.tech_leader_plan_rules_block,
+            &off.tdd_block_dev,
+            &off.tdd_block_review,
+        ] {
+            assert!(!text(block).contains("TDD"));
+            assert!(!text(block).contains("\n\n\n"));
+            assert!(!text(block).contains("${"));
+        }
+    }
+
+    #[test]
+    fn the_po_blocks_never_get_the_reuse_rule() {
+        let all_on = blocks(&flags("x", "true", "true", "true", ""));
+        for block in [&all_on.po_validation_block, &all_on.po_ticket_format_block] {
+            for word in ["reaproveit", "abstração comum"] {
+                assert!(!text(block).contains(word), "{word}");
+            }
+        }
+        assert!(text(&all_on.tech_leader_plan_rules_block).contains(REUSE_TL));
+    }
+
+    /// The exchange block, written here by hand (not read from the code) so a change in the text
+    /// is caught.
+    const EXCHANGE: &str = "## Troca de arquivos com o usuário
+
+Use a pasta `.nick/troca/`, na raiz do projeto, para trocar arquivos com o usuário:
+- é lá que ele coloca o que quer que você veja (prints, anexos, exemplos); quando ele citar um
+  arquivo de fora do projeto (ex: em ~/Downloads), peça para ele copiar para essa pasta, porque
+  fora do projeto você pode não ter acesso (ex: com a jail do nick ligada);
+- é lá que você salva o que entregar para ele conferir (ex: relatórios), menos o que o prompt
+  mandar gravar em outro lugar (ex: os prints de validação de um ticket).
+O conteúdo dessa pasta não é versionado (o nick cria em `.nick/` um .gitignore que ignora tudo
+ali, menos a configuração).
+";
+
+    #[test]
+    fn the_exchange_block_is_the_text_of_before() {
+        assert_eq!(text(&exchange_block()), EXCHANGE);
+    }
+
+    #[test]
+    fn render_is_the_substituted_template_a_blank_line_and_the_exchange_block() {
+        let answers = Answers {
+            title: b"Assunto x $HOME ${DESCRIPTION}".to_vec(),
+            description: b"nunca relida".to_vec(),
+            ..Answers::default()
+        };
+        let prompt = render(StageType::PoDiscussion, &answers, &Flags::default());
+        let template = text(template(StageType::PoDiscussion));
+        let po_blocks = blocks(&Flags::default());
+        let expected = template
+            .replace(
+                "${PO_VALIDATION_BLOCK}",
+                text(&po_blocks.po_validation_block),
+            )
+            .replace(
+                "${PO_TICKET_FORMAT_BLOCK}",
+                text(&po_blocks.po_ticket_format_block),
+            )
+            .replace("${TITLE}", "Assunto x $HOME ${DESCRIPTION}");
+        assert_eq!(text(&prompt), format!("{expected}\n{EXCHANGE}"));
+        assert!(text(&prompt).ends_with(&format!("\n\n{EXCHANGE}")));
+        // Bytes that are not UTF-8 pass as they are.
+        let raw = Answers {
+            title: b"a\xffb".to_vec(),
+            ..Answers::default()
+        };
+        let prompt = render(StageType::PoDiscussion, &raw, &Flags::default());
+        assert!(prompt.windows(3).any(|w| w == b"a\xffb"));
+    }
+
+    /// The variables of a template: every `$NAME`/`${NAME}` of its source (the scan of the old
+    /// consistency test, `\$\{?[A-Za-z_][A-Za-z0-9_]*\}?`), sorted and without repetition.
+    fn template_variables(template: &[u8]) -> Vec<String> {
+        let mut found = std::collections::BTreeSet::new();
+        for (i, b) in template.iter().enumerate() {
+            if *b != b'$' {
+                continue;
+            }
+            let rest = &template[i + 1..];
+            let rest = rest.strip_prefix(b"{").unwrap_or(rest);
+            let len = identifier_len(rest);
+            if len > 0 {
+                found.insert(String::from_utf8(rest[..len].to_vec()).unwrap());
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    #[test]
+    fn the_variables_of_the_templates_are_exactly_the_16_of_the_enum() {
+        let mut used = std::collections::BTreeSet::new();
+        for kind in StageType::ALL {
+            used.extend(template_variables(template(kind)));
+        }
+        let mut listed: Vec<&str> = Variable::ALL.iter().map(|v| v.name()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed.len(), 16);
+        assert_eq!(used.into_iter().collect::<Vec<_>>(), listed);
+    }
+
+    #[test]
+    fn each_template_uses_only_the_variables_its_type_fills() {
+        let cases = [
+            (
+                StageType::Po,
+                "DESCRIPTION PO_TICKET_FORMAT_BLOCK PO_VALIDATION_BLOCK TITLE",
+            ),
+            (
+                StageType::PoSentry,
+                "DESCRIPTION PO_TICKET_FORMAT_BLOCK PO_VALIDATION_BLOCK SENTRY_LINK",
+            ),
+            (
+                StageType::Development,
+                "JIRA_ID PLAN_PATH STACK_BLOCK_DEV TDD_BLOCK_DEV",
+            ),
+            (
+                StageType::Review,
+                "JIRA_ID PLAN_PATH REVIEW_PATH STACK_BLOCK_REVIEW TDD_BLOCK_REVIEW",
+            ),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(template_variables(template(kind)).join(" "), expected);
+        }
+        // JIRA_ID is not filled for this type: it would leave the name of the plan empty.
+        assert!(!text(template(StageType::TechLeaderJira)).contains("${JIRA_ID}"));
+    }
+
+    #[test]
+    fn the_shared_texts_live_only_in_the_blocks() {
+        for kind in [StageType::TechLeader, StageType::TechLeaderJira] {
+            let source = text(template(kind));
+            assert!(source.contains("${TECH_LEADER_PLAN_RULES_BLOCK}"));
+            assert!(
+                !source.contains(
+                    "O plano deve ser pensado para ser executado usando a metodologia TDD"
+                )
+            );
+            assert!(!source.contains("Antes de planejar, procure no projeto o que já existe"));
+        }
+        let po_sentry = text(template(StageType::PoSentry));
+        assert!(!po_sentry.contains("Considere o pedido válido quando"));
+        assert!(!po_sentry.contains("## Critérios de aceite"));
+        for kind in StageType::ALL {
+            let source = text(template(kind));
+            assert!(!source.contains("docs/plans"), "{}", kind.key());
+            // grep -w: the word alone, not STACK_DESCRIPTION_EXTRA.
+            for word in ["EXTRA", "SENTRY_LINE_EXTRA"] {
+                let alone = source.match_indices(word).any(|(i, _)| {
+                    let before = source[..i].chars().next_back();
+                    let after = source[i + word.len()..].chars().next();
+                    let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    !part(before) && !part(after)
+                });
+                assert!(!alone, "{}: {word}", kind.key());
+            }
+            if kind.key().starts_with("po") {
+                for word in ["reaproveit", "abstração comum"] {
+                    assert!(!source.contains(word), "{}: {word}", kind.key());
+                }
+            }
+        }
+        assert!(
+            !text(template(StageType::Review))
+                .contains("se houver mais de um arquivo nesse padrão")
+        );
+        for kind in [StageType::Development, StageType::Review] {
+            assert!(text(template(kind)).contains(
+                "Salve os prints de validação deste ticket (e outros artefatos que comprovem o trabalho) em .nick/docs/${JIRA_ID}/."
+            ));
+        }
+    }
+
+    #[test]
+    fn resume_id_notice_has_the_two_texts_of_before() {
+        assert_eq!(
+            text(&resume_id_notice(b"NS-1", b"NS-9", Holder::Ticket)),
+            "O ID deste ticket mudou de NS-1 para NS-9 depois que esta conversa começou. A pasta do ticket agora é .nick/docs/NS-9/ (antes era .nick/docs/NS-1/): use o caminho novo para o plano, o review e os artefatos."
+        );
+        assert_eq!(
+            text(&resume_id_notice(b"E-1", b"E-2", Holder::Epic)),
+            "O ID deste épico mudou de E-1 para E-2 depois que esta conversa começou. A pasta do épico agora é .nick/docs/E-2/ (antes era .nick/docs/E-1/): use o caminho novo para o plano e os artefatos."
+        );
+        // The IDs as they are (a $ is not expanded, a byte that is not UTF-8 passes).
+        assert!(
+            resume_id_notice("SÃO-$1".as_bytes(), b"x\xff", Holder::Ticket).starts_with(
+                &[
+                    b"O ID deste ticket mudou de ".as_slice(),
+                    "SÃO-$1".as_bytes(),
+                    b" para x\xff "
+                ]
+                .concat()
+            )
+        );
+    }
+
+    const LOGS_MESSAGE: &str = "Erro: o NICK_PROMPT_LOGS_DIR, a pasta dos logs do prompt, não foi informado ou não é um caminho absoluto. Quem roda o --render é o nick, que sempre informa essa variável.";
+
+    #[test]
+    fn logs_dir_takes_only_an_absolute_path() {
+        assert_eq!(LOGS_DIR_ERROR, LOGS_MESSAGE);
+        for ok in ["/tmp/x", "/caminho com espaço/logs", "/", "/tmp/x/"] {
+            assert_eq!(
+                logs_dir(Some(OsStr::new(ok))),
+                Ok(PathBuf::from(ok)),
+                "{ok}"
+            );
+        }
+        assert_eq!(logs_dir(None), Err(LOGS_MESSAGE));
+        for bad in ["", "relativo", "./logs", "~/logs", " /tmp"] {
+            assert_eq!(
+                logs_dir(Some(OsStr::new(bad))),
+                Err(LOGS_MESSAGE),
+                "{bad:?}"
+            );
+        }
+    }
+
+    fn legacy_warning(file: &str) -> String {
+        format!(
+            "Aviso: .nick/docs/SC-1/plan.md não existe, mas há um plano no lugar antigo: {file} — para usá-lo, informe esse caminho na pergunta abaixo.\n"
+        )
+    }
+
+    #[test]
+    fn legacy_plan_warnings_point_to_the_plans_in_docs_plans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let touch = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        // old: a plan and the review (skipped); new: the plan of now exists; none: no docs/plans;
+        // other: only another ID that starts the same.
+        touch("old/docs/plans/SC-1_algo.md");
+        touch("old/docs/plans/SC-1_review.md");
+        touch("new/docs/plans/SC-1_algo.md");
+        touch("new/.nick/docs/SC-1/plan.md");
+        std::fs::create_dir_all(root.join("none")).unwrap();
+        touch("other/docs/plans/SC-10_x.md");
+        assert_eq!(
+            text(&legacy_plan_warnings(&root.join("old"), b"SC-1")),
+            legacy_warning("docs/plans/SC-1_algo.md")
+        );
+        for case in ["new", "none", "other"] {
+            assert!(
+                legacy_plan_warnings(&root.join(case), b"SC-1").is_empty(),
+                "{case}"
+            );
+        }
+        // Nothing is migrated.
+        assert!(root.join("old/docs/plans/SC-1_algo.md").exists());
+        assert!(!root.join("old/.nick").exists());
+
+        // Several, in byte order; a directory that matches counts (-e), a broken link doesn't,
+        // and "SC-1_.md" matches (the * may be empty), "SC-1.md" doesn't.
+        touch("many/docs/plans/SC-1_b.md");
+        touch("many/docs/plans/SC-1_B.md");
+        touch("many/docs/plans/SC-1_á.md");
+        touch("many/docs/plans/SC-1_.md");
+        touch("many/docs/plans/SC-1.md");
+        touch("many/docs/plans/SC-1_x.txt");
+        std::fs::create_dir_all(root.join("many/docs/plans/SC-1_dir.md")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("many/docs/plans/SC-1_link.md")).unwrap();
+        let expected: String = [
+            "SC-1_.md",
+            "SC-1_B.md",
+            "SC-1_b.md",
+            "SC-1_dir.md",
+            "SC-1_á.md",
+        ]
+        .iter()
+        .map(|name| legacy_warning(&format!("docs/plans/{name}")))
+        .collect();
+        assert_eq!(
+            text(&legacy_plan_warnings(&root.join("many"), b"SC-1")),
+            expected
+        );
+
+        // A plan.md that is a link to an existing file counts as existing (-e follows it).
+        touch("linked/docs/plans/SC-1_algo.md");
+        touch("linked/real.md");
+        std::fs::create_dir_all(root.join("linked/.nick/docs/SC-1")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("linked/real.md"),
+            root.join("linked/.nick/docs/SC-1/plan.md"),
+        )
+        .unwrap();
+        assert!(legacy_plan_warnings(&root.join("linked"), b"SC-1").is_empty());
+    }
+
+    #[test]
+    fn the_id_of_legacy_plan_warnings_is_never_a_glob_pattern() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plans = tmp.path().join("docs/plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(plans.join("SC-1_algo.md"), "").unwrap();
+        for id in ["*", "SC-?", "SC-[1]", "S*"] {
+            assert!(
+                legacy_plan_warnings(tmp.path(), id.as_bytes()).is_empty(),
+                "{id}"
+            );
+        }
+        std::fs::write(plans.join("S*_x.md"), "").unwrap();
+        let warnings = text(&legacy_plan_warnings(tmp.path(), b"S*")).to_string();
+        assert_eq!(
+            warnings,
+            "Aviso: .nick/docs/S*/plan.md não existe, mas há um plano no lugar antigo: docs/plans/S*_x.md — para usá-lo, informe esse caminho na pergunta abaixo.\n"
+        );
+    }
+
+    // End to end with the config (config::load + render), the cases of the old test_prompt.sh
+    // that loaded a .nick/nick.conf and rendered the prompt.
+
+    /// The flags of a loaded config: the value of each key, empty when it got none.
+    fn flags_of(conf: &str) -> Flags {
+        let loaded = crate::config::load(b".nick/nick.conf", conf.as_bytes());
+        let value = |key: &str| {
+            loaded
+                .values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        };
+        Flags {
+            stack_description: value("STACK_DESCRIPTION"),
+            sentry_enabled: value("SENTRY_ENABLED"),
+            permission_enabled: value("PERMISSION_ENABLED"),
+            production_enabled: value("PRODUCTION_ENABLED"),
+            tdd_enabled: value("TDD_ENABLED"),
+        }
+    }
+
+    /// A config with every key empty but `except`, followed by `extra`.
+    fn blank_conf(except: &str, extra: &str) -> String {
+        let mut conf: String = crate::config::NICK_KEYS
+            .iter()
+            .filter(|key| key.name != except)
+            .map(|key| format!("{}=\"\"\n", key.name))
+            .collect();
+        conf.push_str(extra);
+        conf
+    }
+
+    /// The prompt without the blank line and the exchange block at its end (checked apart).
+    fn body(prompt: &[u8]) -> String {
+        let prompt = text(prompt);
+        prompt
+            .strip_suffix(&format!("\n{EXCHANGE}"))
+            .unwrap_or_else(|| panic!("ends with the exchange block: {prompt}"))
+            .to_string()
+    }
+
+    const EDITOR_TEXT: &str = "descrição vinda do editor falso";
+    const SENTRY_LINK: &str = "https://sentry.example.com/organizations/acme/issues/42/";
+
+    fn answers_of(kind: StageType) -> Answers {
+        let v = |s: &str| s.as_bytes().to_vec();
+        match kind {
+            StageType::Po => Answers {
+                title: v("Título de teste"),
+                description: v(EDITOR_TEXT),
+                ..Answers::default()
+            },
+            StageType::PoDiscussion => Answers {
+                title: v("assunto de teste"),
+                ..Answers::default()
+            },
+            StageType::PoJira => Answers {
+                jira_link: v("https://jira.example.com/browse/SC-14"),
+                ..Answers::default()
+            },
+            StageType::PoSentry => Answers {
+                sentry_link: v(SENTRY_LINK),
+                ..Answers::default()
+            },
+            StageType::TechLeader => Answers {
+                jira_id: v("SC-20"),
+                title: v("Título de teste"),
+                description: v(EDITOR_TEXT),
+                ..Answers::default()
+            },
+            StageType::TechLeaderJira => Answers {
+                jira_link: v("https://jira.example.com/browse/SC-20"),
+                ..Answers::default()
+            },
+            StageType::Development => Answers {
+                jira_id: v("SC-20"),
+                plan_path: v(".nick/docs/SC-20/plan.md"),
+                ..Answers::default()
+            },
+            StageType::Review => Answers {
+                jira_id: v("SC-20"),
+                plan_path: v(".nick/docs/SC-20/plan.md"),
+                review_path: v(".nick/docs/SC-20/review.md"),
+                ..Answers::default()
+            },
+        }
+    }
+
+    #[test]
+    fn production_end_to_end_in_the_four_po_entry_points() {
+        for kind in [
+            StageType::Po,
+            StageType::PoDiscussion,
+            StageType::PoJira,
+            StageType::PoSentry,
+        ] {
+            for (variant, line) in [
+                ("true", "PRODUCTION_ENABLED=\"true\"\n"),
+                ("false", "PRODUCTION_ENABLED=\"false\"\n"),
+                ("TRUE", "PRODUCTION_ENABLED=\"TRUE\"\n"),
+                ("sem_linha", ""),
+            ] {
+                let conf = blank_conf("PRODUCTION_ENABLED", line);
+                let prompt = text(&render(kind, &answers_of(kind), &flags_of(&conf))).to_string();
+                assert!(prompt.contains("- Quais são os impactos negativos possíveis?"));
+                assert_eq!(
+                    prompt.contains("- Existe impacto em produção?"),
+                    variant == "true",
+                    "{} {variant}",
+                    kind.key()
+                );
+                assert!(!prompt.contains("${"), "{} {variant}", kind.key());
+            }
+        }
+        let po_sentry = render(
+            StageType::PoSentry,
+            &answers_of(StageType::PoSentry),
+            &flags_of("SENTRY_ENABLED=\"true\"\n"),
+        );
+        let po_sentry = text(&po_sentry);
+        assert!(po_sentry.contains(&format!("Link do issue no Sentry: {SENTRY_LINK}")));
+        assert!(po_sentry.contains("## Critérios de aceite"));
+        assert!(po_sentry.contains("link de erro externo"));
+        let po = render(
+            StageType::Po,
+            &answers_of(StageType::Po),
+            &flags_of("SENTRY_ENABLED=\"true\"\n"),
+        );
+        assert!(text(&po).contains("Título do pedido: Título de teste"));
+        assert!(text(&po).contains(&format!("Descrição do pedido: {EDITOR_TEXT}")));
+    }
+
+    #[test]
+    fn a_config_with_every_key_empty_has_no_production_question_and_keeps_tdd() {
+        let flags = flags_of(&blank_conf("", ""));
+        let po = render(
+            StageType::PoDiscussion,
+            &answers_of(StageType::PoDiscussion),
+            &flags,
+        );
+        assert!(text(&po).contains("- Quais são os impactos negativos possíveis?"));
+        assert!(!text(&po).contains("Existe impacto em produção?"));
+        for kind in [
+            StageType::TechLeader,
+            StageType::TechLeaderJira,
+            StageType::Development,
+            StageType::Review,
+        ] {
+            assert_eq!(
+                body(&render(kind, &answers_of(kind), &flags)),
+                tdd_reference(kind, true),
+                "{}",
+                kind.key()
+            );
+        }
+    }
+
+    const REUSE_DEV: &str =
+        "Siga o reaproveitamento previsto no plano. Se precisar de algo que o plano não previu,
+procure antes no projeto o que já existe — classes, funções, componentes e afins,
+bibliotecas que o projeto já usa como dependência (não adicione uma nova que faça o mesmo)
+e os padrões e convenções da base (escreva do mesmo jeito que o código parecido que já
+existe) — e prefira reaproveitar a criar algo novo. Reaproveite só quando houver reuso real:
+a semelhança superficial não justifica forçar uma abstração comum. Adaptar código existente
+não pode mudar o comportamento do que já funciona. Se o reaproveitamento exigir adaptar
+código existente de um jeito que o plano não previu, avise o analista antes de fazer a
+adaptação.";
+    const REUSE_REVIEW: &str =
+        "Trate como problema o código novo que duplica algo que já existe no projeto (classes,
+funções, componentes e afins, ou um padrão/convenção da base escrito de outro jeito) e a
+dependência nova que faz o mesmo que uma já presente; na sugestão de correção, diga o que
+reaproveitar. Só é duplicação quando há reuso real: a semelhança superficial não justifica
+forçar uma abstração comum. Adaptar código existente não pode mudar o comportamento do que
+já funciona: confira que as adaptações feitas em código existente mantiveram o
+comportamento anterior.";
+
+    /// The whole prompt of `kind` (without the exchange block) with the answers of
+    /// `answers_of`, an empty stack and TDD on or off: the references of the old test_prompt.sh.
+    fn tdd_reference(kind: StageType, on: bool) -> String {
+        let rules = if on {
+            tl_rules(TDD_TL_ON, "")
+        } else {
+            tl_rules(TDD_TL_OFF, TDD_CRITERIA_OFF)
+        };
+        let dev = if on { TDD_DEV_ON } else { TDD_DEV_OFF };
+        let review = if on { TDD_REVIEW_ON } else { TDD_REVIEW_OFF };
+        match kind {
+            StageType::TechLeader => format!(
+                "Você é o tech leader Senior da empresa.
+
+Você recebeu um ticket do Jira com as informações abaixo. Analise-o e monte o plano de
+ação em .nick/docs/SC-20/plan.md.
+
+{rules}
+
+
+
+Se já existir o arquivo .nick/docs/SC-20/plan.md, pergunte antes de sobrescrever.
+
+---
+DADOS DE ENTRADA
+ID Jira: SC-20
+Título: Título de teste
+Descrição: {EDITOR_TEXT}
+"
+            ),
+            StageType::TechLeaderJira => format!(
+                "Você é o tech leader Senior da empresa.
+
+Você recebeu o link de um ticket do Jira que já existe — o pedido não precisa ser
+retranscrito à mão.
+
+Antes de montar o plano, busque o ticket via MCP do Jira do projeto alvo, a partir do
+link informado: título, ID, descrição e anexos de imagem. Visualize os anexos de imagem
+encontrados e considere o conteúdo deles no plano técnico (ex: diagrama de arquitetura,
+print de comportamento esperado). Anexos de vídeo estão fora de escopo — não busque nem
+trate anexos de vídeo, mesmo que existam no ticket.
+
+Se a busca falhar por qualquer motivo (link inválido, ticket não encontrado, MCP
+indisponível ou não configurado neste projeto), avise o analista e peça que ele resolva
+o link/acesso antes de continuar. Se não for possível resolver, encerre esse fluxo e
+oriente o analista a recomeçar pela opção \"Tech Leader - Criar plano\" no menu do
+`auto_scrum`, digitando ID, título e descrição diretamente por lá — não continue esta
+conversa tentando coletar esses dados aqui.
+
+Com o ticket em mãos, analise-o e monte o plano de ação em .nick/docs/<ID-do-ticket>/plan.md
+— troque <ID-do-ticket> pelo ID do Jira que você acabou de buscar (ex: SC-123).
+
+{rules}
+
+
+
+Se já existir o arquivo .nick/docs/<ID-do-ticket>/plan.md para o ID buscado, pergunte antes
+de sobrescrever.
+
+---
+DADOS DE ENTRADA
+Link do ticket no Jira: https://jira.example.com/browse/SC-20
+Contexto extra (opcional, complementa o ticket buscado): \n"
+            ),
+            StageType::Development => format!(
+                "Você é desenvolvedor(a) Senior.
+
+Foi te atribuído o serviço descrito em .nick/docs/SC-20/plan.md. Se o plano tiver alguma
+ambiguidade ou faltar informação técnica pra implementar, pergunte antes de prosseguir
+— não presuma.
+
+{REUSE_DEV}
+
+Confirme que está na branch SC-20 antes de começar; se não estiver, avise antes de
+prosseguir.
+{dev}
+
+Salve os prints de validação deste ticket (e outros artefatos que comprovem o trabalho) em .nick/docs/SC-20/.
+
+Não faça git add, git commit ou git push sem a minha autorização expressa.
+
+Faça só isso e espere novos comandos.
+"
+            ),
+            StageType::Review => format!(
+                "Você é desenvolvedor(a) Senior.
+
+Foi te atribuído o serviço de revisar o trabalho feito na branch SC-20. Confirme
+que está nessa branch antes de revisar; se não estiver, avise antes de prosseguir.
+
+O plano do trabalho está em .nick/docs/SC-20/plan.md.
+
+Faça um review de código completo, com o mesmo rigor que um(a) senior aplicaria —
+estilo, performance (ex.: N+1), legibilidade, segurança, o que mais for relevante. {review}
+
+{REUSE_REVIEW}
+
+Liste claramente os problemas encontrados (se houver), com sugestão de correção — não
+corrija o código você mesmo, quem aplica a correção é o(a) desenvolvedor(a) numa
+próxima rodada. Se estiver tudo certo, diga explicitamente que está aprovado.
+
+Salve os prints de validação deste ticket (e outros artefatos que comprovem o trabalho) em .nick/docs/SC-20/.
+
+Grave esse resultado (aprovado, ou a lista de problemas com sugestão de correção) em
+.nick/docs/SC-20/review.md, sobrescrevendo se já existir.
+"
+            ),
+            _ => unreachable!("only the types of TDD"),
+        }
+    }
+
+    #[test]
+    fn tdd_end_to_end_in_tech_leader_development_and_review() {
+        for kind in [
+            StageType::TechLeader,
+            StageType::TechLeaderJira,
+            StageType::Development,
+            StageType::Review,
+        ] {
+            for (variant, line) in [
+                ("true", "TDD_ENABLED=\"true\"\n"),
+                ("vazio", "TDD_ENABLED=\"\"\n"),
+                ("TRUE", "TDD_ENABLED=\"TRUE\"\n"),
+                ("sem_linha", ""),
+                ("false", "TDD_ENABLED=\"false\"\n"),
+            ] {
+                let conf = blank_conf("TDD_ENABLED", line);
+                let prompt = body(&render(kind, &answers_of(kind), &flags_of(&conf)));
+                let on = variant != "false";
+                assert_eq!(prompt, tdd_reference(kind, on), "{} {variant}", kind.key());
+                if !on {
+                    assert!(!prompt.contains("TDD"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_reuse_paragraph_is_the_same_with_and_without_stack_and_tdd() {
+        for stack in ["", "stack de exemplo"] {
+            for tdd in ["true", "false"] {
+                let flags = flags_of(&format!(
+                    "STACK_DESCRIPTION=\"{stack}\"\nTDD_ENABLED=\"{tdd}\"\n"
+                ));
+                for (kind, paragraph) in [
+                    (StageType::TechLeader, REUSE_TL),
+                    (StageType::TechLeaderJira, REUSE_TL),
+                    (StageType::Development, REUSE_DEV),
+                    (StageType::Review, REUSE_REVIEW),
+                ] {
+                    let prompt = render(kind, &answers_of(kind), &flags);
+                    assert!(
+                        text(&prompt).contains(paragraph),
+                        "{} {stack:?} {tdd}",
+                        kind.key()
+                    );
+                }
+            }
+        }
+    }
+}

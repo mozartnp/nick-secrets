@@ -1,10 +1,11 @@
-//! The rules of the tickets of a project, with no screen (in the mold of projects.rs): the
-//! title, the Jira ID (the same rules as `jira_id_valid` of auto_scrum/prompt.sh), the provisional
-//! short UUID when there is no ID, renaming, hiding and restoring, the stage of the ticket and
-//! its history (NS-36), and editing the ID. Everything lives only in the database, with one
-//! exception: `edit_id` renames `.nick/docs/<old ID>/` to `.nick/docs/<new ID>/` (docs.rs), the
-//! only write of the nick in a project; no function here creates, changes nor deletes any other
-//! file of the project. The errors are the messages for the status bar, in PT-BR.
+//! The rules of the tickets of a project, with no screen (in the mold of projects.rs): the title,
+//! the Jira ID (`jira_id_valid`, the one rule of the nick, also of bin/nick-agent through the
+//! bridge since the NS-78), the provisional short UUID when there is no ID, renaming, hiding and
+//! restoring, the stage of the ticket and its history (NS-36), and editing the ID. Everything lives
+//! only in the database, with one exception: `edit_id` renames `.nick/docs/<old ID>/` to
+//! `.nick/docs/<new ID>/` (docs.rs), the only write of the nick in a project; no function here
+//! creates, changes nor deletes any other file of the project. The errors are the messages for the
+//! status bar, in PT-BR.
 
 use std::path::Path;
 
@@ -32,12 +33,12 @@ pub const INVALID_ID_MESSAGE: &str = "ID do Jira inválido: não pode ter /, ..,
 pub const NO_UNIQUE_ID_MESSAGE: &str =
     "Não consegui gerar um ID provisório único para o ticket. Tente de novo.";
 
-/// The mirror of `jira_id_valid` of auto_scrum/prompt.sh: the ID becomes the name of the
-/// docs dir (`.nick/docs/<ID>/`), so it refuses the empty one, exactly ".", any "/", any "..",
-/// any whitespace and any control character. Any change goes to both sides, with the same test
-/// cases (ABOUT.md). Known difference: these are the Unicode classes, so a no-break space or a
-/// C1 control is refused here even where the locale of bash would accept it (always on the side
-/// of refusing more).
+/// The rule of the nick for a Jira ID: the ID becomes the name of the docs dir
+/// (`.nick/docs/<ID>/`), so it refuses the empty one, exactly ".", any "/", any "..", any
+/// whitespace and any control character, by the Unicode classes (a no-break space or a C1
+/// control is refused in any locale). The one copy of the rule: the TUI calls it, and
+/// bin/nick-agent through the bridge (`nick __bridge prompt jira-id-valid`, NS-78), which took the
+/// place of the mirror in auto_scrum/prompt.sh (ABOUT.md).
 pub fn jira_id_valid(id: &str) -> bool {
     !(id.is_empty()
         || id == "."
@@ -702,9 +703,9 @@ mod tests {
     use crate::projects::snapshot::snapshot;
     use std::path::{Path, PathBuf};
 
-    // The same cases as auto_scrum/tests/test_prompt.sh (section "jira_id_valid"): keep both
-    // lists equal. The empty one is the caller's job in bash (a required answer), and SÃO-1 is
-    // the LC_ALL=C case there.
+    // The cases of the old auto_scrum/tests/test_prompt.sh (section "jira_id_valid"), which ran
+    // here against the bash function until the NS-78 (its parity, case by case, is in
+    // .nick/docs/NS-78/paridade.md).
     const ACCEPTED: &[&str] = &["SC-123", "24", "ABC_1", "v1.2", "SÃO-1"];
     const REFUSED: &[&str] = &[
         ".", "..", "a/b", "../x", "a..b", "a b", "a\tb", "a\x01b", "a\x7fb", "/abs", "",
@@ -746,54 +747,6 @@ mod tests {
         // The known difference (plan D3): always on the side of refusing.
         for id in ["a\u{a0}b", "a\u{85}b", "a\u{2003}b"] {
             assert!(!jira_id_valid(id), "refuses {id:?}");
-        }
-    }
-
-    /// The verdict of the real `jira_id_valid` of auto_scrum/prompt.sh for `id`, under `lc_all`.
-    /// prompt.sh needs lib/config/config.sh loaded first (the names of the tree, CONFIG_*_NAME).
-    fn bash_verdict(id: &str, lc_all: Option<&str>) -> bool {
-        let config = concat!(env!("CARGO_MANIFEST_DIR"), "/../lib/config/config.sh");
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../auto_scrum/prompt.sh");
-        assert!(Path::new(config).is_file(), "{config}");
-        assert!(Path::new(script).is_file(), "{script}");
-        let mut command = std::process::Command::new("bash");
-        command
-            .args([
-                "-c",
-                r#"source "$1"; source "$2"; jira_id_valid "$3""#,
-                "_",
-                config,
-                script,
-                id,
-            ])
-            .stdin(std::process::Stdio::null());
-        if let Some(lc) = lc_all {
-            command.env("LC_ALL", lc);
-        }
-        let out = command.output().expect("bash runs");
-        assert!(
-            out.stdout.is_empty() && out.stderr.is_empty(),
-            "{id:?}: {out:?}"
-        );
-        match out.status.code() {
-            Some(0) => true,
-            Some(1) => false,
-            other => panic!("{id:?}: unexpected exit {other:?}: {out:?}"),
-        }
-    }
-
-    /// The rule is duplicated (ABOUT.md): the real bash function must give the same verdict
-    /// as the Rust one on every case, with the inherited locale and with LC_ALL=C.
-    #[test]
-    fn jira_id_valid_agrees_with_the_bash_function() {
-        for lc_all in [None, Some("C")] {
-            for id in ACCEPTED.iter().chain(REFUSED) {
-                assert_eq!(
-                    bash_verdict(id, lc_all),
-                    jira_id_valid(id),
-                    "{id:?} with LC_ALL={lc_all:?}"
-                );
-            }
         }
     }
 

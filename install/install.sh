@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# install.sh: the local installer of the nick (NS-52), called by make install and make
-# uninstall (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and the files
-# it runs (bin/nick-agent, bin/nick-init, lib/, auto_scrum/prompt.sh and the templates) in
-# $PREFIX/share/nick/, in the same tree as the checkout, so no script changes how it finds lib/ or
-# the templates. The nick knows it is installed by the manifest $PREFIX/share/nick/.nick-install
-# beside its binary (nick/src/resources.rs). The default prefix is $HOME/.local: no sudo, no
-# password. The uninstall removes only what the manifest lists (never rm -r) and never touches the
-# state directory (the database, the agents and the logs). Its suite is
-# install/tests/test_install.sh.
+# install.sh: the local installer of the nick (NS-52), called by make install and make uninstall
+# (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and the files it runs
+# (bin/nick-agent, bin/nick-init and lib/) in $PREFIX/share/nick/, in the same tree as the checkout,
+# so no script changes how it finds lib/. The prompt templates are in the binary (NS-78,
+# nick/src/prompt.rs): nothing of auto_scrum/ is installed. The nick knows it is installed by the
+# manifest $PREFIX/share/nick/.nick-install beside its binary (nick/src/resources.rs). The default
+# prefix is $HOME/.local: no sudo, no password. The uninstall removes only what the manifest lists
+# (never rm -r) and never touches the state directory (the database, the agents and the logs). Its
+# suite is install/tests/test_install.sh.
 #
 #   install.sh install [--prefix <dir>] [--binary <file>]
 #   install.sh uninstall [--prefix <dir>]
@@ -30,10 +30,12 @@ die() {
 }
 
 # share_files: the files of the checkout that go to share/nick/, relative to the root, one per
-# line: every regular file directly in bin/ (not bin/tests/), in each lib/<dir>/ but lib/tests/,
-# auto_scrum/prompt.sh and auto_scrum/templates/*.md. A rule, not a list: a new lib or template
-# goes in by itself. Nothing else of auto_scrum/ goes in (the old command-line script of the
-# auto_scrum, which ran from the checkout, was removed in the NS-75).
+# line: every regular file directly in bin/ (not bin/tests/) and in each lib/<dir>/ but
+# lib/tests/. A rule, not a list: a new lib goes in by itself. Nothing of auto_scrum/ goes in: the
+# old command-line script of the auto_scrum, which ran from the checkout, was removed in the NS-75,
+# and auto_scrum/prompt.sh and the templates, which went in until the NS-78, left (the prompt is
+# built by the binary, with the templates embedded); a reinstall over an older one removes them
+# (remove_installed, by its manifest).
 share_files() {
   local file dir
   for file in "$ROOT_DIR"/bin/*; do
@@ -51,12 +53,6 @@ share_files() {
         echo "lib/${dir##*/}/${file##*/}"
       fi
     done
-  done
-  echo "auto_scrum/prompt.sh"
-  for file in "$ROOT_DIR"/auto_scrum/templates/*.md; do
-    if [ -f "$file" ]; then
-      echo "auto_scrum/templates/${file##*/}"
-    fi
   done
 }
 

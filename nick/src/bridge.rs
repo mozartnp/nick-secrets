@@ -14,20 +14,58 @@
 //! - `__bridge config legacy-check <dir>`: what config_cwd_legacy_check did, with `<dir>` as the
 //!   $PWD of bash (the logical path, which the message shows): nothing on stdout, the message on
 //!   stderr, exit 0 or 1.
+//! - `__bridge prompt ...` (NS-78): the piece of the prompt (prompt.rs), in the place of the
+//!   old auto_scrum/prompt.sh of bash:
+//!   - `render <type> <12 options>`: the prompt of `<type>` (one of the 8 keys of `StageType`) on
+//!     stdout, as bytes, exit 0. The 12 options (`RENDER_OPTIONS`) are required, each exactly
+//!     once, in any order, with a value (empty allowed): missing, repeated or extra is a usage
+//!     error, so no value is ever lost in silence.
+//!   - `jira-id-valid <id>`: nothing printed, exit 0 when `tickets::jira_id_valid` takes `<id>`, 1
+//!     otherwise (an ID that is not UTF-8 included).
+//!   - `resume-notice <old> <new> ticket|epic`: the notice and a line break on stdout, exit 0.
+//!   - `logs-dir`: the dir of the prompt logs (the NICK_PROMPT_LOGS_DIR of the environment) and a
+//!     line break on stdout, exit 0; when it is not absolute, the error on stderr, exit 1.
+//!   - `legacy-plan <id>`: the warnings of a plan in the old place, relative to the cwd of the
+//!     process, on stderr, in the collation of the locale of the environment, exit 0.
+//!
+//!   In `render`, `resume-notice` and `logs-dir`, a stdout that can't be written (a full disk, an
+//!   I/O error) gives `Erro: não consegui escrever a saída: <reason>.` on stderr and exit 1, never
+//!   a silent 0 (`write_out`).
 //!
 //! Called by `handle_args` of main.rs before anything of the TUI (no database, no state dir).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::ExitCode;
 
 use crate::config::{self, Legacy};
+use crate::prompt::{self, Answers, Flags, Holder};
+use crate::stages::StageType;
+use crate::tickets;
 
 /// The usage of the bridge, in the internal error.
-const USAGE: &str =
-    "esperado __bridge config load <arquivo> ou __bridge config legacy-check <diretório>.";
+const USAGE: &str = "esperado __bridge config load <arquivo>, __bridge config legacy-check \
+     <diretório>, __bridge prompt render <tipo> <opções>, __bridge prompt jira-id-valid <id>, \
+     __bridge prompt resume-notice <antigo> <novo> ticket|epic, __bridge prompt logs-dir ou \
+     __bridge prompt legacy-plan <id>.";
+
+/// The options of `prompt render`, all required.
+const RENDER_OPTIONS: [&str; 12] = [
+    "--title",
+    "--description",
+    "--jira-id",
+    "--jira-link",
+    "--sentry-link",
+    "--plan-path",
+    "--review-path",
+    "--stack-description",
+    "--sentry-enabled",
+    "--permission-enabled",
+    "--production-enabled",
+    "--tdd-enabled",
+];
 
 /// Runs `nick __bridge <args>` (`args` without the `__bridge`) and gives the exit code.
 pub fn run(args: &[OsString]) -> ExitCode {
@@ -35,11 +73,105 @@ pub fn run(args: &[OsString]) -> ExitCode {
     match args.as_slice() {
         [b"config", b"load", file] => load(OsStr::from_bytes(file)),
         [b"config", b"legacy-check", dir] => legacy_check(OsStr::from_bytes(dir)),
-        _ => {
-            eprintln!("Erro: uso interno do nick: {USAGE}");
-            ExitCode::from(2)
+        [b"prompt", b"render", kind, options @ ..] => match render_input(kind, options) {
+            Some((kind, answers, flags)) => write_out(&prompt::render(kind, &answers, &flags)),
+            None => usage_error(),
+        },
+        [b"prompt", b"jira-id-valid", id] => {
+            match std::str::from_utf8(id).is_ok_and(tickets::jira_id_valid) {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            }
+        }
+        [b"prompt", b"resume-notice", old, new, holder] => {
+            let holder = match *holder {
+                b"ticket" => Holder::Ticket,
+                b"epic" => Holder::Epic,
+                _ => return usage_error(),
+            };
+            let mut notice = prompt::resume_id_notice(old, new, holder);
+            notice.push(b'\n');
+            write_out(&notice)
+        }
+        [b"prompt", b"logs-dir"] => {
+            match prompt::logs_dir(std::env::var_os("NICK_PROMPT_LOGS_DIR").as_deref()) {
+                Ok(dir) => {
+                    let mut line = dir.into_os_string().into_vec();
+                    line.push(b'\n');
+                    write_out(&line)
+                }
+                Err(message) => {
+                    write_err(format!("{message}\n").as_bytes());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [b"prompt", b"legacy-plan", id] => {
+            prompt::use_collation_of_the_environment();
+            write_err(&prompt::legacy_plan_warnings(Path::new("."), id));
+            ExitCode::SUCCESS
+        }
+        _ => usage_error(),
+    }
+}
+
+/// A wrong use of the bridge: the internal error, exit 2.
+fn usage_error() -> ExitCode {
+    eprintln!("Erro: uso interno do nick: {USAGE}");
+    ExitCode::from(2)
+}
+
+/// The input of `prompt render <kind> <options>`: `None` (a usage error) when the type is not one
+/// of `StageType`, or when an option is unknown, repeated, without a value or missing.
+fn render_input(kind: &[u8], options: &[&[u8]]) -> Option<(StageType, Answers, Flags)> {
+    let kind = StageType::ALL
+        .into_iter()
+        .find(|k| k.key().as_bytes() == kind)?;
+    if options.len() != 2 * RENDER_OPTIONS.len() {
+        return None;
+    }
+    let mut values: [Option<Vec<u8>>; 12] = Default::default();
+    for pair in options.chunks(2) {
+        let index = RENDER_OPTIONS
+            .iter()
+            .position(|option| option.as_bytes() == pair[0])?;
+        if values[index].replace(pair[1].to_vec()).is_some() {
+            return None;
         }
     }
+    let [
+        title,
+        description,
+        jira_id,
+        jira_link,
+        sentry_link,
+        plan_path,
+        review_path,
+        stack_description,
+        sentry_enabled,
+        permission_enabled,
+        production_enabled,
+        tdd_enabled,
+    ] = values.map(Option::unwrap_or_default);
+    Some((
+        kind,
+        Answers {
+            title,
+            description,
+            jira_id,
+            jira_link,
+            sentry_link,
+            plan_path,
+            review_path,
+        },
+        Flags {
+            stack_description,
+            sentry_enabled,
+            permission_enabled,
+            production_enabled,
+            tdd_enabled,
+        },
+    ))
 }
 
 /// `__bridge config load <file>`.
@@ -77,6 +209,22 @@ fn legacy_check(dir: &OsStr) -> ExitCode {
         }
         Legacy::Error(message) => {
             write_err(&message);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Writes `bytes` on stdout, as they are, and flushes: exit 0 only when every byte was written.
+/// A failure (a full disk under the dir of the logs, an I/O error) prints
+/// `Erro: não consegui escrever a saída: <reason>.` on stderr and exits 1, as envsubst did with
+/// its "erro de escrita" (NS-78, review): the launcher then never opens an agent with an empty or
+/// cut prompt.
+fn write_out(bytes: &[u8]) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            write_err(format!("Erro: não consegui escrever a saída: {err}.\n").as_bytes());
             ExitCode::FAILURE
         }
     }

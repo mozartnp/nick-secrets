@@ -31,6 +31,12 @@ conteúdo voltado a ele, e trocar isso pra inglês só atrapalharia sem ganho re
 
 ## Qualidade de código bash
 
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o `auto_scrum/prompt.sh` e o
+> `auto_scrum/tests/` saíram, então a cópia de sabotagem não os leva mais. O
+> `auto_scrum/templates/` **continua obrigatório** na cópia: o binário embute os templates na
+> compilação (`include_bytes!`), então o `cargo build` falha sem eles, e os testes de
+> `nick/src/prompt.rs` comparam cada template embutido com o arquivo.
+
 > **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
 > `auto_scrum/auto_scrum.sh` e o `prototype/panel/` saíram do repositório. O Rust fica só na
 > casca `nick`, em `nick/`. A cópia de sabotagem leva `Makefile`, `tests/`, `install/`,
@@ -138,6 +144,11 @@ Se o agente ignorar a regra e tentar `rm -rf`, o deny recusa e a instrução do 
 parar e perguntar ("Instrução de não contornar uma recusa (NS-41)").
 
 ## Testes: `make test` e `tests/run_all.sh`
+
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): a suíte
+> `auto_scrum/tests/test_prompt.sh` saiu com o `prompt.sh`. Os casos dela viraram testes Rust
+> (`nick/src/prompt.rs`, `nick/tests/prompt_fixtures.rs` e a peça `prompt` da ponte em
+> `nick/tests/cli.rs`); a tabela "caso do bash → teste Rust" está em `.nick/docs/NS-78/paridade.md`.
 
 > **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): a suíte
 > `auto_scrum/tests/test_auto_scrum.sh` saiu com o script; no lugar vieram
@@ -475,6 +486,14 @@ estrutural que protege contra reintrodução do problema.
 
 ## Flags booleanas por projeto (ex: SENTRY_ENABLED)
 
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): os blocos condicionais são
+> montados por `prompt::blocks` (`nick/src/prompt.rs`), não mais pelos `build_*_blocks` do bash. As
+> regras não mudaram: `"true"` exato liga o Sentry, a permissão e a produção, e só `"false"` exato
+> desliga a TDD. Não há mais `export` nem lista do `envsubst`: as variáveis de template são as do
+> `enum Variable`. Uma variável nova entra no `enum` (`ALL`, `name` e `value`), e o teste
+> `the_variables_of_the_templates_are_exactly_the_16_of_the_enum` cobra que os templates usem
+> exatamente essas. As flags chegam ao binário como opções do `render` da ponte.
+
 Nem toda referência de prompt vale para todo projeto (ex: nem todo projeto usa Sentry).
 Esse tipo de coisa vira uma variável booleana no arquivo de configuração do projeto
 (`.nick/nick.conf` no cwd — ver seção "Configuração do projeto: só `.nick/nick.conf` no cwd"
@@ -646,6 +665,11 @@ técnica de `PERMISSION_BLOCK_PO`).
 - filtrar "TDD" de uma `STACK_DESCRIPTION` escrita pelo usuário.
 
 ## DRY entre templates do mesmo papel (texto compartilhado vira `build_*_blocks()`)
+
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): os `build_*_blocks()`
+> viraram os campos de `prompt::Blocks` (`nick/src/prompt.rs`). A regra continua a mesma: o texto
+> compartilhado mora num bloco, nunca repetido em mais de um `.md`
+> (`the_shared_texts_live_only_in_the_blocks`).
 
 Variação do mecanismo acima ("Flags booleanas por projeto"), pro caso em que o texto não é
 condicional — é sempre montado, só não pode ficar duplicado literalmente em mais de um
@@ -3245,6 +3269,12 @@ para o analista executar fora dela.
 
 ## Rust no projeto: etapas do auto_scrum na casca `nick` (NS-35)
 
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o prompt
+> deixou de ser montado pelo bash. O `--render` do `bin/nick-agent` chama a ponte
+> (`nick __bridge prompt render`), e o diferencial compara o log com os prompts capturados do
+> oráculo bash antes de ele sair (`bin/tests/fixtures/prompts/`). A guarda "nenhum Rust monta
+> prompt" virou "só o `src/prompt.rs` monta prompt".
+
 > **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): acabou a
 > convivência com o `auto_scrum.sh`, que saiu do repositório. O diferencial (o mesmo log e o
 > mesmo argv do script) passou a comparar o log com o `render_prompt` do `prompt.sh` e o argv
@@ -5556,6 +5586,13 @@ README não mudou (regra "README genérico").
 
 ## Rust no projeto: instalador local (NS-52)
 
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o
+> `share/nick/` não tem mais `auto_scrum/` (os templates estão no binário), e reinstalar por cima
+> de uma instalação antiga apaga o `auto_scrum/` velho pelo manifesto. O `envsubst` saiu do
+> `Deps` e da barra de avisos (`Faltam no PATH: claude, ai-jail, bwrap.`), junto com a isenção dele
+> em `src/deps.rs`. O controle positivo do arquivo faltando no prefixo usa o
+> `lib/config/config.sh`.
+
 > **Mudou no NS-75** (seção "Remoção do `auto_scrum.sh` e do protótipo (NS-75)"): o
 > `auto_scrum.sh` e o `auto_scrum/logs/` não existem mais (os logs antigos foram apagados); os
 > logs de prompt ficam só no state dir.
@@ -7720,6 +7757,12 @@ que ainda não entregou o `man/nick.1`).
 
 ## Remoção do `auto_scrum.sh` e do protótipo (NS-75)
 
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o
+> `auto_scrum/prompt.sh`, o `auto_scrum/tests/` e o `bin/tests/fixtures/render_oracle.sh` também
+> saíram. A cópia de sabotagem não os leva mais, mas o `auto_scrum/templates/` continua
+> obrigatório (o binário embute os templates). O `tests/test_legacy_refs.sh` ganhou uma segunda
+> guarda: `prompt.sh` e `envsubst` proibidos só no `README.md`, no `INSTALL.md` e no `Makefile`.
+
 O NS-75 tirou do repositório o `auto_scrum/auto_scrum.sh`, a ferramenta original, desde o começo
 do projeto (`222de53`): o script de linha de comando com o menu, as perguntas com `read` e o
 lançamento do `claude` sem a TUI. Saíram junto a suíte dele (`auto_scrum/tests/test_auto_scrum.sh`)
@@ -7976,6 +8019,11 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
 
 ## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
 
+> **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): a ponte ganhou a
+> peça `prompt` (`render`, `jira-id-valid`, `resume-notice`, `logs-dir` e `legacy-plan`), chamada
+> direto do `bin/nick-agent`, sem um `lib/<peça>/bridge.sh`. O `--render` e o `--resume` passaram a
+> exigir o `NICK_BIN` (antes só o `load_config` exigia).
+
 Primeira fatia (R1) do épico NS-76, que leva o bash para o Rust (plano em
 `.nick/docs/plans/migracao_rust.md`). O leitor do `.nick/nick.conf` e a checagem do `.nick.conf`
 antigo agora são Rust (`nick/src/config.rs`). O `bin/nick-agent` continua em bash até a R5 e os
@@ -8089,3 +8137,163 @@ relatório está em `.nick/docs/NS-77/paridade.md`: 456 casos, 446 iguais.
   `config.sh`, a linha e o texto do locale, e saía com 1 pelo `set -e`. O Rust dá
   `Erro: não consegui ler <arquivo>: <motivo>.`, com o motivo do sistema em inglês como nas
   mensagens do `launch.rs`, e também sai com 1.
+
+## Migração para Rust: renderização do prompt (NS-78)
+
+Segunda fatia (R2) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`). A montagem do
+prompt das etapas, que era o `auto_scrum/prompt.sh` com o `envsubst`, agora é Rust
+(`nick/src/prompt.rs`). Os templates de `auto_scrum/templates/` vão embutidos no binário. O
+`bin/nick-agent` continua em bash até a R5 e chama o Rust pela ponte. Saíram o `prompt.sh`, a suíte
+dele (`auto_scrum/tests/`), o oráculo `bin/tests/fixtures/render_oracle.sh` e o `envsubst` como
+dependência.
+
+### O módulo `prompt.rs`
+
+Tudo em bytes (`Vec<u8>`), como o bash: um valor que não é UTF-8 passa como está.
+
+- **`blocks(&Flags) -> Blocks`**: os 14 blocos condicionais que os `build_*_blocks` montavam,
+  byte a byte, com as mesmas regras (o stack vazio vira `.`; `"true"` exato liga o Sentry, a
+  permissão e a produção; só `"false"` exato desliga a TDD).
+- **`enum Variable`**: as 16 variáveis que um template pode usar. É a lista que o `envsubst`
+  recebia e o `export` do `render_prompt` repetia: as três listas do bash viraram uma.
+- **`render(tipo, &Answers, &Flags)`**: o template com as variáveis trocadas, uma linha em branco e
+  o `exchange_block()` (o texto da pasta `.nick/troca/`).
+- **`resume_id_notice`**, **`logs_dir`** (o `NICK_PROMPT_LOGS_DIR`, só absoluto) e
+  **`legacy_plan_warnings`** (o `warn_legacy_plan`): os mesmos textos e regras de antes.
+- O `jira_id_valid` já era Rust (`tickets.rs`) e passou a ser a única cópia da regra: o launcher a
+  usa pela ponte.
+- Os nomes da árvore vêm de `docs.rs`, que ganhou o `EXCHANGE_DIR_NAME` (`troca`). O
+  `nick/tests/config_registry.rs` confere que eles são os mesmos do `lib/config/config.sh`.
+
+### A substituição, sem dependência nova
+
+O `substitute` repete o subconjunto do `envsubst '<lista>'` (gettext) que os templates usam, numa
+passada só:
+
+- `$NOME` e `${NOME}` são trocados só para os nomes da lista. Qualquer outro `$` fica literal, o
+  `$HOME` inclusive.
+- O identificador é o mais longo possível: `$TITLEX` não é `$TITLE` seguido de `X`.
+- Um `${` sem o `}` logo depois do nome fica literal, e a `\` não escapa nada.
+- Um valor nunca é relido: uma descrição com `${TITLE}` chega ao prompt assim, literal.
+
+São umas 40 linhas, então não vale uma dependência. Os casos de borda (`SUBSTITUTION_CASES`) foram
+conferidos contra o `envsubst` real (gettext-runtime 1.0) por um teste temporário, que saiu com o
+bash. As saídas ficaram como literais.
+
+### Os templates embutidos e os prompts capturados
+
+Os templates entram no binário com `include_bytes!`. O `cargo` recompila sozinho quando um muda, e
+os testes conferem que cada template embutido é o arquivo byte a byte e que a pasta tem exatamente
+os 8.
+
+**Impacto aceito:** editar um template exige recompilar. No uso instalado, é rodar o
+`make install` de novo; o `share/nick/` não tem mais `auto_scrum/`.
+
+O gabarito dos diferenciais deixou de ser o bash vivo. Antes de o `prompt.sh` sair, um script de
+captura (guardado em `.nick/docs/NS-78/prompt_capture.sh`, já sem uso) gravou 57 prompts do
+oráculo em `bin/tests/fixtures/prompts/<suíte>_<cenário>/<tipo>.md`. São os 41 da matriz do
+`bin/tests/test_nick_agent.sh` e os 16 do `nick/tests/stages.rs`. Esses arquivos são comparados em
+três lugares:
+
+- com o log do `--render`, no `test_nick_agent.sh`;
+- com o log do `run_render`, no `stages.rs`;
+- com o `prompt::render` direto, no `nick/tests/prompt_fixtures.rs`, que também confere que a pasta
+  não tem arquivo fora da tabela.
+
+**Quando regravar:** só quando um template (ou um bloco) muda **de propósito**:
+
+```
+cargo test --test prompt_fixtures -- --ignored write_prompt_fixtures
+```
+
+O teste é `#[ignore]` para a regravação ser uma decisão consciente, e o diff do git mostra o que
+mudou no prompt de cada cenário. Regravar para "fazer o teste passar" sem ler o diff tira a
+proteção.
+
+### A peça `prompt` da ponte
+
+`nick __bridge prompt <op>` (`bridge.rs`). Um uso errado dá código 2, como nas outras peças.
+
+| Operação | Saída | Código |
+|---|---|---|
+| `render <tipo> <12 opções>` | o prompt no stdout | 0 |
+| `jira-id-valid <id>` | nada | 0 válido, 1 inválido |
+| `resume-notice <antigo> <novo> ticket\|epic` | o aviso e `\n` | 0 |
+| `logs-dir` | o `NICK_PROMPT_LOGS_DIR` e `\n` (ou o erro no stderr) | 0 ou 1 |
+| `legacy-plan <id>` | os avisos no stderr, a partir do cwd | 0 |
+
+- As 12 opções do `render` são obrigatórias, cada uma uma vez só, em qualquer ordem, com valor
+  (vazio vale). Faltar, repetir ou sobrar é erro de uso, para nenhum valor se perder calado.
+- **Não há `lib/prompt/bridge.sh`**: cada operação é um comando com saída simples, que o launcher
+  chama direto. O prompt vai do stdout para o log (`> "$log_file"`); um invólucro bash só
+  repetiria a chamada.
+- **Saída que não dá para gravar:** no `render`, no `resume-notice` e no `logs-dir`, um stdout que
+  não aceita a escrita (disco cheio, erro de I/O) dá `Erro: não consegui escrever a saída:
+  <motivo>.` no stderr e código 1, nunca um 0 calado. Era o que o `envsubst` fazia, e é o que
+  impede o launcher de abrir o agente com um prompt vazio ou truncado (achado no review).
+- **`check_jira_id`** no launcher: o código 0 é válido; o 1 dá a mensagem de ID inválido de antes;
+  qualquer outro sai com 1 e deixa o stderr da ponte. Uma ponte quebrada **nunca** vira "ID
+  inválido".
+- **Ordem das checagens:** o `--render` e o `--resume` exigem o `NICK_BIN` (`require_nick_bin`)
+  antes de validar o ID. Sem o binário, a mensagem do `NICK_BIN` vem antes da do ID; pelo `nick`,
+  isso nunca acontece.
+
+### A colação do locale no `legacy-plan` (o primeiro `unsafe` em `nick/src`)
+
+O glob do bash ordenava os planos antigos pela colação do locale (`strcoll`). Em `pt_BR.UTF-8`, por
+exemplo, `acao`, `ação`, `a`, `A`, `á`, `Á`, `b`, `B`, `_`, `z`. O analista decidiu que o Rust
+segue a mesma ordem, e não a dos bytes:
+
+- **Antes de tudo:** a ponte chama `prompt::use_collation_of_the_environment()`, que faz
+  `setlocale(LC_COLLATE, "")`, lendo `LC_ALL`, `LC_COLLATE` ou `LANG` como o bash.
+- **A ordenação:** o `legacy_plan_warnings` ordena com `strcoll` e desempata pelos bytes.
+- **Sem dependência nova:** os dois vêm da `libc` que o `nix` já reexporta.
+
+É o primeiro `unsafe` do `nick/src`, com um comentário `// SAFETY:` em cada bloco:
+
+- O `setlocale` não é thread-safe. Por isso só o processo da ponte o chama, no começo e sem outra
+  thread, e a TUI nunca muda o próprio locale.
+- O `strcoll` recebe duas `CString` válidas.
+
+Sem o `setlocale` (nos testes unitários, por exemplo), o locale é o `C` de todo programa Rust, e a
+ordem é a dos bytes. O teste `bridge_prompt_legacy_plan_follows_the_collation_of_the_locale`
+(`nick/tests/cli.rs`) confere `C`, `C.UTF-8` e `pt_BR.UTF-8`.
+
+### A paridade e as diferenças decididas
+
+O corpus (apagado com o bash) comparou a ponte com o `prompt.sh` em `C.UTF-8`, `pt_BR.UTF-8` e `C`,
+com a ferramenta do NS-77. O relatório está em `.nick/docs/NS-78/paridade.md`. A rodada final deu
+1239 casos, 1220 iguais e 19 diferenças, todas aceitas pelo analista:
+
+- **IDs com NBSP ou que não são UTF-8 (`jira-id-valid`):** o launcher passa a recusá-los, como a
+  TUI já recusava (`tickets::jira_id_valid`, a regra única).
+- **Locale `C`:** o Rust segue os locales UTF-8, pela decisão do NS-77. No `C`, o bash aceitava
+  U+2003, U+3000, U+0085 e U+2028 num ID, e agora o launcher recusa.
+- **Descrição de 131060 a 131071 bytes:** o `envsubst` recebia a descrição pelo ambiente e
+  esbarrava no `MAX_ARG_STRLEN` (131072 bytes, contando o `DESCRIPTION=`). A ponte recebe por
+  argumento e monta o prompt. O limite real continua o do argumento do `claude`.
+- **A ordem dos avisos do `legacy-plan`** era a quarta diferença e foi resolvida com a colação
+  (acima).
+
+### Regras estruturais
+
+- **Só o `src/prompt.rs` monta prompt** (`nick/tests/agent.rs`). Nos outros arquivos de `src/`
+  (o `launch.rs` incluído), `templates/`, nome de template, `build_`, `_BLOCK` e
+  `exchange_block` continuam proibidos. Em nenhum, nem no `prompt.rs`, entram `envsubst` ou a
+  leitura da configuração. Tem controle positivo.
+- **Os textos dos avisos de ID novo** (ticket e épico) só existem no `src/prompt.rs`.
+- **O launcher não monta prompt:** sem `prompt.sh`, `envsubst`, `templates/` nem
+  `build_*_blocks`, e com o `__bridge prompt render` (`bin/tests/test_nick_agent.sh`).
+- **`prompt.sh` e `envsubst` ficam fora do `README.md`, do `INSTALL.md` e do `Makefile`**
+  (`tests/test_legacy_refs.sh`). Fora desses três, os nomes aparecem de propósito: como histórico,
+  na doc técnica da substituição e nos testes que precisam deles (a reinstalação por cima de uma
+  instalação antiga, as guardas). Por isso a guarda não cobre o escopo inteiro (decisão do
+  analista).
+
+### Impactos negativos (aceitos)
+
+- Editar um template exige recompilar (`make install` no uso instalado).
+- Os prompts capturados precisam ser regravados quando um template muda de propósito.
+- O launcher recusa IDs que o `prompt.sh` aceitava (NBSP, não UTF-8 e, no locale `C`, espaços
+  Unicode).
+- O `--render` e o `--resume` exigem o `NICK_BIN` antes de validar o ID.

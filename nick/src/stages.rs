@@ -4,8 +4,8 @@
 //! `ask_questions_<type>`, in the same order, with the same labels and rules. The script was
 //! removed in the NS-75 (ABOUT.md): the labels live only here, and the tests hold them literally
 //! (the menu as it was captured before the removal). The form only collects the answers: the prompt
-//! is built by bash (`bin/nick-agent --render`), and nothing here reads a template or the project
-//! config.
+//! is built through `bin/nick-agent --render` (by prompt.rs, through the bridge, since the NS-78;
+//! by bash before), and nothing here reads a template or the project config.
 
 use crate::agents::Stage;
 use crate::docs;
@@ -253,7 +253,7 @@ pub fn trim_read(text: &str) -> &str {
 
 /// The label of `field` on the screen and in its messages: the label of the script, and for the
 /// plan the default path with the ID typed now (`.nick/docs/<ID>/plan.md`; only shown: the path
-/// sent to the prompt is computed by bash).
+/// sent to the prompt is computed by bin/nick-agent).
 pub fn field_label(field: &Field, jira_id: &str) -> String {
     match field.rule {
         Rule::Plan => format!("{PLAN_LABEL_START}{})", docs::plan_path(trim_read(jira_id))),

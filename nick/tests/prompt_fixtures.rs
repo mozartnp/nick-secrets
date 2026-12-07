@@ -1,0 +1,245 @@
+//! The prompts captured from the bash oracle (NS-78):
+//! bin/tests/fixtures/prompts/<suite>_<scenario>/<type>.md, captured from the bash oracle
+//! (auto_scrum/prompt.sh) by a capture script, both removed right after the capture (NS-78; the run
+//! is in .nick/docs/NS-78/). The differentials (bin/tests/test_nick_agent.sh and
+//! nick/tests/stages.rs) compare the log of the launcher with them; here each one is compared with
+//! `prompt::render` directly, with the same answers and flags, so the reference protects the Rust
+//! without the launcher too.
+//!
+//! A template changed on purpose changes these files: `write_prompt_fixtures` (ignored) writes them
+//! again from `prompt::render`. Running it is a conscious decision of whoever changed the text, and
+//! the diff of git shows what changed (ABOUT.md, "Migração para Rust: renderização do prompt
+//! (NS-78)"):
+//!   cargo test --test prompt_fixtures -- --ignored write_prompt_fixtures
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use nick::prompt::{self, Answers, Flags};
+use nick::stages::StageType;
+
+/// The dir of the captured prompts.
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/tests/fixtures/prompts")
+}
+
+/// One captured prompt: its dir, its type and the input of `prompt::render`.
+struct Fixture {
+    dir: String,
+    kind: StageType,
+    answers: Answers,
+    flags: Flags,
+}
+
+impl Fixture {
+    fn path(&self) -> PathBuf {
+        fixtures_dir()
+            .join(&self.dir)
+            .join(format!("{}.md", self.kind.key()))
+    }
+}
+
+fn bytes(value: &str) -> Vec<u8> {
+    value.as_bytes().to_vec()
+}
+
+/// The description of the editor of bin/tests/test_nick_agent.sh (EDITOR_DESCRIPTION).
+const AGENT_EDITOR: &str = "Descrição longa de teste\ncom duas linhas.";
+
+/// The answers of `oracle_answers` of bin/tests/test_nick_agent.sh, with the default plan and
+/// review the launcher fills.
+fn agent_answers(kind: StageType) -> Answers {
+    let mut a = Answers::default();
+    match kind {
+        StageType::Po => {
+            a.title = bytes("Título de teste");
+            a.description = bytes(AGENT_EDITOR);
+        }
+        StageType::PoDiscussion => a.title = bytes("Assunto de teste"),
+        StageType::PoJira => {
+            a.jira_link = bytes("https://jira.example.com/browse/SC-1");
+            a.description = bytes("extra do jira");
+        }
+        StageType::PoSentry => a.sentry_link = bytes("https://sentry.example.com/issues/1"),
+        StageType::TechLeader => {
+            a.jira_id = bytes("SC-1");
+            a.title = bytes("Título da tarefa");
+            a.description = bytes(AGENT_EDITOR);
+        }
+        StageType::TechLeaderJira => {
+            a.jira_link = bytes("https://jira.example.com/browse/SC-2");
+            a.description = bytes("contexto extra");
+        }
+        StageType::Development => {
+            a.jira_id = bytes("SC-1");
+            a.plan_path = bytes(".nick/docs/SC-1/plan.md");
+        }
+        StageType::Review => {
+            a.jira_id = bytes("SC-2");
+            a.plan_path = bytes("outro/plano.md");
+            a.review_path = bytes(".nick/docs/SC-2/review.md");
+        }
+    }
+    a
+}
+
+/// The text the App keeps from the editor in nick/tests/stages.rs (EDITOR_VALUE).
+const STAGES_EDITOR: &str = "  Descrição longa de teste\ncom duas linhas.  ";
+
+/// The answers of `raw_values` of nick/tests/stages.rs as the oracle got them (a line answer
+/// trimmed as `read` does; a no-break space stays), with `id` as the Jira ID and `link` as the
+/// Jira link, and the default plan and review the launcher fills.
+fn stages_answers(kind: StageType, id: &str, link: &str) -> Answers {
+    let mut a = Answers::default();
+    match kind {
+        StageType::Po => {
+            a.title = bytes("\u{a0}resposta de --title");
+            a.description = bytes(STAGES_EDITOR);
+        }
+        StageType::PoDiscussion => a.title = bytes("Assunto de paridade"),
+        StageType::PoJira => {
+            a.jira_link = bytes(link);
+            a.description = bytes("extra do jira");
+        }
+        StageType::PoSentry => {
+            a.sentry_link = bytes("\u{a0}resposta de --sentry-link");
+            a.description = bytes("extra do sentry");
+        }
+        StageType::TechLeader => {
+            a.jira_id = bytes(id);
+            a.title = bytes("\u{a0}resposta de --title");
+            a.description = bytes(STAGES_EDITOR);
+        }
+        StageType::TechLeaderJira => {
+            a.jira_link = bytes(link);
+            a.description = bytes("contexto do jira");
+        }
+        StageType::Development => {
+            a.jira_id = bytes(id);
+            a.plan_path = bytes(&format!(".nick/docs/{id}/plan.md"));
+        }
+        StageType::Review => {
+            a.jira_id = bytes(id);
+            a.plan_path = bytes("outro/plano.md");
+            a.review_path = bytes(&format!(".nick/docs/{id}/review.md"));
+        }
+    }
+    a
+}
+
+fn flags(stack: &str, sentry: &str, permission: &str, production: &str, tdd: &str) -> Flags {
+    Flags {
+        stack_description: bytes(stack),
+        sentry_enabled: bytes(sentry),
+        permission_enabled: bytes(permission),
+        production_enabled: bytes(production),
+        tdd_enabled: bytes(tdd),
+    }
+}
+
+/// Every captured prompt, with its input.
+fn fixtures() -> Vec<Fixture> {
+    let mut all = Vec::new();
+    // bin/tests/test_nick_agent.sh: the matrix (name, jira, flags) × the types available.
+    let matrix = [
+        ("tudo_desligado", false, flags("", "", "", "", "false")),
+        (
+            "tudo_ligado",
+            true,
+            flags("Bash e Rust", "true", "true", "true", "true"),
+        ),
+        ("so_jira", true, flags("", "", "", "", "false")),
+        ("so_sentry", false, flags("", "true", "", "", "false")),
+        ("so_production", false, flags("", "", "", "true", "false")),
+        ("so_tdd", false, flags("", "", "", "", "true")),
+        ("so_permission", false, flags("", "", "true", "", "false")),
+    ];
+    for (name, jira, flags) in matrix {
+        let sentry = flags.sentry_enabled == b"true";
+        for kind in StageType::menu(jira, sentry) {
+            all.push(Fixture {
+                dir: format!("test_nick_agent_{name}"),
+                kind,
+                answers: agent_answers(kind),
+                flags: flags.clone(),
+            });
+        }
+    }
+    // nick/tests/stages.rs: the main scenario, the epic and the Jira link.
+    let stages_flags = flags("Bash e Rust", "true", "true", "true", "true");
+    let line_link = "\u{a0}resposta de --jira-link";
+    for kind in StageType::ALL {
+        all.push(Fixture {
+            dir: "stages_main".into(),
+            kind,
+            answers: stages_answers(kind, "NS-1", line_link),
+            flags: stages_flags.clone(),
+        });
+    }
+    for kind in StageType::epic_menu(true, true) {
+        all.push(Fixture {
+            dir: "stages_epic".into(),
+            kind,
+            answers: stages_answers(kind, "EPIC-1", line_link),
+            flags: stages_flags.clone(),
+        });
+    }
+    for kind in [StageType::PoJira, StageType::TechLeaderJira] {
+        all.push(Fixture {
+            dir: "stages_link".into(),
+            kind,
+            answers: stages_answers(
+                kind,
+                "NS-1",
+                "https://empresa.atlassian.net/jira/browse/NS-1",
+            ),
+            flags: stages_flags.clone(),
+        });
+    }
+    all
+}
+
+#[test]
+fn each_captured_prompt_is_what_prompt_render_gives() {
+    let all = fixtures();
+    assert_eq!(all.len(), 57, "41 of the matrix and 16 of stages.rs");
+    for fixture in &all {
+        let captured = std::fs::read(fixture.path())
+            .unwrap_or_else(|err| panic!("{}: {err}", fixture.path().display()));
+        assert_eq!(
+            prompt::render(fixture.kind, &fixture.answers, &fixture.flags),
+            captured,
+            "{}",
+            fixture.path().display()
+        );
+    }
+}
+
+/// No captured file is left out of the table (a file nobody checks would hide a change).
+#[test]
+fn the_fixtures_dir_has_exactly_the_files_of_the_table() {
+    let expected: BTreeSet<PathBuf> = fixtures().iter().map(Fixture::path).collect();
+    let mut on_disk = BTreeSet::new();
+    for dir in std::fs::read_dir(fixtures_dir()).unwrap() {
+        for file in std::fs::read_dir(dir.unwrap().path()).unwrap() {
+            on_disk.insert(file.unwrap().path());
+        }
+    }
+    assert_eq!(on_disk, expected);
+}
+
+/// Writes the captured prompts again from `prompt::render` (see the header): only for a template
+/// changed on purpose.
+#[test]
+#[ignore = "regrava os prompts capturados: só para um template mudado de propósito"]
+fn write_prompt_fixtures() {
+    for fixture in fixtures() {
+        let path = fixture.path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            prompt::render(fixture.kind, &fixture.answers, &fixture.flags),
+        )
+        .unwrap();
+    }
+}

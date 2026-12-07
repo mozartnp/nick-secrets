@@ -1,5 +1,6 @@
-//! The programs the nick needs from the PATH (NS-52): claude (the agents), envsubst (the
-//! prompts, by bash) and ai-jail with bwrap (the jail). Checked once, when the nick opens, with
+//! The programs the nick needs from the PATH (NS-52): claude (the agents) and ai-jail with bwrap
+//! (the jail). Until the NS-78 envsubst too (the prompts, by bash); the nick binary builds them
+//! now (prompt.rs). Checked once, when the nick opens, with
 //! the PATH received by parameter (only main.rs reads the environment). A missing one never
 //! stops the nick: the status bar says what is missing and what stops working. Without claude no
 //! agent opens (app.rs refuses before the launcher). Without the jail the nick does not turn it
@@ -37,7 +38,6 @@ fn is_executable(file: &Path) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deps {
     pub claude: bool,
-    pub envsubst: bool,
     pub ai_jail: bool,
     pub bwrap: bool,
 }
@@ -47,7 +47,6 @@ impl Default for Deps {
     fn default() -> Deps {
         Deps {
             claude: true,
-            envsubst: true,
             ai_jail: true,
             bwrap: true,
         }
@@ -106,7 +105,6 @@ impl Deps {
     pub fn check(path: Option<&OsStr>) -> Deps {
         Deps {
             claude: find_in_path("claude", path),
-            envsubst: find_in_path("envsubst", path),
             ai_jail: find_in_path("ai-jail", path),
             bwrap: find_in_path("bwrap", path),
         }
@@ -120,7 +118,6 @@ impl Deps {
         let by_path = *jail == JailState::Unknown;
         let missing: Vec<&str> = [
             (self.claude, "claude"),
-            (self.envsubst, "envsubst"),
             (self.ai_jail || !by_path, "ai-jail"),
             (self.bwrap || !by_path, "bwrap"),
         ]
@@ -141,9 +138,6 @@ impl Deps {
         }
         if !self.claude {
             parts.push("Sem o claude, o nick não abre agentes.".into());
-        }
-        if !self.envsubst {
-            parts.push("Sem o envsubst (pacote gettext), o prompt não é montado.".into());
         }
         if by_path && (!self.ai_jail || !self.bwrap) {
             parts.push(
@@ -186,8 +180,8 @@ mod tests {
         assert!(find_in_path("claude", Some(OsStr::new(&path))));
         assert!(!find_in_path("bwrap", Some(OsStr::new(&path))));
         // Only the execute bit of the owner is enough.
-        exec(&a, "envsubst", 0o700);
-        assert!(find_in_path("envsubst", Some(OsStr::new(&path))));
+        exec(&a, "ai-jail", 0o700);
+        assert!(find_in_path("ai-jail", Some(OsStr::new(&path))));
     }
 
     #[test]
@@ -238,31 +232,39 @@ mod tests {
             Deps::check(Some(OsStr::new(&path))),
             Deps {
                 claude: true,
-                envsubst: false,
                 ai_jail: false,
                 bwrap: true,
             }
         );
     }
 
-    fn deps(claude: bool, envsubst: bool, ai_jail: bool, bwrap: bool) -> Deps {
+    fn deps(claude: bool, ai_jail: bool, bwrap: bool) -> Deps {
         Deps {
             claude,
-            envsubst,
             ai_jail,
             bwrap,
         }
+    }
+
+    /// NS-78: the prompt is built by the nick binary, so envsubst is no longer looked up nor
+    /// warned about: a PATH with claude, ai-jail and bwrap, and no envsubst, warns nothing.
+    #[test]
+    fn only_claude_and_the_jail_are_looked_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["claude", "ai-jail", "bwrap"] {
+            exec(tmp.path(), name, 0o755);
+        }
+        let path = tmp.path().display().to_string();
+        let found = Deps::check(Some(OsStr::new(&path)));
+        assert_eq!(found, Deps::default());
+        assert_eq!(found.warning(&JailState::Unknown), None);
     }
 
     #[test]
     fn nothing_missing_means_no_warning() {
         for jail in [JailState::Unknown, JailState::Ok] {
             assert_eq!(Deps::default().warning(&jail), None, "{jail:?}");
-            assert_eq!(
-                deps(true, true, true, true).warning(&jail),
-                None,
-                "{jail:?}"
-            );
+            assert_eq!(deps(true, true, true).warning(&jail), None, "{jail:?}");
         }
     }
 
@@ -324,21 +326,20 @@ mod tests {
              sudo pacman -S bubblewrap · Veja o INSTALL.md.";
         // bwrap out of the PATH: no "Faltam no PATH" for the jail, the requirements instead.
         assert_eq!(
-            deps(true, true, true, false).warning(&broken).as_deref(),
+            deps(true, true, false).warning(&broken).as_deref(),
             Some(expected_jail)
         );
         // ai-jail in the PATH but out of the supported version (no warning before NS-75).
         assert_eq!(
-            deps(true, true, true, true).warning(&broken).as_deref(),
+            deps(true, true, true).warning(&broken).as_deref(),
             Some(expected_jail)
         );
-        // claude and envsubst keep their phrases and their order; the INSTALL.md stays at the end.
+        // claude keeps its phrase, first; the INSTALL.md stays at the end.
         assert_eq!(
-            deps(false, false, false, false).warning(&broken).as_deref(),
+            deps(false, false, false).warning(&broken).as_deref(),
             Some(
                 format!(
-                    "Faltam no PATH: claude, envsubst. Sem o claude, o nick não abre agentes. Sem \
-                     o envsubst (pacote gettext), o prompt não é montado. {expected_jail}"
+                    "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. {expected_jail}"
                 )
                 .as_str()
             )
@@ -346,23 +347,12 @@ mod tests {
     }
 
     #[test]
-    fn a_working_jail_leaves_only_claude_and_envsubst() {
+    fn a_working_jail_leaves_only_claude() {
         assert_eq!(
-            deps(false, true, true, true)
-                .warning(&JailState::Ok)
-                .as_deref(),
+            deps(false, true, true).warning(&JailState::Ok).as_deref(),
             Some(
                 "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
                  Veja o INSTALL.md."
-            )
-        );
-        assert_eq!(
-            deps(true, false, true, true)
-                .warning(&JailState::Ok)
-                .as_deref(),
-            Some(
-                "Faltam no PATH: envsubst. Sem o envsubst (pacote gettext), o prompt não é \
-                 montado. Veja o INSTALL.md."
             )
         );
     }
@@ -371,7 +361,7 @@ mod tests {
     fn without_the_requirements_the_jail_warning_is_the_one_of_the_path() {
         // The launcher did not run (or said something unexpected): the warning never goes away.
         assert_eq!(
-            deps(true, true, false, false)
+            deps(true, false, false)
                 .warning(&JailState::Unknown)
                 .as_deref(),
             Some(
@@ -384,7 +374,7 @@ mod tests {
     #[test]
     fn the_warning_lists_what_is_missing_and_what_stops_working() {
         assert_eq!(
-            deps(false, true, true, true)
+            deps(false, true, true)
                 .warning(&JailState::Unknown)
                 .as_deref(),
             Some(
@@ -393,16 +383,7 @@ mod tests {
             )
         );
         assert_eq!(
-            deps(true, false, true, true)
-                .warning(&JailState::Unknown)
-                .as_deref(),
-            Some(
-                "Faltam no PATH: envsubst. Sem o envsubst (pacote gettext), o prompt não é \
-                 montado. Veja o INSTALL.md."
-            )
-        );
-        assert_eq!(
-            deps(true, true, false, true)
+            deps(true, false, true)
                 .warning(&JailState::Unknown)
                 .as_deref(),
             Some(
@@ -411,7 +392,7 @@ mod tests {
             )
         );
         assert_eq!(
-            deps(true, true, false, false)
+            deps(true, false, false)
                 .warning(&JailState::Unknown)
                 .as_deref(),
             Some(
@@ -420,13 +401,12 @@ mod tests {
             )
         );
         assert_eq!(
-            deps(false, false, false, false)
+            deps(false, false, false)
                 .warning(&JailState::Unknown)
                 .as_deref(),
             Some(
-                "Faltam no PATH: claude, envsubst, ai-jail, bwrap. Sem o claude, o nick não \
-                 abre agentes. Sem o envsubst (pacote gettext), o prompt não é montado. Sem a \
-                 jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\". Veja o \
+                "Faltam no PATH: claude, ai-jail, bwrap. Sem o claude, o nick não abre agentes. \
+                 Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\". Veja o \
                  INSTALL.md."
             )
         );

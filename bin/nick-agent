@@ -4,7 +4,8 @@
 # cwd, with the prompt of an auto_scrum stage, by the same path as the old command-line script of
 # the auto_scrum (removed in the NS-75; see ABOUT.md): the project config (.nick/nick.conf of the
 # cwd, through lib/config/), jail_check, claude_settings_load, claude_permission_notice,
-# jail_agent_notice and jail_exec of lib/, and the prompt assembly of auto_scrum/prompt.sh. The nick
+# jail_agent_notice and jail_exec of lib/, and the prompt assembly of the nick binary (NS-78:
+# `nick __bridge prompt ...`, prompt.rs, in the place of the old auto_scrum/prompt.sh). The nick
 # shell runs it as `bash <absolute path of this script> ...` with the cwd at the project: --check
 # and --render outside the PTY, then the launch in it.
 #   nick-agent --check
@@ -31,17 +32,17 @@
 #       it once when it opens, for the status bar (deps.rs). Any other argument is a usage error.
 #   nick-agent --render <type> [--title <v>] [--description <v>] [--jira-id <v>]
 #              [--jira-link <v>] [--sentry-link <v>] [--plan-path <v>]
-#       the same checks, then the answers of <type> (one of the 8 types of choose_type, available
-#       by the same flags) with the rules of its ask_questions_<type> (required, optional,
-#       jira_id_valid), the default plan path, and the prompt built by prompt.sh into
+#       the same checks, then the answers of <type> (one of the 8 types of choose_type, available by
+#       the same flags) with the rules of its ask_questions_<type> (required, optional, the rule of
+#       the ID by the bridge), the default plan path, and the prompt built by the bridge into
 #       <NICK_PROMPT_LOGS_DIR>/<type>_<date>.md. NICK_PROMPT_LOGS_DIR is required and must be
-#       absolute (prompt_logs_dir; the nick always sets it, NS-52): without it, the message on
-#       stderr and exit 1, with no log (NS-75: there is no default dir). Prints
-#       log=<absolute path of the log> and then the jail status (jail_print_status). Writes
-#       nothing in the project and launches nothing. The answers come trimmed as read does: the
-#       nick shell trims them (stages::trim_read); here an answer that read takes, made only of
-#       spaces, tabs and line breaks, counts as empty (read would leave it empty), and the long
-#       description (read_via_editor, which takes the text as it is) only has to be non-empty.
+#       absolute (`nick __bridge prompt logs-dir`; the nick always sets it, NS-52): without it, the
+#       message on stderr and exit 1, with no log (NS-75: there is no default dir). Prints
+#       log=<absolute path of the log> and then the jail status (jail_print_status). Writes nothing
+#       in the project and launches nothing. The answers come trimmed as read does: the nick shell
+#       trims them (stages::trim_read); here an answer that read takes, made only of spaces, tabs
+#       and line breaks, counts as empty (read would leave it empty), and the long description
+#       (read_via_editor, which takes the text as it is) only has to be non-empty.
 #   nick-agent --session-id <uuid> --name <name> --type <type> --prompt-file <file>
 #       the same checks, then config_dir_prepare (as the old script did before launching),
 #       jail_print_status and jail_exec of claude with the argv of the old script plus --session-id
@@ -55,20 +56,19 @@
 #       (NS-39) resumes the conversation <uuid> of a stopped agent, by the same path as the launch
 #       (the same checks, config_dir_prepare, jail_print_status and jail_exec, with the config of
 #       now): claude --settings <rules> [--permission-mode auto only with --stage development]
-#       --append-system-prompt <notice> --resume <uuid> --name <name>, with no prompt. The
-#       notice always starts with claude_permission_notice (NS-41); then, each after a blank
-#       line, the jail one (only with the jail on) and, when --opened-id (the ticket key the
-#       agent was opened with) differs from --ticket-id (the key of now), resume_id_notice
-#       (auto_scrum/prompt.sh): the folder of the ticket changed. The stage, and
-#       not the type, because the type of an agent is not stored. An agent of an epic (NS-40) gets
-#       --epic-id in the place of --ticket-id (exactly one of the two), and the notice of an epic.
-#       --no-jail (NS-57, a flag with no value, only here) turns the jail off for this opening
-#       only: the checks run the same, jail_check with the JAIL_ENABLED of the project included (a
-#       broken jail still fails: it is an explicit choice of the operator, not a fallback), and
-#       only after them JAIL_ENABLED becomes "false", so jail_print_status says off, there is no
-#       jail notice and jail_exec runs claude directly. There is no flag that turns the jail on:
-#       resuming without --no-jail follows the config. With the jail off in the project it changes
-#       nothing.
+#       --append-system-prompt <notice> --resume <uuid> --name <name>, with no prompt. The notice
+#       always starts with claude_permission_notice (NS-41); then, each after a blank line, the jail
+#       one (only with the jail on) and, when --opened-id (the ticket key the agent was opened with)
+#       differs from --ticket-id (the key of now), the notice of the bridge (`nick __bridge prompt
+#       resume-notice`): the folder of the ticket changed. The stage, and not the type, because the
+#       type of an agent is not stored. An agent of an epic (NS-40) gets --epic-id in the place of
+#       --ticket-id (exactly one of the two), and the notice of an epic. --no-jail (NS-57, a flag
+#       with no value, only here) turns the jail off for this opening only: the checks run the same,
+#       jail_check with the JAIL_ENABLED of the project included (a broken jail still fails: it is
+#       an explicit choice of the operator, not a fallback), and only after them JAIL_ENABLED
+#       becomes "false", so jail_print_status says off, there is no jail notice and jail_exec runs
+#       claude directly. There is no flag that turns the jail on: resuming without --no-jail follows
+#       the config. With the jail off in the project it changes nothing.
 #   nick-agent --has-conversation <uuid>
 #       (NS-39) whether claude keeps the conversation <uuid> of a session run with the cwd at this
 #       project (claude_conversation_file of lib/claude/, under ${CLAUDE_CONFIG_DIR:-$HOME/.claude}),
@@ -96,11 +96,13 @@
 # There is no variable that swaps this script nor any part of the launch: the shell finds it by a
 # path fixed at build time, and this is the path that guarantees the jail and the rules.
 # NICK_BIN (NS-77) is the path of the nick binary, which reads the project config
-# (`nick __bridge config ...`, lib/config/bridge.sh). The nick always sets it, over any inherited
+# (`nick __bridge config ...`, lib/config/bridge.sh) and, since the NS-78, checks the ID and
+# builds the prompt (`nick __bridge prompt ...`). The nick always sets it, over any inherited
 # value, so in real use it swaps nothing; whoever runs this script by hand with another NICK_BIN
 # already controls the machine. It is removed from the environment at the start (it never reaches
 # claude nor ai-jail), and only the modes that read the config need it: without it (empty,
-# relative or not executable) they exit with 1 and an error on stderr.
+# relative or not executable) they exit with 1 and an error on stderr (--render and --resume
+# before even the check of the ID).
 set -euo pipefail
 
 # The nick binary (NICK_BIN), out of the environment from here on.
@@ -121,18 +123,23 @@ source "$SCRIPT_DIR/../lib/config/bridge.sh"
 source "$SCRIPT_DIR/../lib/jail/jail.sh"
 # shellcheck source=SCRIPTDIR/../lib/claude/claude.sh
 source "$SCRIPT_DIR/../lib/claude/claude.sh"
-# The prompt assembly of the auto_scrum stages (NS-35): the answers, the blocks, render_prompt,
-# jira_id_valid and warn_legacy_plan.
-# shellcheck source=SCRIPTDIR/../auto_scrum/prompt.sh
-source "$SCRIPT_DIR/../auto_scrum/prompt.sh"
 
 # The keys of the config (lib/config/keys.sh). A bad registration stops the script on load
 # (set -e): it is a programming error.
 config_register_nick_keys
 
+# The answers of the questions of a stage (the --render flags) and the plan and review paths
+# filled from them; the bridge builds the prompt from them (`nick __bridge prompt render`).
+TITLE=""
+DESCRIPTION=""
+JIRA_ID=""
+JIRA_LINK=""
+SENTRY_LINK=""
+PLAN_PATH=""
+REVIEW_PATH=""
 # The keys this script reads, written by config_bridge_load (empty when the file lacks them; an
-# inherited environment variable of the same name never counts). The prompt blocks read
-# STACK_DESCRIPTION and the *_ENABLED flags; --check and --jira-url print JIRA_URL (NS-53).
+# inherited environment variable of the same name never counts). The bridge gets STACK_DESCRIPTION
+# and the *_ENABLED flags for the prompt; --check and --jira-url print JIRA_URL (NS-53).
 STACK_DESCRIPTION=""
 JIRA_ENABLED=""
 JIRA_URL=""
@@ -149,8 +156,9 @@ JAIL_ALLOW_HOSTS=""
 NICK_CLAUDE_SETTINGS=""
 # The extra hosts of the jail: the MCPs (jail_mcp_hosts) and then JAIL_ALLOW_HOSTS.
 AGENT_JAIL_HOSTS=""
-# The types of the stages: the $TYPE values of the templates (auto_scrum/templates/<type>.md), in
-# the order of the old menu (bin/tests/test_nick_agent.sh holds the list literally).
+# The types of the stages: the $TYPE values of the templates (auto_scrum/templates/<type>.md, in the
+# nick binary since the NS-78), in the order of the old menu (bin/tests/test_nick_agent.sh holds the
+# list literally).
 AGENT_TYPES=(po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review)
 # The stages of an agent (the agents.stage column of the nick shell, NS-39: --resume).
 AGENT_STAGES=(po tech_leader development review)
@@ -162,12 +170,10 @@ usage_error() {
   exit 1
 }
 
-# load_config: the start of load_and_check, alone in --jira-url (NS-53) — the nick binary
-# (AGENT_NICK_BIN), the old .nick.conf, the cwd config (the message of the old menu when it is
-# missing) and its reading, the last two by the binary (NS-77, lib/config/bridge.sh). Any failure
-# exits with 1, with the message on stderr. Never the jail nor the claude rules.
-load_config() {
-  local cwd_config
+# require_nick_bin: the nick binary (AGENT_NICK_BIN, NS-77) must be an absolute path of an
+# executable file; otherwise the error on stderr and exit 1. Before the first call of the bridge:
+# in load_config and, since the NS-78, in the check of the ID (check_jira_id).
+require_nick_bin() {
   case "$AGENT_NICK_BIN" in
     /*) ;;
     *) AGENT_NICK_BIN="" ;;
@@ -176,6 +182,30 @@ load_config() {
     echo "Erro: o bin/nick-agent precisa do binário nick (NICK_BIN), que o nick sempre informa. Abra o agente pelo nick." >&2
     exit 1
   fi
+}
+
+# check_jira_id <id>: the rule of the nick for an ID (`nick __bridge prompt jira-id-valid`, the
+# tickets::jira_id_valid of the shell, NS-78). Exit 0 of the bridge: valid; 1: the usage error of
+# an invalid ID (the message of the old menu, without its "Tente de novo."); any other: the bridge
+# failed (its stderr went through), exit 1 — never "invalid ID".
+check_jira_id() {
+  local rc=0
+  require_nick_bin
+  "$AGENT_NICK_BIN" __bridge prompt jira-id-valid "$1" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) usage_error "ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta $CONFIG_DOCS_DIR_NAME/<ID>/)." ;;
+    *) exit 1 ;;
+  esac
+}
+
+# load_config: the start of load_and_check, alone in --jira-url (NS-53) — the nick binary
+# (AGENT_NICK_BIN), the old .nick.conf, the cwd config (the message of the old menu when it is
+# missing) and its reading, the last two by the binary (NS-77, lib/config/bridge.sh). Any failure
+# exits with 1, with the message on stderr. Never the jail nor the claude rules.
+load_config() {
+  local cwd_config
+  require_nick_bin
   config_bridge_legacy_check "$AGENT_NICK_BIN" "$PWD" || exit 1
   cwd_config="$(config_cwd_file)"
   if [ ! -f "$cwd_config" ]; then
@@ -218,7 +248,7 @@ type_available() {
 
 # type_answers <type>: the answers of <type>, in the order of its ask_questions_<type>, as
 # <flag>:<rule> words: required (read_required), optional (read_optional), id (read_jira_id:
-# required and jira_id_valid) or text (read_via_editor: required, but taken as it is).
+# required and check_jira_id) or text (read_via_editor: required, but taken as it is).
 type_answers() {
   case "$1" in
     po) echo "--title:required --description:text" ;;
@@ -279,32 +309,37 @@ render_mode() {
       required | id) [ -n "$blank" ] || usage_error "falta a resposta $flag do tipo '$type'." ;;
       text) [ -n "$value" ] || usage_error "falta a resposta $flag do tipo '$type'." ;;
     esac
-    # The message of an invalid ID of the old menu, without its "Tente de novo.".
-    if [ "$rule" = "id" ] && ! jira_id_valid "$value"; then
-      usage_error "ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta $NICK_DOCS_DIR/<ID>/)."
+    if [ "$rule" = "id" ]; then
+      check_jira_id "$value"
     fi
   done
 
   load_and_check
   type_available "$type" || usage_error "o tipo '$type' não está disponível neste projeto."
   # The plan and the review paths, as the questions of Development and Review of the old menu
-  # filled them, after the warning of a plan in the old place.
+  # filled them, after the warning of a plan in the old place (on stderr, by the bridge).
   case "$type" in
     development)
-      warn_legacy_plan
-      PLAN_PATH="${PLAN_PATH:-$NICK_DOCS_DIR/$JIRA_ID/plan.md}"
+      "$AGENT_NICK_BIN" __bridge prompt legacy-plan "$JIRA_ID" || exit 1
+      PLAN_PATH="${PLAN_PATH:-$CONFIG_DOCS_DIR_NAME/$JIRA_ID/plan.md}"
       ;;
     review)
-      warn_legacy_plan
-      PLAN_PATH="${PLAN_PATH:-$NICK_DOCS_DIR/$JIRA_ID/plan.md}"
-      REVIEW_PATH="$NICK_DOCS_DIR/$JIRA_ID/review.md"
+      "$AGENT_NICK_BIN" __bridge prompt legacy-plan "$JIRA_ID" || exit 1
+      PLAN_PATH="${PLAN_PATH:-$CONFIG_DOCS_DIR_NAME/$JIRA_ID/plan.md}"
+      REVIEW_PATH="$CONFIG_DOCS_DIR_NAME/$JIRA_ID/review.md"
       ;;
   esac
-  build_prompt_blocks
-  logs_dir="$(prompt_logs_dir)" || exit 1
+  # The dir of the logs (NICK_PROMPT_LOGS_DIR, absolute; its error on stderr, by the bridge) and
+  # the prompt, which the bridge prints on stdout, into the log.
+  logs_dir="$("$AGENT_NICK_BIN" __bridge prompt logs-dir)" || exit 1
   mkdir -p "$logs_dir"
   log_file="$logs_dir/${type}_$(date +%Y%m%d_%H%M%S).md"
-  render_prompt "$PROMPT_TEMPLATES_DIR" "$type" "$log_file"
+  "$AGENT_NICK_BIN" __bridge prompt render "$type" --title "$TITLE" --description "$DESCRIPTION" \
+    --jira-id "$JIRA_ID" --jira-link "$JIRA_LINK" --sentry-link "$SENTRY_LINK" \
+    --plan-path "$PLAN_PATH" --review-path "$REVIEW_PATH" \
+    --stack-description "$STACK_DESCRIPTION" --sentry-enabled "$SENTRY_ENABLED" \
+    --permission-enabled "$PERMISSION_ENABLED" --production-enabled "$PRODUCTION_ENABLED" \
+    --tdd-enabled "$TDD_ENABLED" > "$log_file" || exit 1
   echo "log=$log_file"
   jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
 }
@@ -422,12 +457,12 @@ resume_mode() {
   stage_known "$stage" || usage_error "a etapa '$stage' não existe."
   [ -n "$holder" ] || usage_error "informe o --ticket-id <id> ou o --epic-id <id>."
   [ -n "$holder_id" ] || usage_error "informe o --$holder-id <id>."
-  # The message of an invalid ID of the old menu, without its "Tente de novo."; an --opened-id
-  # given goes through it too (empty included).
-  jira_id_valid "$holder_id" || usage_error "ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta $NICK_DOCS_DIR/<ID>/)."
+  # The rule of the ID (check_jira_id, by the bridge); an --opened-id given goes through it too
+  # (empty included).
+  check_jira_id "$holder_id"
   case "$seen" in
     *" --opened-id "*)
-      jira_id_valid "$opened_id" || usage_error "ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta $NICK_DOCS_DIR/<ID>/)."
+      check_jira_id "$opened_id"
       ;;
   esac
 
@@ -440,7 +475,7 @@ resume_mode() {
   config_dir_prepare || exit 1
   jail_print_status "$JAIL_ENABLED" "$JAIL_CLIPBOARD"
   if [ -n "$opened_id" ] && [ "$opened_id" != "$holder_id" ]; then
-    notice="$(resume_id_notice "$opened_id" "$holder_id" "$holder")"
+    notice="$("$AGENT_NICK_BIN" __bridge prompt resume-notice "$opened_id" "$holder_id" "$holder")" || exit 1
   fi
   # No prompt: the conversation goes on where it stopped.
   exec_claude "$stage" "$notice" --resume "$session_id" --name "$name"

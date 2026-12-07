@@ -2,7 +2,8 @@
 #
 # test_nick_agent: testes em bash puro (sem framework) do bin/nick-agent (NS-33, NS-35), o launcher
 # que a casca nick usa pra abrir o claude de um agente: carrega o .nick/nick.conf do cwd pelo
-# lib/config/, monta o prompt pelo auto_scrum/prompt.sh (--render) e lança pelo lib/ (jail_check,
+# lib/config/, monta o prompt pela ponte do binário (--render, nick __bridge prompt, NS-78) e lança
+# pelo lib/ (jail_check,
 # claude_settings_load, jail_agent_notice e jail_exec), o mesmo caminho do antigo script de linha
 # de comando do auto_scrum (removido no NS-75; ver ABOUT.md). Os logs do --render vão pro
 # NICK_PROMPT_LOGS_DIR de cada caso (sem ele, o --render recusa). O ai-jail e o claude reais
@@ -303,13 +304,12 @@ done
 echo
 echo "== regras do claude ausentes, vazias ou ilegíveis: sai com 1 e nada é lançado =="
 # O caminho das regras é fixo (ao lado do lib/claude/claude.sh, sem variável que o troque): os
-# casos rodam uma cópia do launcher, do lib/ e do prompt.sh, com o permissions.json da cópia
-# mexido. Nada muda no repositório.
+# casos rodam uma cópia do launcher e do lib/, com o permissions.json da cópia mexido (o prompt é
+# da ponte, no binário: NS-78). Nada muda no repositório.
 rules_tree="$TEST_TMP/rules_tree"
-mkdir -p "$rules_tree/bin" "$rules_tree/auto_scrum"
+mkdir -p "$rules_tree/bin"
 cp -a "$LAUNCHER" "$NICK_INIT" "$rules_tree/bin/"
 cp -a "$ROOT_DIR/lib" "$rules_tree/"
-cp -a "$ROOT_DIR/auto_scrum/prompt.sh" "$ROOT_DIR/auto_scrum/templates" "$rules_tree/auto_scrum/"
 rules_file="$rules_tree/lib/claude/permissions.json"
 rules_launcher="$LAUNCHER"
 for rules_case in ausente vazio so_espacos ilegivel; do
@@ -648,7 +648,7 @@ assert_eq "0" "$(file_of "$case_dir/rc")" "controle positivo: os quatro em qualq
 assert_not_exists "$case_dir/logs" "argumentos: nenhum log de prompt gravado"
 
 echo
-echo "== --render: monta o prompt pelo prompt.sh, grava o log fora do projeto e devolve log= + o status da jail =="
+echo "== --render: monta o prompt pela ponte, grava o log fora do projeto e devolve log= + o status da jail =="
 # render_args <type>: as respostas de exemplo de cada tipo, cada argumento terminado por NUL (use
 # com mapfile -d ''; a descrição longa tem quebra de linha), já aparadas (é o que a casca manda,
 # depois de aparar como o read).
@@ -929,42 +929,28 @@ done
 assert_not_exists "$TEST_TMP/launch_po/logs" "lançamento: nenhum log de prompt (quem grava é o --render)"
 
 echo
-echo "== diferencial (NS-75): os 8 tipos e a matriz de flags; o log é o do render_prompt do prompt.sh, e o argv do claude e as opções do ai-jail seguem o esqueleto literal de antes =="
+echo "== diferencial (NS-75, NS-78): os 8 tipos e a matriz de flags; o log é o prompt capturado do oráculo bash, e o argv do claude e as opções do ai-jail seguem o esqueleto literal de antes =="
 # Até o NS-75, o oráculo destes casos era o antigo script de linha de comando do auto_scrum,
-# rodado lado a lado. Ele saiu do repositório, e o oráculo virou: (1) para o log, o render_prompt
-# do prompt.sh num bash à parte, com a configuração do projeto pela ponte e as respostas
-# escritas aqui (não as do launcher), então o caminho do --render (o parse das respostas, o
-# plano padrão, a configuração e a montagem) continua conferido byte a byte; (2) para o argv, o
-# esqueleto literal que o script produzia, capturado antes da remoção
-# (.nick/docs/NS-75/literais_capturados.txt),
+# rodado lado a lado; até o NS-78, o render_prompt do auto_scrum/prompt.sh, num bash à parte
+# (bin/tests/fixtures/render_oracle.sh). Os dois saíram do repositório, e o gabarito virou:
+# (1) para o log, o prompt capturado do oráculo bash antes de ele sair
+# (NS-78, por um script de captura que saiu junto com o bash; ver .nick/docs/NS-78/), um arquivo
+# por cenário e tipo em
+# bin/tests/fixtures/prompts/test_nick_agent_<cenário>/<tipo>.md, com as respostas de render_args
+# e a configuração do cenário, então o caminho do --render (o parse das respostas, o plano
+# padrão, a configuração e a montagem) continua conferido byte a byte contra algo que não é o
+# próprio Rust; (2) para o argv, o esqueleto literal que o script produzia, capturado antes da
+# remoção (.nick/docs/NS-75/literais_capturados.txt),
 # com marcadores para os valores longos: <regras> (o permissions.json), <aviso> (a instrução
 # de não contornar uma recusa e, com a jail ligada, o aviso da jail, pela lib), <prompt> (o log)
 # e <hosts padrão> (os --allow-host da lista padrão, lidos do lib/jail/allow_hosts.txt aqui).
-# O oráculo do log é o fixture único bin/tests/fixtures/render_oracle.sh (o mesmo do
-# nick/tests/stages.rs), e os esqueletos do argv são os arquivos de bin/tests/fixtures/argv/
-# (o claude.txt e o claude_development.txt também lidos pelo nick/tests/stages.rs).
-RENDER_ORACLE="$SCRIPT_DIR/fixtures/render_oracle.sh"
+# Os prompts capturados do nick/tests/stages.rs ficam na mesma pasta (stages_*), e os esqueletos
+# do argv são os arquivos de bin/tests/fixtures/argv/ (o claude.txt e o claude_development.txt
+# também lidos pelo nick/tests/stages.rs). Um template mudado de propósito muda esses arquivos:
+# o teste write_prompt_fixtures (nick/tests/prompt_fixtures.rs, #[ignore]) os regrava
+# (ABOUT.md, NS-78).
+PROMPT_FIXTURES="$SCRIPT_DIR/fixtures/prompts"
 ARGV_FIXTURES="$SCRIPT_DIR/fixtures/argv"
-# oracle_answers <type>: as respostas de render_args, no formato ORACLE_<VAR>=<valor> do oráculo
-# (cada uma terminada por NUL). Sem o plano no Desenvolvimento: o oráculo usa o padrão.
-oracle_answers() {
-  case "$1" in
-    po) printf '%s\0' "ORACLE_TITLE=Título de teste" "ORACLE_DESCRIPTION=$EDITOR_DESCRIPTION" ;;
-    po_discussion) printf '%s\0' "ORACLE_TITLE=Assunto de teste" ;;
-    po_jira) printf '%s\0' "ORACLE_JIRA_LINK=https://jira.example.com/browse/SC-1" "ORACLE_DESCRIPTION=extra do jira" ;;
-    po_sentry) printf '%s\0' "ORACLE_SENTRY_LINK=https://sentry.example.com/issues/1" ;;
-    tech_leader) printf '%s\0' "ORACLE_JIRA_ID=SC-1" "ORACLE_TITLE=Título da tarefa" "ORACLE_DESCRIPTION=$EDITOR_DESCRIPTION" ;;
-    tech_leader_jira) printf '%s\0' "ORACLE_JIRA_LINK=https://jira.example.com/browse/SC-2" "ORACLE_DESCRIPTION=contexto extra" ;;
-    development) printf '%s\0' "ORACLE_JIRA_ID=SC-1" ;;
-    review) printf '%s\0' "ORACLE_JIRA_ID=SC-2" "ORACLE_PLAN_PATH=outro/plano.md" ;;
-  esac
-}
-# oracle_render <proj> <type> <out>: o prompt de <type> pelo oráculo, com o cwd em <proj>.
-oracle_render() {
-  local answers
-  mapfile -t -d '' answers < <(oracle_answers "$2")
-  (cd "$1" && timeout 10 env -u NICK_PROMPT_LOGS_DIR ORACLE_NICK_BIN="$NICK_BIN_PATH" "${answers[@]}" "$BASH_BIN" "$RENDER_ORACLE" "$2" "$3" < /dev/null)
-}
 # options_until_dashes <file>: as linhas de <file> até o "--" (as opções do ai-jail).
 options_until_dashes() {
   sed '/^--$/q' "$1" 2> /dev/null || true
@@ -1036,10 +1022,9 @@ for diff_combo in "${diff_matrix[@]}"; do
     label="diferencial $diff_name, $type (jail $diff_jail)"
     render "$ag_dir" "$ag_proj" "$type"
     ag_log="$(sed -n '1s/^log=//p' "$ag_dir/out" 2> /dev/null || true)"
-    oracle_rc=0
-    oracle_render "$ag_proj" "$type" "$ag_dir/oracle.md" || oracle_rc=$?
-    assert_eq "0|0" "$(file_of "$ag_dir/rc")|$oracle_rc" "$label: o --render e o render_prompt saem com 0$(file_of "$ag_dir/err")"
-    assert_eq "true" "$([ -s "$ag_dir/oracle.md" ] && cmp -s "$ag_dir/oracle.md" "$ag_log" && echo true || echo false)" "$label: o log do --render é igual ao do render_prompt, byte a byte"
+    captured="$PROMPT_FIXTURES/test_nick_agent_$diff_name/$type.md"
+    assert_eq "0" "$(file_of "$ag_dir/rc")" "$label: o --render sai com 0$(file_of "$ag_dir/err")"
+    assert_eq "true" "$([ -s "$captured" ] && cmp -s "$captured" "$ag_log" && echo true || echo false)" "$label: o log do --render é igual ao prompt capturado do oráculo bash, byte a byte"
     rm -f "$ag_dir/order"
     run_agent "$ag_dir" "$ag_proj" -- --session-id "$SESSION_ID" --name "$AGENT_NAME" --type "$type" --prompt-file "$ag_log"
     assert_eq "0" "$(file_of "$ag_dir/rc")" "$label: o lançamento sai com 0"
@@ -1404,7 +1389,8 @@ assert_contains "$USAGE" "| --link-check <uuid>" "guarda: o uso desta suíte cit
 
 echo
 echo "== --resume: reabre a conversa pelo mesmo caminho do lançamento, sem prompt (NS-39) =="
-# O aviso do ID novo, escrito aqui à mão (o texto é do bash, auto_scrum/prompt.sh).
+# O aviso do ID novo, escrito aqui à mão (o texto é do binário, nick/src/prompt.rs, NS-78; antes,
+# do auto_scrum/prompt.sh).
 id_notice() {
   printf 'O ID deste ticket mudou de %s para %s depois que esta conversa começou. A pasta do ticket agora é .nick/docs/%s/ (antes era .nick/docs/%s/): use o caminho novo para o plano, o review e os artefatos.' "$1" "$2" "$2" "$1"
 }
@@ -1635,7 +1621,7 @@ assert_contains "$USAGE" "(--ticket-id <id> | --epic-id <id>) [--no-jail]" "guar
 
 echo
 echo "== --resume com --epic-id: o agente de um épico (NS-40) =="
-# O aviso do ID novo de um épico, escrito aqui à mão (o texto é do bash, auto_scrum/prompt.sh).
+# O aviso do ID novo de um épico, escrito aqui à mão (o texto é do binário, nick/src/prompt.rs).
 epic_id_notice() {
   printf 'O ID deste épico mudou de %s para %s depois que esta conversa começou. A pasta do épico agora é .nick/docs/%s/ (antes era .nick/docs/%s/): use o caminho novo para o plano e os artefatos.' "$1" "$2" "$2" "$1"
 }
@@ -1760,16 +1746,19 @@ done
 assert_eq "com texto" "$([ -n "$(permission_notice "$TEST_TMP")" ] && echo 'com texto' || echo 'vazia')" "guarda: claude_permission_notice imprime a instrução"
 
 echo
-echo "== resume_id_notice: o texto do ticket byte a byte, e o do épico (NS-40) =="
-# notice_of <args...>: a saída de resume_id_notice do prompt.sh real com <args>.
+echo "== resume-notice da ponte: o texto do ticket byte a byte, e o do épico (NS-40, NS-78) =="
+# notice_of <args...>: a saída da ponte (nick __bridge prompt resume-notice <args>), sem o \n do
+# fim (que o $(...) tira, como o launcher).
 notice_of() {
-  # Aspas simples intencionais: os $1/$@ são do bash -c, não daqui.
-  # shellcheck disable=SC2016
-  "$BASH_BIN" -c 'source "$1"; source "$2"; shift 2; resume_id_notice "$@"' _ "$ROOT_DIR/lib/config/config.sh" "$ROOT_DIR/auto_scrum/prompt.sh" "$@"
+  "$NICK_BIN_PATH" __bridge prompt resume-notice "$@"
 }
-assert_eq "$(id_notice NS-1 NS-9)" "$(notice_of NS-1 NS-9)" "sem o terceiro argumento: o texto do ticket de hoje, byte a byte"
-assert_eq "$(id_notice NS-1 NS-9)" "$(notice_of NS-1 NS-9 ticket)" "com ticket: o mesmo texto"
+assert_eq "$(id_notice NS-1 NS-9)" "$(notice_of NS-1 NS-9 ticket)" "com ticket: o texto do ticket de hoje, byte a byte"
 assert_eq "$(epic_id_notice E-1 E-2)" "$(notice_of E-1 E-2 epic)" "com epic: o texto do épico"
+# Até o NS-78 o terceiro argumento era opcional (o ticket); o launcher sempre o passa, e a ponte o
+# exige: sem ele, o erro de uso interno, com o código 2.
+notice_rc=0
+notice_of NS-1 NS-9 > /dev/null 2>&1 || notice_rc=$?
+assert_eq "2" "$notice_rc" "sem o terceiro argumento: erro de uso da ponte (código 2)"
 
 echo
 echo "== NICK_BIN (NS-77): a configuração é lida pelo binário nick, que nunca chega ao claude =="
@@ -1800,6 +1789,96 @@ for nb_case in unset empty relative not_executable missing; do
     assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
   done
 done
+# NS-78: o --render e o --resume chamam a ponte já para validar o ID (jira-id-valid), então sem o
+# binário eles param com a mesma mensagem antes de qualquer validação do ID, mesmo inválido.
+for nb_case in unset empty relative not_executable missing; do
+  case "$nb_case" in
+    unset) nb_env=(UNSET:NICK_BIN) ;;
+    empty) nb_env=(NICK_BIN=) ;;
+    relative) nb_env=(NICK_BIN=nick) ;;
+    not_executable) nb_env=(NICK_BIN="$nb_dir/not_executable") ;;
+    missing) nb_env=(NICK_BIN="$nb_dir/nao-existe") ;;
+  esac
+  for nb_id in SC-1 a/b; do
+    for nb_mode in render resume; do
+      case_dir="$TEST_TMP/nick_bin_${nb_case}_${nb_mode}_${nb_id//\//_}"
+      proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+      if [ "$nb_mode" = "render" ]; then
+        run_agent "$case_dir" "$proj" "${nb_env[@]}" -- --render development --jira-id "$nb_id"
+      else
+        resume "$case_dir" "$proj" development "" "$nb_id" "${nb_env[@]}"
+      fi
+      label="NICK_BIN $nb_case (--$nb_mode, ID $nb_id)"
+      assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+      assert_eq "$nick_bin_error" "$(file_of "$case_dir/err")" "$label: a mensagem exata do binário (antes da do ID)"
+      assert_eq "" "$(file_of "$case_dir/out")" "$label: nada no stdout"
+      assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
+    done
+  done
+done
+# NS-78 (review, item 2): o NICK_BIN só é exigido na hora de validar o ID (check_jira_id); antes
+# disso, as recusas das respostas vêm como sempre, mesmo sem ele (aqui, um tipo sem ID).
+case_dir="$TEST_TMP/nick_bin_unset_render_po_missing"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+run_agent "$case_dir" "$proj" UNSET:NICK_BIN -- --render po --description "texto"
+assert_eq "1" "$(file_of "$case_dir/rc")" "sem NICK_BIN, --render po sem o título: sai com 1"
+assert_eq "Erro: falta a resposta --title do tipo 'po'." "$(file_of "$case_dir/err" | head -n 1)" "sem NICK_BIN, --render po sem o título: a recusa da resposta, não a do binário"
+# NS-78: uma ponte que falha no jira-id-valid (código diferente de 0 e de 1) nunca vira "ID
+# inválido": o launcher sai com 1 e o stderr é o da ponte. O nick falso repassa o resto ao real.
+broken_bridge="$nb_dir/broken_bridge"
+cat > "$broken_bridge" << FAKE
+#!/usr/bin/env bash
+if [ "\$2" = "prompt" ] && [ "\$3" = "jira-id-valid" ]; then
+  echo "Erro: a ponte quebrou." >&2
+  exit 3
+fi
+exec '$NICK_BIN_PATH' "\$@"
+FAKE
+chmod +x "$broken_bridge"
+# Controle: com o código 1 o mesmo falso é "ID inválido".
+invalid_bridge="$nb_dir/invalid_bridge"
+sed 's/exit 3/exit 1/; s/echo "Erro: a ponte quebrou." >\&2/:/' "$broken_bridge" > "$invalid_bridge"
+chmod +x "$invalid_bridge"
+invalid_id_error="Erro: ID do Jira inválido: não pode ter /, .., espaço nem caractere de controle (ele vira o nome da pasta .nick/docs/<ID>/)."
+for nb_mode in render resume; do
+  for nb_fake in broken invalid; do
+    case_dir="$TEST_TMP/nick_bin_${nb_fake}_bridge_$nb_mode"
+    proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+    nb_bin="$nb_dir/${nb_fake}_bridge"
+    if [ "$nb_mode" = "render" ]; then
+      run_agent "$case_dir" "$proj" NICK_BIN="$nb_bin" -- --render development --jira-id SC-1
+    else
+      resume "$case_dir" "$proj" development "" SC-1 NICK_BIN="$nb_bin"
+    fi
+    label="ponte $nb_fake no jira-id-valid (--$nb_mode)"
+    assert_eq "1" "$(file_of "$case_dir/rc")" "$label: sai com 1"
+    assert_eq "" "$(file_of "$case_dir/order")" "$label: nem o ai-jail nem o claude"
+    if [ "$nb_fake" = "broken" ]; then
+      assert_eq "Erro: a ponte quebrou." "$(file_of "$case_dir/err")" "$label: o stderr é só o da ponte, nunca o do ID inválido"
+    else
+      assert_eq "$invalid_id_error" "$(file_of "$case_dir/err" | head -n 1)" "controle: com o código 1, a recusa do ID inválido"
+    fi
+  done
+done
+# NS-78 (review, item 1): um prompt que não dá para gravar no log nunca abre o agente. O nick
+# falso roda o real com o stdout em /dev/full (toda escrita falha) só no prompt render; o resto
+# vai direto ao real. Antes, o envsubst falhava com "erro de escrita" e o set -e parava o --render.
+full_bridge="$nb_dir/full_bridge"
+cat > "$full_bridge" << FAKE
+#!/usr/bin/env bash
+if [ "\$2" = "prompt" ] && [ "\$3" = "render" ]; then
+  exec '$NICK_BIN_PATH' "\$@" > /dev/full
+fi
+exec '$NICK_BIN_PATH' "\$@"
+FAKE
+chmod +x "$full_bridge"
+case_dir="$TEST_TMP/nick_bin_full_render"
+proj="$(new_project "$case_dir" JAIL_ENABLED='"false"')"
+run_agent "$case_dir" "$proj" NICK_BIN="$full_bridge" -- --render development --jira-id SC-1
+assert_eq "1" "$(file_of "$case_dir/rc")" "prompt que não dá para gravar: o --render sai com 1"
+assert_contains "$(file_of "$case_dir/err")" "Erro: não consegui escrever a saída: " "prompt que não dá para gravar: o erro da ponte no stderr"
+assert_not_contains "$(file_of "$case_dir/out")" "log=" "prompt que não dá para gravar: sem log= (a TUI não abre a prévia)"
+assert_eq "" "$(file_of "$case_dir/order")" "prompt que não dá para gravar: nem o ai-jail nem o claude"
 # Os modos que não leem a configuração funcionam sem ele, com a mesma saída.
 nb_uuid="1a2b3c4d-0000-4000-8000-000000000000"
 for nb_mode in --jail-requirements --has-conversation --link-check; do
@@ -1851,9 +1930,9 @@ assert_contains "$(head -n 1 "$LAUNCHER")" "#!/usr/bin/env bash" "o launcher é 
 assert_eq "set -euo pipefail" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | sed -n 1p)" "a 1ª linha de código depois do shebang (e do cabeçalho) é set -euo pipefail"
 assert_eq "x" "$([ -x "$LAUNCHER" ] && echo x || true)" "o launcher tem bit de execução (como o bin/nick-init)"
 # shellcheck disable=SC2016
-assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"'$'\n''source "$SCRIPT_DIR/../lib/claude/claude.sh"'$'\n''source "$SCRIPT_DIR/../auto_scrum/prompt.sh"' \
-  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as cinco do lib/ (com a ponte da configuração, NS-77), na ordem de sempre, e a sexta, do auto_scrum/prompt.sh"
-assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'auto_scrum/prompt.sh"$' | tail -n 1)" \
+assert_eq 'source "$SCRIPT_DIR/../lib/config/config.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/keys.sh"'$'\n''source "$SCRIPT_DIR/../lib/config/bridge.sh"'$'\n''source "$SCRIPT_DIR/../lib/jail/jail.sh"'$'\n''source "$SCRIPT_DIR/../lib/claude/claude.sh"' \
+  "$(printf '%s\n' "$launcher_code" | grep -E '^[[:space:]]*(source|\.)[[:space:]]' || true)" "as únicas linhas source são as cinco do lib/ (com a ponte da configuração, NS-77), na ordem de sempre (NS-78: sem o auto_scrum/prompt.sh, o prompt é da ponte)"
+assert_eq "config_register_nick_keys" "$(printf '%s\n' "$launcher_code" | grep -v '^[[:space:]]*$' | grep -A1 'lib/claude/claude.sh"$' | tail -n 1)" \
   "config_register_nick_keys vem logo depois das linhas source, no topo (fora de função)"
 assert_eq "" "$(claude_command_lines "$LAUNCHER")" "nenhuma linha de código chama claude ou ai-jail fora do jail_exec \"\$JAIL_ENABLED\""
 assert_eq "1" "$(printf '%s\n' "$launcher_code" | grep -c 'jail_exec ' || true)" "uma única chamada de jail_exec"
@@ -1910,16 +1989,21 @@ assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -E '(^|[^A-Z_])CLAUDE_[A-Z
 assert_eq "x" "$(printf '%s\n' 'CLAUDE_X=1' | grep -qE '(^|[^A-Z_])CLAUDE_[A-Z_]*=' && echo x || true)" "controle positivo: o filtro acha CLAUDE_X="
 assert_contains "$launcher_code" "jail_mcp_hosts " "os hosts dos MCPs saem da lib (jail_mcp_hosts)"
 assert_not_contains "$launcher_code" "mcp.atlassian.com" "o launcher não repete os hosts dos MCPs"
-assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "envsubst|templates/|build_[a-z]+_blocks[^_]" || true)" "o launcher não monta prompt por conta própria (sem envsubst, templates/ nem build_*_blocks: tudo pelo prompt.sh)"
+prompt_build_pattern="prompt\\.sh|envsubst|templates/|build_[a-z]+_blocks"
+assert_eq "" "$(printf '%s\n' "$launcher_code" | grep -nE "$prompt_build_pattern" || true)" "o launcher não monta prompt por conta própria (sem prompt.sh, envsubst, templates/ nem build_*_blocks: tudo pela ponte, NS-78)"
+# Controle positivo do filtro, com as linhas que o launcher tinha antes do NS-78.
+# shellcheck disable=SC2016
+assert_eq "4" "$(printf '%s\n' 'source "$SCRIPT_DIR/../auto_scrum/prompt.sh"' '  build_prompt_blocks' '  envsubst "$x"' 'render_prompt "$PROMPT_TEMPLATES_DIR" x' '  y="$(templates/x)"' | grep -cE "$prompt_build_pattern" || true)" "controle positivo: o filtro acha o prompt.sh, o build_*_blocks, o envsubst e o templates/"
+assert_contains "$launcher_code" "__bridge prompt render" "o prompt é montado pela ponte (nick __bridge prompt render)"
 # Os tipos do launcher são os 8 do menu de antes (com tudo ligado), na mesma ordem: a lista
 # literal, que antes era conferida contra o menu do script removido no NS-75.
 assert_eq "po po_discussion po_jira po_sentry tech_leader tech_leader_jira development review" "${ALL_TYPES[*]}" "guarda: os 8 tipos desta suíte são os de antes, na ordem (literal)"
 assert_eq "$(printf '%s ' "${ALL_TYPES[@]}")" "$(sed -n 's/^AGENT_TYPES=(\(.*\))$/\1 /p' "$LAUNCHER")" "AGENT_TYPES do launcher são os 8 tipos, na ordem"
-assert_not_exists "$ROOT_DIR/auto_scrum/logs" "no fim da suíte, não existe a pasta auto_scrum/logs/ (NS-75: o prompt.sh não tem pasta de logs padrão)"
+assert_not_exists "$ROOT_DIR/auto_scrum/logs" "no fim da suíte, não existe a pasta auto_scrum/logs/ (NS-75: o prompt não tem pasta de logs padrão)"
 echo
 echo "== shellcheck -x no launcher, nesta suíte e nos falsos =="
 if command -v shellcheck > /dev/null 2>&1; then
-  for checked in "$LAUNCHER" "$SCRIPT_DIR/test_nick_agent.sh" "$FIXTURES_BIN/ai-jail" "$FIXTURES_BIN/claude" "$RENDER_ORACLE"; do
+  for checked in "$LAUNCHER" "$SCRIPT_DIR/test_nick_agent.sh" "$FIXTURES_BIN/ai-jail" "$FIXTURES_BIN/claude"; do
     sc_rc=0
     sc_out="$(shellcheck -x "$checked" 2>&1)" || sc_rc=$?
     assert_eq "0" "$sc_rc" "shellcheck -x limpo: ${checked#"$ROOT_DIR"/}${sc_out:+ — $sc_out}"

@@ -530,7 +530,7 @@ mod tests {
             env.extend_from_slice(extra);
             // NS-81: the command of the launcher of the nick (`launcher::prepare`, the project of
             // the case, jail off), with the fakes in front of the PATH of the command.
-            let host = crate::launcher::Host::from_process(PathBuf::from("/x/bin/nick-init"))
+            let host = crate::launcher::Host::from_process()
                 .with_probe_path(format!("{path}:{}", self.path("bwrap").display()));
             let command = crate::launcher::prepare(
                 &self.path(self.project),

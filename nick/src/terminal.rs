@@ -1,5 +1,5 @@
 //! Entering and leaving the TUI (raw mode and the alternate screen), suspending it to run a
-//! program on the normal terminal (bin/nick-init, and `$EDITOR` since the NS-35:
+//! program on the normal terminal (`$EDITOR` since the NS-35; bin/nick-init too until the NS-82:
 //! `run_suspended`, immune to Ctrl+C and Ctrl+\\ meanwhile), the bracketed paste (on the whole
 //! time the TUI is, off while suspended and when leaving, NS-67: a paste always arrives whole, as
 //! `Event::Paste`, never as keys), the mouse capture (only while the focus is on the terminal of
@@ -50,7 +50,7 @@ pub fn is_truecolor(colorterm: Option<&OsStr>) -> bool {
 /// leaves the alternate screen, shows the cursor and leaves raw mode, ignoring errors (there is
 /// nothing better to do with them while leaving; after a SIGHUP the terminal may be gone). Safe
 /// to call more than once. The single exit point of the drop of the guard (`q`, error, signal),
-/// of the panic hook and of `suspend` (init and editor).
+/// of the panic hook and of `suspend` (the editor; the bin/nick-init too until the NS-82).
 pub fn restore() {
     pop_keyboard_enhancement();
     let mut stdout = io::stdout();
@@ -140,7 +140,8 @@ pub fn install_panic_hook() {
 }
 
 /// The gate of the input thread (main.rs): while it is closed, the thread does not read the
-/// terminal, so bin/nick-init, running on the suspended terminal, has the stdin to itself.
+/// terminal, so the program running on the suspended terminal (the `$EDITOR`; bin/nick-init too
+/// until the NS-82) has the stdin to itself.
 /// `close` returns only once the thread stopped reading (it polls at most 100 ms at a time).
 #[derive(Default)]
 pub struct InputGate {
@@ -256,9 +257,9 @@ impl TerminalGuard {
     }
 }
 
-/// Runs `f` on the normal terminal with the input thread paused (NS-35, from the path of the
-/// init): closes `gate` (and waits for the thread to leave its read, so the program has the
-/// stdin to itself), suspends the TUI (`TerminalGuard::suspend`) and opens the gate again,
+/// Runs `f` on the normal terminal with the input thread paused (NS-35, from the path of the old
+/// bin/nick-init): closes `gate` (and waits for the thread to leave its read, so the program has
+/// the stdin to itself), suspends the TUI (`TerminalGuard::suspend`) and opens the gate again,
 /// whatever `f` did. The error is the one of entering the TUI again.
 pub fn run_suspended<T>(
     guard: &mut TerminalGuard,
@@ -384,7 +385,8 @@ mod tests {
     }
 
     /// The gate of `run_suspended` (`gated`), without a terminal: the suspension itself needs a
-    /// real terminal, covered by the PTY tests of the init and of the editor.
+    /// real terminal, covered by the PTY tests of the editor (and of the bin/nick-init, until the
+    /// NS-82).
     #[test]
     fn the_gate_is_closed_while_the_suspended_part_runs_and_open_after() {
         let gate = Arc::new(InputGate::default());

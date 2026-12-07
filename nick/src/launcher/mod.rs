@@ -44,19 +44,16 @@ pub struct Host {
     pub claude_config_dir: Option<OsString>,
     /// HOME, for the folder of claude when CLAUDE_CONFIG_DIR is missing.
     pub home: Option<OsString>,
-    /// bin/nick-init, named by the error of a project without config.
-    pub init: PathBuf,
 }
 
 impl Host {
-    /// The environment of this process, and the bin/nick-init of `init`.
-    pub fn from_process(init: PathBuf) -> Host {
+    /// The environment of this process.
+    pub fn from_process() -> Host {
         Host {
             jail: jail::Env::from_process(),
             probe: jail::Probe::from_process(),
             claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
             home: std::env::var_os("HOME"),
-            init,
         }
     }
 }
@@ -108,9 +105,15 @@ impl Values {
 }
 
 /// The config of `dir` (physical), as `load_config` of the old script: the old .nick.conf, the
-/// config of the project (the message of the old menu when it is missing) and its reading. The
-/// warnings go to `stderr`; an error too, and then `Err` with the whole stderr.
-fn load_config(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Values, String> {
+/// config of the project (NS-82, D2: the message points at the config of the project in the nick,
+/// since bin/nick-init is gone) and its reading. The warnings go to `stderr`; an error too, and
+/// then `Err` with the whole stderr.
+fn load_config(dir: &Path, stderr: &mut Vec<u8>) -> Result<Values, String> {
+    Ok(read_config(dir, stderr)?.1)
+}
+
+/// `load_config` with the bytes of the file read too.
+fn read_config(dir: &Path, stderr: &mut Vec<u8>) -> Result<(Vec<u8>, Values), String> {
     match config::legacy_check(dir.as_os_str(), Path::exists) {
         Legacy::Silent => {}
         Legacy::Warning(message) => stderr.extend_from_slice(&message),
@@ -125,9 +128,7 @@ fn load_config(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Values, 
             b"Erro: n\xc3\xa3o h\xc3\xa1 configura\xc3\xa7\xc3\xa3o do projeto em ",
         );
         stderr.extend_from_slice(file.as_os_str().as_bytes());
-        stderr.extend_from_slice(b". Rode na raiz do projeto: ");
-        stderr.extend_from_slice(host.init.as_os_str().as_bytes());
-        stderr.push(b'\n');
+        stderr.extend_from_slice(". Crie-a pelo nick, na configuração do projeto.\n".as_bytes());
         return Err(failure(stderr));
     }
     let bytes = match std::fs::read(&file) {
@@ -141,7 +142,7 @@ fn load_config(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Values, 
     };
     let loaded = config::load(file.as_os_str().as_bytes(), &bytes);
     stderr.extend_from_slice(&loaded.warnings);
-    Ok(Values(loaded.values))
+    Ok((bytes, Values(loaded.values)))
 }
 
 /// `<dir>/.nick/nick.conf` (the `config_cwd_file` of bash).
@@ -161,7 +162,7 @@ struct Checked {
 /// config of the project is always the team's shared one). Any failure is `Err` with the whole
 /// stderr (the warnings before it included).
 fn load_and_check(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Checked, String> {
-    let values = load_config(dir, host, stderr)?;
+    let values = load_config(dir, stderr)?;
     let mut hosts = jail::mcp_hosts(values.get("JIRA_ENABLED"), values.get("SENTRY_ENABLED"));
     hosts.push(b' ');
     hosts.extend_from_slice(values.get("JAIL_ALLOW_HOSTS"));
@@ -274,11 +275,37 @@ pub fn check(project: &Path, host: &Host) -> Result<Precheck, String> {
 
 /// The JIRA_URL of `project` (the `--jira-url` of the old script, NS-53): only the config,
 /// without the jail, so a broken jail never hides the links. Any failure, an empty value or one
-/// that is not UTF-8 is `None`: the real error shows up in the check of the `g`.
-pub fn jira_url(project: &Path, host: &Host) -> Option<String> {
-    let dir = physical(project).ok()?;
-    let values = load_config(&dir, host, &mut Vec::new()).ok()?;
-    jira_url_of(&values)
+/// that is not UTF-8 is `None`: the real error shows up in the check of the `g`. Since the NS-82
+/// the TUI takes it from `project_config` (with the missing keys); this one stays as the
+/// `jira_url` field of it, so the tests of the NS-53 below prove the same as before.
+pub fn jira_url(project: &Path) -> Option<String> {
+    project_config(project).ok()?.jira_url
+}
+
+/// The config of a project for the TUI (NS-82), which never reads it itself: its bytes and values
+/// (the form of Edit), the keys it lacks (the red warning to update it) and the JIRA_URL (NS-53),
+/// by the reading of the check without the jail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectConfig {
+    pub bytes: Vec<u8>,
+    /// Each key that got a value, as `config::Loaded::values`.
+    pub values: Vec<(&'static str, Vec<u8>)>,
+    /// The keys of the registry the file lacks (`config::locate`), in its order.
+    pub missing: Vec<&'static str>,
+    pub jira_url: Option<String>,
+}
+
+/// The `ProjectConfig` of `project` (resolved to the physical path), only the config, without the
+/// jail: `Err` with the message of the check (no config, only the old file, unreadable).
+pub fn project_config(project: &Path) -> Result<ProjectConfig, String> {
+    let dir = physical(project)?;
+    let (bytes, values) = read_config(&dir, &mut Vec::new())?;
+    Ok(ProjectConfig {
+        missing: config::locate(&bytes).missing,
+        jira_url: jira_url_of(&values),
+        values: values.0,
+        bytes,
+    })
 }
 
 /// The folder of claude: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` (an empty value counts as missing;
@@ -789,7 +816,6 @@ mod tests {
                 },
                 claude_config_dir: Some(root.join("claude").into_os_string()),
                 home: Some(root.join("home").into_os_string()),
-                init: PathBuf::from("/x/share/nick/bin/nick-init"),
             };
             World {
                 _tmp: tmp,
@@ -959,15 +985,16 @@ mod tests {
 
     // ---- check (the --check of the old script) ----
 
+    /// NS-82 (D2): the config is created by the nick, on the config of the project.
     #[test]
-    fn check_without_a_config_points_at_bin_nick_init() {
+    fn check_without_a_config_points_at_the_config_of_the_project_in_the_nick() {
         let world = World::new();
         let proj = world.project("p", None);
         assert_eq!(
             check(&proj, &world.host),
             Err(format!(
-                "Erro: não há configuração do projeto em {}/.nick/nick.conf. Rode na raiz do \
-                 projeto: /x/share/nick/bin/nick-init",
+                "Erro: não há configuração do projeto em {}/.nick/nick.conf. Crie-a pelo nick, na \
+                 configuração do projeto.",
                 proj.display()
             ))
         );
@@ -1066,11 +1093,8 @@ mod tests {
             assert_eq!(second.jira_url.as_deref(), Some("https://dois/"));
             assert!(second.warning.unwrap().contains("dois/.nick/nick.conf"));
         }
-        assert_eq!(jira_url(&one, &world.host), None);
-        assert_eq!(
-            jira_url(&two, &world.host).as_deref(),
-            Some("https://dois/")
-        );
+        assert_eq!(jira_url(&one), None);
+        assert_eq!(jira_url(&two).as_deref(), Some("https://dois/"));
     }
 
     #[test]
@@ -2081,10 +2105,10 @@ mod tests {
     fn jira_url_reads_only_the_config() {
         let world = World::new();
         let proj = world.project("p", None);
-        assert_eq!(jira_url(&proj, &world.host), None, "no config");
+        assert_eq!(jira_url(&proj), None, "no config");
         assert!(!proj.join(".nick").exists(), "nothing created");
         let proj = world.project("p", Some("JAIL_ENABLED=\"false\"\n"));
-        assert_eq!(jira_url(&proj, &world.host), None, "no key");
+        assert_eq!(jira_url(&proj), None, "no key");
         fs::write(
             proj.join(".nick/nick.conf"),
             "JAIL_ENABLED=\"true\"\nJAIL_CLIPBOARD=\"xyz\"\nJIRA_URL=\"https://j/browse/\"\n",
@@ -2095,7 +2119,7 @@ mod tests {
             "control: the jail is broken"
         );
         assert_eq!(
-            jira_url(&proj, &world.host),
+            jira_url(&proj),
             Some("https://j/browse/".to_string()),
             "a broken jail never hides the links"
         );
@@ -2104,11 +2128,54 @@ mod tests {
             b"JIRA_URL=\"https://j/\xff\"\n",
         )
         .unwrap();
-        assert_eq!(jira_url(&proj, &world.host), None, "not UTF-8");
+        assert_eq!(jira_url(&proj), None, "not UTF-8");
         // Only the old file: None.
         let old = world.project("old", None);
         fs::write(old.join(".nick.conf"), "JIRA_URL=\"https://j/\"\n").unwrap();
-        assert_eq!(jira_url(&old, &world.host), None);
+        assert_eq!(jira_url(&old), None);
+    }
+
+    /// NS-82: the config of a project for the TUI, by the reading of `jira_url` (the old file,
+    /// the file, its reading): its bytes, its values, the keys it lacks and the JIRA_URL.
+    #[test]
+    fn project_config_gives_the_bytes_the_values_and_the_missing_keys() {
+        let world = World::new();
+        let text = "JIRA_URL=\"https://j/browse/\"\nTDD_ENABLED=\"talvez\"\nJAIL_ENABLED=true\n";
+        let proj = world.project("p", Some(text));
+        let got = project_config(&proj).unwrap();
+        assert_eq!(got.bytes, text.as_bytes());
+        assert_eq!(
+            got.values,
+            [
+                ("JIRA_URL", b"https://j/browse/".to_vec()),
+                ("TDD_ENABLED", b"talvez".to_vec())
+            ]
+        );
+        // JAIL_ENABLED has a malformed line: present, not missing (5.4: only missing keys count).
+        let missing: Vec<&str> = config::NICK_KEYS
+            .iter()
+            .map(|k| k.name)
+            .filter(|n| !["JIRA_URL", "TDD_ENABLED", "JAIL_ENABLED"].contains(n))
+            .collect();
+        assert_eq!(got.missing, missing);
+        assert_eq!(got.jira_url.as_deref(), Some("https://j/browse/"));
+        // The same through a link: the physical project is read.
+        let link = world.root.join("atalho");
+        std::os::unix::fs::symlink(&proj, &link).unwrap();
+        assert_eq!(project_config(&link), Ok(got));
+        // A complete file lacks nothing.
+        fs::write(proj.join(".nick/nick.conf"), config::skeleton(&[])).unwrap();
+        assert_eq!(project_config(&proj).unwrap().missing, Vec::<&str>::new());
+        // No config, only the old file: the errors of the check, nothing created.
+        let none = world.project("none", None);
+        assert!(
+            project_config(&none)
+                .unwrap_err()
+                .contains("Crie-a pelo nick")
+        );
+        assert!(!none.join(".nick").exists());
+        fs::write(none.join(".nick.conf"), "").unwrap();
+        assert!(project_config(&none).unwrap_err().contains("mv .nick.conf"));
     }
 
     // ---- has_conversation and link_check (NS-39, NS-50, NS-62) ----

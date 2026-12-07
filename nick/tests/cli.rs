@@ -1,5 +1,5 @@
 //! Integration test of the command line: `nick --version` is the only accepted argument, and
-//! any other one is refused with the usage, in the pattern of bin/nick-init. None of these
+//! any other one is refused with the usage, in the pattern of the old bin/nick-init. None of these
 //! cases opens the TUI nor touches the state directory.
 
 use std::process::Command;

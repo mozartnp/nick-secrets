@@ -1689,7 +1689,7 @@ fn in_claude(name: &str) -> bool {
         .is_some_and(|dir| dir.ends_with("src/claude"))
 }
 
-/// The path of `name` under src/ (`launcher/mod.rs`, `init.rs`).
+/// The path of `name` under src/ (`launcher/mod.rs`, `editor.rs`).
 fn src_file(name: &str) -> &str {
     name.rsplit("src/").next().unwrap_or(name)
 }
@@ -1724,10 +1724,10 @@ fn without_test_modules(source: &str) -> String {
     out
 }
 
-/// The only programs the nick runs with bash, one call each (NS-81, plan 3.9): bin/nick-init
-/// (init.rs, until the R6) and the editor of the prompt (editor.rs, until the R7). A third call
-/// is a violation.
-const BASH_RUNS: [&str; 2] = ["init.rs", "editor.rs"];
+/// The only program the nick runs with bash, one call (NS-81, plan 3.9): the editor of the prompt
+/// (editor.rs, until the R7). Until the NS-82 (R6) bin/nick-init was the other one (init.rs, gone
+/// with it). A second call is a violation.
+const BASH_RUNS: [&str; 1] = ["editor.rs"];
 
 /// What a file of src/ (its path under src/, `file`, and its production code, `code`) does
 /// against the rule of the NS-81 (plan 3.9): only src/launcher/ builds the command of an agent,
@@ -1848,7 +1848,7 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
     }
     assert_eq!(builders, 1, "a single CommandBuilder::new in src/");
     bash.sort();
-    assert_eq!(bash, ["editor.rs", "init.rs"], "the two runs of bash");
+    assert_eq!(bash, ["editor.rs"], "the one run of bash");
 }
 
 /// The positive controls of the rules above: each one sees what it forbids, and only where it
@@ -1885,7 +1885,12 @@ fn the_rules_of_the_launcher_see_what_they_forbid() {
             "{file}: {bad}"
         );
     }
-    // The two runs of bash, only in their files.
+    // The run of bash, only in its file; init.rs (NS-82) is no exception anymore.
+    assert!(
+        !agent_command_violations("init.rs", "Command::new(\"bash\").arg(x);")
+            .2
+            .is_empty()
+    );
     for file in BASH_RUNS {
         assert_eq!(
             agent_command_violations(file, "Command::new(\"bash\").arg(x);"),
@@ -2048,7 +2053,12 @@ fn prompt_violations(source: &str) -> Vec<String> {
             violations.push(name);
         }
     }
-    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    // NS-82 (decision of the analyst): the read of the config is looked for only in the
+    // production code, as the rule of the jail; the unit tests read the nick.conf they wrote.
+    let compact: String = production(source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     for read in ["read_to_string(", "fs::read("] {
         for (at, _) in compact.match_indices(read) {
             let call: String = compact[at..].chars().take(80).collect();
@@ -2067,6 +2077,13 @@ fn is_prompt_assembly(violation: &str) -> bool {
     violation != "envsubst" && !violation.ends_with(" of the config")
 }
 
+/// The read of the config src/docs.rs may do (NS-82, decision of the analyst): `update_config`
+/// reads the nick.conf again, in bytes, to compare it with the one the form opened with (plan A4).
+/// Only in docs.rs; the values of the config are still read only by the launcher.
+fn is_config_check_of_docs(violation: &str) -> bool {
+    violation == "fs::read( of the config"
+}
+
 #[test]
 fn only_src_prompt_rs_builds_the_prompt_and_no_source_reads_the_config() {
     for (name, source) in sources() {
@@ -2080,7 +2097,7 @@ fn only_src_prompt_rs_builds_the_prompt_and_no_source_reads_the_config() {
         // `.nick/docs/<ID>/review.md`, not the template of the Review; only that name is
         // exempt there, every other rule still applies to it.
         if Path::new(&name).ends_with("src/docs.rs") {
-            violations.retain(|v| v != "review.md");
+            violations.retain(|v| v != "review.md" && !is_config_check_of_docs(v));
         }
         // Until the NS-78 src/deps.rs looked envsubst up in the PATH (exempt then); no more.
         assert_eq!(violations, Vec::<String>::new(), "{name}");
@@ -2110,6 +2127,21 @@ fn only_src_prompt_rs_builds_the_prompt_and_no_source_reads_the_config() {
     );
     assert!(!is_prompt_assembly("envsubst"));
     assert!(!is_prompt_assembly("read_to_string( of the config"));
+    // Positive control of the exemption of docs.rs (NS-82): the read of update_config is seen
+    // (so exempt by the rule, not missed by the text), and the same read elsewhere is caught.
+    let docs_rs =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/docs.rs")).unwrap();
+    assert!(
+        prompt_violations(&docs_rs).contains(&"fs::read( of the config".to_string()),
+        "the check of update_config is seen"
+    );
+    let elsewhere = "let current = std::fs::read(crate::projects::config_file(project)).ok();";
+    assert_eq!(prompt_violations(elsewhere), ["fs::read( of the config"]);
+    assert!(is_config_check_of_docs(&prompt_violations(elsewhere)[0]));
+    assert!(!is_config_check_of_docs("read_to_string( of the config"));
+    // The read is looked for in the production code only: in a test module it is not caught.
+    let tested = "fn a() {}\n#[cfg(test)]\nmod tests { fn b() { fs::read(config_file(p)); } }";
+    assert_eq!(prompt_violations(tested), Vec::<String>::new());
     let launch_rs =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/launch.rs")).unwrap();
     assert_eq!(
@@ -2206,6 +2238,24 @@ fn token_count(code: &str, token: &str) -> usize {
         .count()
 }
 
+/// `code` without the text of the `comment: r#"..."#` of the keys (NS-82, decision of the analyst):
+/// the help of the nick.conf, copied from the old keys.sh, cites the options of ai-jail it
+/// explains, and builds none. The rest of src/config.rs is still checked.
+fn without_key_comments(code: &str) -> String {
+    let mut rest = code;
+    let mut out = String::new();
+    while let Some(at) = rest.find("comment: r#\"") {
+        let start = at + "comment: r#\"".len();
+        out.push_str(&rest[..start]);
+        match rest[start..].find("\"#") {
+            Some(end) => rest = &rest[start + end..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Whether `name` (a path of `sources`) is under src/jail/.
 fn in_jail(name: &str) -> bool {
     Path::new(name)
@@ -2217,7 +2267,10 @@ fn in_jail(name: &str) -> bool {
 /// of `JAIL_OPTIONS` or the allow_hosts.txt; anywhere, a forbidden option or a `.ai-jail` (the nick
 /// never writes the config of ai-jail); in src/jail/, a change of process group.
 fn jail_violations(name: &str, source: &str) -> Vec<String> {
-    let code = production(source);
+    let mut code = production(source);
+    if Path::new(name).ends_with("src/config.rs") {
+        code = without_key_comments(&code);
+    }
     let mut violations = Vec::new();
     if !in_jail(name) {
         for option in JAIL_OPTIONS {
@@ -2321,6 +2374,47 @@ fn only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden() {
         ),
         Vec::<String>::new()
     );
+    // NS-82: in src/config.rs only the comment of a key is out; its code, and the comment of a
+    // key in another file, are still checked.
+    let key = "Key { comment: r#\"liberados (--allow-host do ai-jail)\"#, label: \"x\" }";
+    assert_eq!(jail_violations("src/config.rs", key), Vec::<String>::new());
+    assert_eq!(jail_violations(elsewhere, key), ["--allow-host"]);
+    let code = format!("{key}\nlet o = [\"--forward-port\", p];");
+    assert_eq!(jail_violations("src/config.rs", &code), ["--forward-port"]);
+}
+
+/// What of the old bin/nick-init the production code of `code` still names (NS-82): the script,
+/// its variable or the lib/config/ it sourced. A comment may cite them as history (`production`
+/// leaves the comments out), and the tests too.
+fn init_violations(code: &str) -> Vec<&'static str> {
+    ["nick-init", "NICK_INIT_BIN", "lib/config"]
+        .into_iter()
+        .filter(|name| code.contains(name))
+        .collect()
+}
+
+/// NS-82 (R6): the config is created by the form of the nick, in Rust; nothing of the production
+/// code of src/ runs, looks up or names the bin/nick-init or the lib/config/ of bash anymore.
+#[test]
+fn no_source_names_bin_nick_init_nor_lib_config() {
+    for (name, source) in sources() {
+        assert_eq!(
+            init_violations(&production(&source)),
+            Vec::<&str>::new(),
+            "{name}"
+        );
+    }
+    // Positive control: each name is seen in code, and not in a comment nor in the tests.
+    let code = "let init = env::var_os(\"NICK_INIT_BIN\");\n\
+        let bin = root.join(\"bin/nick-init\");\n\
+        let lib = root.join(\"lib/config/config.sh\");";
+    assert_eq!(
+        init_violations(&production(code)),
+        ["nick-init", "NICK_INIT_BIN", "lib/config"]
+    );
+    let history = "/// Until the NS-82, bin/nick-init (lib/config/) did it.\nfn a() {}\n\
+        #[cfg(test)]\nmod tests { const X: &str = \"nick-init\"; }";
+    assert_eq!(init_violations(&production(history)), Vec::<&str>::new());
 }
 
 /// The README and the INSTALL.md, read from the disk.

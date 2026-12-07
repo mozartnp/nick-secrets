@@ -178,7 +178,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
     }
     // The launcher of the nick (NS-81), with the environment just set; the logs of the prompts in
     // the dir of the test.
-    let host = Host::from_process(repo("bin/nick-init"));
+    let host = Host::from_process();
     let logs = root.join("agent_logs");
     for kind in StageType::ALL {
         let values = raw_values(kind);

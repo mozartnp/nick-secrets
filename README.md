@@ -21,8 +21,9 @@ onde ele é aberto não muda nada. As teclas de cada item da árvore aparecem no
 
 - **Projetos:** são cadastrados na TUI, informando o caminho da pasta. Todo projeto cadastrado
   precisa ter `.nick/nick.conf`. Quando a pasta não tem o arquivo, a TUI oferece criá-lo pelo
-  botão "Criar configuração", que roda o `bin/nick-init` na pasta do projeto. Também dá para rodar
-  o `bin/nick-init` à mão antes de cadastrar. Remover um projeto só tira o cadastro do nick: nenhum
+  botão "Criar configuração", que abre um formulário com as chaves; Salvar cria o arquivo e
+  cadastra o projeto. Num projeto já cadastrado, a tecla `c` abre a configuração dele: cria,
+  edita ou atualiza (veja abaixo). Remover um projeto só tira o cadastro do nick: nenhum
   arquivo do projeto é apagado, mas os tickets dele saem do banco junto.
 - **Tickets:** abrem a partir de um projeto disponível (com a pasta e o `.nick/nick.conf` no
   lugar). Cada ticket tem um título, o ID do Jira e a etapa atual (PO, Tech Leader, Dev, Review
@@ -108,10 +109,10 @@ Os prompts e o menu usam a configuração do projeto: a stack técnica (ex: "Dja
 PostgreSQL" ou "Rust, Actix") e flags opt-in que ligam ou desligam partes dos prompts e do
 menu. Essa configuração fica num lugar só: **`.nick/nick.conf` na raiz do projeto alvo**. Só
 essa pasta é olhada, não as pastas acima dela. Sem `.nick/nick.conf`, o nick não abre o agente e
-mostra o comando que o cria (abaixo). Um `.nick.conf` antigo na raiz (sem o `.nick/nick.conf`)
+diz onde criá-la (a tecla `c` no projeto, abaixo). Um `.nick.conf` antigo na raiz (sem o `.nick/nick.conf`)
 faz o nick parar com o comando de migração — veja "Migração (`.nick/`)" abaixo.
 
-O exemplo completo é o arquivo gerado pelo `bin/nick-init`: ele traz todas as chaves aceitas,
+O exemplo completo é o arquivo criado pelo nick (abaixo): ele traz todas as chaves aceitas,
 com um comentário explicando cada uma. Uma linha preenchida fica assim:
 `STACK_DESCRIPTION="Django, DRF, PostgreSQL"`.
 
@@ -129,25 +130,25 @@ Duas regras valem além do formato:
   chave ausente vale como vazia. Uma linha comentada ou com outro nome não conta.
 - **As chaves `*_ENABLED` aceitam só `"true"`, `"false"` e `""`.** Qualquer outro valor (ex:
   `"TRUE"`, `"sim"`) mantém a chave no valor padrão dela (o comentário de cada chave no
-  arquivo gerado pelo `bin/nick-init` diz qual é) e gera um aviso com o arquivo e o número da
-  linha.
+  arquivo criado pelo nick diz qual é) e gera um aviso com o arquivo e o número da linha.
 
 Os avisos não interrompem a execução. Quando uma chave nova é criada, as configurações que
-já existem passam a receber o aviso de chaves ausentes, com a linha a adicionar.
+já existem passam a receber o aviso de chaves ausentes, com a linha a adicionar, e o projeto
+aparece na árvore com "atualizar configuração" em vermelho.
 
-- Pra criar a configuração, rode na raiz do projeto alvo:
+- **Criar, editar e atualizar a configuração** é pela TUI, num formulário com um campo por
+  chave (as `*_ENABLED` como escolha `true`/`false`) e o comentário da chave em foco:
+  - **criar:** o botão "Criar configuração" de uma pasta sem `.nick/nick.conf`, ou a tecla `c`
+    num projeto cadastrado sem ele. Salvar cria a pasta `.nick/` inteira (abaixo) e o
+    `.nick/nick.conf` com todas as chaves e os comentários. Um `.nick/nick.conf` que já exista
+    nunca é sobrescrito;
+  - **editar:** a tecla `c` num projeto com a configuração. Salvar troca só as linhas das chaves
+    alteradas: comentários e linhas do time ficam como estão. Se o arquivo mudou desde que o
+    formulário abriu, nada é gravado;
+  - **atualizar:** o mesmo formulário, quando faltam chaves. Salvar também acrescenta as que
+    faltam no fim do arquivo, com o comentário delas.
 
-  ```bash
-  <caminho do nick_secrets>/bin/nick-init
-  ```
-
-  Ele cria a pasta `.nick/` inteira (abaixo) e o `.nick/nick.conf` com as chaves aceitas e
-  comentários explicando cada uma, e mostra a estrutura na saída. Antes de criar, pode perguntar
-  o valor de algumas chaves opcionais: a resposta vai pro arquivo, e Enter (ou Ctrl+D) deixa a
-  chave vazia. As outras ficam no valor padrão: abra e preencha depois. Se o `.nick/nick.conf`
-  já existir, pergunta antes de sobrescrever (responder N, ou fechar a entrada com Ctrl+D,
-  cancela sem alterar nada, e aí nenhuma chave é perguntada). O destino é sempre o diretório
-  atual, e o comando não aceita argumento.
+  Um valor com aspas duplas ou caractere de controle é recusado no campo, sem gravar nada.
 
 #### Pasta `.nick/` do projeto alvo
 
@@ -164,7 +165,7 @@ Tudo o que o nick guarda no projeto alvo fica numa pasta só, na raiz dele:
 
 - **O que é versionado:** só `.nick/nick.conf` e `.nick/.gitignore`. O `.gitignore` tem três
   linhas (`*`, `!.gitignore` e `!nick.conf`), então o `.gitignore` do projeto não precisa ser
-  alterado. O nick cria `.gitignore`, `troca/` e `docs/` no `bin/nick-init` e, se faltar
+  alterado. O nick cria `.gitignore`, `troca/` e `docs/` ao criar a configuração e, se faltar
   algum, ao confirmar o envio do prompt; cancelar o envio não cria nada.
   Um `.nick/.gitignore` que já exista, editado ou não, nunca é sobrescrito.
 - **Troca de arquivos (`.nick/troca/`):** pra mostrar um arquivo ao agente (uma print, um
@@ -211,9 +212,9 @@ dois caminhos, na raiz do projeto alvo:
   mkdir -p .nick && mv .nick.conf .nick/nick.conf
   ```
 
-- **rodar o `bin/nick-init`**: ele cria a pasta `.nick/` inteira com o `nick.conf` no padrão
-  (todas as chaves, com os comentários) e não lê nem altera o antigo. No fim, avisa pra copiar
-  os valores do antigo pro novo e apagar o antigo.
+- **criar a configuração pelo nick** (o botão ou a tecla `c`): ele cria a pasta `.nick/` inteira
+  com o `nick.conf` no padrão (todas as chaves, com os comentários) e não lê nem altera o antigo.
+  No fim, avisa pra copiar os valores do antigo pro novo e apagar o antigo.
 
 Faça commit do `.nick/nick.conf`, do `.nick/.gitignore` e da remoção do `.nick.conf` antigo
 (se ele era versionado). Com os dois arquivos, vale o novo, e o nick avisa que o antigo pode
@@ -224,9 +225,9 @@ pode continuar onde está.
 
 **Migração (`auto_scrum/projects/`):** `auto_scrum/projects/<nome>.conf` não é mais lido, e o
 `auto_scrum` não escolhe mais projeto nem cria configuração: ela vem só do `.nick/nick.conf` da raiz
-do projeto, criado pelo `bin/nick-init`. Pra cada projeto, copie o arquivo pra `.nick/nick.conf` na
-raiz do projeto (o formato é o mesmo — não rode o `bin/nick-init` no lugar, que criaria um arquivo
-no padrão, sem os seus valores) e, na primeira execução confirmada, o nick cria o resto da pasta. Os
+do projeto, criado pelo nick. Pra cada projeto, copie o arquivo pra `.nick/nick.conf` na
+raiz do projeto (o formato é o mesmo — não crie a configuração pelo nick no lugar, que criaria um
+arquivo no padrão, sem os seus valores) e, na primeira execução confirmada, o nick cria o resto da pasta. Os
 `auto_scrum/projects/<nome>.sh` mais antigos também têm o mesmo formato: copie do mesmo jeito.
 Depois, apague o `auto_scrum/projects/` **antes** de atualizar o clone deste repositório, porque ele
 deixou de ser ignorado pelo `.gitignore` e os arquivos (com dado de cliente) apareceriam como
@@ -239,8 +240,12 @@ criadas antes dela perdem a pergunta até ganharem
 chaves ausentes lista `PRODUCTION_ENABLED`, explicando que a pergunta está desligada; um
 projeto sem produção usa `PRODUCTION_ENABLED="false"`, que mantém a pergunta desligada e
 tira essa chave do aviso. Valores como `"TRUE"` ou `"sim"`, que antes desligavam a pergunta
-em silêncio, agora geram o aviso de valor. Arquivos novos gerados pelo `bin/nick-init` já vêm
+em silêncio, agora geram o aviso de valor. Arquivos novos criados pelo nick já vêm
 com todas as chaves.
+
+**Migração (criar a configuração):** o comando de terminal que criava a configuração saiu. Ela é
+criada, editada e atualizada pelo formulário da TUI (acima), e o arquivo criado é o mesmo que ele
+gerava. Quem o chamava por script ou atalho passa a usar o nick.
 
 ## Sandbox (ai-jail)
 

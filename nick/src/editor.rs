@@ -1,9 +1,9 @@
 //! The long texts of the stage forms in `$EDITOR` (NS-35), as the old menu of the stages did
 //! (`read_via_editor`, removed with its script in the NS-75): the TUI is suspended
-//! (terminal::run_suspended, the path of the init, with the nick immune to Ctrl+C and Ctrl+\
-//! meanwhile), the editor opens on a temporary file, and its content comes back without the final
-//! line breaks (`$(cat ...)`). Running it goes through the `EditorRunner` trait, so the TUI state
-//! (app.rs) is tested with a fake one.
+//! (terminal::run_suspended, the path the old bin/nick-init took until the NS-82, with the nick
+//! immune to Ctrl+C and Ctrl+\ meanwhile), the editor opens on a temporary file, and its content
+//! comes back without the final line breaks (`$(cat ...)`). Running it goes through the
+//! `EditorRunner` trait, so the TUI state (app.rs) is tested with a fake one.
 //!
 //! The editor is `$EDITOR`, or nano when it is not set or empty (`${EDITOR:-nano}`), run as one
 //! program, never split at the spaces (as `"$editor" "$tmpfile"`: `EDITOR="code -w"` fails in

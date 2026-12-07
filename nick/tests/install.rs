@@ -114,10 +114,15 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     let installed = prefix.join("bin/nick");
     assert!(installed.is_file());
     assert!(prefix.join("share/nick/.nick-install").is_file());
-    assert!(prefix.join("share/nick/bin/nick-init").is_file());
-    // NS-81: the launcher is in the binary; nothing of bin/nick-agent nor of the bridge.
+    // NS-81: the launcher is in the binary; nothing of bin/nick-agent nor of the bridge. NS-82:
+    // the config too; nothing of bin/nick-init nor of lib/config/: share/nick/ has only the mark.
     assert!(!prefix.join("share/nick/bin/nick-agent").exists());
     assert!(!prefix.join("share/nick/lib/config/bridge.sh").exists());
+    assert_eq!(
+        files(&prefix.join("share/nick")),
+        [PathBuf::from(".nick-install")],
+        "only the mark in share/nick/"
+    );
 
     // 2. The checkout the binary came from is gone.
     let moved = world.root.join("src-movido");
@@ -156,9 +161,6 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
         ("FAKE_CLAUDE_MODE", "exit"),
         ("FAKE_CLAUDE_LOG", claude.as_str()),
         ("EDITOR", editor.as_str()),
-        // The init of the prefix (bin/nick-init under share/nick/), not the fake of the tests:
-        // empty is unset (init::init_path).
-        ("NICK_INIT_BIN", ""),
     ];
     let mut nick = world.spawn_bin(&installed, &elsewhere, &env);
     // The version of the installed binary on the screen "Configurações".
@@ -195,12 +197,10 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     );
     nick.keep_screen("NS-52: nick instalado, agente aberto sem o checkout");
 
-    // 5. Positive control: a file missing from the prefix is an error with the path in the
-    // prefix (no fallback to any checkout). Since the NS-81 an agent needs nothing of the prefix
-    // (the launcher is in the binary: until then, this case removed the lib/config/config.sh, and
-    // the agent did not open); the file left is bin/nick-init, of the button "Criar configuração".
-    let missing = prefix.join("share/nick/bin/nick-init");
-    fs::remove_file(&missing).unwrap();
+    // 5. The config of a new project is created by the form of the installed binary (NS-82),
+    // with nothing of the prefix nor of the checkout. Until the NS-81 an agent needed the
+    // lib/config/config.sh of the prefix, and until the NS-82 the button "Criar configuração" ran
+    // the bin/nick-init of the prefix (this case removed it and saw the error with its path).
     let bare = world.dir("sem-config", false);
     nick.select("auto_scrum");
     nick.wait_for_flat("a adicionar projeto");
@@ -213,18 +213,21 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     nick.send(common::LEFT);
     nick.wait_for("Cancelar");
     nick.send(ENTER);
-    nick.wait_for("Não encontrei o bin/nick-init em");
-    let flat = nick.flat_screen();
-    let named = format!(
-        "Não encontrei o bin/nick-init em {}. Nada foi feito.",
-        missing.display()
+    nick.wait_for(" Criar configuração ");
+    // Salvar with the defaults: ↑ twice from the first field (Cancelar, then Salvar).
+    nick.send(common::UP);
+    nick.send(common::UP);
+    nick.send(ENTER);
+    nick.wait_for_flat(&format!(
+        "Projeto cadastrado: sem-config ({}).",
+        bare.display()
+    ));
+    assert_eq!(
+        fs::read_to_string(bare.join(".nick/nick.conf")).unwrap(),
+        nick::config::skeleton(&[])
     );
-    assert!(flat.contains(&named), "{named} in {flat}");
-    assert!(!flat.contains("src-movido"), "{flat}");
-    assert!(!bare.join(".nick").exists(), "the init never ran");
-    nick.keep_screen("NS-52: arquivo ausente no prefixo");
-    nick.send(common::ESC);
-    nick.wait_for_flat("a adicionar projeto");
+    assert!(!nick.flat_screen().contains("src-movido"));
+    nick.keep_screen("NS-82: nick instalado cria a configuração pelo formulário");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 

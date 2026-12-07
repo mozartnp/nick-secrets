@@ -83,7 +83,7 @@ const MATRIX: [(&str, bool, &str); 7] = [
 
 /// The matrix, run in this process (the child): one line per failure, and the count of cases.
 fn run_matrix(root: &Path) -> (usize, Vec<String>) {
-    let host = Host::from_process(repo().join("bin/nick-init"));
+    let host = Host::from_process();
     let mut failures = Vec::new();
     let mut cases = 0;
     for (name, jail, keys) in MATRIX {

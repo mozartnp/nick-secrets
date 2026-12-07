@@ -1,377 +1,20 @@
-//! Guard of the two registries of the config keys (NS-77, until the R6): lib/config/keys.sh,
-//! which bin/nick-init still uses for the skeleton (with the comments and the init question),
-//! and the registry in Rust (`nick::config::NICK_KEYS`), which reads the config. Both must have
-//! the same keys, defaults and notes, in the same order: a key added to one side only fails
-//! here. The bash side is read by running it (`config_register_nick_keys`), never by parsing
-//! the file.
+//! The skeleton of the config (`nick::config::skeleton`) read by the reader of Rust, and the
+//! files captured from the old bin/nick-init (tests/fixtures/config/). Until the NS-82 (R6) this
+//! file was the guard of the two registries of the keys (lib/config/keys.sh × `NICK_KEYS`) and of
+//! the two trees of `.nick/` (config_dir_prepare × `docs::prepare_nick_dir`); with the bash gone,
+//! the registry is only `NICK_KEYS`, and the parity of the creation, proven then, is recorded in
+//! .nick/docs/NS-82/paridade.md.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-/// A file of the repository.
-fn repo(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)
-}
+// ---- NS-81: what bash wrote, the reader of Rust reads (the cases of the old
+// lib/tests/test_keys.sh and bin/tests/test_nick_init.sh that read through the bridge; since the
+// NS-82 the skeleton is the one of Rust, equal to the files captured from the bash) ----
 
-/// (name, default, note) of each key registered by `keys_sh` (after lib/config/config.sh), in
-/// the order of the registry.
-fn bash_registry(keys_sh: &Path) -> Vec<(String, String, String)> {
-    let out = Command::new("bash")
-        .arg("-c")
-        .arg(
-            "set -euo pipefail; source \"$1\"; source \"$2\"; config_register_nick_keys; \
-             for i in \"${!CONFIG_KEYS[@]}\"; do printf '%s\\0%s\\0%s\\0' \
-             \"${CONFIG_KEYS[$i]}\" \"${CONFIG_KEY_DEFAULTS[$i]}\" \"${CONFIG_KEY_NOTES[$i]}\"; done",
-        )
-        .arg("_")
-        .arg(repo("lib/config/config.sh"))
-        .arg(keys_sh)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .output()
-        .expect("run bash");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let fields: Vec<String> = out
-        .stdout
-        .split(|b| *b == 0)
-        .map(|field| String::from_utf8(field.to_vec()).expect("UTF-8"))
-        .collect();
-    // The output ends with a NUL, so the last field is empty.
-    assert_eq!(fields.len() % 3, 1, "{fields:?}");
-    fields
-        .chunks(3)
-        .filter(|chunk| chunk.len() == 3)
-        .map(|chunk| (chunk[0].clone(), chunk[1].clone(), chunk[2].clone()))
-        .collect()
-}
-
-/// The registry in Rust, in the same shape.
-fn rust_registry() -> Vec<(String, String, String)> {
-    nick::config::NICK_KEYS
-        .iter()
-        .map(|key| {
-            (
-                key.name.to_string(),
-                key.default.to_string(),
-                key.note.to_string(),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn keys_sh_and_the_rust_registry_are_the_same() {
-    let bash = bash_registry(&repo("lib/config/keys.sh"));
-    assert_eq!(bash.len(), 11, "{bash:?}");
-    assert_eq!(bash, rust_registry());
-}
-
-/// Controls on a copy of keys.sh: a note changed, a default changed and a key added only to the
-/// bash side each make the two registries differ.
-#[test]
-fn a_change_on_one_side_only_is_caught() {
-    let original = std::fs::read_to_string(repo("lib/config/keys.sh")).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let copy = tmp.path().join("keys.sh");
-    let changed_note = original.replacen("mantê-la desligada.", "mantê-la desligada!", 1);
-    let changed_default = original.replacen(
-        "config_register_key JAIL_ENABLED \"false\"",
-        "config_register_key JAIL_ENABLED \"true\"",
-        1,
-    );
-    let added_key = original.replacen(
-        "config_register_nick_keys() {\n",
-        "config_register_nick_keys() {\n  config_register_key NEW_X_ENABLED \"false\" \"\" 'NEW_X_ENABLED: nova.' || return 1\n",
-        1,
-    );
-    for changed in [changed_note, changed_default, added_key] {
-        assert_ne!(changed, original, "the control changed the copy");
-        std::fs::write(&copy, &changed).unwrap();
-        assert_ne!(bash_registry(&copy), rust_registry());
-    }
-    // Positive control: the copy unchanged gives the same registry.
-    std::fs::write(&copy, &original).unwrap();
-    assert_eq!(bash_registry(&copy), rust_registry());
-}
-
-/// The names of the tree of the nick in a project, of lib/config/config.sh (`CONFIG_*_NAME`,
-/// which bin/nick-init still uses until the R6) and of nick/src/docs.rs (NS-78: the prompt is
-/// built by prompt.rs from the second): both must be the same.
-#[test]
-fn the_names_of_the_tree_are_the_same_in_config_sh_and_docs_rs() {
-    let out = Command::new("bash")
-        .arg("-c")
-        .arg(
-            "set -euo pipefail; source \"$1\"; printf '%s\\0%s\\0%s\\0' \
-             \"$CONFIG_NICK_DIR_NAME\" \"$CONFIG_EXCHANGE_DIR_NAME\" \"$CONFIG_DOCS_DIR_NAME\"",
-        )
-        .arg("_")
-        .arg(repo("lib/config/config.sh"))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .output()
-        .expect("run bash");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let bash: Vec<String> = out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|field| !field.is_empty())
-        .map(|field| String::from_utf8(field.to_vec()).expect("UTF-8"))
-        .collect();
-    use nick::docs::{DOCS_DIR_NAME, EXCHANGE_DIR_NAME, NICK_DIR_NAME};
-    assert_eq!(
-        bash,
-        [
-            NICK_DIR_NAME.to_string(),
-            format!("{NICK_DIR_NAME}/{EXCHANGE_DIR_NAME}"),
-            format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}"),
-        ]
-    );
-}
-
-// ---- NS-81 (C1): the .nick/ tree in bash and in Rust, until the R6 ----
-
-/// What a dir holds, recursively: each path relative to it, with its kind and, for a file, its
-/// content; a link with its target (never followed).
-fn tree(dir: &Path) -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries {
-            let path = entry.unwrap().path();
-            let rel = path.strip_prefix(root).unwrap().display().to_string();
-            let meta = std::fs::symlink_metadata(&path).unwrap();
-            if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(&path).unwrap();
-                out.push(format!("{rel} -> {}", target.display()));
-            } else if meta.is_dir() {
-                out.push(format!("{rel}/"));
-                walk(root, &path, out);
-            } else {
-                let content = std::fs::read(&path).unwrap();
-                out.push(format!("{rel}: {:?}", String::from_utf8_lossy(&content)));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out);
-    out.sort();
-    out
-}
-
-/// One case of the .nick/ tree: how the project starts, and whether `.nick/` is made read-only.
-struct TreeCase {
-    name: &'static str,
-    setup: fn(&Path),
-    read_only: bool,
-}
-
-fn tree_cases() -> Vec<TreeCase> {
-    vec![
-        TreeCase {
-            name: "vazio",
-            setup: |_| {},
-            read_only: false,
-        },
-        TreeCase {
-            name: "árvore existente",
-            setup: |p| {
-                std::fs::create_dir_all(p.join(".nick/troca")).unwrap();
-                std::fs::create_dir_all(p.join(".nick/docs/NS-1")).unwrap();
-                std::fs::write(p.join(".nick/docs/NS-1/plan.md"), "plano\n").unwrap();
-                std::fs::write(p.join(".nick/.gitignore"), "*\n!.gitignore\n!nick.conf\n").unwrap();
-                std::fs::write(p.join(".nick/nick.conf"), "JAIL_ENABLED=\"false\"\n").unwrap();
-            },
-            read_only: false,
-        },
-        TreeCase {
-            name: ".gitignore editado",
-            setup: |p| {
-                std::fs::create_dir_all(p.join(".nick")).unwrap();
-                std::fs::write(p.join(".nick/.gitignore"), "editado\n").unwrap();
-            },
-            read_only: false,
-        },
-        TreeCase {
-            name: "troca é um arquivo",
-            setup: |p| {
-                std::fs::create_dir_all(p.join(".nick")).unwrap();
-                std::fs::write(p.join(".nick/troca"), "arquivo").unwrap();
-            },
-            read_only: false,
-        },
-        TreeCase {
-            name: ".nick é um arquivo",
-            setup: |p| std::fs::write(p.join(".nick"), "arquivo").unwrap(),
-            read_only: false,
-        },
-        TreeCase {
-            name: ".gitignore é um link quebrado",
-            setup: |p| {
-                std::fs::create_dir_all(p.join(".nick")).unwrap();
-                std::os::unix::fs::symlink("alvo", p.join(".nick/.gitignore")).unwrap();
-            },
-            read_only: false,
-        },
-        TreeCase {
-            name: ".nick somente leitura",
-            setup: |p| std::fs::create_dir_all(p.join(".nick")).unwrap(),
-            read_only: true,
-        },
-        TreeCase {
-            name: ".nick somente leitura, sem o .gitignore",
-            setup: |p| {
-                std::fs::create_dir_all(p.join(".nick/troca")).unwrap();
-                std::fs::create_dir_all(p.join(".nick/docs")).unwrap();
-            },
-            read_only: true,
-        },
-    ]
-}
-
-/// A fresh, physical project dir for `case` (the `$PWD` of bash is then the same path).
-fn tree_project(root: &Path, side: &str, case: &TreeCase) -> PathBuf {
-    let dir = root.join(format!("{side}-{}", case.name.replace(' ', "_")));
-    std::fs::create_dir_all(&dir).unwrap();
-    (case.setup)(&dir);
-    if case.read_only {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join(".nick"), std::fs::Permissions::from_mode(0o555))
-            .unwrap();
-    }
-    dir
-}
-
-/// Gives `.nick/` back its write bit, so the temporary dir can be removed.
-fn writable_again(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if dir.join(".nick").is_dir() {
-        let _ = std::fs::set_permissions(dir.join(".nick"), std::fs::Permissions::from_mode(0o755));
-    }
-}
-
-/// `config_dir_prepare` of `config_sh` with the cwd at `dir` and no PWD in the environment (as the
-/// nick ran the old bin/nick-agent: the `$PWD` of bash is then the physical path): its result as
-/// `Ok`/`Err(stderr)`.
-fn bash_prepare(config_sh: &Path, dir: &Path) -> Result<(), String> {
-    let out = Command::new("bash")
-        .arg("-c")
-        .arg("set -euo pipefail; source \"$1\"; config_dir_prepare")
-        .arg("_")
-        .arg(config_sh)
-        .current_dir(dir)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .output()
-        .expect("run bash");
-    let stderr = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
-    match out.status.code() {
-        Some(0) => {
-            assert_eq!(stderr, "", "a success says nothing");
-            Ok(())
-        }
-        Some(1) => Err(stderr),
-        code => panic!("config_dir_prepare: {code:?} {stderr}"),
-    }
-}
-
-/// Each case run by the bash of `config_sh` and by `docs::prepare_nick_dir`: the differences
-/// (result, message or tree), by case.
-fn tree_differences(config_sh: &Path) -> Vec<String> {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let mut differences = Vec::new();
-    for case in tree_cases() {
-        let bash_dir = tree_project(&root, "bash", &case);
-        let rust_dir = tree_project(&root, "rust", &case);
-        if case.read_only && std::fs::write(bash_dir.join(".nick/probe"), "").is_ok() {
-            // As root, a read-only dir is written anyway: the case proves nothing.
-            writable_again(&bash_dir);
-            writable_again(&rust_dir);
-            continue;
-        }
-        let bash = bash_prepare(config_sh, &bash_dir);
-        let rust = nick::docs::prepare_nick_dir(&rust_dir);
-        writable_again(&bash_dir);
-        writable_again(&rust_dir);
-        let swap = |text: String| text.replace(&bash_dir.display().to_string(), "<projeto>");
-        let bash = bash.map_err(swap);
-        let rust = rust.map_err(|text| text.replace(&rust_dir.display().to_string(), "<projeto>"));
-        if bash != rust {
-            differences.push(format!("{}: bash {bash:?} × Rust {rust:?}", case.name));
-        }
-        let (bash_tree, rust_tree) = (tree(&bash_dir), tree(&rust_dir));
-        if bash_tree != rust_tree {
-            differences.push(format!(
-                "{}: a árvore bash {bash_tree:?} × Rust {rust_tree:?}",
-                case.name
-            ));
-        }
-    }
-    differences
-}
-
-#[test]
-fn config_dir_prepare_and_the_rust_tree_are_the_same() {
-    assert_eq!(
-        tree_differences(&repo("lib/config/config.sh")),
-        Vec::<String>::new()
-    );
-}
-
-/// Positive control on a copy of config.sh: one line more in the .gitignore, and the same
-/// message with another text, each make the two differ.
-#[test]
-fn a_change_of_config_dir_prepare_only_is_caught() {
-    let original = std::fs::read_to_string(repo("lib/config/config.sh")).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let copy = tmp.path().join("config.sh");
-    let extra_line = original.replacen("'!.gitignore' ", "'!.gitignore' '!extra' ", 1);
-    let other_message = original.replacen("(.gitignore, troca/ e docs/) em $PWD.", "em $PWD!", 1);
-    for changed in [extra_line, other_message] {
-        assert_ne!(changed, original, "the control changed the copy");
-        std::fs::write(&copy, &changed).unwrap();
-        assert_ne!(tree_differences(&copy), Vec::<String>::new());
-    }
-    // The copy unchanged gives no difference.
-    std::fs::write(&copy, &original).unwrap();
-    assert_eq!(tree_differences(&copy), Vec::<String>::new());
-}
-
-// ---- NS-81: what bash writes, the reader of Rust reads (the cases of lib/tests/test_keys.sh
-// and bin/tests/test_nick_init.sh that read through the bridge, until the R6) ----
-
-/// The skeleton of the config as bin/nick-init writes it (`config_print_skeleton nick`, of
-/// lib/config/config.sh with the keys of lib/config/keys.sh).
-fn bash_skeleton() -> String {
-    let out = Command::new("bash")
-        .arg("-c")
-        .arg(
-            "set -euo pipefail; source \"$1\"; source \"$2\"; config_register_nick_keys; \
-             config_print_skeleton nick",
-        )
-        .arg("_")
-        .arg(repo("lib/config/config.sh"))
-        .arg(repo("lib/config/keys.sh"))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .output()
-        .expect("run bash");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("UTF-8")
+/// The skeleton of the config (NS-82: the one of Rust, `nick::config::skeleton`, which replaced
+/// the `config_print_skeleton nick` of bash; equal to the files the bash wrote, the fixtures).
+fn skeleton() -> String {
+    nick::config::skeleton(&[])
 }
 
 /// What the reader of Rust gives for `text` (the file named `/x/nick.conf` in the warnings): the
@@ -404,12 +47,12 @@ fn assignments(skeleton: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The skeleton of bash is read with no warning (not even by the comments that cite
+/// The skeleton is read with no warning (not even by the comments that cite
 /// `KEY="value"`), each key with its default, and assigns exactly the keys of the registry, in
 /// its order (test_keys.sh, "esqueleto ... lido pela ponte").
 #[test]
-fn the_skeleton_of_bash_is_read_with_no_warning() {
-    let skeleton = bash_skeleton();
+fn the_skeleton_is_read_with_no_warning() {
+    let skeleton = skeleton();
     let (values, warnings) = read(&skeleton);
     assert_eq!(warnings, "");
     for (key, value) in values {
@@ -437,7 +80,7 @@ fn the_skeleton_of_bash_is_read_with_no_warning() {
 /// first, none in the second. Every line of the skeleton is one or the other.
 #[test]
 fn each_key_of_the_skeleton_is_a_toggle_or_a_text() {
-    let skeleton = bash_skeleton();
+    let skeleton = skeleton();
     let (mut toggles, mut texts) = (0, 0);
     for line in assignments(&skeleton) {
         let (key, value) = line.split_once('=').unwrap();
@@ -467,7 +110,7 @@ fn each_key_of_the_skeleton_is_a_toggle_or_a_text() {
 /// order of the registry; the block, pasted in a file, is read with no warning and the defaults.
 #[test]
 fn the_block_of_the_missing_key_warning_is_the_skeleton() {
-    let skeleton = bash_skeleton();
+    let skeleton = skeleton();
     let (_, warnings) = read("");
     let suggested: Vec<&str> = warnings
         .lines()
@@ -557,38 +200,32 @@ fn key_name(key: &str) -> &'static str {
         .name
 }
 
-/// Runs bin/nick-init (with bash) in a new project, `input` on its stdin; its nick.conf.
-fn init_config(input: &str) -> String {
-    use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new("bash")
-        .arg(repo("bin/nick-init"))
-        .current_dir(dir.path())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("run bin/nick-init");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    std::fs::read_to_string(dir.path().join(".nick/nick.conf")).unwrap()
+/// A file captured from the old bin/nick-init (nick/tests/fixtures/config/, NS-82).
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/config")
+            .join(name),
+    )
+    .unwrap()
 }
 
-/// The nick.conf bin/nick-init writes is read with no warning, with the defaults
-/// (test_nick_init.sh), and with the JIRA_URL answered, when one is (NS-53).
+/// The fixtures are what the skeleton of Rust writes, with the defaults and with the JIRA_URL
+/// answered (the oracle of the creation, after the bash).
+#[test]
+fn the_fixtures_are_the_skeleton_of_rust() {
+    assert_eq!(fixture("nick.conf"), nick::config::skeleton(&[]));
+    assert_eq!(
+        fixture("nick.conf.jira_url"),
+        nick::config::skeleton(&[("JIRA_URL", "https://j/browse/")])
+    );
+}
+
+/// The nick.conf the old bin/nick-init wrote (the fixtures) is read with no warning, with the
+/// defaults (test_nick_init.sh), and with the JIRA_URL answered, when one is (NS-53).
 #[test]
 fn the_config_of_nick_init_is_read_with_no_warning() {
-    let (values, warnings) = read(&init_config(""));
+    let (values, warnings) = read(&fixture("nick.conf"));
     assert_eq!(warnings, "");
     let value = |values: &[(&str, Option<String>)], key: &str| {
         values.iter().find(|(k, _)| *k == key).unwrap().1.clone()
@@ -596,7 +233,7 @@ fn the_config_of_nick_init_is_read_with_no_warning() {
     assert_eq!(value(&values, "TDD_ENABLED").as_deref(), Some("true"));
     assert_eq!(value(&values, "JAIL_ENABLED").as_deref(), Some("false"));
     assert_eq!(value(&values, "STACK_DESCRIPTION").as_deref(), Some(""));
-    let (values, warnings) = read(&init_config("https://j/browse/\n"));
+    let (values, warnings) = read(&fixture("nick.conf.jira_url"));
     assert_eq!(warnings, "");
     assert_eq!(
         value(&values, "JIRA_URL").as_deref(),

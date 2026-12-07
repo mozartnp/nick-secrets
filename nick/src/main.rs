@@ -1,16 +1,15 @@
 //! Entry point of `nick`: the command line, the state directory and the database (before the
 //! TUI: an error there is printed on the normal terminal), the cleanup of the agents left by a
 //! dead nick, the panic hook, and the loop of the TUI. Only this file reads the environment
-//! (HOME, XDG_STATE_HOME, NICK_INIT_BIN, EDITOR, COLORTERM, PATH and the test hooks
-//! NICK_TEST_PANIC, NICK_TEST_MASCOT and NICK_TEST_MARQUEE) and asks where the binary is
-//! (`current_exe`, NS-52), but the launcher (NS-81), whose `launcher::Host` takes, once, here, what
-//! the old bin/nick-agent inherited: HOME, CLAUDE_CONFIG_DIR, PLAYWRIGHT_BROWSERS_PATH, TMPDIR and
-//! PATH (`jail::Env`, `jail::Probe`); and the collation of the warnings of an old plan, read from
-//! LC_ALL, LC_COLLATE or LANG by `newlocale` (prompt.rs).
+//! (HOME, XDG_STATE_HOME, EDITOR, COLORTERM, PATH and the test hooks NICK_TEST_PANIC,
+//! NICK_TEST_MASCOT and NICK_TEST_MARQUEE), but the launcher (NS-81), whose `launcher::Host` takes,
+//! once, here, what the old bin/nick-agent inherited: HOME, CLAUDE_CONFIG_DIR,
+//! PLAYWRIGHT_BROWSERS_PATH, TMPDIR and PATH (`jail::Env`, `jail::Probe`); and the collation of the
+//! warnings of an old plan, read from LC_ALL, LC_COLLATE or LANG by `newlocale` (prompt.rs).
 //!
 //! The loop is driven by a channel (finding of NS-29): an input thread reads the terminal
-//! (paused by its gate while bin/nick-init runs), a signal thread turns SIGTERM and SIGHUP into
-//! events, and the threads of each agent send its output, its copies (OSC 52) and its end,
+//! (paused by its gate while the editor of a prompt runs), a signal thread turns SIGTERM and SIGHUP
+//! into events, and the threads of each agent send its output, its copies (OSC 52) and its end,
 //! with the id of the agent (NS-34: several run at once). The main thread blocks on the channel
 //! and redraws only after something changed, at most once a frame; with nothing to draw it
 //! waits on the channel only until the next change of the cat Nick (NS-51: a blink, the
@@ -33,14 +32,12 @@ use nick::app::{Action, AgentTerm, App, Focus, Opening};
 use nick::db::Db;
 use nick::deps::{Deps, JailState};
 use nick::editor::TerminalEditorRunner;
-use nick::init::{self, TerminalInitRunner};
 use nick::keys::TermModes;
 use nick::launch::TerminalAgentLauncher;
 use nick::launcher::{self, Host};
 use nick::marquee::Marquee;
 use nick::mascot::Mascot;
 use nick::paths::{self, DB_FILE_NAME};
-use nick::resources;
 use nick::terminal::{self, InputGate, TerminalGuard};
 use nick::ui;
 use ratatui::layout::Rect;
@@ -100,36 +97,25 @@ fn main() -> ExitCode {
     // The agents whose nick died (even by kill -9) are ended before the TUI; one whose lock
     // another live nick holds stays active (agents.rs). An error here goes to the status bar.
     let agents_dir = agents::agents_dir(&state_dir);
-    // The files of the nick (NS-52): in the prefix of an installation, or in the checkout, by
-    // where this binary is (never by a variable).
-    let exe = std::env::current_exe().ok();
-    let resources = resources::locate(exe.as_deref());
     // The programs of the PATH (NS-52), checked once: a missing one never stops the nick. The
     // jail is also judged by its requirements (NS-75; NS-81: `launcher::jail_requirements`, once,
     // with a time limit): the status bar then says what to install or update, and how.
     let deps = Deps::check(std::env::var_os("PATH").as_deref());
     let jail = JailState::from_requirements(launcher::jail_requirements());
     let cleanup = agents::cleanup(&db, &agents_dir);
-    let init = init::init_path(
-        std::env::var_os("NICK_INIT_BIN").as_deref(),
-        resources.root(),
-    );
-    // What the launcher reads from the environment (NS-81: the jail, the claude folder, the
-    // bin/nick-init of its messages), taken once here.
-    let host = Host::from_process(init.clone());
-    let reader_host = host.clone();
+    // What the launcher reads from the environment (NS-81: the jail, the claude folder), taken
+    // once here.
+    let host = Host::from_process();
     let mut app = App::new(
         db,
         home.filter(|home| !home.is_empty()).map(PathBuf::from),
         std::env::current_dir().ok(),
-        init,
     )
     .with_agents(agents_dir)
-    // The JIRA_URL of each project (NS-53), by the launcher (`launcher::jira_url`, NS-81): the
-    // TUI never reads the config itself.
-    .with_jira_url_reader(Box::new(move |project| {
-        launcher::jira_url(project, &reader_host)
-    }))
+    // The config of each project (NS-53: the JIRA_URL; NS-82: the missing keys and the values of
+    // the config form), by the launcher (`launcher::project_config`): the TUI never reads the
+    // config itself.
+    .with_config_reader(Box::new(launcher::project_config))
     .with_prompt_logs(state_dir.clone())
     .with_deps(deps);
     // The reserved shortcut of the database (NS-34): an invalid one, or an error, falls back
@@ -169,9 +155,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// `--version` alone prints the version and the commit (NS-52); any other argument is refused
-/// with the usage, in the pattern of bin/nick-init (NS-81: the hidden `__bridge` of the old
-/// bin/nick-agent is gone with it). Returns the exit code when the program must end here.
+/// `--version` alone prints the version and the commit (NS-52); any other argument is refused with
+/// the usage, in the pattern of the old bin/nick-init (NS-81: the hidden `__bridge` of the old
+/// bin/nick-agent is gone with it; NS-82: the bin/nick-init too, with no command line in its
+/// place). Returns the exit code when the program must end here.
 fn handle_args(args: &[OsString]) -> Option<ExitCode> {
     match args {
         [] => None,
@@ -219,7 +206,8 @@ fn spawn_input(tx: Sender<LoopEvent>, gate: Arc<InputGate>) {
 }
 
 /// The signal thread: SIGTERM and SIGHUP become events. Not SIGINT: in raw mode Ctrl+C is a
-/// key, and while bin/nick-init runs the init's own handler is its only owner (init.rs).
+/// key, and while the editor of a prompt runs its own handler is its only owner (editor.rs; the
+/// old bin/nick-init too, until the NS-82).
 fn spawn_signals(tx: Sender<LoopEvent>) -> io::Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGHUP])?;
     thread::spawn(move || {
@@ -567,15 +555,6 @@ impl Shell {
         match action {
             Action::None => {}
             Action::Quit => return Ok(true),
-            Action::RunInit { project } => {
-                let init = self.app.init_path().to_path_buf();
-                let mut runner = TerminalInitRunner::new(guard, gate);
-                let outcome = init::InitRunner::run(&mut runner, &init, &project);
-                if let Some(err) = runner.error {
-                    return Err(err);
-                }
-                self.app.after_init(outcome);
-            }
             Action::CheckAgent { project, holder } => {
                 let mut launcher = self.offline_launcher();
                 self.app.check_agent(&project, &holder, &mut launcher);

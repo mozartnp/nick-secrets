@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// The file name of the database inside the state directory.
 pub const DB_FILE_NAME: &str = "nick.db";
@@ -65,24 +65,6 @@ pub fn prompt_logs_dir(state_dir: &Path, name: &str, id: i64) -> PathBuf {
             .collect(),
     };
     state_dir.join("logs").join(format!("{clean}-{id}"))
-}
-
-/// Removes `.` and `..` from an absolute path without touching the disk (the program it names
-/// may be missing, and the message then shows this path). Used for the root of the files of the
-/// nick (resources.rs, NS-52) and the paths under it: bin/nick-init (init.rs; bin/nick-agent too,
-/// until the NS-81).
-pub fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// Replaces every control character with `?`, so a path typed by the operator or a message
@@ -199,18 +181,6 @@ mod tests {
         let file = tmp.path().join("nick");
         std::fs::write(&file, "").unwrap();
         assert!(create_state_dir(&file).is_err());
-    }
-
-    #[test]
-    fn normalize_removes_dot_and_dot_dot_without_touching_the_disk() {
-        assert_eq!(
-            normalize(Path::new("/a/b/../c/./d/../../bin/x")),
-            PathBuf::from("/a/bin/x")
-        );
-        assert_eq!(
-            normalize(Path::new("/nao/existe/../y")),
-            PathBuf::from("/nao/y")
-        );
     }
 
     #[test]

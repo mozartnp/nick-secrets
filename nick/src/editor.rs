@@ -5,11 +5,11 @@
 //! comes back without the final line breaks (`$(cat ...)`). Running it goes through the
 //! `EditorRunner` trait, so the TUI state (app.rs) is tested with a fake one.
 //!
-//! The editor is `$EDITOR`, or nano when it is not set or empty (`${EDITOR:-nano}`), run as one
-//! program, never split at the spaces (as `"$editor" "$tmpfile"`: `EDITOR="code -w"` fails in
-//! both). It is run by bash (`exec "$0" "$1"`), the only program the shell starts with
-//! `Command` (tests/agent.rs checks the sources), which also looks it up in the PATH as the
-//! script does.
+//! The editor is `$EDITOR`, or nano when it is not set or empty (`${EDITOR:-nano}`). Since the
+//! NS-83 its value is the start of a script of sh, as git does (`$EDITOR "$@"`): `EDITOR="code -w"`
+//! is the program code with -w, and a path with spaces needs quotes in the value. sh is the only
+//! program the nick starts with a shell (tests/agent.rs checks the sources); until the NS-83 it
+//! was bash, with the value as one program, never split.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -88,10 +88,10 @@ fn failed(editor: &OsStr, error: String) -> EditorOutcome {
     }
 }
 
-/// Runs `editor` on a temporary file with `text`, on the terminal as it is (inherited), immune
-/// to Ctrl+C and Ctrl+\ (`IgnoreTerminalSignals`), and reads the file back. The temporary file is
-/// always removed (`NamedTempFile`). No "Pressione Enter" on the way back: the editor is
-/// interactive, and the script does not wait either.
+/// Runs `editor` (the start of a script of sh, as in git: NS-83) on a temporary file with `text`,
+/// on the terminal as it is (inherited), immune to Ctrl+C and Ctrl+\ (`IgnoreTerminalSignals`),
+/// and reads the file back. The temporary file is always removed (`NamedTempFile`). No "Pressione
+/// Enter" on the way back: the editor is interactive, and the script does not wait either.
 pub fn run_editor(editor: &OsStr, label: &str, text: &str) -> EditorOutcome {
     let _immune = IgnoreTerminalSignals::new();
     println!(
@@ -106,11 +106,15 @@ pub fn run_editor(editor: &OsStr, label: &str, text: &str) -> EditorOutcome {
     if let Err(err) = file.write_all(text.as_bytes()).and_then(|()| file.flush()) {
         return failed(editor, err.to_string());
     }
-    // `command -v` first: an editor that is not there is told apart from one that exits with an
-    // error. The editor is a single word ("$0"), as in the script.
-    let status = Command::new("bash")
+    // $0 is the editor (sh uses it in its messages); $1 is the file. The value of EDITOR is the
+    // start of the script, as git does (`$EDITOR "$@"`): "code -w" is the program code with -w.
+    // sh exits with 127 for a command that is not there and 126 for one it cannot execute. Its
+    // stderr is not redirected: it would hide the errors of the editor itself (NS-83, D3).
+    let mut script = OsString::from(editor);
+    script.push(" \"$@\"");
+    let status = Command::new("sh")
         .arg("-c")
-        .arg("command -v -- \"$0\" > /dev/null || exit 127; exec \"$0\" \"$1\"")
+        .arg(script)
         .arg(editor)
         .arg(file.path())
         .status();
@@ -149,14 +153,14 @@ mod tests {
         assert_eq!(editor_of(None), "nano");
         assert_eq!(editor_of(Some(OsStr::new(""))), "nano");
         assert_eq!(editor_of(Some(OsStr::new("vim"))), "vim");
-        // Never split: "code -w" is one program, as in the script.
+        // Never split here: sh splits it, as git does (NS-83).
         assert_eq!(editor_of(Some(OsStr::new("code -w"))), "code -w");
     }
 
     /// A fake editor: a script that runs `body` with the file in $1.
     fn fake(dir: &std::path::Path, name: &str, body: &str) -> OsString {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path.into_os_string()
     }
@@ -219,10 +223,24 @@ mod tests {
                 error: "comando não encontrado".into()
             }
         );
-        // "code -w" is looked up as one program, and is not there.
+        // NS-83 (D1): a program with an argument that is not there; the editor of the message is
+        // the whole value of EDITOR.
+        let mut missing_with_argument = missing.clone();
+        missing_with_argument.push(" -w");
+        assert_eq!(
+            run_editor(&missing_with_argument, "D", ""),
+            EditorOutcome::Failed {
+                editor: missing_with_argument.to_string_lossy().into_owned(),
+                error: "comando não encontrado".into()
+            }
+        );
+        // A file that cannot be executed.
+        let not_executable = tmp.path().join("sem-permissao");
+        fs::write(&not_executable, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            run_editor(OsStr::new("code -w"), "D", ""),
-            EditorOutcome::Failed { error, .. } if error == "comando não encontrado"
+            run_editor(not_executable.as_os_str(), "D", ""),
+            EditorOutcome::Failed { error, .. } if error == "não dá para executá-lo"
         ));
         let exits = fake(tmp.path(), "ed", "exit 3");
         assert!(matches!(
@@ -234,5 +252,57 @@ mod tests {
             run_editor(&latin1, "D", ""),
             EditorOutcome::Failed { error, .. } if error == "o texto não é UTF-8"
         ));
+    }
+
+    /// A fake editor that writes each of its arguments in a line of `log` and `text` in the
+    /// file, its last argument.
+    fn logging_fake(dir: &std::path::Path, log: &std::path::Path, text: &str) -> OsString {
+        fake(
+            dir,
+            "ed",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nprintf '{text}' > \"$last\"",
+                log.display()
+            ),
+        )
+    }
+
+    /// NS-83 (A1, D1): the value of EDITOR is the start of a script of sh, as in git: its
+    /// arguments come before the file.
+    #[test]
+    fn an_editor_with_arguments_gets_them_before_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args");
+        let mut editor = logging_fake(tmp.path(), &log, "com argumentos\\n");
+        editor.push(" --wait -n");
+        assert_eq!(
+            run_editor(&editor, "D", ""),
+            EditorOutcome::Text("com argumentos".into())
+        );
+        let args = fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args.len(), 3, "{args:?}");
+        assert_eq!(&args[..2], ["--wait", "-n"]);
+        assert!(
+            args[2].starts_with(&std::env::temp_dir().to_string_lossy().into_owned()),
+            "the temporary file: {args:?}"
+        );
+    }
+
+    /// NS-83 (A1): the arguments follow the quotes of sh, as in git.
+    #[test]
+    fn the_arguments_follow_the_quotes_of_sh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args");
+        let mut editor = logging_fake(tmp.path(), &log, "x");
+        editor.push(" -c 'a b'");
+        assert_eq!(
+            run_editor(&editor, "D", ""),
+            EditorOutcome::Text("x".into())
+        );
+        let args = fs::read_to_string(&log).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(&args[..2], ["-c", "a b"]);
+        assert_eq!(args.len(), 3, "{args:?}");
     }
 }

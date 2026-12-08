@@ -13,8 +13,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 failures=0
 
-# shellcheck source=SCRIPTDIR/../lib/tests/assert.sh
-source "$REPO_ROOT/lib/tests/assert.sh"
+# shellcheck source=SCRIPTDIR/assert.sh
+source "$REPO_ROOT/tests/assert.sh"
 
 # git_isolated <args>: git sem a configuração global e a de sistema da máquina (um
 # core.excludesFile que ignore .nick/ faria os testes de .gitignore passarem ou falharem à toa).

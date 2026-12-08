@@ -60,10 +60,9 @@ onde ele é aberto não muda nada. As teclas de cada item da árvore aparecem no
 - **Logs dos prompts:** os prompts que o nick monta ficam em
   `$XDG_STATE_HOME/nick/logs/<projeto>-<id>/` (ou `~/.local/state/nick/logs/...`), uma pasta por
   projeto.
-- **Instalação e repositório:** o `nick` instalado pelo `make install` leva junto os arquivos de
-  que precisa e não depende mais da pasta do repositório (pode movê-la ou apagá-la; para
-  atualizar ou desinstalar, um clone novo serve, veja o [INSTALL.md](INSTALL.md)). Rodado de
-  dentro do repositório (`cargo run`), ele usa os arquivos do próprio repositório.
+- **Instalação e repositório:** o `nick` instalado pelo `make install` é um programa só, com tudo
+  de que precisa embutido, e não depende da pasta do repositório (pode movê-la ou apagá-la; para
+  atualizar ou desinstalar, um clone novo serve, veja o [INSTALL.md](INSTALL.md)).
 
 ## Módulos
 
@@ -80,7 +79,9 @@ vão embutidos no programa quando ele é compilado. Depois de editar um template
 #### Requisitos
 
 Os mesmos do nick (veja o [INSTALL.md](INSTALL.md)): o [`claude`](https://claude.ai/code) no
-PATH e um editor de texto no `$EDITOR` (fallback: `nano`). Opcional, só para rodar
+PATH e um editor de texto no `$EDITOR` (fallback: `nano`). Como no git, o `$EDITOR` aceita
+argumentos (ex: `EDITOR="code -w"`); um caminho com espaço vai entre aspas dentro do valor
+(ex: `EDITOR="'/opt/Meu Editor/ed'"`). Opcional, só para rodar
 o agente dentro do sandbox (`JAIL_ENABLED="true"`): ai-jail e, no Linux, bubblewrap — veja a
 seção [Requisitos da jail (opcional)](INSTALL.md#requisitos-da-jail-opcional) do INSTALL.md.
 

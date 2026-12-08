@@ -1724,17 +1724,19 @@ fn without_test_modules(source: &str) -> String {
     out
 }
 
-/// The only program the nick runs with bash, one call (NS-81, plan 3.9): the editor of the prompt
-/// (editor.rs, until the R7). Until the NS-82 (R6) bin/nick-init was the other one (init.rs, gone
-/// with it). A second call is a violation.
-const BASH_RUNS: [&str; 1] = ["editor.rs"];
+/// The only program the nick runs with a shell, one call: the editor of the prompt (editor.rs),
+/// by `sh -c`, as git does (NS-83). Until the NS-82 (R6) bin/nick-init was run by bash too
+/// (init.rs, gone with it), and until the NS-83 (R7) the editor was run by bash. A second call of
+/// sh is a violation, and so is any call of bash.
+const SHELL_RUNS: [&str; 1] = ["editor.rs"];
 
 /// What a file of src/ (its path under src/, `file`, and its production code, `code`) does
 /// against the rule of the NS-81 (plan 3.9): only src/launcher/ builds the command of an agent,
 /// with a single `CommandBuilder::new`, of the program of the prepared command
-/// (`command.program`: never named in the code, and with no default); no `Command::new`/`CommandBuilder::new` of claude or ai-jail; no `bash` but the two of
-/// `BASH_RUNS`; no other `Command::new` (src/jail/ has its own rule, `jail_launch_violations`) and
-/// no `.exec(`. Returns (the `CommandBuilder::new`, the `Command::new("bash")`, the violations).
+/// (`command.program`: never named in the code, and with no default); no `Command::new`/`CommandBuilder::new` of claude or ai-jail; no `sh` but the one of
+/// `SHELL_RUNS` and no `bash` at all (NS-83); no other `Command::new` (src/jail/ has its own rule,
+/// `jail_launch_violations`) and no `.exec(`. Returns (the `CommandBuilder::new`, the
+/// `Command::new("sh")`, the violations).
 fn agent_command_violations(file: &str, code: &str) -> (usize, usize, Vec<String>) {
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let mut violations = Vec::new();
@@ -1749,12 +1751,12 @@ fn agent_command_violations(file: &str, code: &str) -> (usize, usize, Vec<String
             violations.push("a CommandBuilder::new not of the prepared argv".to_string());
         }
     }
-    let mut bash = 0;
+    let mut sh = 0;
     let runs = compact.replace("CommandBuilder::new(", "");
     for (at, _) in runs.match_indices("Command::new(") {
         let arg = &runs[at + "Command::new(".len()..];
-        if arg.starts_with("\"bash\"") && BASH_RUNS.contains(&file) {
-            bash += 1;
+        if arg.starts_with("\"sh\"") && SHELL_RUNS.contains(&file) {
+            sh += 1;
         } else {
             violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
         }
@@ -1762,7 +1764,7 @@ fn agent_command_violations(file: &str, code: &str) -> (usize, usize, Vec<String
     if compact.contains(".exec(") {
         violations.push(".exec(".to_string());
     }
-    (builders.len(), bash, violations)
+    (builders.len(), sh, violations)
 }
 
 /// The flags of claude (NS-81, plan 3.9): as literals, only in src/claude/ (`claude::args`).
@@ -1815,7 +1817,7 @@ fn uncommented(source: &str) -> String {
 
 #[test]
 fn only_the_launcher_runs_the_command_of_an_agent() {
-    let (mut builders, mut bash) = (0, Vec::new());
+    let (mut builders, mut sh) = (0, Vec::new());
     for (name, source) in sources() {
         let file = src_file(&name);
         let code = production(&without_test_modules(&source));
@@ -1827,7 +1829,7 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
             agent_command_violations(file, &code)
         };
         builders += count;
-        bash.extend(std::iter::repeat_n(file.to_string(), runs));
+        sh.extend(std::iter::repeat_n(file.to_string(), runs));
         assert_eq!(violations, Vec::<String>::new(), "{name}");
         if !in_claude(&name) {
             assert_eq!(claude_flag_violations(&code), Vec::<&str>::new(), "{name}");
@@ -1847,8 +1849,8 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
         );
     }
     assert_eq!(builders, 1, "a single CommandBuilder::new in src/");
-    bash.sort();
-    assert_eq!(bash, ["editor.rs"], "the one run of bash");
+    sh.sort();
+    assert_eq!(sh, ["editor.rs"], "the one run of sh");
 }
 
 /// The positive controls of the rules above: each one sees what it forbids, and only where it
@@ -1885,16 +1887,23 @@ fn the_rules_of_the_launcher_see_what_they_forbid() {
             "{file}: {bad}"
         );
     }
-    // The run of bash, only in its file; init.rs (NS-82) is no exception anymore.
+    // The run of sh, only in its file; bash is no exception anywhere (NS-83), not even in the
+    // file of the run of sh.
     assert!(
-        !agent_command_violations("init.rs", "Command::new(\"bash\").arg(x);")
+        !agent_command_violations("docs.rs", "Command::new(\"sh\").arg(x);")
             .2
             .is_empty()
     );
-    for file in BASH_RUNS {
+    for file in SHELL_RUNS {
         assert_eq!(
-            agent_command_violations(file, "Command::new(\"bash\").arg(x);"),
+            agent_command_violations(file, "Command::new(\"sh\").arg(x);"),
             (0, 1, Vec::new())
+        );
+        assert!(
+            !agent_command_violations(file, "Command::new(\"bash\").arg(x);")
+                .2
+                .is_empty(),
+            "{file}: bash"
         );
     }
     // A test module is cut, not production code with test in its name.

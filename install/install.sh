@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 #
 # install.sh: the local installer of the nick (NS-52), called by make install and make uninstall
-# (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and, in
-# $PREFIX/share/nick/ (the same tree as the checkout), the files of bin/ and lib/ other than their
-# tests: none since the NS-82, when bin/nick-init and lib/config/ went into the binary, so
-# share/nick/ holds only the manifest. The prompt templates are in the binary (NS-78, nick/src/prompt.rs):
-# nothing of auto_scrum/ is installed; so is the launcher of the agents (NS-81, nick/src/launcher/):
-# bin/nick-agent is gone. The manifest is $PREFIX/share/nick/.nick-install, beside the binary
-# (until the NS-82 the nick also found its files by it, nick/src/resources.rs). The default
-# prefix is $HOME/.local: no sudo, no password. The uninstall removes only what the manifest lists
-# (never rm -r) and never touches the state directory (the database, the agents and the logs). Its
-# suite is install/tests/test_install.sh.
+# (the Makefile only calls it). It installs the binary in $PREFIX/bin/nick and its manifest,
+# $PREFIX/share/nick/.nick-install, and nothing else: since the NS-83 nothing of the checkout is
+# copied, because everything the nick needs is in the binary (the prompt templates since the NS-78,
+# the rules of claude since the NS-79, the jail since the NS-80, the launcher since the NS-81 and
+# the config since the NS-82). Until then share/nick/ held files of bin/, lib/ and auto_scrum/.
+# The manifest stays in share/nick/ because it is by it that the uninstall knows an installation,
+# old ones included: removing what an older manifest lists (bin/nick-agent, bin/nick-init, lib/,
+# auto_scrum/) is what cleans an installation of before. The default prefix is $HOME/.local: no
+# sudo, no password. The uninstall removes only what the manifest lists (never rm -r) and never
+# touches the state directory (the database, the agents and the logs). Its suite is
+# install/tests/test_install.sh.
 #
 #   install.sh install [--prefix <dir>] [--binary <file>]
 #   install.sh uninstall [--prefix <dir>]
@@ -29,33 +30,6 @@ usage() {
 die() {
   echo "$1" >&2
   exit 1
-}
-
-# share_files: the files of the checkout that go to share/nick/, relative to the root, one per
-# line: every regular file directly in bin/ (not bin/tests/) and in each lib/<dir>/ but
-# lib/tests/. A rule, not a list: a new lib goes in by itself. Nothing of auto_scrum/ goes in: the
-# old command-line script of the auto_scrum, which ran from the checkout, was removed in the NS-75,
-# and auto_scrum/prompt.sh and the templates, which went in until the NS-78, left (the prompt is
-# built by the binary, with the templates embedded); a reinstall over an older one removes them
-# (remove_installed, by its manifest).
-share_files() {
-  local file dir
-  for file in "$ROOT_DIR"/bin/*; do
-    if [ -f "$file" ]; then
-      echo "bin/${file##*/}"
-    fi
-  done
-  for dir in "$ROOT_DIR"/lib/*/; do
-    dir="${dir%/}"
-    if [ "${dir##*/}" = "tests" ]; then
-      continue
-    fi
-    for file in "$dir"/*; do
-      if [ -f "$file" ]; then
-        echo "lib/${dir##*/}/${file##*/}"
-      fi
-    done
-  done
 }
 
 # state_dir: where the nick keeps its database and logs, as the nick computes it
@@ -179,7 +153,7 @@ path_hint() {
 }
 
 do_install() {
-  local prefix="$1" binary="$2" version share file mode files=()
+  local prefix="$1" binary="$2" version share
   if [ -z "$binary" ]; then
     binary="$(build_binary)"
   fi
@@ -201,28 +175,16 @@ do_install() {
   if [ -f "$share/$MARKER_NAME" ]; then
     remove_installed "$prefix" 1
   fi
-  mapfile -t files < <(share_files)
-  # NS-82: with bin/nick-init and lib/config/ gone there may be no file to copy, and share/nick/
-  # holds only the manifest; it is made here, not by the install -D of a file.
+  # NS-83: share/nick/ holds only the manifest (nothing of the checkout is copied).
   mkdir -p "$share"
-  for file in "${files[@]}"; do
-    mode=0644
-    case "$file" in
-      bin/*) mode=0755 ;;
-    esac
-    install -D -m "$mode" "$ROOT_DIR/$file" "$share/$file"
-  done
   {
     echo "# $version"
     echo "bin/nick"
     echo "share/nick/$MARKER_NAME"
-    for file in "${files[@]}"; do
-      echo "share/nick/$file"
-    done
   } > "$share/$MARKER_NAME.tmp"
   install -m 0644 "$share/$MARKER_NAME.tmp" "$share/$MARKER_NAME"
   rm -f "$share/$MARKER_NAME.tmp"
-  # The binary last: it never exists without its files.
+  # The binary last: it never exists without its manifest.
   install -D -m 0755 "$binary" "$prefix/bin/nick"
   echo "nick instalado: $prefix/bin/nick ($version)."
   path_hint "$prefix/bin"

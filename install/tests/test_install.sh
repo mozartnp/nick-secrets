@@ -19,8 +19,8 @@ failures=0
 TEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 
-# shellcheck source=SCRIPTDIR/../../lib/tests/assert.sh
-source "$ROOT_DIR/lib/tests/assert.sh"
+# shellcheck source=SCRIPTDIR/../../tests/assert.sh
+source "$ROOT_DIR/tests/assert.sh"
 
 BASH_BIN="$(command -v bash)"
 FAKE_VERSION="nick 9.9.9 (commit abc1234)"
@@ -113,27 +113,61 @@ run_install() {
   echo "$rc" > "$case_dir/rc"
 }
 
-# expected_tree: a lista esperada dos arquivos instalados (relativos ao prefixo), gerada do
-# checkout pela regra do plano (escrita aqui, não lida do script): o binário, o manifesto, todo
-# arquivo regular direto em bin/ e em cada lib/<dir>/ menos lib/tests/. Nada do auto_scrum/ (NS-78:
-# o prompt é montado pelo binário, com os templates embutidos; até lá iam o auto_scrum/prompt.sh e
-# os auto_scrum/templates/*.md).
+# expected_tree: a lista esperada dos arquivos instalados (relativos ao prefixo): só o binário e o
+# manifesto (NS-83: nada do checkout é copiado; tudo está no binário). Até o NS-82 era uma regra
+# sobre o checkout (todo arquivo direto em bin/ e em cada lib/<dir>/ menos lib/tests/), que desde o
+# NS-82 já não achava nenhum arquivo; até o NS-78 iam também o auto_scrum/prompt.sh e os templates.
 expected_tree() {
-  local file dir
+  printf '%s\n' "bin/nick" "share/nick/.nick-install"
+}
+
+# PRE_EPIC_FILES: o que uma instalação da main de antes do épico NS-76 (commit db746be, antes do
+# NS-77) tinha no share/nick/, além do manifesto: a regra share_files daquele install.sh sobre a
+# árvore conferida com git ls-tree -r --name-only db746be -- bin lib auto_scrum (sem os tests/).
+# Escrita aqui, literal: o teste não depende do histórico do git.
+PRE_EPIC_FILES=(
+  bin/nick-agent
+  bin/nick-init
+  lib/claude/claude.sh
+  lib/claude/permissions.json
+  lib/config/config.sh
+  lib/config/keys.sh
+  lib/jail/allow_hosts.txt
+  lib/jail/jail.sh
+  auto_scrum/prompt.sh
+  auto_scrum/templates/development.md
+  auto_scrum/templates/po.md
+  auto_scrum/templates/po_discussion.md
+  auto_scrum/templates/po_jira.md
+  auto_scrum/templates/po_sentry.md
+  auto_scrum/templates/review.md
+  auto_scrum/templates/tech_leader.md
+  auto_scrum/templates/tech_leader_jira.md
+)
+
+# pre_epic_install <prefix>: monta à mão, em <prefix>, uma instalação de antes do épico: o binário
+# (o nick falso), os PRE_EPIC_FILES (os de bin/ com 0755, como o install.sh de então) e o manifesto
+# daquela versão, que lista todos eles.
+pre_epic_install() {
+  local prefix="$1" file mode
+  install -D -m 0755 "$FAKE_NICK" "$prefix/bin/nick"
+  for file in "${PRE_EPIC_FILES[@]}"; do
+    mode=0644
+    case "$file" in
+      bin/*) mode=0755 ;;
+    esac
+    mkdir -p "$(dirname "$prefix/share/nick/$file")"
+    echo "velho" > "$prefix/share/nick/$file"
+    chmod "$mode" "$prefix/share/nick/$file"
+  done
   {
+    echo "# nick 0.1.0 (commit db746be)"
     echo "bin/nick"
     echo "share/nick/.nick-install"
-    for file in "$ROOT_DIR"/bin/*; do
-      [ -f "$file" ] && echo "share/nick/bin/${file##*/}"
+    for file in "${PRE_EPIC_FILES[@]}"; do
+      echo "share/nick/$file"
     done
-    for dir in "$ROOT_DIR"/lib/*/; do
-      dir="${dir%/}"
-      [ "${dir##*/}" = "tests" ] && continue
-      for file in "$dir"/*; do
-        [ -f "$file" ] && echo "share/nick/lib/${dir##*/}/${file##*/}"
-      done
-    done
-  } | LC_ALL=C sort
+  } > "$prefix/share/nick/.nick-install"
 }
 
 # tree_of <prefix>: todo arquivo (e link) sob <prefix>, relativo a ele, ordenado.
@@ -153,27 +187,19 @@ run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
 assert_eq "0" "$(file_of "$case_dir/rc")" "install --binary: sai com 0 (o PATH mínimo basta)"
 assert_eq "" "$(file_of "$case_dir/err")" "install --binary: nada no stderr"
 expected="$(expected_tree)"
-assert_eq "$expected" "$(tree_of "$prefix")" "install: a árvore instalada é exatamente a da regra"
-assert_eq "bin/nick
-share/nick/.nick-install" "$expected" "NS-82: a regra do teste dá só o binário e o manifesto (o bin/nick-init e a lib/config/ saíram; bin/ e lib/ só têm testes)"
-assert_not_contains "$expected" "nick-init" "a regra do teste não tem o bin/nick-init (NS-82: a configuração é criada pelo binário)"
-assert_not_contains "$expected" "nick-agent" "a regra do teste não tem o bin/nick-agent (NS-81: o launcher está no binário)"
-assert_not_contains "$expected" "bridge.sh" "a regra do teste não tem a lib/config/bridge.sh (NS-81: a ponte saiu)"
-assert_not_contains "$expected" "lib/config" "a regra do teste não tem a lib/config/ (NS-82: o registro e o leitor estão no binário)"
-assert_not_contains "$expected" "lib/jail" "a regra do teste não tem a lib/jail/ (NS-80: a jail está no binário)"
-assert_not_contains "$expected" "tests" "a regra do teste não leva testes"
-assert_not_contains "$expected" "auto_scrum/logs" "a regra do teste não leva o auto_scrum/logs (NS-75: a pasta saiu; os logs ficam no estado do nick)"
+assert_eq "$expected" "$(tree_of "$prefix")" "install: a árvore instalada é só o binário e o manifesto (NS-83)"
+assert_eq "bin
+share" "$(ls -A "$prefix")" "install: o prefixo só tem bin/ e share/"
+assert_eq "nick" "$(ls -A "$prefix/bin")" "install: o bin/ só tem o nick"
+assert_eq "nick" "$(ls -A "$prefix/share")" "install: o share/ só tem o nick/"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "NS-83: o share/nick/ só tem o manifesto (nada do checkout é copiado)"
 assert_eq "755" "$(mode_of "$prefix/bin/nick")" "bin/nick com 0755"
-assert_not_exists "$prefix/share/nick/bin/nick-agent" "NS-81: nada do bin/nick-agent no share/nick/ (o launcher está no binário)"
-assert_not_exists "$prefix/share/nick/lib/config/bridge.sh" "NS-81: nada da lib/config/bridge.sh no share/nick/ (a ponte saiu)"
-assert_not_exists "$prefix/share/nick/bin" "NS-82: nenhuma pasta bin/ no share/nick/ (nada a copiar)"
-assert_not_exists "$prefix/share/nick/lib" "NS-82: nenhuma pasta lib/ no share/nick/ (nada a copiar)"
-assert_not_exists "$prefix/share/nick/auto_scrum" "NS-78: nada do auto_scrum/ no share/nick/ (os templates estão no binário)"
-assert_not_exists "$prefix/share/nick/lib/claude" "NS-79: nada da lib/claude/ no share/nick/ (as regras estão no binário)"
 assert_eq "644" "$(mode_of "$prefix/share/nick/.nick-install")" "manifesto com 0644"
 assert_eq "true" "$(cmp -s "$FAKE_NICK" "$prefix/bin/nick" && echo true || echo false)" "bin/nick é o binário dado"
 manifest="$(file_of "$prefix/share/nick/.nick-install")"
-assert_eq "# $FAKE_VERSION" "$(head -n 1 <<< "$manifest")" "manifesto: a 1ª linha é a versão do binário"
+assert_eq "# $FAKE_VERSION
+bin/nick
+share/nick/.nick-install" "$manifest" "manifesto: exatamente 3 linhas, a versão do binário, o bin/nick e o próprio manifesto"
 assert_eq "$expected" "$(tail -n +2 <<< "$manifest" | LC_ALL=C sort)" "manifesto: lista tudo que foi instalado"
 assert_contains "$(file_of "$case_dir/out")" "$prefix/bin/nick" "install: diz onde instalou"
 
@@ -249,7 +275,8 @@ assert_eq "true" "$(cmp -s "$case_dir/target/release/nick" "$case_dir/p/bin/nick
 case_dir="$TEST_TMP/cargo_default_target"
 fake_root="$case_dir/repo"
 mkdir -p "$fake_root/nick"
-cp -r "$ROOT_DIR/install" "$ROOT_DIR/bin" "$ROOT_DIR/lib" "$fake_root/"
+# NS-83: só o install/ (o install.sh não lê mais nada do checkout além do nick/ do cargo).
+cp -r "$ROOT_DIR/install" "$fake_root/"
 mkdir -p "$case_dir/cwd" "$case_dir/home"
 rc=0
 (cd "$case_dir/cwd" && env -u CARGO_TARGET_DIR HOME="$case_dir/home" \
@@ -259,6 +286,7 @@ rc=0
 assert_eq "0" "$rc" "sem CARGO_TARGET_DIR: sai com 0"
 assert_exists "$fake_root/nick/target/release/nick" "sem CARGO_TARGET_DIR: o cargo falso gravou em <raiz>/nick/target"
 assert_eq "true" "$(cmp -s "$fake_root/nick/target/release/nick" "$case_dir/p/bin/nick" && echo true || echo false)" "sem CARGO_TARGET_DIR: instala <raiz>/nick/target/release/nick"
+assert_eq "$(expected_tree)" "$(tree_of "$case_dir/p")" "NS-83: um checkout só com o install/ e o nick/ instala a mesma árvore"
 
 case_dir="$TEST_TMP/no_cargo"
 run_install "$case_dir" install --prefix "$case_dir/p"
@@ -400,7 +428,7 @@ echo "share/nick/lib/config/velho.sh" >> "$prefix/share/nick/.nick-install"
 run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
 assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar: sai com 0"
 assert_not_exists "$prefix/share/nick/lib/config/velho.sh" "reinstalar: o arquivo só do manifesto antigo saiu"
-assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar: a árvore é a da regra"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar: a árvore é só o binário e o manifesto"
 assert_not_contains "$(file_of "$case_dir/out")" "Mantive" "reinstalar: sem aviso de diretório mantido"
 
 echo "== install por cima de uma instalação de antes do NS-78: o auto_scrum/ sai do share/nick/ =="
@@ -421,7 +449,8 @@ run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
 assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da antiga: sai com 0"
 assert_not_exists "$prefix/share/nick/auto_scrum/prompt.sh" "reinstalar por cima da antiga: o prompt.sh saiu"
 assert_not_exists "$prefix/share/nick/auto_scrum" "reinstalar por cima da antiga: a pasta auto_scrum/ saiu (vazia)"
-assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga: a árvore é a da regra"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga: a árvore é só o binário e o manifesto"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "reinstalar por cima da antiga: tudo do share/nick/ antigo saiu, menos o manifesto novo"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "auto_scrum" "reinstalar por cima da antiga: o manifesto novo não lista o auto_scrum/"
 
 echo "== install por cima de uma instalação de antes do NS-79: a lib/claude/ sai do share/nick/ =="
@@ -440,7 +469,8 @@ run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
 assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da antiga (NS-79): sai com 0"
 assert_not_exists "$prefix/share/nick/lib/claude/claude.sh" "reinstalar por cima da antiga (NS-79): o claude.sh saiu"
 assert_not_exists "$prefix/share/nick/lib/claude" "reinstalar por cima da antiga (NS-79): a pasta lib/claude/ saiu (vazia)"
-assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-79): a árvore é a da regra"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-79): a árvore é só o binário e o manifesto"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "reinstalar por cima da antiga (NS-79): tudo do share/nick/ antigo saiu, menos o manifesto novo"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "lib/claude" "reinstalar por cima da antiga (NS-79): o manifesto novo não lista a lib/claude/"
 # NS-80: o mesmo para a lib/jail/ (a jail foi para o binário, nick/src/jail/): uma instalação de
 # antes, com a lib/jail/jail.sh e o allow_hosts.txt no manifesto, perde os dois e a pasta.
@@ -459,7 +489,8 @@ assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da antiga (NS-80)
 assert_not_exists "$prefix/share/nick/lib/jail/jail.sh" "reinstalar por cima da antiga (NS-80): o jail.sh saiu"
 assert_not_exists "$prefix/share/nick/lib/jail/allow_hosts.txt" "reinstalar por cima da antiga (NS-80): o allow_hosts.txt saiu"
 assert_not_exists "$prefix/share/nick/lib/jail" "reinstalar por cima da antiga (NS-80): a pasta lib/jail/ saiu (vazia)"
-assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-80): a árvore é a da regra"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-80): a árvore é só o binário e o manifesto"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "reinstalar por cima da antiga (NS-80): tudo do share/nick/ antigo saiu, menos o manifesto novo"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "lib/jail" "reinstalar por cima da antiga (NS-80): o manifesto novo não lista a lib/jail/"
 
 # NS-81: o mesmo para o bin/nick-agent e a lib/config/bridge.sh (o launcher foi para o binário,
@@ -481,7 +512,8 @@ assert_not_exists "$prefix/share/nick/bin/nick-agent" "reinstalar por cima da an
 assert_not_exists "$prefix/share/nick/lib/config/bridge.sh" "reinstalar por cima da antiga (NS-81): a bridge.sh saiu"
 assert_not_exists "$prefix/share/nick/bin" "reinstalar por cima da antiga (NS-81): a pasta bin/ saiu (vazia, NS-82)"
 assert_not_exists "$prefix/share/nick/lib" "reinstalar por cima da antiga (NS-81): a pasta lib/ saiu (vazia, NS-82)"
-assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-81): a árvore é a da regra"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-81): a árvore é só o binário e o manifesto"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "reinstalar por cima da antiga (NS-81): tudo do share/nick/ antigo saiu, menos o manifesto novo"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "nick-agent" "reinstalar por cima da antiga (NS-81): o manifesto novo não lista o bin/nick-agent"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "bridge.sh" "reinstalar por cima da antiga (NS-81): o manifesto novo não lista a bridge.sh"
 
@@ -503,10 +535,59 @@ run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
 assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da antiga (NS-82): sai com 0"
 assert_not_exists "$prefix/share/nick/bin" "reinstalar por cima da antiga (NS-82): o bin/nick-init e a pasta bin/ saíram"
 assert_not_exists "$prefix/share/nick/lib" "reinstalar por cima da antiga (NS-82): a lib/config/ e a pasta lib/ saíram"
-assert_eq "share/nick/.nick-install" "$(cd "$prefix" && find share/nick -mindepth 1 | LC_ALL=C sort)" "reinstalar por cima da antiga (NS-82): o share/nick/ fica só com o manifesto"
-assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-82): a árvore é a da regra"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da antiga (NS-82): a árvore é só o binário e o manifesto"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "reinstalar por cima da antiga (NS-82): tudo do share/nick/ antigo saiu, menos o manifesto novo"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "nick-init" "reinstalar por cima da antiga (NS-82): o manifesto novo não lista o bin/nick-init"
 assert_not_contains "$(file_of "$prefix/share/nick/.nick-install")" "lib/config" "reinstalar por cima da antiga (NS-82): o manifesto novo não lista a lib/config/"
+
+echo "== uninstall de uma instalação de antes do épico (db746be): tudo sai =="
+# NS-83: o make uninstall (não só a reinstalação) limpa uma instalação feita antes do NS-77, com o
+# bin/nick-agent, o bin/nick-init, a lib/ inteira e o auto_scrum/ no share/nick/, pelo manifesto dela.
+case_dir="$TEST_TMP/uninstall_pre_epic"
+prefix="$case_dir/p"
+state="$case_dir/state/nick"
+mkdir -p "$state/logs/proj-1"
+echo "banco" > "$state/nick.db"
+echo "log" > "$state/logs/proj-1/po_1.md"
+state_before="$(cd "$state" && find . -type f -exec cat {} + ; find . | LC_ALL=C sort)"
+pre_epic_install "$prefix"
+assert_eq "$((${#PRE_EPIC_FILES[@]} + 2))" "$(tree_of "$prefix" | wc -l)" "guarda: a instalação antiga tem o binário, o manifesto e os ${#PRE_EPIC_FILES[@]} arquivos"
+assert_exists "$prefix/share/nick/bin/nick-agent" "guarda: a instalação antiga tem o bin/nick-agent"
+assert_exists "$prefix/share/nick/lib/config/config.sh" "guarda: a instalação antiga tem a lib/config/config.sh"
+assert_exists "$prefix/share/nick/auto_scrum/templates/po.md" "guarda: a instalação antiga tem os templates"
+run_install "$case_dir" uninstall --prefix "$prefix"
+assert_eq "0" "$(file_of "$case_dir/rc")" "uninstall da antiga: sai com 0"
+assert_eq "nick desinstalado de $prefix. O banco e os logs em $state foram mantidos." "$(file_of "$case_dir/out")" "uninstall da antiga: a mensagem de hoje"
+assert_eq "" "$(file_of "$case_dir/err")" "uninstall da antiga: nada no stderr"
+assert_not_exists "$prefix/bin/nick" "uninstall da antiga: o binário saiu"
+assert_not_exists "$prefix/share/nick" "uninstall da antiga: o share/nick/ saiu inteiro"
+assert_eq "$state_before" "$(cd "$state" && find . -type f -exec cat {} + ; find . | LC_ALL=C sort)" "uninstall da antiga: o state dir continua igual"
+
+echo "== install por cima de uma instalação de antes do épico (db746be): só a árvore nova fica =="
+case_dir="$TEST_TMP/reinstall_pre_epic"
+prefix="$case_dir/p"
+pre_epic_install "$prefix"
+run_install "$case_dir" install --prefix "$prefix" --binary "$FAKE_NICK"
+assert_eq "0" "$(file_of "$case_dir/rc")" "reinstalar por cima da de antes do épico: sai com 0"
+assert_eq "$(expected_tree)" "$(tree_of "$prefix")" "reinstalar por cima da de antes do épico: a árvore é só o binário e o manifesto"
+assert_eq ".nick-install" "$(ls -A "$prefix/share/nick")" "reinstalar por cima da de antes do épico: só o manifesto novo no share/nick/"
+assert_not_contains "$(file_of "$case_dir/out")" "Mantive" "reinstalar por cima da de antes do épico: sem aviso de diretório mantido"
+
+echo "== uninstall de uma instalação de antes do épico com um arquivo alheio em lib/ =="
+case_dir="$TEST_TMP/uninstall_pre_epic_extra"
+prefix="$case_dir/p"
+pre_epic_install "$prefix"
+echo "meu" > "$prefix/share/nick/lib/meu-arquivo"
+run_install "$case_dir" uninstall --prefix "$prefix"
+assert_eq "0" "$(file_of "$case_dir/rc")" "antiga com arquivo alheio: sai com 0"
+assert_exists "$prefix/share/nick/lib/meu-arquivo" "antiga com arquivo alheio: o arquivo alheio fica"
+assert_contains "$(file_of "$case_dir/out")" "Mantive $prefix/share/nick/lib: tem arquivos que não foram instalados pelo nick." "antiga com arquivo alheio: o aviso do diretório mantido"
+assert_eq "lib" "$(ls -A "$prefix/share/nick")" "antiga com arquivo alheio: o bin/ e o auto_scrum/ saíram, e o manifesto também"
+assert_eq "meu-arquivo" "$(ls -A "$prefix/share/nick/lib")" "antiga com arquivo alheio: só o alheio em lib/ (claude/, config/ e jail/ saíram)"
+assert_not_exists "$prefix/bin/nick" "antiga com arquivo alheio: o binário saiu"
+
+echo "== estrutural: o install.sh não copia nada do checkout =="
+assert_eq "" "$(code_lines "$INSTALL_SH" | grep -E 'share_files|ROOT_DIR"?/(bin|lib)' || true)" "NS-83: o install.sh não tem share_files nem lê bin/ ou lib/ do checkout"
 
 echo "== nunca chama o sudo =="
 assert_not_exists "$SUDO_MARKER" "o sudo falso nunca foi chamado em nenhum caso"

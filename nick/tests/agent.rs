@@ -14,7 +14,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use common::menu::{TYPE_LABELS, choose_type, open_menu};
+use common::menu::{TYPE_LABELS, choose_engine, choose_type, open_menu};
 use common::{
     DOWN, ENTER, ESC, KITTY_OFF, KITTY_ON, Keyboard, LEFT, Nick, PANEL_COL, RIGHT, TAB, World,
     assert_in_order,
@@ -395,6 +395,173 @@ fn an_agent_in_the_jail_goes_through_ai_jail() {
     }
     nick.wait_for("O agente proj · Tech Leader · NS-1 terminou com o código");
     assert_eq!(world.agents()[0].3, "stopped");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+// ---- NS-70: a Codex agent, end to end (the fake codex of bin/tests/fixtures/bin) ----
+
+/// `g`, the type Dev, ↓ to Codex on the step Motor, `Sessão nova`, Enter on the form (the ID comes
+/// from the ticket) and `s` on the preview, which names codex.
+fn open_codex_dev(nick: &mut Nick) {
+    assert!(open_menu(nick), "the menu opened");
+    choose_engine(nick, "Desenvolvimento");
+    nick.keep_screen("NS-70: o passo Motor, Claude selecionado");
+    nick.send(DOWN);
+    nick.wait_for("> Codex");
+    nick.keep_screen("NS-70: o passo Motor, Codex selecionado");
+    nick.send(ENTER);
+    nick.wait_for("Motor: Codex");
+    nick.send(ENTER);
+    nick.wait_until("the form of Dev", || {
+        let screen = nick.screen();
+        screen.contains("Tipo: Desenvolvimento") && !screen.contains("Motor: Codex")
+    });
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o codex? (s/N)");
+    nick.send("s");
+}
+
+/// The engine of each agent, in the order of the id.
+fn engines(world: &World) -> Vec<String> {
+    let db = nick::db::Db::open(&world.db_path()).unwrap();
+    let mut stmt = db
+        .connection()
+        .prepare("SELECT engine FROM agents ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A relative `CODEX_HOME` (review of the NS-70, finding 1): with the nick started out of the
+/// project (in `world.root`), the agent is refused with the alert (its row ended, as any refusal of
+/// the launcher), codex is never run and no rules are written, neither from the folder of the nick
+/// nor from the one of the project.
+#[test]
+fn a_codex_agent_with_a_relative_codex_home_is_refused() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let codex_log = world.root.join("codex.argv");
+    let mut nick = spawn(
+        &world,
+        "",
+        &[
+            ("FAKE_CODEX_LOG", codex_log.to_str().unwrap()),
+            ("CODEX_HOME", "codex-home"),
+        ],
+    );
+    open_tickets(&mut nick, "proj");
+    open_codex_dev(&mut nick);
+    nick.wait_for("Agente não aberto");
+    let flat = nick.flat_screen();
+    assert!(
+        flat.contains("o CODEX_HOME é relativo ('codex-home')"),
+        "{flat}"
+    );
+    assert!(!codex_log.exists(), "codex never runs");
+    // A refusal of the launcher ends the row it opened (NS-81, `spawn_failed`), as for claude.
+    let states: Vec<String> = world.agents().into_iter().map(|agent| agent.3).collect();
+    assert_eq!(states, ["stopped"]);
+    assert!(!world.root.join("codex-home").exists());
+    assert!(!proj.join("codex-home").exists());
+    // Only the tree `.nick/` of the common checks (as for any agent): no rules in the project.
+    let written: Vec<PathBuf> = common::snapshot(&proj).into_keys().collect();
+    assert!(
+        written.iter().all(|path| path.starts_with(".nick")),
+        "{written:?}"
+    );
+}
+
+/// Out of the jail: the nick runs `codex` (never claude) in the project, with the mode of Dev out
+/// of the jail, the marker of its session first in the prompt and the rules written into
+/// `$CODEX_HOME/rules/nick.rules`; the agent is stored as Codex and its node says so; ended, `r`
+/// is refused with the message of the NS-85.
+#[test]
+fn a_codex_agent_out_of_the_jail_runs_codex_with_its_rules() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let codex_log = world.root.join("codex.argv");
+    let codex_home = world.root.join("codex-home");
+    let mut nick = spawn(
+        &world,
+        "",
+        &[
+            ("FAKE_CODEX_LOG", codex_log.to_str().unwrap()),
+            ("CODEX_HOME", codex_home.to_str().unwrap()),
+        ],
+    );
+    open_tickets(&mut nick, "proj");
+    open_codex_dev(&mut nick);
+    nick.wait_for("OK-CODEX");
+    nick.wait_for("O agente proj · Dev · NS-1 terminou.");
+    nick.keep_screen("NS-70: o agente Codex aberto fora da jail e terminado");
+    let (session_id, stage, name, state) = world.agents()[0].clone();
+    assert_eq!(
+        (stage.as_str(), name.as_str(), state.as_str()),
+        ("development", "proj · Dev · NS-1", "stopped")
+    );
+    assert_eq!(engines(&world), ["codex"]);
+    let argv = read(&codex_log);
+    assert!(
+        argv.starts_with(
+            "--no-daemon\n--sandbox\nworkspace-write\n-c\napproval_policy=\"on-request\"\n--disable\napps\n-c\ndeveloper_instructions="
+        ),
+        "{argv}"
+    );
+    let marker = format!("--\n[nick-agent {session_id}]\n");
+    assert!(argv.contains(&marker), "{argv}");
+    assert!(!argv.contains("--session-id"), "{argv}");
+    assert!(!logs(&world).claude.exists(), "no claude");
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codex/nick.rules");
+    assert_eq!(
+        read(&codex_home.join("rules/nick.rules")),
+        read(&rules),
+        "the rules of the binary"
+    );
+    // The node shows the engine; `r` is refused before any check.
+    let (_, row) = nick.selected_row().expect("a selection");
+    assert!(row.contains("Dev  parado  Codex"), "{row}");
+    nick.send("r");
+    nick.wait_for_flat("vem no NS-85");
+    nick.keep_screen("NS-70: r num agente Codex, recusado (NS-85)");
+    assert_eq!(world.agents()[0].3, "stopped");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// In the jail: `ai-jail <options> --map <rules of the nick>:<home>/.codex/rules -- codex
+/// --sandbox danger-full-access ...`, the rules written in the state dir of the nick (mapped
+/// read-only), never in the home.
+#[test]
+fn a_codex_agent_in_the_jail_goes_through_ai_jail_with_its_rules_mapped() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"true\""]);
+    let mut nick = spawn(&world, "", &[]);
+    open_tickets(&mut nick, "proj");
+    open_codex_dev(&mut nick);
+    nick.wait_for("OK-CODEX");
+    nick.wait_for("O agente proj · Dev · NS-1 terminou.");
+    let jail = read(&logs(&world).jail);
+    let lines: Vec<&str> = jail.lines().collect();
+    let dash = lines.iter().position(|l| *l == "--").expect("a --");
+    let rules_dir = world.state().join("nick/codex/rules");
+    let map = format!(
+        "{}:{}/.codex/rules",
+        rules_dir.display(),
+        world.home().display()
+    );
+    let at = lines[..dash]
+        .iter()
+        .position(|l| *l == map)
+        .unwrap_or_else(|| panic!("{jail}"));
+    assert_eq!(lines[at - 1], "--map");
+    assert_eq!(
+        &lines[dash + 1..dash + 5],
+        ["codex", "--no-daemon", "--sandbox", "danger-full-access"]
+    );
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codex/nick.rules");
+    assert_eq!(read(&rules_dir.join("nick.rules")), read(&rules));
+    assert!(!world.home().join(".codex").exists(), "nothing in the home");
+    assert_eq!(engines(&world), ["codex"]);
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }
@@ -1689,13 +1856,21 @@ fn in_claude(name: &str) -> bool {
         .is_some_and(|dir| dir.ends_with("src/claude"))
 }
 
+/// Whether `name` is a file of src/codex/ (NS-70: the only place of the flags of codex, the pair
+/// of `in_claude`).
+fn in_codex(name: &str) -> bool {
+    Path::new(name)
+        .parent()
+        .is_some_and(|dir| dir.ends_with("src/codex"))
+}
+
 /// The path of `name` under src/ (`launcher/mod.rs`, `editor.rs`).
 fn src_file(name: &str) -> &str {
     name.rsplit("src/").next().unwrap_or(name)
 }
 
 /// `source` without its `#[cfg(test)]` modules other than `tests` (the `test_support` of
-/// agents.rs and db/mod.rs, run by the tests only), by their braces.
+/// agents.rs, db/mod.rs and jail/mod.rs, run by the tests only), by their braces.
 fn without_test_modules(source: &str) -> String {
     let mut out = String::new();
     let mut rest = source;
@@ -1767,6 +1942,38 @@ fn agent_command_violations(file: &str, code: &str) -> (usize, usize, Vec<String
     (builders.len(), sh, violations)
 }
 
+/// The violations of the launch rule in src/codex/mod.rs (NS-70, plan 3.9), in its production
+/// code: codex is run by the nick only to read its version before a Codex agent opens
+/// (`codex::check_program`), so exactly one `Command::new`, of the path found in the PATH (never a
+/// program named in the code, so never the literal `"codex"`), with `--version`; no PTY and no
+/// `exec` (the agent is run by the launcher, as every other).
+fn codex_launch_violations(source: &str) -> Vec<String> {
+    let code = production(source);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut violations = Vec::new();
+    let runs: Vec<&str> = compact
+        .match_indices("Command::new(")
+        .map(|(at, _)| &compact[at + "Command::new(".len()..])
+        .collect();
+    if runs.len() != 1 {
+        violations.push(format!("{} Command::new (1 expected)", runs.len()));
+    }
+    for arg in &runs {
+        if arg.starts_with('"') {
+            violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
+        }
+    }
+    if !compact.contains(".arg(\"--version\")") {
+        violations.push("no --version".into());
+    }
+    for forbidden in ["CommandBuilder", ".exec("] {
+        if compact.contains(forbidden) {
+            violations.push(forbidden.to_string());
+        }
+    }
+    violations
+}
+
 /// The flags of claude (NS-81, plan 3.9): as literals, only in src/claude/ (`claude::args`).
 const CLAUDE_FLAGS: [&str; 6] = [
     "--settings",
@@ -1776,6 +1983,31 @@ const CLAUDE_FLAGS: [&str; 6] = [
     "--resume",
     "--name",
 ];
+
+/// The flags and the keys of the config of codex (NS-70, plan 3.9), as the start of a literal:
+/// only in src/codex/ (`codex::args`). The `"-c"` and the `"-s"` alone are not here: `sh -c` is
+/// run by editor.rs.
+const CODEX_FLAGS: [&str; 11] = [
+    "\"--sandbox\"",
+    "\"danger-full-access\"",
+    "\"workspace-write\"",
+    "\"read-only\"",
+    "\"approval_policy",
+    "\"developer_instructions",
+    "\"project_doc_fallback_filenames",
+    "\"mcp_servers.",
+    "\"mcp_oauth_credentials_store",
+    "\"--no-daemon\"",
+    "\"--disable\"",
+];
+
+/// The flags of codex (`CODEX_FLAGS`) in `code`, the production code of a file out of src/codex/.
+fn codex_flag_violations(code: &str) -> Vec<&'static str> {
+    CODEX_FLAGS
+        .into_iter()
+        .filter(|flag| code.contains(flag))
+        .collect()
+}
 
 /// The flags of claude written as a literal (`"--resume"`) in `code`, the production code of a
 /// file out of src/claude/ (a SQL comment that cites one is not a literal).
@@ -1797,9 +2029,20 @@ fn launcher_cwd_violations(code: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// What of the old bridge is in `code` (production code): `__bridge`, `NICK_BIN` or `nick-agent`
-/// (comments of history may cite them).
-fn bridge_violations(code: &str) -> Vec<&'static str> {
+/// The marker of a Codex agent at the start of its prompt (NS-70, decision P1 of the plan):
+/// `[nick-agent <uuid>]`. Not the old bin/nick-agent: allowed in src/codex/mod.rs only, in this
+/// form (decision of the analyst in the NS-70).
+const CODEX_MARKER: &str = "[nick-agent ";
+
+/// What of the old bridge is in `code` (production code of `file`, its path under src/):
+/// `__bridge`, `NICK_BIN` or `nick-agent` (comments of history may cite them). In codex/mod.rs
+/// the marker of a Codex agent (`CODEX_MARKER`) is not the bridge.
+fn bridge_violations(file: &str, code: &str) -> Vec<&'static str> {
+    let code = if file == "codex/mod.rs" {
+        code.replace(CODEX_MARKER, "")
+    } else {
+        code.to_string()
+    };
     ["__bridge", "NICK_BIN", "nick-agent"]
         .into_iter()
         .filter(|needle| code.contains(needle))
@@ -1823,21 +2066,35 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
         let code = production(&without_test_modules(&source));
         // NS-80 (decision of the analyst): the jail checks the machine itself, running ai-jail by
         // the path found in the PATH; its own rule, narrower (`jail_launch_violations`).
+        // The narrow rules also skip the `test_support` modules (the one of the jail has the
+        // `write_executable` of the tests, review of the NS-70, finding 5).
         let (count, runs, violations) = if file == "jail/mod.rs" {
-            (0, 0, jail_launch_violations(&source))
+            (0, 0, jail_launch_violations(&without_test_modules(&source)))
+        } else if file == "codex/mod.rs" {
+            // NS-70: codex reads its version itself; its own rule, narrower.
+            (
+                0,
+                0,
+                codex_launch_violations(&without_test_modules(&source)),
+            )
         } else {
             agent_command_violations(file, &code)
         };
         builders += count;
         sh.extend(std::iter::repeat_n(file.to_string(), runs));
         assert_eq!(violations, Vec::<String>::new(), "{name}");
+        // NS-70: no flag of claude out of src/claude/ (src/codex/ included), and no flag of
+        // codex out of src/codex/ (src/claude/ included).
         if !in_claude(&name) {
             assert_eq!(claude_flag_violations(&code), Vec::<&str>::new(), "{name}");
+        }
+        if !in_codex(&name) {
+            assert_eq!(codex_flag_violations(&code), Vec::<&str>::new(), "{name}");
         }
         if file.starts_with("launcher/") {
             assert_eq!(launcher_cwd_violations(&code), Vec::<&str>::new(), "{name}");
         }
-        assert_eq!(bridge_violations(&code), Vec::<&str>::new(), "{name}");
+        assert_eq!(bridge_violations(file, &code), Vec::<&str>::new(), "{name}");
         // Plan 3.5: the collation is an object of its own (`newlocale`), never the one of the
         // process.
         assert!(!uncommented(&source).contains("setlocale"), "{name}");
@@ -1881,6 +2138,13 @@ fn the_rules_of_the_launcher_see_what_they_forbid() {
         ("app.rs", "Command::new(\"sh\")"),
         ("app.rs", "Command::new(\"bash\")"),
         ("launcher/mod.rs", "Command::new(\"bash\")"),
+        // NS-70: codex is never run by its name, nor by a PTY out of the prepared argv.
+        ("launcher/mod.rs", "CommandBuilder::new(\"codex\");"),
+        ("app.rs", "Command::new(\"codex\")"),
+        (
+            "launcher/mod.rs",
+            "Command::new(&codex).arg(\"--version\");",
+        ),
     ] {
         assert!(
             !agent_command_violations(file, bad).2.is_empty(),
@@ -1944,10 +2208,59 @@ fn the_rules_of_the_launcher_see_what_they_forbid() {
     // The bridge.
     assert_eq!(
         bridge_violations(
+            "app.rs",
             "[a, ..] if a == \"__bridge\" => x, env(\"NICK_BIN\"), \"bin/nick-agent\""
         ),
         ["__bridge", "NICK_BIN", "nick-agent"]
     );
+    // NS-70: the marker of a Codex agent, only in codex/mod.rs and only in its form.
+    let marker = "format!(\"[nick-agent {session_id}]\")";
+    assert_eq!(
+        bridge_violations("codex/mod.rs", marker),
+        Vec::<&str>::new()
+    );
+    assert_eq!(bridge_violations("launcher/mod.rs", marker), ["nick-agent"]);
+    assert_eq!(
+        bridge_violations("codex/mod.rs", "\"bin/nick-agent\""),
+        ["nick-agent"]
+    );
+    // NS-70: the flags of codex, and the pair of in_claude.
+    for flag in CODEX_FLAGS {
+        assert_eq!(
+            codex_flag_violations(&format!("args([{flag}=x\", y])")),
+            [flag],
+            "{flag}"
+        );
+    }
+    assert_eq!(
+        codex_flag_violations("Command::new(\"sh\").args([\"-c\", s]); // read-only"),
+        Vec::<&str>::new()
+    );
+    assert!(in_codex("/x/nick/src/codex/mod.rs"));
+    for elsewhere in [
+        "/x/nick/src/claude/mod.rs",
+        "/x/nick/src/codex.rs",
+        "/x/src/codex/x/a.rs",
+    ] {
+        assert!(!in_codex(elsewhere), "{elsewhere}");
+    }
+    // NS-70: the rule of src/codex/mod.rs.
+    let codex = "let mut c = std::process::Command::new(&found);\nc.arg(\"--version\");";
+    assert_eq!(codex_launch_violations(codex), Vec::<String>::new());
+    assert!(!agent_command_violations("app.rs", codex).2.is_empty());
+    for bad in [
+        // A second run.
+        &format!("{codex}\nCommand::new(&other);"),
+        // The program named in the code.
+        "Command::new(\"codex\").arg(\"--version\");",
+        // No --version: anything but the check.
+        "Command::new(&found).arg(\"exec\");",
+        // A PTY, a replacement of the process.
+        &format!("{codex}\nCommandBuilder::new(&found);"),
+        &format!("{codex}\nc.exec();"),
+    ] {
+        assert!(!codex_launch_violations(bad).is_empty(), "{bad}");
+    }
     assert_eq!(
         production("// the old bin/nick-agent and its __bridge\nfn a() {}"),
         "fn a() {}"
@@ -2325,9 +2638,10 @@ fn only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden() {
             "{name}"
         );
     }
-    // In src/jail/, each option of the base once, --allow-host and --forward-port once, --map twice
-    // (the toolchains and the browsers of Playwright, read-only) and --env once
-    // (PLAYWRIGHT_BROWSERS_PATH), all in the production code.
+    // In src/jail/, each option of the base once, --allow-host and --forward-port once, --map three
+    // times (the toolchains and the browsers of Playwright, read-only, and the rules of codex,
+    // NS-70, `jail::codex_options`) and --env once (PLAYWRIGHT_BROWSERS_PATH), all in the
+    // production code.
     let code: String = jail
         .iter()
         .map(|(_, source)| production(source))
@@ -2339,7 +2653,7 @@ fn only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden() {
     for (option, count) in [
         ("--allow-host", 1),
         ("--forward-port", 1),
-        ("--map", 2),
+        ("--map", 3),
         ("--env", 1),
     ] {
         assert_eq!(token_count(&code, option), count, "{option}");
@@ -2721,11 +3035,15 @@ const PROJECT_WRITES: [&str; 8] = [
 /// launcher/prompt_log.rs, which gets the dir of the logs and never the one of a project. The
 /// launcher itself (launcher/mod.rs), which gets the project in every function, writes nothing;
 /// the `.nick/` tree of a project is created by docs.rs (`prepare_nick_dir`).
-const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 4] = [
+/// NS-70: the folder of the rules of codex (`codex::write_rules`: `mkdir -p` of the dir of the
+/// rules, then a temporary file renamed over them), in `$CODEX_HOME/rules` or in the state dir of
+/// the nick, never in a project.
+const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 5] = [
     ("agents.rs", "OpenOptions"),
     ("agents.rs", "remove_file"),
     ("launcher/prompt_log.rs", "create_dir"),
     ("launcher/prompt_log.rs", "fs::write"),
+    ("codex/mod.rs", "create_dir"),
 ];
 
 fn project_write_violations(name: &str, code: &str) -> Vec<String> {
@@ -2773,6 +3091,16 @@ fn no_source_but_docs_rs_writes_in_a_project() {
     assert_eq!(
         project_write_violations("src/docs.rs", "std::fs::rename(a, b)"),
         Vec::<String>::new()
+    );
+    // NS-70: codex/mod.rs creates the folder of the rules of codex only; a write of its own
+    // there (not by the temporary file renamed) is still caught.
+    assert_eq!(
+        project_write_violations("src/codex/mod.rs", "std::fs::create_dir_all(dir);"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        project_write_violations("src/codex/mod.rs", "std::fs::write(&path, RULES);"),
+        ["fs::write in codex/mod.rs"]
     );
     // NS-81: launcher/prompt_log.rs writes the log only; any other write there is still caught,
     // and the launcher itself (mod.rs, which gets the project) writes nothing, the log included.
@@ -4018,7 +4346,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 

@@ -19,6 +19,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use nick::agents::Engine;
 use nick::jail::{self, Env};
 
 /// The dir of the captured texts.
@@ -177,8 +178,15 @@ fn check_options(seen: &mut BTreeSet<String>) {
 }
 
 /// The files of notice/ (toolchains × hosts × ports × Playwright), each compared with
-/// `jail::agent_notice`.
+/// `jail::agent_notice`, for each engine (NS-70): the captured ones are of Claude, and the ones
+/// ending in `_codex` of Codex (the captured text with the three mentions of claude swapped).
 fn check_notice(seen: &mut BTreeSet<String>) {
+    for (engine, suffix) in [(Engine::Claude, ""), (Engine::Codex, "_codex")] {
+        check_notice_of(engine, suffix, seen);
+    }
+}
+
+fn check_notice_of(engine: Engine, suffix: &str, seen: &mut BTreeSet<String>) {
     let tmp = tempfile::tempdir().unwrap();
     let docs = replace(&jail::nick_hosts(), b" ", b", ");
     for toolchains in ["sem", "com"] {
@@ -204,9 +212,10 @@ fn check_notice(seen: &mut BTreeSet<String>) {
                         "com" => b"54320 6379",
                         _ => b"",
                     };
-                    let file = format!("notice/{name}.txt");
+                    let file = format!("notice/{name}{suffix}.txt");
                     let expected = replace(&read(&file), "<hosts padrão>".as_bytes(), &docs);
-                    let actual = jail::agent_notice(hosts, ports, &env_of(Some(&home), None));
+                    let actual =
+                        jail::agent_notice(engine, hosts, ports, &env_of(Some(&home), None));
                     assert_eq!(show(&actual), show(&expected), "{file}");
                     assert!(seen.insert(file));
                 }

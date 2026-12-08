@@ -1669,8 +1669,15 @@ mod tests {
         let t = f.create("t", "NS-1").unwrap();
         with_docs(&dir, "NS-1");
         let agent =
-            f.db.insert_agent(Owner::Ticket(t.id), "po", "s-1", "p · PO · NS-1", "NS-1")
-                .unwrap();
+            f.db.insert_agent(
+                Owner::Ticket(t.id),
+                "po",
+                "claude",
+                "s-1",
+                "p · PO · NS-1",
+                "NS-1",
+            )
+            .unwrap();
         let before = snapshot(&dir);
         let refusal = Err(
             "O ticket NS-1 tem agente ativo. Encerre os agentes dele antes de editar o ID: o \

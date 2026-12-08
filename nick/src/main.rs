@@ -577,6 +577,7 @@ impl Shell {
                 project,
                 holder,
                 kind,
+                engine,
                 log,
                 precheck,
             } => {
@@ -584,7 +585,11 @@ impl Shell {
                 self.app.open_agent(
                     &project,
                     &holder,
-                    Opening::Prompt { kind, log: &log },
+                    Opening::Prompt {
+                        kind,
+                        engine,
+                        log: &log,
+                    },
                     precheck,
                     &mut launcher,
                 );

@@ -7,6 +7,8 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::agents::Engine;
+
 /// The nick's own list of hosts always released in the jail's network (`nick_hosts`):
 /// `allow_hosts.txt`, next to this file, one host per line, embedded in the binary. Changing the
 /// list means building again (`make install`); a project's own hosts go in its `JAIL_ALLOW_HOSTS`,
@@ -289,7 +291,22 @@ pub fn options(clipboard: &[u8], hosts: &[u8], ports: &[u8], env: &Env) -> Vec<O
 /// (with `~/` for the ones under the home), the nick's own hosts, `hosts` and the localhost `ports`
 /// (split as `options` does) and Playwright's browsers (with a home), says that the GitHub token
 /// and SSH are not there, and what to do instead: stop and tell the user.
-pub fn agent_notice(hosts: &[u8], ports: &[u8], env: &Env) -> Vec<u8> {
+///
+/// NS-70: the text names the program of the `engine`: for codex, its state (`~/.codex`), the API
+/// of the OpenAI (with its hosts) and who would create a dir; the rest is the same.
+pub fn agent_notice(engine: Engine, hosts: &[u8], ports: &[u8], env: &Env) -> Vec<u8> {
+    let (state, api, own) = match engine {
+        Engine::Claude => (
+            "o estado do claude",
+            "a API do Claude",
+            "pelo próprio claude",
+        ),
+        Engine::Codex => (
+            "o estado do codex (~/.codex)",
+            "a API da OpenAI (chatgpt.com, api.openai.com, auth.openai.com)",
+            "pelo próprio codex",
+        ),
+    };
     let home = env.home();
     let docs = nick_hosts();
     let docs = if docs.is_empty() {
@@ -342,28 +359,40 @@ pub fn agent_notice(hosts: &[u8], ports: &[u8], env: &Env) -> Vec<u8> {
         "- só o diretório do projeto aceita escrita; o resto do sistema é somente leitura;"
             .as_bytes(),
     ]);
+    let created = [
+        " (~/.ssh, ~/.config etc.) não são montados aqui; se algum deles aparecer, foi criado dentro da jail (".as_bytes(),
+        own.as_bytes(),
+        ", por exemplo) e não tem nada da máquina;".as_bytes(),
+    ]
+    .concat();
     if toolchains.is_empty() {
-        line(&["- o home é privado: fora do projeto, por padrão só aparece o que a jail monta (o estado do claude, a configuração do git e o que o próprio ai-jail monta pras ferramentas de dependência: caches de dependência graváveis (~/.cache, ~/.npm, ~/.cargo/registry e afins) e, somente leitura, toolchains como ~/.cargo/bin e ~/.rustup, quando existem na máquina); os outros diretórios do home da máquina (~/.ssh, ~/.config etc.) não são montados aqui; se algum deles aparecer, foi criado dentro da jail (pelo próprio claude, por exemplo) e não tem nada da máquina;".as_bytes()]);
+        line(&[
+            "- o home é privado: fora do projeto, por padrão só aparece o que a jail monta (".as_bytes(),
+            state.as_bytes(),
+            ", a configuração do git e o que o próprio ai-jail monta pras ferramentas de dependência: caches de dependência graváveis (~/.cache, ~/.npm, ~/.cargo/registry e afins) e, somente leitura, toolchains como ~/.cargo/bin e ~/.rustup, quando existem na máquina); os outros diretórios do home da máquina".as_bytes(),
+            &created,
+        ]);
     } else {
         line(&[
-            "- o home é privado: fora do projeto, por padrão só aparece o que a jail monta (o estado do claude, a configuração do git e os gerenciadores de versão desta máquina (".as_bytes(),
+            "- o home é privado: fora do projeto, por padrão só aparece o que a jail monta (".as_bytes(),
+            state.as_bytes(),
+            ", a configuração do git e os gerenciadores de versão desta máquina (".as_bytes(),
             &toolchains,
-            "), somente leitura, além do que o próprio ai-jail monta pras ferramentas de dependência: caches de dependência graváveis (~/.cache, ~/.npm, ~/.cargo/registry e afins) e, somente leitura, toolchains como ~/.cargo/bin e ~/.rustup, quando existem na máquina); os outros diretórios do home da máquina (~/.ssh, ~/.config etc.) não são montados aqui; se algum deles aparecer, foi criado dentro da jail (pelo próprio claude, por exemplo) e não tem nada da máquina;".as_bytes(),
+            "), somente leitura, além do que o próprio ai-jail monta pras ferramentas de dependência: caches de dependência graváveis (~/.cache, ~/.npm, ~/.cargo/registry e afins) e, somente leitura, toolchains como ~/.cargo/bin e ~/.rustup, quando existem na máquina); os outros diretórios do home da máquina".as_bytes(),
+            &created,
         ]);
     }
+    let network = [
+        "- por padrão, a rede só alcança ".as_bytes(),
+        api.as_bytes(),
+        ", os registries de pacotes e o GitHub".as_bytes(),
+    ]
+    .concat();
     if hosts.is_empty() {
-        line(&[
-            "- por padrão, a rede só alcança a API do Claude, os registries de pacotes e o GitHub"
-                .as_bytes(),
-            &docs,
-            b"; ",
-            &localhost,
-            b";",
-        ]);
+        line(&[&network, &docs, b"; ", &localhost, b";"]);
     } else {
         line(&[
-            "- por padrão, a rede só alcança a API do Claude, os registries de pacotes e o GitHub"
-                .as_bytes(),
+            &network,
             &docs,
             ", e também: ".as_bytes(),
             &hosts,
@@ -380,6 +409,33 @@ pub fn agent_notice(hosts: &[u8], ports: &[u8], env: &Env) -> Vec<u8> {
     line(&["- você não consegue ver nem conferir nada fora da jail.".as_bytes()]);
     line(&["Se algo falhar por arquivo, diretório, interpretador, ferramenta, serviço ou host ausente ou bloqueado, a primeira hipótese é a jail, não a máquina: não conclua que algo foi removido ou está quebrado e não gaste tempo investigando o sistema. Pare e avise o usuário com o caminho, serviço ou host exato, dizendo que pode ser uma limitação da jail do nick.".as_bytes()]);
     out
+}
+
+/// The options of ai-jail only for a Codex agent (NS-70), which the launcher puts after the ones
+/// of `options` and before the `--` (so `options`, and the argv of claude, never change):
+/// `--map <rules_dir>:<home>/.codex/rules`, the rules of the nick mapped read-only over the rules
+/// of codex in the jail (the agent can't delete them; the rules of the user in `~/.codex/rules`
+/// are hidden there, a cost accepted in the spike NS-69). No host: `chatgpt.com` and
+/// `api.openai.com` come from the preset of ai-jail for codex, and `auth.openai.com` (where codex
+/// renews its login) is in the nick's own list, `allow_hosts.txt`, for every agent (decision of the
+/// user in the NS-70). Without a home there is no target, and a `:` in `rules_dir` would break the
+/// `SOURCE:DEST` of `--map`: both are refused, since codex never runs in the jail without its
+/// rules read-only.
+pub fn codex_options(rules_dir: &Path, env: &Env) -> Result<Vec<OsString>, String> {
+    let Some(home) = env.home() else {
+        return Err(
+            "Erro: sem o HOME, o nick não sabe onde montar as regras do codex na jail.".into(),
+        );
+    };
+    let source = rules_dir.as_os_str().as_bytes();
+    if source.contains(&b':') {
+        return Err(format!(
+            "Erro: a pasta das regras do codex ({}) tem um \":\", que o mapeamento de pastas do ai-jail não aceita.",
+            rules_dir.display()
+        ));
+    }
+    let map = [source, b":", home, b"/.codex/rules"].concat();
+    Ok(vec!["--map".into(), OsString::from_vec(map)])
 }
 
 /// The line every agent shows before claude (the old jail_print_status), with a line break: off,
@@ -480,8 +536,9 @@ pub fn version_of(output: &[u8]) -> Option<Vec<u8>> {
     Some(version.to_vec())
 }
 
-/// The three numbers of an `X.Y.Z` with the rules of `version_of`.
-fn parts_of(version: &[u8]) -> Option<[u64; 3]> {
+/// The three numbers of an `X.Y.Z` with the rules of `version_of` (also the version of codex,
+/// src/codex/, NS-70).
+pub(crate) fn parts_of(version: &[u8]) -> Option<[u64; 3]> {
     if !version
         .iter()
         .all(|byte| byte.is_ascii_digit() || *byte == b'.')
@@ -1144,8 +1201,40 @@ fn trim_ifs(value: &[u8]) -> &[u8] {
     &value[start..end]
 }
 
+/// Support of the tests of the jail and of the launcher (review of the NS-70, finding 5). Before
+/// the `mod tests`, like `agents::test_support`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// Writes `content` to `file`, mode 755, from a child `sh` and not from this process: a file
+    /// open for writing here could be inherited by a concurrent fork of another test, and running
+    /// it would then fail with ETXTBSY (see `tests::fake_ai_jail`).
+    pub(crate) fn write_executable(file: &Path, content: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "cat > \"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"",
+                "sh",
+            ])
+            .arg(file)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::write_executable;
     use super::*;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
@@ -1558,7 +1647,89 @@ mod tests {
     }
 
     fn notice_of(hosts: &str, ports: &str, env: &Env) -> String {
-        text(&agent_notice(hosts.as_bytes(), ports.as_bytes(), env))
+        text(&agent_notice(
+            Engine::Claude,
+            hosts.as_bytes(),
+            ports.as_bytes(),
+            env,
+        ))
+    }
+
+    /// NS-70: the notice of a Codex agent is the one of claude with its three mentions of claude
+    /// swapped (the state, the API and who creates a dir), and nothing else.
+    #[test]
+    fn the_notice_of_codex_names_codex_and_the_openai() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env {
+            home: Some(tmp.path().as_os_str().to_owned()),
+            ..Env::default()
+        };
+        for (hosts, ports) in [("", ""), ("mcp.sentry.dev", "5050")] {
+            let claude = notice_of(hosts, ports, &env);
+            let codex = text(&agent_notice(
+                Engine::Codex,
+                hosts.as_bytes(),
+                ports.as_bytes(),
+                &env,
+            ));
+            // The list of hosts of the nick has docs.claude.com: only the three mentions go.
+            for gone in [
+                "o estado do claude",
+                "a API do Claude",
+                "pelo próprio claude",
+            ] {
+                assert!(!codex.contains(gone), "{gone}");
+            }
+            for part in [
+                "o estado do codex (~/.codex)",
+                "a API da OpenAI (chatgpt.com, api.openai.com, auth.openai.com)",
+                "pelo próprio codex",
+            ] {
+                assert_eq!(codex.matches(part).count(), 1, "{part}");
+            }
+            assert_eq!(
+                codex
+                    .replace("o estado do codex (~/.codex)", "o estado do claude")
+                    .replace(
+                        "a API da OpenAI (chatgpt.com, api.openai.com, auth.openai.com)",
+                        "a API do Claude"
+                    )
+                    .replace("pelo próprio codex", "pelo próprio claude"),
+                claude
+            );
+        }
+    }
+
+    /// NS-70: the options of a Codex agent, after the ones of `options`: only its rules mapped
+    /// read-only over the `~/.codex/rules` of the jail (the hosts of the OpenAI come from the
+    /// preset of ai-jail and from the list of the nick).
+    #[test]
+    fn the_options_of_codex_map_the_rules_read_only() {
+        let env = Env {
+            home: Some("/casa/eu".into()),
+            ..Env::default()
+        };
+        assert_eq!(
+            codex_options(Path::new("/estado/nick/codex/rules"), &env),
+            Ok(vec![
+                OsString::from("--map"),
+                OsString::from("/estado/nick/codex/rules:/casa/eu/.codex/rules"),
+            ])
+        );
+        // Without a home there is no target: refused (codex never runs in the jail without its
+        // rules read-only), as a `:` in the folder, which would break the SOURCE:DEST of --map.
+        for (dir, home) in [
+            ("/estado/codex/rules", None),
+            ("/estado/codex/rules", Some("")),
+            ("/est:ado/codex/rules", Some("/casa/eu")),
+        ] {
+            let env = Env {
+                home: home.map(Into::into),
+                ..Env::default()
+            };
+            let err = codex_options(Path::new(dir), &env).unwrap_err();
+            assert!(err.starts_with("Erro: "), "{err}");
+        }
     }
 
     fn line_with<'a>(notice: &'a str, part: &str) -> &'a str {
@@ -2069,28 +2240,6 @@ mod tests {
         let file = dir.join("ai-jail");
         write_executable(&file, &format!("#!/bin/sh\n{body}\n"));
         file
-    }
-
-    /// Writes `content` to `file`, mode 755, from a child `sh` (see `fake_ai_jail`).
-    fn write_executable(file: &Path, content: &str) {
-        use std::io::Write;
-        let mut child = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "cat > \"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"",
-                "sh",
-            ])
-            .arg(file)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(content.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
     }
 
     fn probe_of(path: &Path) -> Probe {

@@ -355,6 +355,7 @@ mod tests {
                 &self.root.join("locks"),
                 owner,
                 Stage::Po,
+                agents::Engine::Claude,
                 session,
                 "n",
                 "K",

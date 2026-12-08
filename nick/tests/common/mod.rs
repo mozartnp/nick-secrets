@@ -187,6 +187,7 @@ impl World {
         db.insert_agent(
             nick::agents::Owner::Ticket(ticket.id),
             "po",
+            "claude",
             session_id,
             "x",
             "NS-1",

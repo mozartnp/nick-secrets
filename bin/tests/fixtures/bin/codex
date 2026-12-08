@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#
+# Fake codex of the tests of the launcher (NS-70), used by the Rust tests of the nick shell
+# (nick/src/launcher/, nick/tests/agent.rs and the others), in front of the PATH, in the mold of the
+# fake claude beside it. With --version as its only argument it prints
+# "codex-cli ${FAKE_CODEX_VERSION:-0.174.0}" (the output of the real one) and exits with 0, writing
+# nothing else. Otherwise it writes its own argv (one argument per line) to $FAKE_CODEX_LOG and
+# appends "codex" to $FAKE_ORDER_LOG (each only if set). Then, by $FAKE_CODEX_MODE:
+#   (empty)  prints the marker OK-CODEX in red (\e[31mOK-CODEX\e[0m) and exits with 0;
+#   sleep    prints READY and waits until it is ended;
+#   exit     prints BYE and exits with $FAKE_CODEX_EXIT (default 0).
+set -euo pipefail
+
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+  printf 'codex-cli %s\n' "${FAKE_CODEX_VERSION:-0.174.0}"
+  exit 0
+fi
+if [ -n "${FAKE_CODEX_LOG:-}" ]; then
+  printf '%s\n' "$@" > "$FAKE_CODEX_LOG"
+fi
+if [ -n "${FAKE_ORDER_LOG:-}" ]; then
+  echo "codex" >> "$FAKE_ORDER_LOG"
+fi
+
+case "${FAKE_CODEX_MODE:-}" in
+  "")
+    printf '\033[31mOK-CODEX\033[0m\n'
+    ;;
+  sleep)
+    echo "READY"
+    while true; do
+      sleep 1
+    done
+    ;;
+  exit)
+    echo "BYE"
+    exit "${FAKE_CODEX_EXIT:-0}"
+    ;;
+  *)
+    echo "fake codex: unknown mode ${FAKE_CODEX_MODE}" >&2
+    exit 2
+    ;;
+esac

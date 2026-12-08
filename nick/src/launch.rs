@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use crate::agent_session::{AgentEvent, AgentSession};
-use crate::agents::Stage;
+use crate::agents::{Engine, Stage};
 use crate::launcher::{self, Host};
 use crate::stages::StageType;
 
@@ -22,18 +22,21 @@ use crate::stages::StageType;
 /// argv of claude (the auto mode by the type or the stage, the notices: `launcher::prepare`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launch<'a> {
-    /// The type and the prompt file (the log of the render, NS-35).
+    /// The type, the engine (NS-70) and the prompt file (the log of the render, NS-35).
     New {
         kind: StageType,
+        engine: Engine,
         prompt_file: &'a Path,
     },
     /// The stage of the agent (its type is not stored), the key it was opened with, when known
     /// (`agents::opened_key`), and the key of its ticket or epic now (an agent of an epic:
     /// NS-40); when they differ, the launcher tells the agent the new folder. `jail_off` (NS-57):
     /// the jail of the project off for this opening only (the operator released the agent, with
-    /// `l`), after its check.
+    /// `l`), after its check. NS-70: the engine of the agent; a Codex one is refused (its resume
+    /// comes in the NS-85).
     Resume {
         stage: Stage,
+        engine: Engine,
         opened_key: Option<&'a str>,
         holder_key: HolderKey<'a>,
         jail_off: bool,

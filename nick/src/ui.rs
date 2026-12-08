@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use tui_term::widget::{Cursor, PseudoTerminal};
 
-use crate::agents::{self, Agent, AgentState, Holder, Owner};
+use crate::agents::{self, Agent, AgentState, Engine, Holder, Owner};
 use crate::app::{
     App, Button, ConfigForm, ConfigMode, Dialog, EpicDetail, NewItem, Row, RunningAgent, Screen,
     TicketDetail, TicketField,
@@ -406,6 +406,7 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
             dialog @ Dialog::ConfirmPrompt {
                 precheck,
                 rendered,
+                engine,
                 scroll,
                 ..
             },
@@ -413,8 +414,11 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
             frame,
             prompt_area(frame.area(), areas),
             dialog,
-            precheck,
-            rendered,
+            Preview {
+                precheck,
+                rendered,
+                engine: *engine,
+            },
             *scroll,
         ),
         Some(dialog) => draw_dialog(frame, app, dialog, areas.body),
@@ -494,7 +498,9 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::ConfirmEditEpicId { .. } => "s trocar · qualquer outra tecla cancela",
         Dialog::MoveTicket { .. } => "↑/↓ escolher · Enter mover · Esc cancelar",
         Dialog::ChooseType { .. } => "↑/↓ escolher · Enter abrir · Esc cancelar",
-        Dialog::ChooseSession { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
+        Dialog::ChooseEngine { .. } | Dialog::ChooseSession { .. } => {
+            "↑/↓ escolher · Enter confirmar · Esc cancelar"
+        }
         Dialog::LinkSession { .. } => "Enter vincular · Esc cancelar",
         Dialog::ConfirmLinkInUse { .. } => "s abrir · qualquer outra tecla cancela",
         Dialog::StageForm { .. } => {
@@ -979,9 +985,11 @@ fn agent_state(app: &App, agent: &Agent) -> &'static str {
 }
 
 /// The label of an agent: `<Etapa>  <estado>`, `[FORA DA JAIL]` in red (live out of the jail),
-/// then the date it was opened. A marked agent (always live) shows `● saída nova` in the place
-/// of `● vivo`: at depth 3 the tree has 28 columns, and the mark must never be cut (review of the
-/// NS-38, P1); the warning of the jail, whole in the header of the panel, comes after it. The
+/// its engine (NS-70: `Claude` or `Codex`), then the date it was opened. A marked agent (always
+/// live) shows `● saída nova` in the place of `● vivo`: at depth 3 the tree has 28 columns, and the
+/// mark must never be cut (review of the NS-38, P1); the warning of the jail, whole in the header
+/// of the panel, comes after it. At depth 4 the engine may be cut (review of the NS-70, finding 4,
+/// accepted by the user): it is always in the panel of the agent (`Motor:`). The
 /// state and the marks before the date, so the 40 columns keep them (as the stage after the ID
 /// of a ticket); not live, dimmed.
 fn agent_spans(app: &App, agent: &Agent) -> (Vec<Span<'static>>, Style) {
@@ -1006,6 +1014,9 @@ fn agent_spans(app: &App, agent: &Agent) -> (Vec<Span<'static>>, Style) {
         Some(_) => {}
         None => style = style.add_modifier(Modifier::DIM),
     }
+    // NS-70: the engine, of every agent, after the state and the mark of the jail (which must
+    // never be cut) and before the date.
+    spans.push(Span::raw(format!("  {}", agent.engine().label())));
     let date = short_date(&agent.opened_at);
     spans.push(Span::raw(format!(
         "  {}",
@@ -1254,6 +1265,8 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                     "Etapa: {}",
                     printable(&tickets::stage_label(&agent.stage))
                 )),
+                // NS-70: the engine of the agent.
+                Line::from(format!("Motor: {}", agent.engine().label())),
                 Line::from(match AgentState::from_key(&agent.state) {
                     None if app.agent(agent.id).is_none() => {
                         format!("Estado: desconhecido ({})", printable(&agent.state))
@@ -1606,6 +1619,25 @@ fn holder_line(holder: &Holder) -> String {
     )
 }
 
+/// NS-70: the warning of the step Motor when the ticket or the epic already has an agent of the
+/// stage of the type (any engine, any state): the new one starts from the files, not from the
+/// conversation of the one before.
+fn sibling_warning(holder: &Holder) -> String {
+    let noun = match holder.owner {
+        Owner::Ticket(_) => "ticket",
+        Owner::Epic(_) => "épico",
+    };
+    format!(
+        "Aviso: já existe um agente desta etapa neste {noun}. O novo começa dos arquivos do \
+         {noun} (o plano e o review), sem a conversa do anterior."
+    )
+}
+
+/// NS-70: the warning of the step Motor, with Codex selected, when the project has a `.codex/`
+/// folder: the nick never trusts it, the operator decides when codex asks.
+pub const CODEX_DIR_WARNING: &str = "Aviso: este projeto tem uma pasta .codex/. Se você confiar \
+     nela quando o Codex perguntar, a configuração e os hooks dela passam a valer.";
+
 /// The two lines of the choice of the session (NS-62, D1), in the order of their index.
 pub const SESSION_CHOICES: [&str; 2] = ["Sessão nova", "Vincular sessão existente"];
 
@@ -1909,15 +1941,50 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             }
             (" Abrir agente ", lines, None)
         }
+        Dialog::ChooseEngine {
+            holder,
+            kind,
+            index,
+            codex_dir,
+            sibling,
+            ..
+        } => {
+            let mut lines = vec![
+                Line::from(holder_line(holder)),
+                Line::from(format!("Tipo: {}", kind.label())),
+                Line::from(""),
+                Line::from("Qual motor vai rodar o agente?"),
+            ];
+            for (i, engine) in Engine::ALL.iter().enumerate() {
+                lines.push(choice_line(engine.label(), i == *index));
+            }
+            let mut warnings = Vec::new();
+            if *sibling {
+                warnings.push(sibling_warning(holder));
+            }
+            if *codex_dir && Engine::ALL.get(*index) == Some(&Engine::Codex) {
+                warnings.push(CODEX_DIR_WARNING.to_string());
+            }
+            for warning in warnings {
+                // Wrapped here, as the warning of the plan (NS-36).
+                lines.push(Line::from(""));
+                for row in wrap_words(&warning, inner_width.max(1)) {
+                    lines.push(Line::styled(row, Style::new().fg(Color::Yellow)));
+                }
+            }
+            (" Abrir agente ", lines, None)
+        }
         Dialog::ChooseSession {
             holder,
             kind,
+            engine,
             index,
             ..
         } => {
             let mut lines = vec![
                 Line::from(holder_line(holder)),
                 Line::from(format!("Tipo: {}", kind.label())),
+                Line::from(format!("Motor: {}", engine.label())),
                 Line::from(""),
             ];
             for (i, choice) in SESSION_CHOICES.iter().enumerate() {
@@ -2521,19 +2588,31 @@ fn prompt_top(precheck: &Precheck, rendered: &Rendered, width: u16) -> Vec<Line<
 
 /// The bottom of the preview: where the window is, the question of the old menu and where the
 /// log is (the keys are on the help line).
-fn prompt_bottom(rendered: &Rendered, scroll: usize, shown: usize, total: usize) -> Vec<String> {
+fn prompt_bottom(
+    rendered: &Rendered,
+    engine: Engine,
+    scroll: usize,
+    shown: usize,
+    total: usize,
+) -> Vec<String> {
     let last = (scroll + shown).min(total);
     vec![
         format!(
             "linhas {}–{last} de {total}",
             (scroll + 1).min(total.max(1))
         ),
-        "Confirma o envio para o claude? (s/N)".to_string(),
+        // NS-70: the program of the engine (`claude`, `codex`).
+        format!("Confirma o envio para o {}? (s/N)", engine.key()),
         format!("Salvo em {}", printable(&rendered.log.to_string_lossy())),
     ]
 }
 
-fn prompt_layout(area: Rect, precheck: &Precheck, rendered: &Rendered) -> PromptLayout {
+fn prompt_layout(
+    area: Rect,
+    precheck: &Precheck,
+    rendered: &Rendered,
+    engine: Engine,
+) -> PromptLayout {
     let outer = Rect {
         x: area.x + 1.min(area.width / 2),
         y: area.y + 1.min(area.height / 2),
@@ -2546,7 +2625,7 @@ fn prompt_layout(area: Rect, precheck: &Precheck, rendered: &Rendered) -> Prompt
     let top = prompt_top(precheck, rendered, width);
     let top_rows = u16::try_from(top.len()).unwrap_or(u16::MAX).min(third);
     // The bottom: its 3 lines, wrapped at most to a third.
-    let bottom_rows: u16 = prompt_bottom(rendered, 0, 0, 0)
+    let bottom_rows: u16 = prompt_bottom(rendered, engine, 0, 0, 0)
         .iter()
         .map(|line| u16::try_from(wrap_words(line, width).len()).unwrap_or(u16::MAX))
         .sum::<u16>()
@@ -2580,12 +2659,25 @@ fn prompt_layout(area: Rect, precheck: &Precheck, rendered: &Rendered) -> Prompt
     }
 }
 
+/// What the preview of the prompt shows of its dialog (NS-70: the engine joined the check and the
+/// rendered prompt).
+struct Preview<'a> {
+    precheck: &'a Precheck,
+    rendered: &'a Rendered,
+    engine: Engine,
+}
+
 /// The window of the preview of the prompt open in `app`, on a screen of `area`: the rows of the
 /// prompt shown at a time (a page) and the largest scroll (its end), for the loop to give the App
 /// (`App::set_prompt_window`) before each key; None without the preview.
 pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
-    let (precheck, rendered) = app.prompt_preview()?;
-    let layout = prompt_layout(prompt_area(area, layout(app, area)), precheck, rendered);
+    let (precheck, rendered, engine) = app.prompt_preview()?;
+    let layout = prompt_layout(
+        prompt_area(area, layout(app, area)),
+        precheck,
+        rendered,
+        engine,
+    );
     let rows = usize::from(layout.body.height);
     Some((rows, layout.prompt.len().saturating_sub(rows)))
 }
@@ -2594,16 +2686,14 @@ pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
 /// nothing of the list behind shows), in a box with a margin of one cell: the jail status and the
 /// warnings on top, the prompt in the middle (word wrapped, from the row `scroll`), and the
 /// position, the `(s/N)` question and the log at the bottom.
-fn draw_prompt(
-    frame: &mut Frame,
-    area: Rect,
-    dialog: &Dialog,
-    precheck: &Precheck,
-    rendered: &Rendered,
-    scroll: usize,
-) {
+fn draw_prompt(frame: &mut Frame, area: Rect, dialog: &Dialog, preview: Preview, scroll: usize) {
+    let Preview {
+        precheck,
+        rendered,
+        engine,
+    } = preview;
     frame.render_widget(Clear, area);
-    let layout = prompt_layout(area, precheck, rendered);
+    let layout = prompt_layout(area, precheck, rendered, engine);
     if layout.outer.width < 3 || layout.outer.height < 3 {
         return;
     }
@@ -2620,7 +2710,7 @@ fn draw_prompt(
         .collect();
     let count = shown.len();
     frame.render_widget(Paragraph::new(shown), layout.body);
-    let bottom: Vec<Line> = prompt_bottom(rendered, scroll, count, layout.prompt.len())
+    let bottom: Vec<Line> = prompt_bottom(rendered, engine, scroll, count, layout.prompt.len())
         .iter()
         .flat_map(|line| wrap_words(line, layout.bottom_area.width))
         .map(Line::from)
@@ -3737,6 +3827,108 @@ mod tests {
         );
     }
 
+    // ---- NS-70: the step Motor ----
+
+    /// The step Motor of the ticket NS-1 and the type Dev, `index` selected.
+    fn engine_step(index: usize, codex_dir: bool, sibling: bool) -> Dialog {
+        let t = ticket(1, "NS-1", "Corrigir o login", false, false);
+        Dialog::ChooseEngine {
+            project: PathBuf::from("/x/meu-proj"),
+            holder: (&t).into(),
+            precheck: precheck(false),
+            kind: StageType::Development,
+            index,
+            codex_dir,
+            sibling,
+        }
+    }
+
+    /// The step shows the type and the two engines, the selected one marked; the warning of an
+    /// agent of the same stage with any engine selected, the one of the `.codex/` folder only
+    /// with Codex selected; a common dialog, with the keys of the session, in 40 columns.
+    #[test]
+    fn the_step_motor_shows_the_engines_and_its_warnings() {
+        let sibling = "já existe um agente desta etapa neste ticket";
+        let folder = "este projeto tem uma pasta .codex/";
+        for (index, codex_dir, has_sibling, shows) in [
+            (0, false, false, vec![]),
+            (0, true, false, vec![]),
+            (1, true, false, vec![folder]),
+            (0, true, true, vec![sibling]),
+            (1, true, true, vec![sibling, folder]),
+            (1, false, true, vec![sibling]),
+        ] {
+            let dialog = engine_step(index, codex_dir, has_sibling);
+            assert!(!dialog.irreversible() && !dialog.touches_jail() && !dialog.takes_text());
+            let mut f = fixture();
+            f.app.dialog = Some(dialog);
+            let buffer = render_at(&f.app, 140, 30, None);
+            let screen = flat(&buffer);
+            assert_has(&buffer, "Abrir agente");
+            assert_has(&buffer, "Tipo: Desenvolvimento");
+            assert_has(&buffer, "Qual motor vai rodar o agente?");
+            let (selected, other) = if index == 0 {
+                ("Claude", "Codex")
+            } else {
+                ("Codex", "Claude")
+            };
+            assert_has(&buffer, &format!("> {selected}"));
+            assert_has(&buffer, &format!("  {other}"));
+            for warning in [sibling, folder] {
+                assert_eq!(
+                    screen.contains(warning),
+                    shows.contains(&warning),
+                    "{index} {codex_dir} {has_sibling}: {warning}: {screen}"
+                );
+            }
+            assert!(screen.contains("↑/↓ escolher · Enter confirmar · Esc cancelar"));
+            // In 40 columns: the engines whole, the warnings wrapped.
+            let buffer = render_at(&f.app, 40, 30, None);
+            assert_has(&buffer, &format!("> {selected}"));
+            if has_sibling {
+                assert!(
+                    flat(&buffer).contains("conversa do anterior"),
+                    "{}",
+                    text(&buffer)
+                );
+            }
+        }
+        // Of an epic: its noun.
+        assert_eq!(
+            sibling_warning(&Holder {
+                owner: Owner::Epic(1),
+                ..engine_step_holder()
+            }),
+            "Aviso: já existe um agente desta etapa neste épico. O novo começa dos arquivos do \
+             épico (o plano e o review), sem a conversa do anterior."
+        );
+    }
+
+    fn engine_step_holder() -> Holder {
+        (&ticket(1, "NS-1", "Corrigir o login", false, false)).into()
+    }
+
+    /// The session after the step Motor names the engine chosen.
+    #[test]
+    fn the_choice_of_the_session_names_the_engine() {
+        for (engine, label) in [
+            (crate::agents::Engine::Claude, "Motor: Claude"),
+            (crate::agents::Engine::Codex, "Motor: Codex"),
+        ] {
+            let t = ticket(1, "NS-1", "Corrigir o login", false, false);
+            let mut f = fixture();
+            f.app.dialog = Some(Dialog::ChooseSession {
+                project: PathBuf::from("/x/meu-proj"),
+                holder: (&t).into(),
+                precheck: precheck(false),
+                kind: StageType::Development,
+                engine,
+                index: 0,
+            });
+            assert_has(&render_at(&f.app, 140, 30, None), label);
+        }
+    }
+
     // ---- NS-62: link a session of claude opened out of the nick ----
 
     const LINKED: &str = "1b4e28ba-2fa1-4d3b-a3f5-ef1d2c3b4a5e";
@@ -3753,6 +3945,7 @@ mod tests {
                 holder: holder.clone(),
                 precheck: precheck(false),
                 kind,
+                engine: crate::agents::Engine::Claude,
                 index,
             },
             Dialog::LinkSession {
@@ -3909,6 +4102,7 @@ mod tests {
             holder: (&t).into(),
             precheck: precheck(false),
             kind,
+            engine: crate::agents::Engine::Claude,
             values: values.iter().map(|v| v.to_string()).collect(),
             focus,
             plan_missing: false,
@@ -3969,6 +4163,7 @@ mod tests {
             holder: (&t).into(),
             precheck: precheck(jail),
             kind: StageType::PoDiscussion,
+            engine: crate::agents::Engine::Claude,
             rendered: Rendered {
                 log: PathBuf::from("/estado/logs/proj-1/po_discussion_20261119_120000.md"),
                 prompt: (1..=rows).map(|i| format!("linha {i}\n")).collect(),
@@ -3982,6 +4177,19 @@ mod tests {
             scroll,
         });
         f
+    }
+
+    /// NS-70: the question of the preview names the program of the engine chosen (`codex` for a
+    /// Codex agent; `claude` as before).
+    #[test]
+    fn the_question_of_the_preview_names_the_engine() {
+        let mut f = preview(5, 0, false, None);
+        if let Some(Dialog::ConfirmPrompt { engine, .. }) = f.app.dialog.as_mut() {
+            *engine = crate::agents::Engine::Codex;
+        }
+        let buffer = render(&f.app);
+        assert_has(&buffer, "Confirma o envio para o codex? (s/N)");
+        assert!(!flat(&buffer).contains("para o claude"));
     }
 
     #[test]
@@ -4195,6 +4403,7 @@ mod tests {
                 &(&t).into(),
                 crate::app::Opening::Prompt {
                     kind: StageType::Development,
+                    engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
                 },
                 precheck(!name.starts_with("fora")),
@@ -4610,6 +4819,7 @@ mod tests {
                 &(&t).into(),
                 crate::app::Opening::Prompt {
                     kind: StageType::Development,
+                    engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
                 },
                 precheck(jail),
@@ -5248,6 +5458,7 @@ mod tests {
             .insert_agent(
                 Owner::Ticket(t1.id),
                 "development",
+                "claude",
                 "s-1",
                 "alfa · Dev · NS-1",
                 "NS-1",
@@ -5262,6 +5473,7 @@ mod tests {
             .insert_agent(
                 Owner::Ticket(t1.id),
                 "po",
+                "claude",
                 "s-2",
                 "alfa · PO · NS-1",
                 "NS-1",
@@ -5340,8 +5552,8 @@ mod tests {
                 // By key, decreasing, the provisional last; the newest agent first (NS-64).
                 "        NS-2  [✓ Concluído]  Dois",
                 "      ▾ NS-1  [Tech Leader]  Um",
-                "          PO  ativo em outro nick  2026-11-20 00:00",
-                "          Dev  parado  2026-11-19 21:46",
+                "          PO  ativo em outro nick  Claude  2026-11-20 00:00",
+                "          Dev  parado  Claude  2026-11-19 21:46",
                 "        abcd1234  [Aberto]  Quatro  [provisório]",
                 "      ■ beta  [indisponível: pasta não encontrada]",
                 "",
@@ -5520,6 +5732,8 @@ mod tests {
         assert_has(&buffer, " Agente ");
         assert_has(&buffer, "Nome: alfa · Dev · NS-1");
         assert_has(&buffer, "Etapa: Dev");
+        // NS-70: the engine, of every agent.
+        assert_has(&buffer, "Motor: Claude");
         assert_has(&buffer, "Estado: parado");
         assert_has(&buffer, "Aberto em: 2026-11-19 21:46 UTC");
         assert_has(&buffer, "Sessão: s-1");
@@ -5894,6 +6108,7 @@ mod tests {
                 &(&t).into(),
                 crate::app::Opening::Prompt {
                     kind: StageType::Development,
+                    engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
                 },
                 precheck(true),
@@ -6043,6 +6258,7 @@ mod tests {
             .insert_agent(
                 Owner::Ticket(ticket),
                 "po",
+                "claude",
                 "s-x",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -6122,6 +6338,7 @@ mod tests {
             .insert_agent(
                 Owner::Ticket(ticket),
                 "po",
+                "claude",
                 "s-x",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -6259,8 +6476,8 @@ mod tests {
         f.app.tree.show_hidden = true;
         f.app.refresh_tree();
         let buffer = render_at(&f.app, 140, 30, None);
-        let (y, x) =
-            find(&buffer, "Dev  [arquivado]  2026").unwrap_or_else(|| panic!("{}", text(&buffer)));
+        let (y, x) = find(&buffer, "Dev  [arquivado]  Claude  2")
+            .unwrap_or_else(|| panic!("{}", text(&buffer)));
         assert!(buffer[(x, y)].modifier.contains(Modifier::DIM), "dimmed");
         // Its panel and its help: only the way back.
         f.app.select(NodeId::Agent(dev));
@@ -6286,6 +6503,7 @@ mod tests {
             .insert_agent(
                 Owner::Ticket(ticket),
                 "po",
+                "claude",
                 "s-x",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -6943,6 +7161,7 @@ mod tests {
             &Holder::from(&epic),
             crate::app::Opening::Prompt {
                 kind: StageType::TechLeader,
+                engine: crate::agents::Engine::Claude,
                 log: Path::new("/log.md"),
             },
             precheck(true),
@@ -6965,6 +7184,41 @@ mod tests {
             "{}",
             text(&buffer)
         );
+    }
+
+    /// NS-70: every agent shows its engine, Claude included, after its state and the mark of the
+    /// jail and before the date (the date is cut first, then the engine; the stage and the state
+    /// stay whole at depth 4, `an_agent_at_depth_4_keeps_its_mark_whole`).
+    #[test]
+    fn an_agent_shows_its_engine_after_its_state() {
+        let (mut f, root) = with_running(&["fora"]);
+        f.app.focus = Focus::List;
+        let label = |app: &App, id: i64| {
+            let agent = app.agent_record(id).unwrap().clone();
+            agent_spans(app, &agent)
+                .0
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>()
+        };
+        let id = f.app.agents[0].id;
+        let live = label(&f.app, id);
+        assert!(
+            live.starts_with("Dev  ● vivo  [FORA DA JAIL]  Claude  "),
+            "{live:?}"
+        );
+        let db = Db::open(&root.join("nick.db")).unwrap();
+        db.connection()
+            .execute("UPDATE agents SET engine = 'codex' WHERE id = ?1", [id])
+            .unwrap();
+        f.app.agent_ended(id, 0);
+        f.app.refresh_tree();
+        let stopped = label(&f.app, id);
+        assert!(stopped.starts_with("Dev  parado  Codex  "), "{stopped:?}");
+        assert_eq!(stopped.matches("Codex").count(), 1);
+        // Its panel names the engine too.
+        f.app.select(NodeId::Agent(id));
+        assert_has(&render_at(&f.app, 140, 30, None), "Motor: Codex");
     }
 
     /// The agent at depth 4 (a ticket of an epic) keeps its stage and its state whole in the 26
@@ -7004,6 +7258,53 @@ mod tests {
         let (y, _) = find(&buffer, "Tech Leader").expect("the row of the agent");
         let row = list_row(&buffer, y);
         assert!(row.contains("Tech Leader  ● saída nova"), "{row:?}");
+    }
+
+    /// At depth 4, in the 40 columns, the engine never comes before the marks (review of the
+    /// NS-70, finding 4, accepted by the user): with either engine, `● saída nova` stays whole and
+    /// a live agent out of the jail starts with its state and the warning, as before the NS-70;
+    /// the engine, after them, is what is cut (the panel of a stopped agent says it, `Motor:`,
+    /// `an_agent_shows_its_engine_after_its_state`).
+    #[test]
+    fn at_depth_4_the_engine_never_pushes_the_marks_out() {
+        for engine in ["claude", "codex"] {
+            for out_of_the_jail in [false, true] {
+                let (mut f, root) = with_running(&["fora"]);
+                f.app.focus = Focus::List;
+                let db = Db::open(&root.join("nick.db")).unwrap();
+                let id = f.app.agents[0].id;
+                let Owner::Ticket(ticket) = f.app.agents[0].owner else {
+                    panic!("a ticket agent")
+                };
+                let project = f.app.agents[0].project_id;
+                let epic = db.insert_epic(project, "EPIC-1", false, "e").unwrap();
+                db.set_ticket_epic(ticket, Some(epic.id)).unwrap();
+                db.connection()
+                    .execute(
+                        "UPDATE agents SET stage = 'tech_leader', engine = ?2 WHERE id = ?1",
+                        rusqlite::params![id, engine],
+                    )
+                    .unwrap();
+                f.app.refresh_tree();
+                f.app.reveal_and_select(NodeId::Agent(id));
+                f.app.refresh_tree();
+                f.app.agents[0].unseen = !out_of_the_jail;
+                f.app.agents[0].jail = !out_of_the_jail;
+                f.app.relayout();
+                let buffer = render(&f.app);
+                let (y, _) = find(&buffer, "Tech Leader").expect("the row of the agent");
+                let row = list_row(&buffer, y);
+                let expected = if out_of_the_jail {
+                    "Tech Leader  ● vivo  [FORA"
+                } else {
+                    "Tech Leader  ● saída nova"
+                };
+                assert!(
+                    row.contains(expected),
+                    "{engine} {out_of_the_jail}: {row:?}"
+                );
+            }
+        }
     }
 
     // ----- NS-51: the cat Nick at the bottom of the column on the left -----
@@ -7594,6 +7895,7 @@ mod tests {
             .insert_agent(
                 Owner::Ticket(t11.id),
                 "tech_leader",
+                "claude",
                 "s-1",
                 "alfa · Tech Leader · NS-11",
                 "NS-11",
@@ -7742,7 +8044,7 @@ mod tests {
         let agent = screen_row(&f.app, node_starting(&f.app, "Tech Leader  parado"));
         assert_eq!(
             list_row(&buffer, agent),
-            "          Tech Leader  parado  2026-1…"
+            "          Tech Leader  parado  Claude…"
         );
         let dim = |x: u16, y: u16| buffer[(x, y)].modifier.contains(Modifier::DIM);
         assert!(

@@ -22,6 +22,7 @@ use portable_pty::CommandBuilder;
 
 mod prompt_log;
 
+use crate::agents::Engine;
 use crate::claude;
 use crate::config::{self, Legacy};
 use crate::docs;
@@ -42,8 +43,16 @@ pub struct Host {
     pub probe: jail::Probe,
     /// CLAUDE_CONFIG_DIR (empty counts as missing, `${CLAUDE_CONFIG_DIR:-...}`).
     pub claude_config_dir: Option<OsString>,
-    /// HOME, for the folder of claude when CLAUDE_CONFIG_DIR is missing.
+    /// HOME, for the folder of claude when CLAUDE_CONFIG_DIR is missing, and of codex when
+    /// CODEX_HOME is missing (NS-70).
     pub home: Option<OsString>,
+    /// CODEX_HOME (NS-70; empty counts as missing, `${CODEX_HOME:-...}`): where the rules of a
+    /// Codex agent go out of the jail (`codex::rules_target`).
+    pub codex_home: Option<OsString>,
+    /// The folder of the nick where the rules of a Codex agent go with the jail, mapped read-only
+    /// over the `~/.codex/rules` of the jail (NS-70): `<state dir of the nick>/codex/rules`
+    /// (`paths::state_dir`, the one of the database). None when the state dir is unknown.
+    pub codex_rules_dir: Option<PathBuf>,
 }
 
 impl Host {
@@ -54,6 +63,13 @@ impl Host {
             probe: jail::Probe::from_process(),
             claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
             home: std::env::var_os("HOME"),
+            codex_home: std::env::var_os("CODEX_HOME"),
+            codex_rules_dir: crate::paths::state_dir(
+                std::env::var_os("XDG_STATE_HOME").as_deref(),
+                std::env::var_os("HOME").as_deref(),
+            )
+            .ok()
+            .map(|dir| dir.join("codex").join("rules")),
         }
     }
 }
@@ -661,6 +677,14 @@ pub fn prepare(
     name: &str,
     host: &Host,
 ) -> Result<AgentCommand, String> {
+    // NS-70: a Codex agent is never resumed here (the NS-85); the app refuses it first.
+    if let Launch::Resume {
+        engine: Engine::Codex,
+        ..
+    } = launch
+    {
+        return Err(crate::agents::CODEX_RESUME_MESSAGE.to_string());
+    }
     if session_id.is_empty() {
         let flag = claude::session_flag(matches!(launch, Launch::Resume { .. }));
         return Err(format!("Erro: informe o {flag} <uuid> (não vazio)."));
@@ -690,13 +714,37 @@ pub fn prepare(
         stderr.extend_from_slice(message.as_bytes());
         failure(&stderr)
     })?;
+    if let (
+        Launch::New {
+            kind,
+            engine: Engine::Codex,
+            ..
+        },
+        Some(prompt),
+    ) = (launch, &prompt)
+    {
+        let codex = Codex {
+            stage: kind.stage(),
+            jail_on,
+            session_id,
+            prompt,
+        };
+        return prepare_codex(dir, &codex, &checked, host).map_err(|message| {
+            stderr.extend_from_slice(message.as_bytes());
+            failure(&stderr)
+        });
+    }
     let mut notice = claude::permission_notice()
         .trim_end_matches('\n')
         .as_bytes()
         .to_vec();
     if jail_on {
-        let jail_notice =
-            jail::agent_notice(&checked.hosts, values.get("JAIL_FORWARD_PORTS"), &host.jail);
+        let jail_notice = jail::agent_notice(
+            Engine::Claude,
+            &checked.hosts,
+            values.get("JAIL_FORWARD_PORTS"),
+            &host.jail,
+        );
         notice.extend_from_slice(b"\n\n");
         notice.extend_from_slice(&jail::command_substitution(jail_notice));
     }
@@ -755,6 +803,104 @@ pub fn prepare(
     Ok(command)
 }
 
+/// How long the nick waits for the `codex --version` of a Codex agent (NS-70): a codex that hangs
+/// must not hold the TUI (the real one answers in milliseconds).
+pub const CODEX_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What `prepare_codex` needs of a launch of a Codex agent (NS-70).
+struct Codex<'a> {
+    stage: crate::agents::Stage,
+    jail_on: bool,
+    session_id: &'a str,
+    prompt: &'a [u8],
+}
+
+/// The command of a new Codex agent (NS-70), after the checks of `prepare` (the config and the
+/// jail of the project, the `.nick/` tree), each refusal before anything is written:
+/// - codex in the PATH and its `--version` at `codex::VERSION_MIN` or later
+///   (`codex::check_program`, with the time limit `CODEX_VERSION_TIMEOUT`);
+/// - with the jail, the options of codex (`jail::codex_options`: a home and a folder of the nick
+///   for the rules are required), then the rules written into that folder; without it, the rules
+///   written into `codex::rules_target`;
+/// - the notice (`developer_instructions`): the instruction of the NS-41 of codex and, with the
+///   jail, after a blank line, the notice of the jail of codex;
+/// - `ai-jail <jail::options> <jail::codex_options> -- codex <codex::args>` with the jail, `codex
+///   <codex::args>` without it.
+fn prepare_codex(
+    dir: PathBuf,
+    codex: &Codex,
+    checked: &Checked,
+    host: &Host,
+) -> Result<AgentCommand, String> {
+    crate::codex::check_program(host.probe.path.as_deref(), &|command| {
+        run_with_time_limit(command, CODEX_VERSION_TIMEOUT)
+    })?;
+    let values = &checked.values;
+    let mut notice = crate::codex::permission_notice()
+        .trim_end_matches('\n')
+        .as_bytes()
+        .to_vec();
+    let jail_options = if codex.jail_on {
+        let Some(rules_dir) = host.codex_rules_dir.as_deref() else {
+            return Err(
+                "Erro: não sei onde fica a pasta das regras do codex do nick (nem o \
+                        XDG_STATE_HOME nem o HOME estão definidos): o agente Codex não abre na \
+                        jail sem elas."
+                    .to_string(),
+            );
+        };
+        let options = jail::codex_options(rules_dir, &host.jail)?;
+        crate::codex::write_rules(&rules_dir.join(crate::codex::RULES_FILE_NAME))?;
+        let jail_notice = jail::agent_notice(
+            Engine::Codex,
+            &checked.hosts,
+            values.get("JAIL_FORWARD_PORTS"),
+            &host.jail,
+        );
+        notice.extend_from_slice(b"\n\n");
+        notice.extend_from_slice(&jail::command_substitution(jail_notice));
+        Some(options)
+    } else {
+        let target = crate::codex::rules_target(host.codex_home.as_deref(), host.home.as_deref())?;
+        crate::codex::write_rules(&target)?;
+        None
+    };
+    let codex_args = crate::codex::args(
+        codex.stage,
+        codex.jail_on,
+        &notice,
+        codex.session_id,
+        codex.prompt,
+        crate::codex::Mcp {
+            jira: values.is_true("JIRA_ENABLED"),
+            sentry: values.is_true("SENTRY_ENABLED"),
+        },
+    );
+    Ok(match jail_options {
+        Some(options) => {
+            let mut args = jail::options(
+                values.get("JAIL_CLIPBOARD"),
+                &checked.hosts,
+                values.get("JAIL_FORWARD_PORTS"),
+                &host.jail,
+            );
+            args.extend(options);
+            args.extend(["--".into(), crate::codex::PROGRAM.into()]);
+            args.extend(codex_args);
+            AgentCommand {
+                program: "ai-jail".into(),
+                args,
+                dir,
+            }
+        }
+        None => AgentCommand {
+            program: crate::codex::PROGRAM.into(),
+            args: codex_args,
+            dir,
+        },
+    })
+}
+
 /// The only command of the PTY of an agent (agent_session.rs): the argv of `command` (the program
 /// looked up in the PATH of the environment, as the `exec` of bash), with the cwd at the physical
 /// project, the environment of the nick, TERM=xterm-256color and COLORTERM=truecolor, and
@@ -774,6 +920,7 @@ pub fn pty_command(command: AgentCommand) -> CommandBuilder {
 mod tests {
     use super::*;
     use crate::agents::Stage;
+    use crate::jail::test_support::write_executable;
     use crate::projects::snapshot::snapshot;
     use std::fs;
 
@@ -816,6 +963,8 @@ mod tests {
                 },
                 claude_config_dir: Some(root.join("claude").into_os_string()),
                 home: Some(root.join("home").into_os_string()),
+                codex_home: Some(root.join("codex-home").into_os_string()),
+                codex_rules_dir: Some(root.join("state/codex/rules")),
             };
             World {
                 _tmp: tmp,
@@ -838,6 +987,30 @@ mod tests {
         /// The PATH of the probe without an ai-jail (only the bwrap).
         fn without_ai_jail(mut self) -> World {
             self.host.probe.path = Some(self.root.join("bwrap").into_os_string());
+            self
+        }
+
+        /// NS-70: the PATH of the probe with a codex of its own first, whose `--version` answers
+        /// `version` (the fake of bin/tests/fixtures/bin behind a wrapper), or without a codex
+        /// (`None`: only the fake ai-jail and the bwrap).
+        fn with_codex(mut self, version: Option<&str>) -> World {
+            let dir = self.root.join("codex-bin");
+            fs::create_dir_all(&dir).unwrap();
+            // A link, never a copy: a file this process writes could be held open by the fork of
+            // a test running in another thread, and running it would fail with ETXTBSY (126).
+            std::os::unix::fs::symlink(repo("bin/tests/fixtures/bin/ai-jail"), dir.join("ai-jail"))
+                .unwrap();
+            if let Some(version) = version {
+                write_executable(
+                    &dir.join("codex"),
+                    &format!(
+                        "#!/bin/sh\nFAKE_CODEX_VERSION='{version}' exec '{}' \"$@\"\n",
+                        repo("bin/tests/fixtures/bin/codex").display()
+                    ),
+                );
+            }
+            self.host.probe.path =
+                Some(format!("{}:{}", dir.display(), self.root.join("bwrap").display()).into());
             self
         }
     }
@@ -1720,8 +1893,261 @@ mod tests {
     fn new(kind: StageType, file: &Path) -> Launch<'_> {
         Launch::New {
             kind,
+            engine: Engine::Claude,
             prompt_file: file,
         }
+    }
+
+    // ---- NS-70: the launch of a Codex agent ----
+
+    fn new_codex(kind: StageType, file: &Path) -> Launch<'_> {
+        Launch::New {
+            kind,
+            engine: Engine::Codex,
+            prompt_file: file,
+        }
+    }
+
+    /// The notice of a Codex agent: its instruction of the NS-41 and, with the jail on, after a
+    /// blank line, the notice of the jail of codex of the case "tudo ligado" (captured, with its
+    /// markers swapped as `expected_notice` does).
+    fn expected_codex_notice(jail: bool) -> String {
+        let mut notice = cat(&fixture("argv/aviso_permissao_codex.txt"));
+        if jail {
+            let text = cat(&fixture(
+                "jail/notice/toolchains-sem_hosts-com_portas-com_playwright-sem_codex.txt",
+            ))
+            .replace("<hosts padrão>", &default_hosts().join(", "))
+            .replace("mcp.atlassian.com, mcp.sentry.dev", ALL_ON_HOSTS)
+            .replace("54320, 6379", "5050, 54320");
+            notice.push_str("\n\n");
+            notice.push_str(&text);
+        }
+        notice
+    }
+
+    /// The argv of a Codex agent, from the skeletons of bin/tests/fixtures/argv/: with the jail on,
+    /// `ai-jail <options of the case "tudo ligado"> <the options of codex> -- codex ...`; off,
+    /// `codex ...`. The prompt goes with the marker of the session (P1) as its first line.
+    fn expected_codex_argv(
+        world: &World,
+        jail: bool,
+        development: bool,
+        prompt: &str,
+    ) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = Vec::new();
+        if jail {
+            argv.push("ai-jail".into());
+            let rules = world.root.join("state/codex/rules");
+            for line in fixture("argv/ai_jail_codex_tudo_ligado.txt").lines() {
+                if line == "<hosts padrão>" {
+                    for host in default_hosts() {
+                        argv.extend(["--allow-host".into(), host.into()]);
+                    }
+                } else {
+                    argv.push(
+                        line.replace("<regras>", &rules.display().to_string())
+                            .replace("<home>", &world.root.join("home").display().to_string())
+                            .into(),
+                    );
+                }
+            }
+        }
+        argv.push("codex".into());
+        let skeleton = match (jail, development) {
+            (false, false) => "argv/codex.txt",
+            (false, true) => "argv/codex_development.txt",
+            (true, false) => "argv/codex_jail.txt",
+            (true, true) => "argv/codex_jail_development.txt",
+        };
+        let notice = crate::codex::toml_basic_string(&expected_codex_notice(jail));
+        for line in fixture(skeleton).lines() {
+            match line {
+                "<prompt>" => argv.push(format!("[nick-agent {SESSION}]\n{prompt}").into()),
+                _ => argv.push(line.replace("<aviso>", &notice).into()),
+            }
+        }
+        argv
+    }
+
+    /// Out of the jail: `codex` with the skeleton of its mode, the rules written into
+    /// `$CODEX_HOME/rules/nick.rules` (never into the folder of the nick), the cwd in the project.
+    #[test]
+    fn a_codex_launch_out_of_the_jail_runs_codex_with_the_skeleton_and_writes_the_rules() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let file = prompt_file(&world, b"P1\nP2\n\n");
+        for kind in StageType::ALL {
+            let command =
+                prepare(&proj, new_codex(kind, &file), SESSION, NAME, &world.host).unwrap();
+            assert_eq!(
+                command.argv(),
+                expected_codex_argv(&world, false, kind == StageType::Development, "P1\nP2"),
+                "{kind:?}"
+            );
+            assert_eq!(command.dir, fs::canonicalize(&proj).unwrap());
+        }
+        let rules = world.root.join("codex-home/rules/nick.rules");
+        assert_eq!(fs::read_to_string(&rules).unwrap(), crate::codex::RULES);
+        assert!(
+            !world.root.join("state/codex").exists(),
+            "not in the folder of the nick"
+        );
+    }
+
+    /// In the jail: ai-jail with the options of the nick, then the ones of codex (its rules mapped
+    /// read-only, the host of the login), then `-- codex`; the rules written in the folder of the
+    /// nick (mapped), never in `$CODEX_HOME`.
+    #[test]
+    fn a_codex_launch_in_the_jail_runs_ai_jail_with_the_options_of_codex_then_codex() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let file = prompt_file(&world, b"P");
+        for kind in [StageType::PoDiscussion, StageType::Development] {
+            let command =
+                prepare(&proj, new_codex(kind, &file), SESSION, NAME, &world.host).unwrap();
+            let argv = command.argv();
+            assert_eq!(
+                argv,
+                expected_codex_argv(&world, true, kind == StageType::Development, "P"),
+                "{kind:?}"
+            );
+            let separator = argv.iter().position(|arg| arg == "--").unwrap();
+            assert_eq!(
+                argv[separator + 1],
+                "codex",
+                "the preset of ai-jail is chosen by it"
+            );
+        }
+        let rules = world.root.join("state/codex/rules/nick.rules");
+        assert_eq!(fs::read_to_string(&rules).unwrap(), crate::codex::RULES);
+        assert!(
+            !world.root.join("codex-home").exists(),
+            "the jail maps the folder of the nick"
+        );
+    }
+
+    /// The map of the rules of codex goes only to a Codex agent: a Claude agent of the same
+    /// project keeps its argv. The host of the login of the OpenAI (`auth.openai.com`) is in the
+    /// list of the nick, for every agent, once (decision of the user in the NS-70): codex does not
+    /// repeat it.
+    #[test]
+    fn the_map_of_the_rules_goes_only_to_a_codex_agent() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let file = prompt_file(&world, b"P");
+        let claude = prepare(&proj, new(StageType::Po, &file), SESSION, NAME, &world.host)
+            .unwrap()
+            .argv();
+        let codex = prepare(
+            &proj,
+            new_codex(StageType::Po, &file),
+            SESSION,
+            NAME,
+            &world.host,
+        )
+        .unwrap()
+        .argv();
+        let maps = |argv: &[OsString]| {
+            argv.iter()
+                .filter(|arg| arg.to_string_lossy().ends_with("/.codex/rules"))
+                .count()
+        };
+        assert_eq!(maps(&claude), 0);
+        assert_eq!(maps(&codex), 1);
+        for argv in [&claude, &codex] {
+            assert_eq!(
+                argv.iter().filter(|arg| *arg == "auth.openai.com").count(),
+                1,
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// The refusals of a Codex agent, each with a clear message and nothing written: codex
+    /// missing, older than the minimum, a version that can't be read; in the jail, without a home
+    /// or a folder for the rules; out of it, a relative `CODEX_HOME`.
+    #[test]
+    fn a_codex_launch_is_refused_without_a_supported_codex() {
+        let file_of = |world: &World| prompt_file(world, b"P");
+        let refused = |world: World, conf: &str| {
+            let proj = world.project("p", Some(conf));
+            let file = file_of(&world);
+            let err = prepare(
+                &proj,
+                new_codex(StageType::Po, &file),
+                SESSION,
+                NAME,
+                &world.host,
+            )
+            .unwrap_err();
+            assert!(!world.root.join("codex-home/rules").exists(), "{err}");
+            assert!(!world.root.join("state/codex").exists(), "{err}");
+            err
+        };
+        let off = full_conf("false", "");
+        assert_eq!(
+            refused(World::new().with_codex(None), &off),
+            crate::codex::MISSING_MESSAGE
+        );
+        let old = refused(World::new().with_codex(Some("0.173.9")), &off);
+        assert!(old.contains("0.173.9") && old.contains("0.174.0"), "{old}");
+        let unreadable = refused(World::new().with_codex(Some("x")), &off);
+        assert!(
+            unreadable.contains("não consegui ler a versão do codex"),
+            "{unreadable}"
+        );
+        let on = full_conf("true", "");
+        let mut homeless = World::new().with_codex(Some("0.174.0"));
+        homeless.host.jail.home = None;
+        let err = refused(homeless, &on);
+        assert!(err.contains("HOME"), "{err}");
+        let mut stateless = World::new().with_codex(Some("0.174.0"));
+        stateless.host.codex_rules_dir = None;
+        let err = refused(stateless, &on);
+        assert!(err.contains("regras do codex"), "{err}");
+        let mut relative = World::new().with_codex(Some("0.174.0"));
+        relative.host.codex_home = Some("codex-home".into());
+        let err = refused(relative, &off);
+        assert!(err.contains("CODEX_HOME"), "{err}");
+    }
+
+    /// Control: without codex in the PATH, a Claude agent still opens.
+    #[test]
+    fn a_claude_launch_does_not_need_codex() {
+        let world = World::new().with_codex(None);
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let file = prompt_file(&world, b"P");
+        let command =
+            prepare(&proj, new(StageType::Po, &file), SESSION, NAME, &world.host).unwrap();
+        assert_eq!(
+            command.argv(),
+            expected_argv(
+                true,
+                false,
+                &expected_notice(true, None),
+                &["--session-id", SESSION, "--name", NAME, "P"]
+            )
+        );
+    }
+
+    /// The resume of a Codex agent is refused by the launcher too (the second barrier: the first
+    /// is the app), before anything of the project, with the message of the NS-85.
+    #[test]
+    fn the_resume_of_a_codex_agent_is_refused() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let proj = world.project("p", None);
+        let launch = Launch::Resume {
+            stage: Stage::Po,
+            engine: Engine::Codex,
+            opened_key: Some("NS-1"),
+            holder_key: HolderKey::Ticket("NS-1"),
+            jail_off: false,
+        };
+        assert_eq!(
+            prepare(&proj, launch, SESSION, NAME, &world.host).map(|c| c.argv()),
+            Err(crate::agents::CODEX_RESUME_MESSAGE.to_string())
+        );
     }
 
     #[test]
@@ -1884,6 +2310,7 @@ mod tests {
     ) -> Launch<'a> {
         Launch::Resume {
             stage,
+            engine: Engine::Claude,
             opened_key,
             holder_key,
             jail_off,

@@ -379,6 +379,18 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
     BEGIN SELECT RAISE(ABORT, 'nick: epic of another project'); END;
 ";
 
+/// Migration 12 (NS-70): the engine of each agent, the program that runs its conversation
+/// (`claude` or `codex`). The agents of before get `claude` by the DEFAULT: every one of them was
+/// opened in claude. Unlike `agents.state`, and like `agents.stage`, the engine has a CHECK: a
+/// new engine is a decision of an epic (the code of the engine, its rules, its notices), not a
+/// set that grows from the code alone, so it comes with a migration of its own that rebuilds the
+/// column. The source of the values is the `Engine` enum (agents.rs). An `ADD COLUMN` with a
+/// CHECK and a DEFAULT does not rebuild the table, so no trigger is touched.
+pub const MIGRATION_12: &str = "\
+ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
+    CHECK (engine IN ('claude', 'codex'));  -- NS-70: the engine of the agent
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -392,4 +404,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+    MIGRATION_12,
 ];

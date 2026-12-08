@@ -26,7 +26,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use ratatui::layout::Rect;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
-use crate::agents::{self, Agent, AgentState, Holder, OpenAgent, Owner};
+use crate::agents::{self, Agent, AgentState, Engine, Holder, OpenAgent, Owner};
 use crate::bindings::{self, Command, Place, Query};
 use crate::config;
 use crate::db::{
@@ -247,14 +247,30 @@ pub enum Dialog {
         types: Vec<StageType>,
         index: usize,
     },
-    /// NS-62: after the type `kind`, the session of the agent: `Sessão nova` (index 0, the
-    /// default: the form, as before) or `Vincular sessão existente` (index 1: the field of the id
-    /// of a claude opened out of the nick).
+    /// NS-70 (decision P2 of the plan): after the type `kind`, the engine of the agent, among
+    /// `Engine::ALL` (`index` selected; 0, Claude, the default). `codex_dir`: the project has a
+    /// `.codex/` folder; `sibling`: the ticket or the epic already has an agent of the stage of
+    /// `kind`, of any engine and state. Both read when the step opens (the ui reads no disk),
+    /// for its warnings.
+    ChooseEngine {
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+        index: usize,
+        codex_dir: bool,
+        sibling: bool,
+    },
+    /// NS-62: after the type `kind` (NS-70: and the `engine`), the session of the agent: `Sessão
+    /// nova` (index 0, the default: the form, as before) or `Vincular sessão existente` (index 1:
+    /// the field of the id of a claude opened out of the nick; refused with Codex until the
+    /// NS-85).
     ChooseSession {
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
         kind: StageType,
+        engine: Engine,
         index: usize,
     },
     /// NS-62: the id of the session of claude to link (`input`, one line); a refusal stays on the
@@ -279,11 +295,13 @@ pub enum Dialog {
         age: u64,
     },
     /// The form of `kind`: one value per field (stages.rs), `focus` the field being answered.
+    /// NS-70: `engine`, the one of the step Motor, carried to the opening.
     StageForm {
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
         kind: StageType,
+        engine: Engine,
         values: Vec<String>,
         focus: usize,
         /// Dev and Review (NS-36): the plan field is empty, the ID is valid and
@@ -298,6 +316,7 @@ pub enum Dialog {
         holder: Holder,
         precheck: Precheck,
         kind: StageType,
+        engine: Engine,
         rendered: Rendered,
         scroll: usize,
     },
@@ -381,6 +400,7 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
             | Dialog::ConfirmPrompt { .. }
@@ -446,6 +466,7 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
             | Dialog::ConfirmPrompt { .. }
@@ -490,6 +511,7 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::LinkSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
@@ -530,6 +552,7 @@ impl Dialog {
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseType { .. }
+            | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::LinkSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
@@ -563,12 +586,38 @@ pub enum ResumeJail {
     BackIn,
 }
 
+/// The fields of the step Motor (`Dialog::ChooseEngine`, NS-70), for its key handler.
+struct ChooseEngineStep {
+    project: PathBuf,
+    holder: Holder,
+    precheck: Precheck,
+    kind: StageType,
+    index: usize,
+    codex_dir: bool,
+    sibling: bool,
+}
+
+/// What the form and the preview of a new agent carry from the steps before (NS-70: the engine
+/// joined them), for their key handlers.
+struct FormOf {
+    project: PathBuf,
+    holder: Holder,
+    precheck: Precheck,
+    kind: StageType,
+    engine: Engine,
+}
+
 /// How `App::open_agent` opens a new agent (NS-62, D9): the one function that opens a new agent,
 /// so the advance of the stage (NS-45) has a single call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening<'a> {
     /// The flow of the NS-35: the type and the prompt confirmed on the preview, in a new session.
-    Prompt { kind: StageType, log: &'a Path },
+    /// NS-70: of the `engine` of the step Motor.
+    Prompt {
+        kind: StageType,
+        engine: Engine,
+        log: &'a Path,
+    },
     /// NS-62: the stage of the type chosen, the session pasted (the `session_id`, the key of the
     /// lock) and the last session of its chain (`--link-check`), opened by the resume.
     Linked {
@@ -609,6 +658,8 @@ pub enum Action {
         project: PathBuf,
         holder: Holder,
         kind: StageType,
+        /// NS-70: the engine of the step Motor.
+        engine: Engine,
         log: PathBuf,
         precheck: Precheck,
     },
@@ -952,11 +1003,14 @@ impl App {
     }
 
     /// The preview of the prompt, when it is open: the check and the prompt bash built.
-    pub fn prompt_preview(&self) -> Option<(&Precheck, &Rendered)> {
+    pub fn prompt_preview(&self) -> Option<(&Precheck, &Rendered, Engine)> {
         match &self.dialog {
             Some(Dialog::ConfirmPrompt {
-                precheck, rendered, ..
-            }) => Some((precheck, rendered)),
+                precheck,
+                rendered,
+                engine,
+                ..
+            }) => Some((precheck, rendered, *engine)),
             _ => None,
         }
     }
@@ -1248,13 +1302,34 @@ impl App {
                 types,
                 index,
             }) => self.key_choose_type(key, project, holder, precheck, types, index),
-            Some(Dialog::ChooseSession {
+            Some(Dialog::ChooseEngine {
                 project,
                 holder,
                 precheck,
                 kind,
                 index,
-            }) => self.key_choose_session(key, project, holder, precheck, kind, index),
+                codex_dir,
+                sibling,
+            }) => self.key_choose_engine(
+                key,
+                ChooseEngineStep {
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    index,
+                    codex_dir,
+                    sibling,
+                },
+            ),
+            Some(Dialog::ChooseSession {
+                project,
+                holder,
+                precheck,
+                kind,
+                engine,
+                index,
+            }) => self.key_choose_session(key, project, holder, precheck, kind, engine, index),
             Some(Dialog::LinkSession {
                 project,
                 holder,
@@ -1290,18 +1365,42 @@ impl App {
                 holder,
                 precheck,
                 kind,
+                engine,
                 values,
                 focus,
                 ..
-            }) => self.key_stage_form(key, project, holder, precheck, kind, values, focus),
+            }) => self.key_stage_form(
+                key,
+                FormOf {
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    engine,
+                },
+                values,
+                focus,
+            ),
             Some(Dialog::ConfirmPrompt {
                 project,
                 holder,
                 precheck,
                 kind,
+                engine,
                 rendered,
                 scroll,
-            }) => self.key_confirm_prompt(key, project, holder, precheck, kind, rendered, scroll),
+            }) => self.key_confirm_prompt(
+                key,
+                FormOf {
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    engine,
+                },
+                rendered,
+                scroll,
+            ),
             Some(Dialog::AgentError { message }) => self.key_agent_error(key, message),
             Some(Dialog::ConfirmEndAgent { id, .. }) => confirmed(key, Action::EndAgent(id)),
             Some(Dialog::ConfirmJailToggle { id, name, release }) => {
@@ -2240,6 +2339,11 @@ impl App {
             self.status = Some(unknown_state_message(&agent));
             return Action::None;
         };
+        // NS-70: a Codex agent is resumed only in the NS-85 (`r`, and `l` on a stopped one).
+        if agent.engine() == Engine::Codex {
+            self.status = Some(agents::CODEX_RESUME_MESSAGE.into());
+            return Action::None;
+        }
         if state == AgentState::Archived {
             self.status = Some(format!(
                 "O agente {} está arquivado. Desarquive (o) antes de retomar.",
@@ -2306,6 +2410,16 @@ impl App {
         let Some(release) = self.jail_toggle(id) else {
             return;
         };
+        // NS-70: releasing or jailing again reopens the agent by the resume, which Codex has
+        // only in the NS-85; refused on the bar, live or stopped.
+        let engine = self
+            .agent(id)
+            .map(|agent| agent.record.agent.engine())
+            .or_else(|| self.agent_record(id).map(Agent::engine));
+        if engine == Some(Engine::Codex) {
+            self.status = Some(agents::CODEX_RESUME_MESSAGE.into());
+            return;
+        }
         let Some(name) = self
             .agent(id)
             .map(|agent| agent.name.clone())
@@ -2432,10 +2546,12 @@ impl App {
         } else {
             "foi apagado"
         };
-        self.status = Some(format!(
-            "O agente {} {what} do nick. A conversa do claude continua em ~/.claude.",
-            now.name
-        ));
+        // NS-70: the conversation stays in the folder of its engine.
+        let kept = match now.engine() {
+            Engine::Claude => "A conversa do claude continua em ~/.claude.",
+            Engine::Codex => "A conversa do codex continua em ~/.codex.",
+        };
+        self.status = Some(format!("O agente {} {what} do nick. {kept}", now.name));
         self.select(now.owner.into());
     }
 
@@ -3070,6 +3186,7 @@ impl App {
         let opened = agents::opened_key(&record.agent);
         let launch = Launch::Resume {
             stage,
+            engine: record.agent.engine(),
             opened_key: opened.as_deref(),
             holder_key: holder_key(&holder),
             jail_off: jail == ResumeJail::Off,
@@ -3226,13 +3343,27 @@ impl App {
             KeyCode::Esc => return Action::None,
             KeyCode::Enter => {
                 if let Some(kind) = types.get(index).copied() {
-                    // NS-62: the session first; `Sessão nova` is the form of before.
-                    self.dialog = Some(Dialog::ChooseSession {
+                    // NS-70: the engine first (then the session, NS-62; `Sessão nova` is the form
+                    // of before). Its warnings are read now: the ui reads no disk.
+                    let codex_dir = project.join(".codex").is_dir();
+                    // An error of the database stops here, on the bar (review of the NS-70,
+                    // finding 6): read as "no agent", the warning would be lost without a word.
+                    let sibling = match self.db.has_agent_of_stage(holder.owner, kind.stage().key())
+                    {
+                        Ok(sibling) => sibling,
+                        Err(err) => {
+                            self.status = Some(projects::db_error_message(&err));
+                            return Action::None;
+                        }
+                    };
+                    self.dialog = Some(Dialog::ChooseEngine {
                         project,
                         holder,
                         precheck,
                         kind,
                         index: 0,
+                        codex_dir,
+                        sibling,
                     });
                     return Action::None;
                 }
@@ -3257,6 +3388,7 @@ impl App {
     /// exactly as the Enter on the type opened it before (the same values, `plan_missing` and
     /// link of the check of this `g`); `Vincular sessão existente` (1) opens the empty field of the
     /// id; Esc closes it writing nothing.
+    #[allow(clippy::too_many_arguments)]
     fn key_choose_session(
         &mut self,
         key: KeyEvent,
@@ -3264,11 +3396,16 @@ impl App {
         holder: Holder,
         precheck: Precheck,
         kind: StageType,
+        engine: Engine,
         mut index: usize,
     ) -> Action {
         match key.code {
-            KeyCode::Esc => return Action::None,
+            KeyCode::Esc => {
+                self.status = None;
+                return Action::None;
+            }
             KeyCode::Enter if index == 0 => {
+                self.status = None;
                 // The link from the check of this `g` (NS-53), never from the row.
                 let link = tickets::jira_link(
                     precheck.jira_url.as_deref(),
@@ -3283,11 +3420,17 @@ impl App {
                     holder,
                     precheck,
                     kind,
+                    engine,
                     focus: 0,
                 });
                 return Action::None;
             }
+            // NS-70: the link resumes a conversation, which Codex has only in the NS-85.
+            KeyCode::Enter if engine == Engine::Codex => {
+                self.status = Some(agents::CODEX_RESUME_MESSAGE.into());
+            }
             KeyCode::Enter => {
+                self.status = None;
                 self.dialog = Some(Dialog::LinkSession {
                     project,
                     holder,
@@ -3306,7 +3449,52 @@ impl App {
             holder,
             precheck,
             kind,
+            engine,
             index,
+        });
+        Action::None
+    }
+
+    /// The step Motor (NS-70, decision P2 of the plan), after the type: ↑/↓ choose among
+    /// `Engine::ALL`; Enter goes to the session with the engine selected, except Codex without
+    /// codex in the PATH (`Deps.codex`, read at the opening of the nick), refused on the bar with
+    /// the step open; Esc closes it writing nothing, as on the session.
+    fn key_choose_engine(&mut self, key: KeyEvent, mut step: ChooseEngineStep) -> Action {
+        let last = Engine::ALL.len() - 1;
+        match key.code {
+            KeyCode::Esc => {
+                self.status = None;
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let engine = Engine::ALL[step.index.min(last)];
+                if engine == Engine::Codex && !self.deps.codex {
+                    self.status = Some(crate::codex::MISSING_MESSAGE.into());
+                } else {
+                    self.status = None;
+                    self.dialog = Some(Dialog::ChooseSession {
+                        project: step.project,
+                        holder: step.holder,
+                        precheck: step.precheck,
+                        kind: step.kind,
+                        engine,
+                        index: 0,
+                    });
+                    return Action::None;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => step.index = step.index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => step.index = (step.index + 1).min(last),
+            _ => {}
+        }
+        self.dialog = Some(Dialog::ChooseEngine {
+            project: step.project,
+            holder: step.holder,
+            precheck: step.precheck,
+            kind: step.kind,
+            index: step.index,
+            codex_dir: step.codex_dir,
+            sibling: step.sibling,
         });
         Action::None
     }
@@ -3444,17 +3632,14 @@ impl App {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn key_stage_form(
         &mut self,
         key: KeyEvent,
-        project: PathBuf,
-        holder: Holder,
-        precheck: Precheck,
-        kind: StageType,
+        of: FormOf,
         mut values: Vec<String>,
         mut focus: usize,
     ) -> Action {
+        let kind = of.kind;
         let fields = kind.fields();
         let count = fields.len();
         let mut action = Action::None;
@@ -3477,11 +3662,12 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::StageForm {
-            plan_missing: plan_missing(&project, kind, &values),
-            project,
-            holder,
-            precheck,
+            plan_missing: plan_missing(&of.project, kind, &values),
+            project: of.project,
+            holder: of.holder,
+            precheck: of.precheck,
             kind,
+            engine: of.engine,
             values,
             focus,
         });
@@ -3546,6 +3732,7 @@ impl App {
             holder,
             precheck,
             kind,
+            engine,
             values,
             ..
         }) = self.dialog.clone()
@@ -3571,6 +3758,7 @@ impl App {
                     holder,
                     precheck,
                     kind,
+                    engine,
                     rendered,
                     scroll: 0,
                 });
@@ -3579,24 +3767,21 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn key_confirm_prompt(
         &mut self,
         key: KeyEvent,
-        project: PathBuf,
-        holder: Holder,
-        precheck: Precheck,
-        kind: StageType,
+        of: FormOf,
         rendered: Rendered,
         mut scroll: usize,
     ) -> Action {
         if is_yes(key) {
             return Action::OpenAgent {
-                project,
-                holder,
-                kind,
+                project: of.project,
+                holder: of.holder,
+                kind: of.kind,
+                engine: of.engine,
                 log: rendered.log,
-                precheck,
+                precheck: of.precheck,
             };
         }
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('n')) {
@@ -3620,10 +3805,11 @@ impl App {
         }
         .min(max);
         self.dialog = Some(Dialog::ConfirmPrompt {
-            project,
-            holder,
-            precheck,
-            kind,
+            project: of.project,
+            holder: of.holder,
+            precheck: of.precheck,
+            kind: of.kind,
+            engine: of.engine,
             rendered,
             scroll,
         });
@@ -3687,11 +3873,12 @@ impl App {
             return;
         };
         let opened = match opening {
-            Opening::Prompt { .. } => agents::open(
+            Opening::Prompt { engine, .. } => agents::open(
                 &self.db,
                 agents_dir,
                 holder.owner,
                 stage,
+                engine,
                 &session_id,
                 &name,
                 &holder.key,
@@ -3719,12 +3906,15 @@ impl App {
         // of its chain, NS-50).
         let session_id = record.agent.effective_session().to_string();
         let launch = match opening {
-            Opening::Prompt { kind, log } => Launch::New {
+            Opening::Prompt { kind, engine, log } => Launch::New {
                 kind,
+                engine,
                 prompt_file: log,
             },
+            // A link is always of Claude (the step of the session refuses it with Codex).
             Opening::Linked { .. } => Launch::Resume {
                 stage,
+                engine: Engine::Claude,
                 opened_key: Some(&holder.key),
                 holder_key: holder_key(holder),
                 jail_off: false,
@@ -6247,6 +6437,8 @@ pub(crate) mod tests {
         spawns: Vec<(PathBuf, String, String)>,
         ids: Vec<i64>,
         kinds: Vec<(StageType, PathBuf)>,
+        /// NS-70: the engine of each launch, new or resumed, in order.
+        engines: Vec<agents::Engine>,
         /// The resumes (NS-39): the stage, the key at the opening and the key of now.
         resumes: Vec<(Stage, Option<String>, String)>,
         /// Whether each resume named an epic (`--epic-id`, NS-40) and not a ticket.
@@ -6288,6 +6480,7 @@ pub(crate) mod tests {
                 spawns: Vec::new(),
                 ids: Vec::new(),
                 kinds: Vec::new(),
+                engines: Vec::new(),
                 resumes: Vec::new(),
                 resume_epics: Vec::new(),
                 jail_offs: Vec::new(),
@@ -6349,16 +6542,23 @@ pub(crate) mod tests {
         ) -> Result<(), SpawnError> {
             self.ids.push(agent_id);
             match launch {
-                Launch::New { kind, prompt_file } => {
+                Launch::New {
+                    kind,
+                    engine,
+                    prompt_file,
+                } => {
+                    self.engines.push(engine);
                     self.kinds.push((kind, prompt_file.to_path_buf()));
                 }
                 Launch::Resume {
                     stage,
+                    engine,
                     opened_key,
                     holder_key:
                         holder @ (HolderKey::Ticket(ticket_key) | HolderKey::Epic(ticket_key)),
                     jail_off,
                 } => {
+                    self.engines.push(engine);
                     self.jail_offs.push(jail_off);
                     self.resume_epics.push(matches!(holder, HolderKey::Epic(_)));
                     self.resumes.push((
@@ -6488,21 +6688,55 @@ pub(crate) mod tests {
             }
         }
 
-        /// From the menu, ↓ until `kind` and Enter, then Enter on `Sessão nova` (NS-62: one Enter
-        /// more, the choice of the session): its form.
+        /// From the menu, ↓ until `kind` and Enter, then Enter on `Claude` (NS-70: one Enter more,
+        /// the choice of the engine) and Enter on `Sessão nova` (NS-62: one Enter more, the choice
+        /// of the session): its form.
         fn pick(&mut self, kind: StageType) {
+            self.pick_with(kind, agents::Engine::Claude);
+        }
+
+        /// `pick` with the engine `engine` (NS-70: ↓ on the step Motor for Codex).
+        fn pick_with(&mut self, kind: StageType, engine: agents::Engine) {
+            self.open_engine_step(kind);
+            if engine == agents::Engine::Codex {
+                self.key(KeyCode::Down);
+            }
+            assert_eq!(self.key(KeyCode::Enter), Action::None);
+            assert!(
+                matches!(
+                    self.app.dialog,
+                    Some(Dialog::ChooseSession { index: 0, engine: e, .. }) if e == engine
+                ),
+                "{:?}",
+                self.app.dialog
+            );
+            assert_eq!(self.key(KeyCode::Enter), Action::None);
+            assert_eq!(self.form().0, kind);
+        }
+
+        /// From the menu, ↓ until `kind` and Enter: the step Motor (NS-70), Claude selected.
+        fn open_engine_step(&mut self, kind: StageType) {
             let (types, _) = self.menu();
             let at = types.iter().position(|t| *t == kind).expect("in the menu");
             for _ in 0..at {
                 self.key(KeyCode::Down);
             }
             assert_eq!(self.key(KeyCode::Enter), Action::None);
-            assert!(matches!(
-                self.app.dialog,
-                Some(Dialog::ChooseSession { index: 0, .. })
-            ));
-            assert_eq!(self.key(KeyCode::Enter), Action::None);
-            assert_eq!(self.form().0, kind);
+            assert_eq!(self.engine_step().1, 0, "Claude selected");
+        }
+
+        /// The kind, the index, `codex_dir` and `sibling` of the step Motor (NS-70).
+        fn engine_step(&self) -> (StageType, usize, bool, bool) {
+            match &self.app.dialog {
+                Some(Dialog::ChooseEngine {
+                    kind,
+                    index,
+                    codex_dir,
+                    sibling,
+                    ..
+                }) => (*kind, *index, *codex_dir, *sibling),
+                other => panic!("not in the step Motor: {other:?}"),
+            }
         }
 
         /// Fills the empty required fields of the form (a line: `Resposta`; the editor:
@@ -6548,24 +6782,40 @@ pub(crate) mod tests {
 
         /// `open_agent` of a type.
         fn open_kind(&mut self, kind: StageType, launcher: &mut FakeLauncher) {
+            self.open_kind_with(kind, agents::Engine::Claude, launcher);
+        }
+
+        /// `open_kind` with the engine `engine` (NS-70), which the action carries to the opening.
+        fn open_kind_with(
+            &mut self,
+            kind: StageType,
+            engine: agents::Engine,
+            launcher: &mut FakeLauncher,
+        ) {
             self.g(launcher);
-            self.pick(kind);
+            self.pick_with(kind, engine);
             assert_eq!(self.fill_and_enter(), Action::RenderPrompt);
             self.app.render_prompt(launcher);
             let Action::OpenAgent {
                 project,
                 holder: ticket,
                 kind,
+                engine: chosen,
                 log,
                 precheck,
             } = self.ch('s')
             else {
                 panic!("no OpenAgent: {:?}", self.app.dialog);
             };
+            assert_eq!(chosen, engine);
             self.app.open_agent(
                 &project,
                 &ticket,
-                Opening::Prompt { kind, log: &log },
+                Opening::Prompt {
+                    kind,
+                    engine,
+                    log: &log,
+                },
                 precheck,
                 launcher,
             );
@@ -6959,6 +7209,7 @@ pub(crate) mod tests {
             project,
             holder: ticket,
             kind,
+            engine: _,
             log,
             precheck,
         } = action.clone()
@@ -6972,7 +7223,11 @@ pub(crate) mod tests {
         f.app.open_agent(
             &project,
             &ticket,
-            Opening::Prompt { kind, log: &log },
+            Opening::Prompt {
+                kind,
+                engine: crate::agents::Engine::Claude,
+                log: &log,
+            },
             precheck,
             &mut launcher,
         );
@@ -7003,6 +7258,7 @@ pub(crate) mod tests {
             project,
             holder: ticket,
             kind,
+            engine: _,
             log,
             precheck,
         } = f.ch('s')
@@ -7012,7 +7268,11 @@ pub(crate) mod tests {
         f.app.open_agent(
             &project,
             &ticket,
-            Opening::Prompt { kind, log: &log },
+            Opening::Prompt {
+                kind,
+                engine: crate::agents::Engine::Claude,
+                log: &log,
+            },
             precheck,
             &mut launcher,
         );
@@ -7058,7 +7318,7 @@ pub(crate) mod tests {
         assert_eq!(
             f.app
                 .prompt_preview()
-                .map(|(_, r)| r.prompt.lines().count()),
+                .map(|(_, r, _)| r.prompt.lines().count()),
             Some(100)
         );
         assert_eq!(f.key(KeyCode::Up), Action::None);
@@ -8472,6 +8732,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(f.tnode_id("NS-1")),
                 "review",
+                "claude",
                 "outro",
                 "proj · Review · NS-1",
                 "NS-1",
@@ -8892,6 +9153,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(ticket.id),
                 "po",
+                "claude",
                 "outro",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -9681,6 +9943,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(ticket),
                 "po",
+                "claude",
                 "outro",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -9699,6 +9962,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(ticket),
                 "po",
+                "claude",
                 "outro",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -9802,6 +10066,7 @@ pub(crate) mod tests {
                 .insert_agent(
                     Owner::Ticket(ticket),
                     "review",
+                    "claude",
                     session,
                     "proj · Review · NS-1",
                     key,
@@ -10297,7 +10562,14 @@ pub(crate) mod tests {
         let other = f
             .app
             .db
-            .insert_agent(Owner::Ticket(ticket), "po", "outra", "outro", "NS-2")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "outra",
+                "outro",
+                "NS-2",
+            )
             .unwrap();
         f.app.db.resume_agent(other.id, SESSION_B).unwrap();
         launcher.latest = Some(SESSION_B.to_string());
@@ -10454,6 +10726,7 @@ pub(crate) mod tests {
             project,
             holder: ticket,
             kind,
+            engine: _,
             log,
             precheck,
         } = f.ch('s')
@@ -10464,7 +10737,11 @@ pub(crate) mod tests {
         f.app.open_agent(
             &project,
             &ticket,
-            Opening::Prompt { kind, log: &log },
+            Opening::Prompt {
+                kind,
+                engine: crate::agents::Engine::Claude,
+                log: &log,
+            },
             precheck,
             &mut launcher,
         );
@@ -11110,6 +11387,7 @@ pub(crate) mod tests {
             &dir,
             Owner::Epic(epic.id),
             Stage::Po,
+            agents::Engine::Claude,
             "s-other",
             "n",
             "EPIC-1",
@@ -11203,6 +11481,7 @@ pub(crate) mod tests {
             &dir,
             Owner::Ticket(ticket.id),
             Stage::Po,
+            agents::Engine::Claude,
             "s-a",
             "n",
             "NS-1",
@@ -11213,6 +11492,7 @@ pub(crate) mod tests {
             &dir,
             Owner::Epic(epic.id),
             Stage::Po,
+            agents::Engine::Claude,
             "s-b",
             "n",
             "EPIC-1",
@@ -11273,6 +11553,7 @@ pub(crate) mod tests {
             project,
             holder,
             kind,
+            engine: _,
             log,
             precheck,
         } = f.ch('s')
@@ -11284,7 +11565,11 @@ pub(crate) mod tests {
         f.app.open_agent(
             &project,
             &holder,
-            Opening::Prompt { kind, log: &log },
+            Opening::Prompt {
+                kind,
+                engine: crate::agents::Engine::Claude,
+                log: &log,
+            },
             precheck,
             &mut launcher,
         );
@@ -11710,11 +11995,21 @@ pub(crate) mod tests {
                 types: vec![kind],
                 index: 0,
             },
+            Dialog::ChooseEngine {
+                project: path.clone(),
+                holder: holder.clone(),
+                precheck: precheck.clone(),
+                kind,
+                index: 1,
+                codex_dir: true,
+                sibling: true,
+            },
             Dialog::ChooseSession {
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
                 kind,
+                engine: crate::agents::Engine::Claude,
                 index: 0,
             },
             Dialog::LinkSession {
@@ -11738,6 +12033,7 @@ pub(crate) mod tests {
                 holder: holder.clone(),
                 precheck: precheck.clone(),
                 kind,
+                engine: crate::agents::Engine::Claude,
                 values: kind.initial_values(&holder.key, None),
                 focus: 0,
                 plan_missing: false,
@@ -11747,6 +12043,7 @@ pub(crate) mod tests {
                 holder: holder.clone(),
                 precheck: precheck.clone(),
                 kind,
+                engine: crate::agents::Engine::Claude,
                 rendered: rendered(1),
                 scroll: 0,
             },
@@ -11836,13 +12133,13 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Every variant is in the list (the 32 of the enum, NS-82: the config form; 31 since the
-        // NS-68, 29 since the NS-62), each once.
+        // Every variant is in the list (the 33 of the enum, NS-70: the step Motor; 32 since the
+        // NS-82, the config form; 31 since the NS-68, 29 since the NS-62), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 32);
-        assert_eq!(dialogs.len(), 32);
+        assert_eq!(names.len(), 33);
+        assert_eq!(dialogs.len(), 33);
     }
 
     /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
@@ -11862,13 +12159,13 @@ pub(crate) mod tests {
                 "ConfirmDeleteAgentAgain"
             ]
         );
-        // Every variant is in the list (the 32 of the enum, NS-82: the config form; 31 since the
-        // NS-68, 29 since the NS-62), each once.
+        // Every variant is in the list (the 33 of the enum, NS-70: the step Motor; 32 since the
+        // NS-82, the config form; 31 since the NS-68, 29 since the NS-62), each once.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 32);
-        assert_eq!(dialogs.len(), 32);
+        assert_eq!(names.len(), 33);
+        assert_eq!(dialogs.len(), 33);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -13216,6 +13513,7 @@ pub(crate) mod tests {
             project,
             holder,
             kind,
+            engine: _,
             log,
             precheck,
         } = f.ch('s')
@@ -13227,7 +13525,11 @@ pub(crate) mod tests {
         f.app.open_agent(
             &project,
             &holder,
-            Opening::Prompt { kind, log: &log },
+            Opening::Prompt {
+                kind,
+                engine: crate::agents::Engine::Claude,
+                log: &log,
+            },
             precheck,
             &mut launcher,
         );
@@ -13451,6 +13753,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(f.tnode_id("NS-1")),
                 "po",
+                "claude",
                 "s-other-2",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -13606,14 +13909,10 @@ pub(crate) mod tests {
             }
         }
 
-        /// From the menu, ↓ until `kind` and Enter: the choice of the session, `Sessão nova`
-        /// selected.
+        /// From the menu, ↓ until `kind` and Enter, then Enter on `Claude` (NS-70: the step
+        /// Motor): the choice of the session, `Sessão nova` selected.
         fn open_session_choice(&mut self, kind: StageType) {
-            let (types, _) = self.menu();
-            let at = types.iter().position(|t| *t == kind).expect("in the menu");
-            for _ in 0..at {
-                self.key(KeyCode::Down);
-            }
+            self.open_engine_step(kind);
             assert_eq!(self.key(KeyCode::Enter), Action::None);
             assert_eq!(self.session_choice(), (kind, 0));
         }
@@ -13688,6 +13987,9 @@ pub(crate) mod tests {
         f.key(KeyCode::Down);
         let kind = f.menu().0[1];
         assert_eq!(f.key(KeyCode::Enter), Action::None);
+        // NS-70: the step Motor between them, Enter on Claude.
+        assert_eq!(f.engine_step().0, kind);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
         assert_eq!(f.session_choice(), (kind, 0), "Sessão nova selected");
         for (code, expected) in [
             (KeyCode::Down, 1),
@@ -13741,6 +14043,7 @@ pub(crate) mod tests {
                     holder,
                     precheck,
                     kind,
+                    engine: crate::agents::Engine::Claude,
                     focus: 0,
                 }),
                 "{kind:?}"
@@ -13849,6 +14152,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(t.id),
                 "po",
+                "claude",
                 LINK_LATEST,
                 "outro · PO · O-1",
                 "O-1",
@@ -13863,6 +14167,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(t.id),
                 "review",
+                "claude",
                 "s-x",
                 "outro · Review · O-1",
                 "O-1",
@@ -14161,6 +14466,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Ticket(ticket),
                 "po",
+                "claude",
                 LINK_LATEST,
                 "proj · PO · NS-2",
                 "NS-2",
@@ -14399,6 +14705,7 @@ pub(crate) mod tests {
                 holder: (&ticket).into(),
                 precheck: some_precheck(),
                 kind: StageType::TechLeader,
+                engine: crate::agents::Engine::Claude,
                 values: vec!["NS-1".into(), t.clone(), "descrição".into()],
                 focus: 1,
                 plan_missing: false,
@@ -14419,6 +14726,7 @@ pub(crate) mod tests {
             holder: holder.clone(),
             precheck: some_precheck(),
             kind,
+            engine: crate::agents::Engine::Claude,
             values: values.into_iter().map(str::to_string).collect(),
             focus,
             plan_missing: false,
@@ -14464,6 +14772,7 @@ pub(crate) mod tests {
                 holder: holder.clone(),
                 precheck: some_precheck(),
                 kind: StageType::Review,
+                engine: crate::agents::Engine::Claude,
                 index: 0,
             },
             Dialog::ConfirmLinkInUse {
@@ -14486,6 +14795,7 @@ pub(crate) mod tests {
                 holder: holder.clone(),
                 precheck: some_precheck(),
                 kind: StageType::Review,
+                engine: crate::agents::Engine::Claude,
                 rendered: rendered(3),
                 scroll: 0,
             },
@@ -14857,6 +15167,253 @@ pub(crate) mod tests {
         }
     }
 
+    // ---- NS-70: the engine of an agent ----
+
+    /// The Tech Leader agent of NS-2, of Codex, opened (with the jail: `FakeLauncher::new(true)`)
+    /// and ended: stopped, its node selected.
+    fn stopped_codex_agent() -> (Fixture, FakeLauncher, i64) {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(true);
+        f.select(f.tnode("NS-2"));
+        f.open_kind_with(StageType::TechLeader, agents::Engine::Codex, &mut launcher);
+        let id = launcher.ids[0];
+        f.app.agent_ended(id, 0);
+        assert_eq!(f.app.selected, Fixture::anode(id));
+        f.app.status = None;
+        (f, launcher, id)
+    }
+
+    /// After the type, the step Motor (decision P2 of the plan): Claude selected, ↑/↓ move between
+    /// the two, Enter on Claude goes to the session with Claude; Esc closes it, writing nothing.
+    #[test]
+    fn the_step_motor_comes_after_the_type_with_claude_selected() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::Development);
+        assert_eq!(f.engine_step(), (StageType::Development, 0, false, false));
+        f.key(KeyCode::Up);
+        assert_eq!(f.engine_step().1, 0);
+        f.key(KeyCode::Down);
+        assert_eq!(f.engine_step().1, 1);
+        f.key(KeyCode::Char('j'));
+        assert_eq!(f.engine_step().1, 1, "two engines");
+        f.key(KeyCode::Char('k'));
+        assert_eq!(f.engine_step().1, 0);
+        assert_eq!(f.key(KeyCode::Esc), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert!(f.agent_rows().is_empty());
+        // The menu of an epic has it too.
+        let (mut f, _) = with_epic();
+        let mut launcher = FakeLauncher::new(false);
+        f.select(NodeId::Epic(f.epic_of("EPIC-1").id));
+        match f.ch('g') {
+            Action::CheckAgent { project, holder } => {
+                f.app.check_agent(&project, &holder, &mut launcher);
+            }
+            other => panic!("no CheckAgent: {other:?}"),
+        }
+        f.open_engine_step(StageType::PoDiscussion);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ChooseSession {
+                engine: agents::Engine::Claude,
+                ..
+            })
+        ));
+    }
+
+    /// Codex chosen without codex in the PATH (read at the opening of the nick): refused on the
+    /// bar, with the step open on Codex; Claude still goes on.
+    #[test]
+    fn codex_without_codex_in_the_path_is_refused_on_the_step_motor() {
+        let (mut f, _) = with_agents();
+        f.app.deps.codex = false;
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::Review);
+        f.key(KeyCode::Down);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.status(), Some(crate::codex::MISSING_MESSAGE));
+        assert_eq!(f.engine_step().1, 1, "open, on Codex");
+        f.key(KeyCode::Up);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ChooseSession {
+                engine: agents::Engine::Claude,
+                ..
+            })
+        ));
+        assert_eq!(f.status(), None);
+    }
+
+    /// The step knows, read when it opens (the ui reads no disk), whether the project has a
+    /// `.codex/` folder and whether the ticket already has an agent of the stage of the type (of
+    /// any engine and state).
+    #[test]
+    fn the_step_motor_knows_the_codex_folder_and_an_agent_of_the_same_stage() {
+        let (mut f, launcher, id) = stopped_agent();
+        let project = launcher.spawns[0].0.clone();
+        let mut launcher = FakeLauncher::new(false);
+        f.select(f.tnode("NS-2"));
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::TechLeader);
+        assert_eq!(f.engine_step(), (StageType::TechLeader, 0, false, true));
+        f.key(KeyCode::Esc);
+        // Archived, it still counts; another stage does not.
+        f.app.db.archive_agent(id).unwrap();
+        fs::create_dir_all(project.join(".codex")).unwrap();
+        f.select(f.tnode("NS-2"));
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::TechLeader);
+        assert_eq!(f.engine_step(), (StageType::TechLeader, 0, true, true));
+        f.key(KeyCode::Esc);
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::Development);
+        assert_eq!(f.engine_step(), (StageType::Development, 0, true, false));
+        // Another ticket: no agent of its own.
+        f.key(KeyCode::Esc);
+        f.select(f.tnode("NS-1"));
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::TechLeader);
+        assert!(!f.engine_step().3);
+    }
+
+    /// A failing read of the warning of the same stage (review of the NS-70, finding 6) is an
+    /// error of the database on the bar, as any other, and the step Motor does not open: before,
+    /// it read as "no agent", and the warning was lost without a word.
+    #[test]
+    fn a_failing_read_of_the_same_stage_stops_on_the_bar() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.select(f.tnode("NS-2"));
+        f.g(&mut launcher);
+        f.app
+            .db
+            .connection()
+            .execute_batch("ALTER TABLE agents RENAME TO agents_gone")
+            .unwrap();
+        let (types, _) = f.menu();
+        let at = types
+            .iter()
+            .position(|t| *t == StageType::TechLeader)
+            .unwrap();
+        for _ in 0..at {
+            f.key(KeyCode::Down);
+        }
+        f.key(KeyCode::Enter);
+        assert!(f.app.dialog.is_none(), "{:?}", f.app.dialog);
+        assert!(
+            f.status()
+                .is_some_and(|s| s.starts_with("Erro no banco do nick")),
+            "{:?}",
+            f.status()
+        );
+    }
+
+    /// The whole flow with Codex: the form and the preview of always, then the agent stored with
+    /// its engine and launched with it (`Launch::New`); its session is a new UUID of the nick
+    /// (decision P1), as with Claude.
+    #[test]
+    fn a_codex_agent_opens_with_its_engine_stored_and_launched() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.open_kind_with(StageType::Development, agents::Engine::Codex, &mut launcher);
+        assert_eq!(launcher.engines, [agents::Engine::Codex]);
+        let agent = f.app.db.get_agent(launcher.ids[0]).unwrap().unwrap();
+        assert_eq!(agent.engine(), agents::Engine::Codex);
+        assert_eq!(agent.stage, "development");
+        assert!(launch::is_session_id(agent.session_id.as_bytes()));
+        assert_eq!(launcher.spawns[0].1, agent.session_id);
+        assert_eq!(f.app.focus, Focus::Terminal);
+        // Claude, as before.
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.open_kind(StageType::Development, &mut launcher);
+        assert_eq!(launcher.engines, [agents::Engine::Claude]);
+        let agent = f.app.db.get_agent(launcher.ids[0]).unwrap().unwrap();
+        assert_eq!(agent.engine(), agents::Engine::Claude);
+    }
+
+    /// `Vincular sessão existente` with Codex: refused on the bar (the NS-85), the step of the
+    /// session open; with Claude, the field of before.
+    #[test]
+    fn linking_a_session_is_refused_with_codex() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.open_engine_step(StageType::Development);
+        f.key(KeyCode::Down);
+        f.key(KeyCode::Enter);
+        f.key(KeyCode::Down);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ChooseSession {
+                index: 1,
+                engine: agents::Engine::Codex,
+                ..
+            })
+        ));
+        assert!(launcher.link_checks.is_empty());
+    }
+
+    /// `r` and `l` on a stopped Codex agent, and `l` on a live one: refused on the bar with the
+    /// message of the NS-85, before any check or launch, nothing written.
+    #[test]
+    fn r_and_l_on_a_codex_agent_are_refused_until_the_ns_85() {
+        let (mut f, mut launcher, id) = stopped_codex_agent();
+        let checks = launcher.checks.len();
+        let before = f.snapshot();
+        assert!(!f.r(&mut launcher));
+        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
+        f.app.status = None;
+        assert_eq!(f.ch('l'), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
+        assert_eq!(launcher.checks.len(), checks);
+        assert_eq!(f.snapshot(), before);
+        assert_eq!(f.state_of(id), "stopped");
+        // A live one.
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(true);
+        f.select(f.tnode("NS-2"));
+        f.open_kind_with(StageType::TechLeader, agents::Engine::Codex, &mut launcher);
+        f.shortcut();
+        f.select(Fixture::anode(launcher.ids[0]));
+        assert_eq!(f.ch('l'), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
+        assert_eq!(launcher.spawns.len(), 1, "not restarted");
+        // Control: a Claude one opens the confirmation, as before.
+        let (mut f, _, _) = stopped_agent();
+        f.ch('l');
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ConfirmJailToggle { .. })
+        ));
+    }
+
+    /// A Codex agent is deleted as any other (NS-68), and the bar cites the folder of codex.
+    #[test]
+    fn delete_of_a_codex_agent_cites_the_folder_of_codex() {
+        let (mut f, _, id) = stopped_codex_agent();
+        first_dialog(&mut f, id, false);
+        f.ch('s');
+        f.ch('s');
+        assert_eq!(f.app.db.get_agent(id).unwrap(), None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "O agente proj · Tech Leader · NS-2 foi apagado do nick. A conversa do codex \
+                 continua em ~/.codex."
+            )
+        );
+    }
+
     // ---- NS-68: deleting an agent ----
 
     const DELETED: &str = "O agente proj · Tech Leader · NS-2 foi apagado do nick. A conversa do \
@@ -15072,6 +15629,7 @@ pub(crate) mod tests {
             .insert_agent(
                 Owner::Epic(epic.id),
                 "po",
+                "claude",
                 "e-1",
                 "proj · PO · EPIC-1",
                 "EPIC-1",

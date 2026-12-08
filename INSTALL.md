@@ -13,6 +13,9 @@ Instale antes:
   nick.
 - **Claude Code** ([`claude`](https://claude.ai/code)) no `PATH`: é ele que o nick abre como
   agente.
+- Opcional: **Codex** ([`codex`](https://developers.openai.com/codex)) no `PATH`, só para abrir
+  agentes com o motor Codex. Veja a seção [Agentes Codex (opcional)](#agentes-codex-opcional),
+  abaixo.
 - Opcional: **ai-jail** e **bubblewrap** (`bwrap`), só para rodar o agente dentro do sandbox
   (`JAIL_ENABLED="true"` no projeto). Os comandos de instalação de cada sistema estão na seção
   [Requisitos da jail (opcional)](#requisitos-da-jail-opcional), abaixo.
@@ -133,6 +136,37 @@ ai-jail --dry-run claude
 ou se o ai-jail estiver fora da versão suportada, a barra de baixo mostra o sistema detectado, o
 que falta e o comando para instalar. Num projeto com a jail ligada e quebrada, o nick também não
 abre o agente e mostra o erro, com a mesma lista.
+
+## Agentes Codex (opcional)
+
+Ao abrir um agente, o nick pergunta o motor: **Claude** (o padrão) ou **Codex**. O Claude
+continua obrigatório; o Codex só é preciso para os agentes Codex. Sem o `codex` no `PATH`, a
+barra de baixo não acusa nada, e só a escolha do Codex é recusada.
+
+1. Instale o Codex CLI pelo guia oficial: <https://developers.openai.com/codex>.
+2. Faça o login uma vez, fora do nick: `codex login`. Com a jail ligada, o agente usa esse mesmo
+   login (a pasta `~/.codex` é montada na jail).
+3. Confira a versão: `codex --version`. O nick exige a **0.174.0 ou mais nova** e recusa abrir o
+   agente com uma versão menor ou que ele não consiga ler.
+
+O nick grava as próprias regras de permissão (deny e ask) em `~/.codex/rules/nick.rules` (ou em
+`$CODEX_HOME/rules/`; o `CODEX_HOME`, se usado, tem de ser um caminho absoluto) a cada abertura sem
+a jail. Com a jail, elas ficam somente leitura dentro
+dela. Os outros arquivos de `~/.codex/rules/` não são tocados.
+
+**MCPs do Jira e do Sentry.** Num projeto com `JIRA_ENABLED="true"` ou `SENTRY_ENABLED="true"`, o
+agente Codex recebe o MCP correspondente. O login de cada MCP é feito uma vez, fora do nick e fora da
+jail, e vale também dentro dela:
+
+```bash
+codex mcp login jira -c mcp_servers.jira.url="https://mcp.atlassian.com/v2/mcp" -c mcp_oauth_credentials_store="file"
+codex mcp login sentry -c mcp_servers.sentry.url="https://mcp.sentry.dev/mcp" -c mcp_oauth_credentials_store="file"
+```
+
+O login fica em `~/.codex/.credentials.json`, e o Codex renova o token sozinho quando ele vence.
+
+Se o projeto tiver uma pasta `.codex/`, o Codex pergunta se você confia nela. Ao confiar, a
+configuração e os hooks dela passam a valer. O nick não responde por você.
 
 ## Para desenvolver
 

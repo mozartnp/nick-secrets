@@ -495,6 +495,7 @@ mod tests {
             let prompt = self.path("prompt.md");
             let launch = Launch::New {
                 kind: StageType::PoDiscussion,
+                engine: crate::agents::Engine::Claude,
                 prompt_file: &prompt,
             };
             self.spawn_launch(agent_id, mode, extra, size, tx, launch)
@@ -934,6 +935,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let launch = Launch::Resume {
             stage: Stage::Development,
+            engine: crate::agents::Engine::Claude,
             opened_key: Some("NS-1"),
             holder_key: HolderKey::Ticket("NS-9"),
             jail_off: false,
@@ -969,6 +971,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let launch = Launch::Resume {
             stage: Stage::Po,
+            engine: crate::agents::Engine::Claude,
             opened_key: None,
             holder_key: HolderKey::Ticket("NS-9"),
             jail_off: false,
@@ -995,6 +998,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let launch = Launch::Resume {
             stage: Stage::TechLeader,
+            engine: crate::agents::Engine::Claude,
             opened_key: Some("EPIC-1"),
             holder_key: HolderKey::Epic("EPIC-2"),
             jail_off: false,
@@ -1027,6 +1031,7 @@ mod tests {
             let (tx, _rx) = mpsc::channel();
             let launch = Launch::Resume {
                 stage: Stage::Po,
+                engine: crate::agents::Engine::Claude,
                 opened_key: None,
                 holder_key: HolderKey::Ticket("NS-9"),
                 jail_off,

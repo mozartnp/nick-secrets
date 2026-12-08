@@ -566,6 +566,7 @@ mod tests {
             state: "stopped".into(),
             opened_key: None,
             resume_session_id: None,
+            engine: "claude".into(),
         }
     }
 

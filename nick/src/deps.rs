@@ -46,6 +46,9 @@ pub struct Deps {
     pub claude: bool,
     pub ai_jail: bool,
     pub bwrap: bool,
+    /// NS-70: codex, optional: without it the step Motor refuses Codex, and the status bar says
+    /// nothing (`warning` leaves it out).
+    pub codex: bool,
 }
 
 impl Default for Deps {
@@ -55,6 +58,7 @@ impl Default for Deps {
             claude: true,
             ai_jail: true,
             bwrap: true,
+            codex: true,
         }
     }
 }
@@ -114,6 +118,7 @@ impl Deps {
             claude: find_in_path("claude", path),
             ai_jail: find_in_path("ai-jail", path),
             bwrap: find_in_path("bwrap", path),
+            codex: find_in_path(crate::codex::PROGRAM, path),
         }
     }
 
@@ -234,6 +239,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         exec(tmp.path(), "claude", 0o755);
         exec(tmp.path(), "bwrap", 0o755);
+        exec(tmp.path(), "codex", 0o755);
         let path = tmp.path().display().to_string();
         assert_eq!(
             Deps::check(Some(OsStr::new(&path))),
@@ -241,8 +247,33 @@ mod tests {
                 claude: true,
                 ai_jail: false,
                 bwrap: true,
+                codex: true,
             }
         );
+    }
+
+    /// NS-70: codex is looked up (the step Motor refuses Codex without it), but it is optional:
+    /// its absence warns nothing, with any state of the jail, and its presence changes no warning.
+    #[test]
+    fn codex_is_looked_up_but_its_absence_warns_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["claude", "ai-jail", "bwrap"] {
+            exec(tmp.path(), name, 0o755);
+        }
+        let path = tmp.path().display().to_string();
+        let found = Deps::check(Some(OsStr::new(&path)));
+        assert!(!found.codex);
+        for jail in [JailState::Unknown, JailState::Ok] {
+            assert_eq!(found.warning(&jail), None, "{jail:?}");
+        }
+        let broken = JailState::Broken("x".into());
+        let mut without = deps(false, false, false);
+        without.codex = false;
+        for jail in [JailState::Unknown, broken] {
+            let warning = without.warning(&jail).unwrap();
+            assert!(!warning.contains("codex"), "{warning}");
+            assert_eq!(Some(warning), deps(false, false, false).warning(&jail));
+        }
     }
 
     fn deps(claude: bool, ai_jail: bool, bwrap: bool) -> Deps {
@@ -250,6 +281,7 @@ mod tests {
             claude,
             ai_jail,
             bwrap,
+            codex: true,
         }
     }
 
@@ -263,7 +295,13 @@ mod tests {
         }
         let path = tmp.path().display().to_string();
         let found = Deps::check(Some(OsStr::new(&path)));
-        assert_eq!(found, Deps::default());
+        assert_eq!(
+            found,
+            Deps {
+                codex: false,
+                ..Deps::default()
+            }
+        );
         assert_eq!(found.warning(&JailState::Unknown), None);
     }
 
@@ -283,7 +321,13 @@ mod tests {
             "bash is not in the PATH of the case"
         );
         let found = Deps::check(path);
-        assert_eq!(found, Deps::default());
+        assert_eq!(
+            found,
+            Deps {
+                codex: false,
+                ..Deps::default()
+            }
+        );
         for jail in [JailState::Unknown, JailState::Ok] {
             assert_eq!(found.warning(&jail), None, "{jail:?}");
         }

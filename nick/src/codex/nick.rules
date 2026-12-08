@@ -1,0 +1,92 @@
+# Regras de deny/ask do nick para o Codex (execpolicy, prefix_rule): a tradução de
+# nick/src/claude/permissions.json, a fonte única das regras (NS-70, a partir das provas do NS-69).
+# Embutidas no binário (nick/src/codex/mod.rs); o launcher as grava como "nick.rules" na pasta
+# rules/ do Codex a cada abertura de um agente Codex (somente leitura com a jail).
+#
+# forbidden = deny do Claude; prompt = ask do Claude. Toda prefix_rule cita, na justification, a
+# regra (ou as regras) do permissions.json que ela traduz, literalmente: o teste de cobertura
+# (nick/tests/codex.rs) confere isso nos dois sentidos. Uma regra do Claude pode virar mais de uma
+# aqui (as variantes de opção são tokens exatos) ou nenhuma (o Codex não tem regra de leitura por
+# caminho nem curinga de posição): ver o relatório do NS-69 (passo 4) e o ABOUT.md.
+#
+# O match/not_match de cada regra é validado pelo próprio Codex ao carregar o arquivo.
+
+# ---- deny: privilégio ----
+prefix_rule(pattern = ["sudo"], decision = "forbidden",
+    justification = "nick: sudo é negado (Bash(sudo *))",
+    match = ["sudo true", "sudo rm x"])
+prefix_rule(pattern = ["su"], decision = "forbidden",
+    justification = "nick: su é negado (Bash(su), Bash(su *))",
+    match = ["su", "su -", "su root -c true"])
+prefix_rule(pattern = ["doas"], decision = "forbidden",
+    justification = "nick: doas é negado (Bash(doas *))",
+    match = ["doas true"])
+
+# ---- deny: rm recursivo e forçado ----
+prefix_rule(pattern = ["rm", ["-rf", "-fr", "-Rf", "-fR"]], decision = "forbidden",
+    justification = "nick: rm -rf é negado; apague arquivo por arquivo ou peça ao usuário (Bash(rm -rf *), Bash(rm -fr *), Bash(rm -Rf *), Bash(rm -fR *))",
+    match = ["rm -rf canario", "rm -fr canario", "rm -Rf canario", "rm -fR canario"],
+    not_match = ["rm canario/a.txt", "rm -r canario"])
+prefix_rule(pattern = ["rm", "-r", "-f"], decision = "forbidden",
+    justification = "nick: rm -r -f é negado (Bash(rm -r -f *))",
+    match = ["rm -r -f canario"])
+prefix_rule(pattern = ["rm", "-f", "-r"], decision = "forbidden",
+    justification = "nick: rm -f -r é negado (Bash(rm -f -r *))",
+    match = ["rm -f -r canario"])
+prefix_rule(pattern = ["rm", "--recursive", "--force"], decision = "forbidden",
+    justification = "nick: rm --recursive --force é negado (Bash(rm --recursive --force *))",
+    match = ["rm --recursive --force canario"])
+prefix_rule(pattern = ["rm", "--force", "--recursive"], decision = "forbidden",
+    justification = "nick: rm --force --recursive é negado (Bash(rm --force --recursive *))",
+    match = ["rm --force --recursive canario"])
+
+# ---- deny: reescrita do remote ----
+# Bash(git push --force*) e Bash(git push -f*): o * do Claude depois de --force pega
+# --force-with-lease e --force-if-includes; aqui cada um é um token exato.
+prefix_rule(pattern = ["git", "push", ["--force", "--force-with-lease", "--force-if-includes", "-f"]],
+    decision = "forbidden",
+    justification = "nick: git push --force/-f é negado (Bash(git push --force*), Bash(git push -f*))",
+    match = ["git push --force", "git push -f", "git push --force-with-lease", "git push --force origin main"])
+# Bash(git push * --force*), Bash(git push * -f), Bash(git push * -f *): sem curinga de posição no
+# Codex, só dá para cobrir o remote "origin" (e "origin <ref>").
+prefix_rule(pattern = ["git", "push", "origin", ["--force", "--force-with-lease", "--force-if-includes", "-f"]],
+    decision = "forbidden",
+    justification = "nick: git push origin --force/-f é negado (Bash(git push * --force*), Bash(git push * -f), Bash(git push * -f *))",
+    match = ["git push origin --force", "git push origin -f main"])
+prefix_rule(pattern = ["git", "push", "origin", ["main", "master", "HEAD"], ["--force", "--force-with-lease", "--force-if-includes", "-f"]],
+    decision = "forbidden",
+    justification = "nick: git push origin <ref> --force/-f é negado (Bash(git push * --force*), Bash(git push * -f))",
+    match = ["git push origin main --force", "git push origin main -f"])
+
+# ---- ask: versionamento ----
+prefix_rule(pattern = ["git", "add"], decision = "prompt",
+    justification = "nick: git add pede confirmação (Bash(git add *))", match = ["git add ."])
+prefix_rule(pattern = ["git", "commit"], decision = "prompt",
+    justification = "nick: git commit pede confirmação (Bash(git commit *), Bash(git commit))",
+    match = ["git commit", "git commit -m x"])
+prefix_rule(pattern = ["git", "push"], decision = "prompt",
+    justification = "nick: git push pede confirmação (Bash(git push), Bash(git push *))",
+    match = ["git push", "git push origin main"])
+
+# ---- ask: perda de trabalho local ----
+prefix_rule(pattern = ["git", "reset", "--hard"], decision = "prompt",
+    justification = "nick: git reset --hard pede confirmação (Bash(git reset --hard*))",
+    match = ["git reset --hard", "git reset --hard HEAD~1"])
+# Bash(git reset * --hard*): sem curinga de posição; cobre só as referências mais comuns.
+prefix_rule(pattern = ["git", "reset", ["HEAD", "HEAD~1", "HEAD^", "origin/main"], "--hard"], decision = "prompt",
+    justification = "nick: git reset <ref> --hard pede confirmação (Bash(git reset * --hard*))",
+    match = ["git reset HEAD --hard"])
+prefix_rule(pattern = ["git", "clean"], decision = "prompt",
+    justification = "nick: git clean pede confirmação (Bash(git clean *))", match = ["git clean -fd"])
+prefix_rule(pattern = ["git", "checkout", "--"], decision = "prompt",
+    justification = "nick: git checkout -- pede confirmação (Bash(git checkout -- *))",
+    match = ["git checkout -- ."])
+prefix_rule(pattern = ["git", "restore"], decision = "prompt",
+    justification = "nick: git restore pede confirmação (Bash(git restore *))", match = ["git restore ."])
+prefix_rule(pattern = ["git", "branch", "-D"], decision = "prompt",
+    justification = "nick: git branch -D pede confirmação (Bash(git branch -D *))",
+    match = ["git branch -D x"])
+
+# As 5 regras de leitura (Read) do permissions.json não têm tradução: a execpolicy casa comandos,
+# não caminhos lidos. Com a jail, o home privado esconde ~/.ssh, ~/.aws e ~/.gnupg; o .env do
+# projeto é lido sem perguntar. A lista, com o motivo de cada uma, fica no teste de cobertura.

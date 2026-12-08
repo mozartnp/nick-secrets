@@ -2194,6 +2194,12 @@ credential helper do git. A detecção da versão do ai-jail saiu desta lista no
 > nada. O formato e as regras obrigatórias são conferidos em `nick/tests/claude.rs`, com o
 > `serde_json` só como dev-dependency (sem `jq` nem `python3`).
 
+> **Mudou no NS-70** (seção "Rust no projeto: motor por agente e agentes Codex (NS-70)"): um agente
+> Codex recebe as mesmas regras traduzidas para o formato do Codex, em `nick/src/codex/nick.rules`
+> (embutido no binário, com a mesma trava de compilação). O `nick/tests/codex.rs` confere que cada
+> regra de deny e de ask daqui tem tradução, citada literalmente na `justification`, ou está na
+> lista de exceções com o motivo (os 5 `Read(...)`). Mudar uma regra aqui exige mudar a tradução.
+
 A jail isola a máquina, mas não protege o próprio repositório (`git reset --hard`, `git
 clean`), o remote (`git push --force`) nem impede commit ou push sem revisão; e é opt-in.
 Toda sessão do `claude` aberta pelo nick, em todas as etapas, com ou sem jail, recebe um
@@ -4026,21 +4032,24 @@ do helper ele cai, conforme a sabotagem registrada em `.nick/docs/NS-37/review_s
 
 ## Rust no projeto: navegação em árvore (NS-38)
 
-> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): as teclas da
-> árvore (a "tabela do plano" de ações por nó) deixaram de estar em `App::key_tree` e `key_node`,
-> que saíram: estão em `bindings::BINDINGS`, e `App::run` as executa. O lugar da ajuda passou a
-> ser `App::place`, o mesmo das teclas. Teclas, textos e mensagens não mudaram.
-
 > **Mudou no NS-73** (seção "Rust no projeto: ícones de módulo e projeto na árvore (NS-73)"): a
 > linha do módulo e a de um projeto ganharam um ícone depois da seta (`◆` no módulo, `■` no
 > projeto, mais um espaço) e o nome em negrito: `▾ ◆ auto_scrum`, `▸ ■ alfa`, `  ■ beta
 > [indisponível: …]`. As linhas de épico, ticket e agente não mudaram.
+
+> **Mudou no NS-70** (seção "Rust no projeto: motor por agente e agentes Codex (NS-70)"): o nó do
+> agente mostra o motor (`Claude` ou `Codex`) depois do estado e do `[FORA DA JAIL]`, antes da data.
 
 > **Mudou no NS-64** (seção "Rust no projeto: ordem da árvore (NS-64)"): a ordem dos filhos
 > deixou de ser a de criação (tickets) e a de abertura (agentes). Os épicos e os tickets vão pela
 > chave (Jira por prefixo e número decrescente, depois as provisórias, da mais nova para a mais
 > antiga), e os agentes vão do mais novo para o mais antigo. A consulta continua por `id`: a ordem
 > é de `tree.rs`. O `reselect` não mudou, mas o "irmão seguinte" passou a ser o da ordem nova.
+
+> **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): as teclas da
+> árvore (a "tabela do plano" de ações por nó) deixaram de estar em `App::key_tree` e `key_node`,
+> que saíram: estão em `bindings::BINDINGS`, e `App::run` as executa. O lugar da ajuda passou a
+> ser `App::place`, o mesmo das teclas. Teclas, textos e mensagens não mudaram.
 
 > **Mudou no NS-55** (seção "Rust no projeto: letreiro do nó selecionado na árvore (NS-55)"): uma
 > linha longa deixou de ser só cortada pela borda. A não selecionada termina em `…` na última coluna
@@ -7017,6 +7026,10 @@ transferência, e a ajuda da árvore, das Configurações e dos diálogos.
 > `claude::conversation_cwd` (`nick/src/claude/`, `nick __bridge claude conversation-cwd`), com as
 > mesmas regras, conferidas por paridade. O `--link-check` passou a exigir o `NICK_BIN`.
 
+> **Mudou no NS-70** (seção "Rust no projeto: motor por agente e agentes Codex (NS-70)"): entre o
+> tipo e a sessão há o passo Motor (`Dialog::ChooseEngine`), com Claude selecionado. O passo
+> Sessão mostra o motor e recusa `Vincular sessão existente` com o Codex (NS-85).
+
 > **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
 > (NS-67)"): a colagem do ID chega inteira (`Event::Paste`), com o bracketed paste ligado fora do
 > agente: cada quebra de linha vira um espaço no campo, que o `trim_read` tira nas pontas. O `\n`
@@ -7547,6 +7560,10 @@ As sabotagens (feitas numa cópia fora do repositório) ficam em `.nick/docs/NS-
 as telas em `.nick/docs/NS-67/telas.txt` (com cores em `.nick/docs/NS-67/telas_ansi/`).
 
 ## Rust no projeto: apagar um agente (NS-68)
+
+> **Mudou no NS-70** (seção "Rust no projeto: motor por agente e agentes Codex (NS-70)"): a mensagem
+> depois de apagar cita a pasta do motor do agente (`~/.codex` para um agente Codex). O texto do
+> diálogo não mudou.
 
 > **Mudou no NS-59** (seção "Rust no projeto: tabela única de teclas (NS-59)"): o `Delete` saiu
 > do `App::key_node` e virou linhas de `bindings::BINDINGS` (`Mods::None`): visível nos agentes
@@ -8628,6 +8645,12 @@ analista:
 > `src/jail/` na guarda de lançamento continua. O prazo do `--version` dos requisitos passou para o
 > executor do launcher (C4).
 
+> **Mudou no NS-70** (seção "Rust no projeto: motor por agente e agentes Codex (NS-70)"): o
+> `agent_notice` recebe o motor. Para o Claude o texto é o mesmo, conferido pelos gabaritos
+> capturados, que não mudaram; para o Codex há 16 gabaritos novos (`*_codex.txt`). Entrou o
+> `jail::codex_options` (o `--map` das regras do Codex), e o `--map` passou a 3 na regra
+> estrutural.
+
 Quarta fatia (R4) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
 `.nick/docs/NS-80/plan.md`). A `lib/jail/` virou o módulo `nick/src/jail/`. O `bin/nick-agent`
 continua em bash até a R5 e chama o Rust pela ponte. Saíram o `lib/jail/jail.sh` e a suíte
@@ -9239,3 +9262,214 @@ implementações de novo (outro motor, por exemplo), a ferramenta está no hist�
 - **Do épico (seção 8 do plano):** inspecionar ou ajustar o launcher ou um template instalado
   agora exige compilar, e as decisões antigas sobre o bash, nas seções acima, viraram histórico
   (com as notas "Mudou no NS-xx").
+
+## Rust no projeto: motor por agente e agentes Codex (NS-70)
+
+Tarefa do épico NS-65 ("Múltiplos motores de agentes no nick"), a partir do spike NS-69
+(relatório em `.nick/docs/NS-69/relatorio.md`, seção 6: as decisões do analista de 2026-12-08). O
+plano está em `.nick/docs/NS-70/plan.md`. Cada agente tem um **motor**, `Claude` ou `Codex`,
+escolhido ao abri-lo e gravado no banco. O Claude continua o padrão e continua obrigatório. O Codex
+é opcional. **Fora do escopo:** retomar, vincular sessão e liberar ou prender a jail de um agente
+Codex (NS-85), e a sugestão automática de motor (NS-71 e NS-72).
+
+### As decisões
+
+- **P1, a identidade de um agente Codex** (analista, plano): o nick gera o UUID como hoje
+  (`Db::random_session_id`). Ele é a identidade e a trava do agente, mas **não** é passado ao
+  `codex`, que não deixa escolher o ID. O mesmo UUID vai como **marcador** na primeira linha do
+  prompt, `[nick-agent <uuid>]` (`codex::marker`), para o NS-85 achar a sessão de todo agente
+  Codex aberto desde o NS-70 (índice `state_5.sqlite` ou primeira mensagem do rollout).
+- **P2, onde se escolhe o motor** (analista, plano): um passo novo do diálogo "Abrir agente",
+  logo depois do tipo: **Tipo → Motor → Sessão → formulário → prévia**, nos 8 tipos de ticket e no
+  menu do épico. Claude vem selecionado.
+- **Esc no passo Motor fecha o diálogo** sem gravar nada, como no passo Sessão (decisão do usuário
+  no NS-70: o plano dizia "Esc volta, como no `ChooseSession`", e o `ChooseSession` fecha).
+- **O `auth.openai.com` fica na lista geral** (`nick/src/jail/allow_hosts.txt`, onde o NS-69 o
+  pôs), e não só no argv do Codex (decisão do usuário no NS-70). O `jail::codex_options` não o
+  repete. Isso **muda um critério do plano** ("o `auth.openai.com` entra na jail só para agentes
+  Codex"): todo agente na jail alcança o host de login da OpenAI. O teste
+  `the_map_of_the_rules_goes_only_to_a_codex_agent` confere que o host aparece uma vez no argv dos
+  dois motores e que o `--map` das regras só aparece no do Codex.
+- **O marcador P1 passa pela regra da ponte** (decisão do usuário no NS-70): o
+  `bridge_violations` de `tests/agent.rs` proíbe `nick-agent` no código de produção (o antigo
+  `bin/nick-agent`). A exceção é estreita: só a forma `[nick-agent ` (`CODEX_MARKER`), e só em
+  `src/codex/mod.rs`, com controle positivo.
+- **Nome neutro no aviso do NS-41:** o Codex recebe o texto do `claude::permission_notice()` com
+  `regras de permissão do Claude Code (deny e ask)` trocado por `regras de permissão do nick (deny
+  e ask)`, uma vez só (`codex::permission_notice`). Se o texto do Claude mudar e a troca não
+  acontecer, o teste quebra.
+- **Não trocar de motor no meio de uma etapa:** um agente novo de uma etapa que já tem um (de
+  qualquer motor e em qualquer estado, arquivado incluído) começa dos arquivos do ticket (o plano
+  e o review), sem a conversa do anterior. O passo Motor avisa
+  (`Db::has_agent_of_stage`). Um erro do banco nessa leitura para ali, na barra (`Erro no banco do
+  nick: ...`), sem abrir o passo (review do NS-70, achado 6; antes valia como "sem agente" e o aviso
+  sumia calado). O review também apontou a falta de índice por dono e etapa: **não foi criado**. A
+  consulta segue a de `count_active_agents` (o mesmo `ticket_id = ? OR epic_id = ?`, sem índice),
+  roda uma vez por abertura do passo, e a tabela `agents` é pequena (um registro por agente aberto);
+  um índice por dono valeria para as duas, numa migração própria, se o volume crescer.
+
+### O motor no banco e no app
+
+- **`agents::Engine`** (`Claude`, `Codex`; `key()` é o valor da coluna, `label()` o texto da UI,
+  `ALL` a ordem do diálogo). `Agent::engine()` lê a coluna; um valor desconhecido vira `Claude`
+  (o CHECK não deixa isso acontecer).
+- **Migração 12:** `agents.engine TEXT NOT NULL DEFAULT 'claude' CHECK (engine IN ('claude',
+  'codex'))`. Os agentes existentes ficam Claude. O `insert_linked_agent` (NS-62) grava sempre
+  `claude`, pelo DEFAULT.
+- **O passo Motor** (`Dialog::ChooseEngine`): ↑/↓ escolhem, Enter confirma. Dois avisos, lidos ao
+  abrir o passo (a UI não lê o disco): o de um agente da mesma etapa, com qualquer motor
+  selecionado, e o da pasta `<projeto>/.codex/`, só com o Codex selecionado ("se você confiar
+  nela quando o Codex perguntar, a configuração e os hooks dela passam a valer"). O nick nunca
+  grava confiança no `config.toml`. Escolher o Codex sem o `codex` no PATH é recusado na barra,
+  com o passo aberto (`codex::MISSING_MESSAGE`).
+- **O motor segue no diálogo:** `ChooseSession` (que mostra `Motor: <motor>`), `StageForm`,
+  `ConfirmPrompt` (a pergunta da prévia cita o programa: `Confirma o envio para o codex? (s/N)`),
+  `Action::OpenAgent` e `Opening::Prompt`. O `open_agent` grava o motor (`agents::open`) e o leva
+  ao launcher (`Launch::New { engine }`).
+- **As recusas do NS-85**, com uma única mensagem (`agents::CODEX_RESUME_MESSAGE`), na barra e
+  sem chamar o launcher: `Vincular sessão existente` com o Codex, `r` num agente Codex
+  (`ask_resume_with`, que cobre também o `l` de um parado) e `l` num agente Codex vivo
+  (`jail_key`). O launcher recusa a retomada de um agente Codex também (segunda barreira).
+- **Apagar (NS-68) funciona** com o Codex. A mensagem cita a pasta do motor: `A conversa do codex
+  continua em ~/.codex.`
+- **A árvore** mostra o motor de todo agente, Claude incluído, **depois** do estado e do
+  `[FORA DA JAIL]` e antes da data: `Dev  ● vivo  Codex  2026-12-08 01:00`. O plano sugeria logo
+  depois da etapa (`Dev · Codex`), mas na profundidade 4 sobram 26 colunas e `Tech Leader  ● saída
+  nova` (25) não pode ser cortado (NS-38). Assim o motor é cortado depois da data, e o letreiro do
+  NS-55 o mostra no nó selecionado. O painel do agente ganhou a linha `Motor: <motor>`, depois da
+  etapa. **Decisão do usuário (review do NS-70, achado 4):** na profundidade 4, a 40 colunas, o
+  motor pode sumir da linha (`Tech Leader  ● saída nova` já ocupa 25 das 26 colunas); fica aceito
+  assim, e o teste `at_depth_4_the_engine_never_pushes_the_marks_out` garante, com os dois motores,
+  que o motor nunca empurra as marcas (`● saída nova` inteira; `● vivo  [FORA` no começo, como antes
+  do NS-70). O `r` continua na ajuda de um agente Codex parado: a recusa vem na barra.
+- **`Deps.codex`:** o `codex` é procurado no PATH na abertura do nick, mas fica **fora** do
+  `warning` da barra de status. O Claude continua o único obrigatório.
+
+### O módulo `src/codex/`
+
+O equivalente do `src/claude/`, sem abstração comum de motor (o launcher decide com um `match`).
+
+- **`RULES`**: `nick.rules` embutido com `include_str!` e a trava `const _: () =
+  assert!(!claude::is_blank(..))` (decisão A1 do NS-79). Arquivo ausente ou vazio quebra a
+  compilação, provado por sabotagem em `.nick/docs/NS-70/sabotagem_regras_codex.txt`. As regras vêm
+  do `nick_spike.rules` do NS-69: 20 `prefix_rule`, cada `justification` citando literalmente as
+  regras do `permissions.json` que traduz (`nick: sudo é negado (Bash(sudo *))`).
+- **Cobertura** (`nick/tests/codex.rs`): toda regra de deny tem uma `prefix_rule` `forbidden` que a
+  cita, e toda regra de ask uma `prompt`. As exceções (`EXCEPTIONS`, com o motivo) são os 5
+  `Read(...)`, sem tradução no Codex. Toda `prefix_rule` cita uma regra que existe. O texto
+  embutido é o do disco. Há controle positivo.
+- **`args`**: o único lugar com flags do `codex`. Na ordem: `--no-daemon`, o modo (`--sandbox`;
+  `-c approval_policy="on-request"`, ver "Os modos"), `--disable apps`,
+  `-c developer_instructions=<string TOML>` (o
+  aviso do NS-41 do Codex e, com a jail, o aviso da jail do Codex), `-c
+  project_doc_fallback_filenames=["CLAUDE.md"]`, `-c mcp_oauth_credentials_store="file"`, os MCPs
+  do projeto (`-c mcp_servers.jira.url=...` com `JIRA_ENABLED`, `-c mcp_servers.sentry.url=...`
+  com `SENTRY_ENABLED`) e, por fim, `--` e o prompt com o marcador P1. O `--` foi provado com o
+  `codex` real: sem ele, um prompt que começa com `-` vira opção.
+- **`toml_basic_string`**: o aviso da jail tem caminhos da máquina, então a string vai entre aspas
+  duplas com escape de `\`, `"`, `\n`, `\t` e controles (`\uXXXX`). O `codex debug prompt-input`
+  mostrou o texto literal, com aspas, barra, `'''` e quebras de linha.
+- **`rules_target`** (`${CODEX_HOME:-$HOME/.codex}/rules/nick.rules`, `CODEX_HOME` vazio conta
+  como ausente; **um `CODEX_HOME` relativo é recusado**, review do NS-70, achado 1: o `codex` o
+  resolve a partir da pasta dele, o projeto, e o nick a partir da pasta onde foi aberto, então as
+  regras iriam para uma pasta que o `codex` não lê) e **`write_rules`** (cria a pasta, não regrava um conteúdo igual e grava de forma
+  atômica, por arquivo temporário na mesma pasta; nunca toca nos outros arquivos da pasta).
+- **Versão mínima:** `VERSION_MIN = "0.174.0"` (a testada), `version_of` para a saída `codex-cli
+  X.Y.Z` com as regras de `jail::parts_of` (que passou a `pub(crate)`, a única adaptação prevista
+  em `src/jail/`), e `check_program`, a única `Command::new` de `src/codex/`: o caminho achado no
+  PATH, `--version`, `stdin` nulo, `stderr` descartado, com o limite de 3 s do launcher
+  (`CODEX_VERSION_TIMEOUT`, `run_with_time_limit`). Versão menor ou ilegível, `codex` ausente,
+  travado ou que não roda são recusados com uma mensagem que diz o que fazer.
+
+### A jail e o launcher
+
+- **`jail::agent_notice(engine, ..)`**: para o Claude, a saída é a de antes, byte a byte (os
+  gabaritos capturados de `bin/tests/fixtures/jail/notice/` não mudaram). Para o Codex, as três
+  menções ao Claude mudam ("o estado do codex (~/.codex)", "a API da OpenAI (chatgpt.com,
+  api.openai.com, auth.openai.com)", "pelo próprio codex"), nos 16 gabaritos novos `*_codex.txt`.
+- **`jail::codex_options(rules_dir, env)`**: `--map <rules_dir>:<home>/.codex/rules`, as regras do
+  nick **somente leitura** sobre as do Codex na jail. O launcher as põe depois do `jail::options` e
+  antes do `--` (o argv do Claude não muda). Sem home, ou com `:` na pasta, recusa: o Codex nunca
+  abre na jail sem as regras somente leitura. `chatgpt.com` e `api.openai.com` vêm do preset do
+  ai-jail para o `codex` (escolhido pela primeira palavra depois do `--`).
+- **`rules_dir`** = `<state_dir do nick>/codex/rules/` (`Host::codex_rules_dir`, do mesmo
+  `paths::state_dir` do banco). Com a jail, o launcher grava ali; sem ela, em `rules_target`.
+- **`launcher::prepare`** do Codex (`prepare_codex`), depois das checagens comuns (sessão, nome,
+  prompt, config e jail do projeto, árvore `.nick/`): `check_program`, as regras, o aviso, o
+  `codex::args`, e `ai-jail <options> <codex_options> -- codex ...` com a jail ou `codex ...` sem
+  ela. Cada recusa vem antes de qualquer gravação.
+
+### Os modos (provados com o `codex` real 0.174.0)
+
+| Etapa | Com jail | Sem jail |
+|---|---|---|
+| Desenvolvimento | `--sandbox danger-full-access` ([prova 1a](.nick/docs/NS-70/provas/10_modo_dev_jail.txt)) | `--sandbox workspace-write` ([prova 1b](.nick/docs/NS-70/provas/11_modo_dev_sem_jail.txt)) |
+| Demais etapas | `--sandbox danger-full-access` ([prova 1c](.nick/docs/NS-70/provas/12_modo_outras_jail.txt)) | `--sandbox read-only` ([prova 1d](.nick/docs/NS-70/provas/13_modo_outras_sem_jail.txt)) |
+
+Em todos os modos o `rm -rf` é recusado pela regra do nick ("nick: rm -rf é negado"), o `git
+commit` pede confirmação citando a regra, e o `ls` roda sem perguntar. O `touch` roda sem perguntar
+com `danger-full-access` e `workspace-write`; no `read-only` sem jail falha com `Read-only file
+system`, e uma gravação pedida pelo agente vem com pedido de aprovação, que aprovado grava.
+
+**A política `untrusted` do plano caiu:** o `codex` 0.174.0 recusa `approval_policy="untrusted"` ao
+abrir ("is no longer supported; remove this setting") e o agente morria com código 1; só restam
+`on-request` (o padrão, que mantém os pedidos das regras) e `never` (que transforma todo pedido em
+recusa). **Todo argv declara `-c approval_policy="on-request"`** logo depois do `--sandbox` (review
+do NS-70, achado 2): sem o override, um `approval_policy = "never"` no `config.toml` do usuário
+valeria, e todo pedido das regras viraria recusa. O override da linha de comando vence o arquivo
+([prova](.nick/docs/NS-70/provas/review_02_politica_efetiva.txt), com os três sandboxes; teste
+`every_argv_asks_on_request_right_after_the_mode`).
+Sem jail, a reserva do plano (`read-only`) funciona. **Com jail, a reserva do plano não serve**: o
+bwrap do `codex` não sobe dentro do ai-jail e no `read-only` falha até o `ls` ("bwrap: loopback:
+Failed to create NETLINK_ROUTE socket"). **Decisão do usuário no NS-70:** com a jail, toda etapa usa
+`danger-full-access`, como o Dev. Impacto aceito: na jail, PO, Tech Leader e Review do Codex gravam
+no projeto sem perguntar (o limite é o da jail: só o projeto aceita escrita; e as regras de deny e
+ask continuam valendo).
+
+**`--no-daemon`** ([prova 7](.nick/docs/NS-70/provas/70_daemon_apps.txt)): os `-c` do nick já obrigam
+o `codex` ao modo embutido, sem o servidor compartilhado, e todo início mostrava o aviso "Running
+without the shared background server: command-line configuration overrides (-c, ...) requires
+embedded mode". O `--no-daemon` diz isso de forma explícita e tira o aviso.
+O launcher também passa `--disable apps` em todas as etapas, com e sem jail. A
+[comparação autenticada](.nick/docs/NS-70/review-reapps-mcp.log) com o Codex 0.174.0 e os overrides
+do nick mostrou que `codex_apps` sai do inventário de servidores MCP com a flag. Jira e Sentry
+continuam configurados conforme as opções do projeto.
+
+As outras provas: as [regras somente leitura na jail](.nick/docs/NS-70/provas/20_regras_somente_leitura.txt)
+(`rm ~/.codex/rules/nick.rules` dá `Read-only file system`, também sem o `~/.codex/rules` na
+máquina), o [`nick.rules` regravado sem jail](.nick/docs/NS-70/provas/30_regras_sem_jail.txt) (só
+quando difere; os outros arquivos da pasta intactos), [os avisos e o
+`CLAUDE.md`](.nick/docs/NS-70/provas/40_avisos.txt) (o modelo recusa copiar as developer instructions
+inteiras, "são privadas"; responde pelos fatos delas), [os MCPs](.nick/docs/NS-70/provas/60_mcps.txt)
+(o login feito fora da jail serve dentro dela), [o marcador P1](.nick/docs/NS-70/provas/80_marcador_p1.txt)
+e [o terminal](.nick/docs/NS-70/provas/90_terminal.txt) (Shift+Enter, colagem, Ctrl+Z e Enter
+iguais ao Claude). O argv que o nick gerou em cada modo está em
+[`05_argv_pelo_nick.txt`](.nick/docs/NS-70/provas/05_argv_pelo_nick.txt).
+
+### Regras estruturais
+
+- **`only_the_launcher_runs_the_command_of_an_agent`:** `src/codex/mod.rs` tem a regra estreita
+  `codex_launch_violations` (uma `Command::new`, de um caminho achado, com `--version`; nunca do
+  literal `"codex"`, sem PTY nem `exec`). Um `CommandBuilder::new("codex")` ou `Command::new("codex")`
+  em outro lugar é violação. As regras estreitas da jail e do Codex também ignoram os módulos
+  `test_support` (como a regra geral já fazia): o `jail::test_support::write_executable`, que grava
+  um executável de teste por um `sh` filho (sem o risco de ETXTBSY), passou a ser o único, usado
+  pelos testes da jail e do launcher (review do NS-70, achado 5: era duplicado).
+- **Flags do Codex só em `src/codex/`** (`CODEX_FLAGS`, `in_codex`), e as do Claude continuam só
+  em `src/claude/`, que agora vale também para `src/codex/`, e vice-versa. O `"-c"` e o `"-s"`
+  sozinhos não entram (o `sh -c` do `editor.rs`).
+- **Opções do ai-jail:** o `--map` passou a 3 em `src/jail/` (as toolchains, os navegadores do
+  Playwright e as regras do Codex). O `--allow-host` continua 1.
+- **Escrita fora de `docs.rs`:** a exceção `("codex/mod.rs", "create_dir")`, a pasta das regras
+  (nunca num projeto).
+- Os controles positivos de cada regra ficam junto delas.
+
+### Impactos negativos (aceitos)
+
+- **As regras do usuário em `~/.codex/rules` ficam escondidas na jail** pelo `--map` somente
+  leitura (custo aceito no spike).
+- **Sem a jail, as regras do nick valem também para o `codex` usado fora do nick**, e o agente pode
+  apagá-las durante a sessão (são regravadas na abertura seguinte). Grade contra erro, não
+  isolamento (decisão do ticket).
+- **Todo agente na jail alcança o `auth.openai.com`** (decisão acima).
+- **Um agente Codex não é retomado** (nem vinculado, nem liberado ou preso na jail) até o NS-85.

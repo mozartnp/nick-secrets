@@ -37,9 +37,12 @@ pub fn selected_type(nick: &Nick) -> Option<&'static str> {
 /// The line of the choice of the session (NS-62) that opens the field of a session to link.
 pub const LINK_CHOICE: &str = "Vincular sessão existente";
 
+/// The line of the step Motor (NS-70) of the engine Claude, selected by default.
+pub const CLAUDE_CHOICE: &str = "> Claude";
+
 /// On the menu, ↓ until `label` is selected (each ↓ waits for the selection to move), and
-/// Enter: the choice of the session (NS-62), with `Sessão nova` selected.
-pub fn choose_session(nick: &mut Nick, label: &str) {
+/// Enter: the step Motor (NS-70), with `Claude` selected.
+pub fn choose_engine(nick: &mut Nick, label: &str) {
     nick.wait_until("a type selected", || selected_type(nick).is_some());
     while selected_type(nick) != Some(label) {
         let before = selected_type(nick);
@@ -48,6 +51,14 @@ pub fn choose_session(nick: &mut Nick, label: &str) {
             selected_type(nick) != before
         });
     }
+    nick.send(ENTER);
+    nick.wait_for(CLAUDE_CHOICE);
+}
+
+/// `choose_engine` and Enter on `Claude` (NS-70: one Enter more than before): the choice of the
+/// session (NS-62), with `Sessão nova` selected.
+pub fn choose_session(nick: &mut Nick, label: &str) {
+    choose_engine(nick, label);
     nick.send(ENTER);
     nick.wait_for("> Sessão nova");
 }

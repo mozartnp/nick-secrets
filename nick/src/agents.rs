@@ -71,6 +71,42 @@ impl Stage {
     }
 }
 
+/// The engine of an agent (NS-70): the program that runs its conversation. The only source of the
+/// values of `agents.engine` (migration 12, with a CHECK, as `agents.stage`: a new engine is a
+/// decision of an epic, with a migration of its own). Chosen in the step "Motor" of "Abrir
+/// agente", after the type; Claude first, the default. An agent never changes its engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Claude,
+    Codex,
+}
+
+impl Engine {
+    /// Every engine, in the order of the step "Motor" (the first is the default).
+    pub const ALL: [Engine; 2] = [Engine::Claude, Engine::Codex];
+
+    /// The key stored in `agents.engine`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Engine::Claude => "claude",
+            Engine::Codex => "codex",
+        }
+    }
+
+    /// What the screen shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Claude => "Claude",
+            Engine::Codex => "Codex",
+        }
+    }
+
+    /// The engine of a stored key.
+    pub fn from_key(key: &str) -> Option<Engine> {
+        Engine::ALL.into_iter().find(|engine| engine.key() == key)
+    }
+}
+
 /// The state of an agent: the only source of the values of `agents.state` (the column has no
 /// CHECK, so states come without rebuilding the table). Since the NS-39: `Active` (a nick runs
 /// it), `Stopped` (its claude ended or its nick closed; the conversation can be resumed: the
@@ -186,19 +222,27 @@ pub struct OpenAgent {
     lock_path: PathBuf,
 }
 
+/// The refusal of resuming, linking, or releasing from (or jailing in) the jail a Codex agent
+/// (NS-70): each of them opens codex by a resume, which comes in the NS-85. One text, for the
+/// app (the first barrier) and the launcher (the second).
+pub const CODEX_RESUME_MESSAGE: &str = "Retomar, vincular ou liberar e prender a jail de um agente \
+     Codex ainda não é possível: isso vem no NS-85.";
+
 /// The refusal of opening an agent of another stage in an epic (NS-40).
 pub const EPIC_STAGE_MESSAGE: &str = "O épico só tem agentes de PO e de Tech Leader.";
 
 /// Opens the record of an agent of `owner` (a ticket, or an epic: NS-40): creates `agents_dir`
 /// (0700), takes the lock of `session_id` and only then inserts the `active` row, with the key of
-/// the owner it is opened with (`opened_key`, NS-39). An epic only has agents of
+/// the owner it is opened with (`opened_key`, NS-39) and its `engine` (NS-70). An epic only has agents of
 /// `stages::EPIC_STAGES`: another stage is refused before the lock. On any failure nothing is
 /// left: no row and no lock.
+#[allow(clippy::too_many_arguments)]
 pub fn open(
     db: &Db,
     agents_dir: &Path,
     owner: Owner,
     stage: Stage,
+    engine: Engine,
     session_id: &str,
     name: &str,
     opened_key: &str,
@@ -207,7 +251,14 @@ pub fn open(
         return Err(EPIC_STAGE_MESSAGE.into());
     }
     open_with(agents_dir, session_id, &mut || {
-        db.insert_agent(owner, stage.key(), session_id, name, opened_key)
+        db.insert_agent(
+            owner,
+            stage.key(),
+            engine.key(),
+            session_id,
+            name,
+            opened_key,
+        )
     })
 }
 
@@ -716,6 +767,47 @@ mod tests {
         assert_eq!(AgentState::Stopped.key(), "stopped");
     }
 
+    /// NS-70: the engines, in the order of the step "Motor" (Claude first, the default), with the
+    /// values of `agents.engine` (the CHECK of the migration 12) and the labels of the screen.
+    #[test]
+    fn the_engines_have_the_keys_of_the_column_the_labels_and_the_dialog_order() {
+        let keys: Vec<_> = Engine::ALL.iter().map(|e| e.key()).collect();
+        assert_eq!(keys, ["claude", "codex"]);
+        let labels: Vec<_> = Engine::ALL.iter().map(|e| e.label()).collect();
+        assert_eq!(labels, ["Claude", "Codex"]);
+        for engine in Engine::ALL {
+            assert_eq!(Engine::from_key(engine.key()), Some(engine));
+        }
+        assert_eq!(Engine::from_key("Claude"), None);
+        assert_eq!(Engine::from_key("gpt"), None);
+        assert_eq!(Engine::from_key(""), None);
+        assert_eq!(Engine::ALL[0], Engine::Claude, "the default is the first");
+    }
+
+    /// NS-70: `agents::open` stores the engine it is given; the row read back has it.
+    #[test]
+    fn open_stores_the_engine_of_the_agent() {
+        let f = fixture();
+        for (session, engine) in [("s-claude", Engine::Claude), ("s-codex", Engine::Codex)] {
+            let open = open(
+                &f.db,
+                &f.dir,
+                Owner::Ticket(f.ticket),
+                Stage::Po,
+                engine,
+                session,
+                "proj · PO · NS-1",
+                "NS-1",
+            )
+            .unwrap();
+            assert_eq!(open.agent.engine, engine.key());
+            assert_eq!(open.agent.engine(), engine);
+            let read = f.db.get_agent(open.agent.id).unwrap().unwrap();
+            assert_eq!(read.engine(), engine);
+            end(&f.db, open).unwrap();
+        }
+    }
+
     #[test]
     fn the_agent_name_is_project_stage_and_ticket() {
         assert_eq!(
@@ -735,7 +827,7 @@ mod tests {
         let mut held_at_insert = None;
         let open = open_with(&f.dir, "s-1", &mut || {
             held_at_insert = Some(!lock_is_free(&lock));
-            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-1", "n", "NS-1")
+            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
         })
         .unwrap();
         assert_eq!(held_at_insert, Some(true), "the lock is held at the insert");
@@ -752,6 +844,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Review,
+            Engine::Claude,
             "s-1",
             "proj · Review · NS-1",
             "NS-1",
@@ -772,6 +865,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Po,
+            Engine::Claude,
             "s-1",
             "n",
             "NS-1",
@@ -785,7 +879,7 @@ mod tests {
     fn a_failing_insert_leaves_no_lock() {
         let f = fixture();
         // A session id already stored: the UNIQUE constraint refuses it.
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-1", "n", "NS-1")
+        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
             .unwrap();
         f.db.stop_agent(1).unwrap();
         let err = open(
@@ -793,6 +887,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Po,
+            Engine::Claude,
             "s-1",
             "n",
             "NS-1",
@@ -814,6 +909,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Po,
+            Engine::Claude,
             "s-1",
             "n",
             "NS-1",
@@ -890,6 +986,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1006,6 +1103,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Po,
+            Engine::Claude,
             "s-1",
             "n",
             "NS-1",
@@ -1028,6 +1126,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Po,
+            Engine::Claude,
             "s-1",
             "n",
             "NS-1",
@@ -1041,7 +1140,7 @@ mod tests {
     #[test]
     fn cleanup_ends_an_active_row_without_a_lock_file() {
         let f = fixture();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-1", "n", "NS-1")
+        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
             .unwrap();
         assert_eq!(cleanup(&f.db, &f.dir), Ok(1));
         assert_eq!(states(&f.db), pairs(&[("s-1", "stopped")]));
@@ -1056,7 +1155,7 @@ mod tests {
     #[test]
     fn cleanup_ends_an_active_row_whose_lock_is_free_and_removes_the_file() {
         let f = fixture();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-1", "n", "NS-1")
+        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
             .unwrap();
         create_agents_dir(&f.dir).unwrap();
         // A file left by a nick that died (kill -9): nobody holds it.
@@ -1074,13 +1173,21 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Po,
+            Engine::Claude,
             "s-1",
             "n",
             "NS-1",
         )
         .unwrap();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "review", "s-2", "n", "NS-1")
-            .unwrap();
+        f.db.insert_agent(
+            Owner::Ticket(f.ticket),
+            "review",
+            "claude",
+            "s-2",
+            "n",
+            "NS-1",
+        )
+        .unwrap();
         assert_eq!(cleanup(&f.db, &f.dir), Ok(1));
         assert_eq!(
             states(&f.db),
@@ -1094,7 +1201,7 @@ mod tests {
     fn cleanup_does_not_touch_ended_rows() {
         let f = fixture();
         let a =
-            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-1", "n", "NS-1")
+            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
                 .unwrap();
         f.db.stop_agent(a.id).unwrap();
         create_agents_dir(&f.dir).unwrap();
@@ -1108,7 +1215,7 @@ mod tests {
     #[test]
     fn cleanup_keeps_an_agent_whose_lock_cant_be_opened() {
         let f = fixture();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-1", "n", "NS-1")
+        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
             .unwrap();
         create_agents_dir(&f.dir).unwrap();
         // A directory in place of the lock file: an I/O error, not a proof of death.
@@ -1200,6 +1307,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 session,
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1236,6 +1344,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1258,6 +1367,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1314,7 +1424,7 @@ mod tests {
         let b = stopped(&f, "s-2");
         f.db.archive_agent(b.id).unwrap();
         let c =
-            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "s-3", "n", "NS-1")
+            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-3", "n", "NS-1")
                 .unwrap();
         for agent in [a, b, c] {
             assert_eq!(delete(&f.db, &f.dir, &agent), Ok(()));
@@ -1330,6 +1440,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1404,6 +1515,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 "s-2",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1430,6 +1542,7 @@ mod tests {
             state: "stopped".into(),
             opened_key: key.map(str::to_string),
             resume_session_id: None,
+            engine: "claude".into(),
         }
     }
 
@@ -1488,6 +1601,7 @@ mod tests {
             f.db.insert_agent(
                 Owner::Ticket(f.ticket),
                 "po",
+                "claude",
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
@@ -1515,6 +1629,7 @@ mod tests {
                 &f.dir,
                 Owner::Epic(epic.id),
                 stage,
+                Engine::Claude,
                 &session,
                 &name,
                 "EPIC-1",
@@ -1535,6 +1650,7 @@ mod tests {
                 &f.dir,
                 Owner::Epic(epic.id),
                 stage,
+                Engine::Claude,
                 "no",
                 "n",
                 "EPIC-1",
@@ -1551,6 +1667,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Development,
+            Engine::Claude,
             "d",
             "n",
             "NS-1",

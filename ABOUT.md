@@ -31,6 +31,13 @@ conteúdo voltado a ele, e trocar isso pra inglês só atrapalharia sem ganho re
 
 ## Qualidade de código bash
 
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): não há mais ferramenta em bash
+> que o nick execute em uso real. O bash fica no instalador (`install/`), no `tests/run_all.sh`,
+> nas suítes e nos falsos dos testes (D2 do épico). A pasta `lib/` saiu (o `assert.sh` foi para
+> `tests/assert.sh`), e a ferramenta de paridade (`tests/parity/`) também. A cópia de sabotagem não
+> leva mais a `lib/`; onde esta seção diz "uma biblioteca em `lib/`", hoje só há o
+> `tests/assert.sh`, que segue a mesma regra (sem `set -euo pipefail` próprio).
+
 > **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): o `bin/nick-init` e a
 > `lib/config/` saíram, com as suítes deles. As ferramentas em bash são o instalador, a ferramenta
 > de paridade (`tests/parity/`) e as suítes; o `bin/` e a `lib/` só têm testes e fixtures.
@@ -154,6 +161,11 @@ Se o agente ignorar a regra e tentar `rm -rf`, o deny recusa e a instrução do 
 parar e perguntar ("Instrução de não contornar uma recusa (NS-41)").
 
 ## Testes: `make test` e `tests/run_all.sh`
+
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): o helper dos asserts mudou de
+> `lib/tests/assert.sh` para `tests/assert.sh`, sem mudar o conteúdo. Ele continua fora da
+> descoberta (não casa com `test_*.sh`). Saiu a suíte `tests/test_parity_tool.sh`, com a ferramenta
+> de paridade: o `make test` roda 9 suítes, e não mais 10.
 
 > **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): saíram as suítes
 > `bin/tests/test_nick_init.sh`, `lib/tests/test_config.sh` e `lib/tests/test_keys.sh` (os casos
@@ -1218,6 +1230,10 @@ checagens.
   prontas pra colar.
 
 ## Código compartilhado entre ferramentas (`lib/`)
+
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): a pasta `lib/` sumiu. A
+> `lib/tests/assert.sh`, a última coisa nela, foi para `tests/assert.sh`. Esta seção inteira é
+> histórico: não há mais biblioteca bash de produção no repositório.
 
 > **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): a `lib/config/`
 > saiu inteira (o `config.sh` e o `keys.sh`), e com ela a última biblioteca de produção da `lib/`.
@@ -3370,6 +3386,12 @@ Code, não roda dentro da jail do nick. O roteiro fica em `.nick/docs/NS-34/veri
 para o analista executar fora dela.
 
 ## Rust no projeto: etapas do auto_scrum na casca `nick` (NS-35)
+
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): o `$EDITOR` é aberto pelo `sh`,
+> como no git (`sh -c '<EDITOR> "$@"' <EDITOR> <arquivo>`), e não mais pelo `bash` como **um**
+> programa. Um `EDITOR="code -w"` agora funciona (D1), e um caminho com espaço precisa de aspas
+> dentro do valor (D2). Os códigos e as mensagens do editor, o fallback `nano` e o resto do D8 não
+> mudaram.
 
 > **Mudou no NS-78** (seção "Migração para Rust: renderização do prompt (NS-78)"): o prompt
 > deixou de ser montado pelo bash. O `--render` do `bin/nick-agent` chama a ponte
@@ -5702,6 +5724,13 @@ README não mudou (regra "README genérico").
 **Fora de escopo:** escurecer o fundo atrás do diálogo e mudar o texto ou o tamanho dos diálogos.
 
 ## Rust no projeto: instalador local (NS-52)
+
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): o `install.sh` não copia mais
+> nada do checkout (saiu a `share_files`). Depois do `make install`, o prefixo tem só o `bin/nick` e
+> o `share/nick/.nick-install`, com 3 linhas (a versão, o `bin/nick` e o próprio manifesto). O
+> manifesto continua em `share/nick/`, porque é por ele que o `make uninstall` reconhece as
+> instalações antigas, inclusive as de antes do épico NS-76 (testado com a árvore do commit
+> `db746be`). A árvore abaixo, com `bin/`, `lib/` e `auto_scrum/`, é histórico.
 
 > **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): não há mais arquivo a
 > copiar para o `share/nick/` (o `bin/nick-init` e a `lib/config/` saíram), que fica só com o
@@ -8166,6 +8195,11 @@ sabotada, com o `q` aceitando qualquer modificador, ele acusou os 24 casos de Ct
 
 ## Migração para Rust: leitura do `nick.conf`, ponte e paridade (NS-77)
 
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): a ferramenta de paridade
+> (`tests/parity/parity.sh`) e a guarda dela (`tests/test_parity_tool.sh`) saíram. Ela cumpriu o
+> papel nas R1 a R6, e não sobrou bash para comparar. Se for preciso de novo, ela está no histórico
+> do git.
+
 > **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): os "Dois registros
 > de chaves até a R6" acabaram: o `keys.sh` saiu, e o guarda que comparava os dois saiu com ele.
 
@@ -8753,6 +8787,11 @@ Nenhuma diferença veio do locale `C`. O erro do B1 não tem caso (inalcançáve
 
 ## Migração para Rust: o launcher (NS-81)
 
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): o `bash` saiu do `nick/src`. A
+> regra estrutural passou de "`bash` como programa só no `editor.rs`" para "`sh` só no `editor.rs`
+> (`SHELL_RUNS`), e nenhum `bash`". A guarda de referências mortas também recusa o
+> `Command::new("bash")` no código de produção.
+
 > **Mudou no NS-82** (seção "Migração para Rust: o init e o fim da `lib/config` (NS-82)"): o C1 terminou: o
 > `config_dir_prepare` saiu, e o `docs::prepare_nick_dir` é a única versão, sem o guarda de duas
 > versões. O `Host` perdeu o `init` e o `bash` como programa ficou só no `editor.rs`.
@@ -8915,6 +8954,11 @@ criada só pelo `docs.rs`.
 
 ## Migração para Rust: o init e o fim da `lib/config` (NS-82)
 
+> **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): o `bash` do `editor.rs` virou
+> `sh -c`, e o `BASH_RUNS` virou `SHELL_RUNS`. O `nick-init` e a `lib/config` continuam fora dos
+> documentos e passaram a ser recusados também no código de produção pela guarda de
+> `tests/test_legacy_refs.sh`.
+
 Sexta fatia (R6) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da fatia em
 `.nick/docs/NS-82/plan.md`). O que o `bin/nick-init` e a `lib/config/` faziam passou para o Rust: a
 árvore `.nick/`, o `.gitignore` dela e o esqueleto do `nick.conf`, com os comentários das chaves.
@@ -9050,3 +9094,148 @@ são conferidos contra o `config::skeleton` por teste.
   conflito nele.
 - **A fatia mistura migração com função nova** (A3): a paridade cobre só a criação com os valores
   do bash; o Editar e o Atualizar têm testes próprios.
+
+## Migração para Rust: fim do bash em execução (NS-83)
+
+Sétima e última fatia (R7) do épico NS-76 (plano em `.nick/docs/plans/migracao_rust.md`; plano da
+fatia em `.nick/docs/NS-83/plan.md`). O binário `nick` não executa mais `bash` em uso real, e o
+que sobrou do bash de execução saiu do repositório e da instalação. **O épico terminou aqui
+(2026-12-07).**
+
+### O épico em resumo
+
+- **A decisão:** levar para Rust todo o bash que o binário executa em uso real, sem mudar
+  comportamento, e remover esse bash no fim. As decisões do PO (2026-12-06): **D1** ponte
+  temporária; **D2** sai só o bash de execução (o instalador, o `run_all.sh`, o `Makefile`, os
+  falsos dos testes e o `shellcheck` ficam em bash); **D3** recursos embutidos no binário, e o
+  `share/nick/` deixa de levar código; **D4** o `$EDITOR` por `sh -c`, a única chamada de shell
+  em `nick/src` fora dos testes; **D5** o launcher como módulo do `nick`, e o PTY executando o
+  `ai-jail` (ou o `claude`) direto, sem `bash` no meio.
+- **A estratégia do gabarito:** os testes em bash de cada peça foram o oráculo. Em cada fatia, a
+  ferramenta de paridade (R1) rodou as duas versões nos mesmos casos e exigiu saída igual byte a
+  byte (stdout, stderr e código; o argv do `ai-jail` e do `claude`, o prompt e as mensagens). Cada
+  diferença foi registrada e decidida pelo analista. Os gabaritos capturados do bash antes de ele
+  sair ficam em `bin/tests/fixtures/` (argv, prompts, os falsos do `claude` e do `ai-jail`) e em
+  `nick/tests/fixtures/config/` (o `nick.conf` do antigo `bin/nick-init`). Os casos dos testes
+  bash viraram testes Rust, com a tabela "caso do bash → teste Rust" no `paridade.md` de cada
+  fatia (`.nick/docs/NS-77` a `NS-82`).
+- **A ponte temporária:** da R1 à R4 cada biblioteca virou um subcomando oculto (`nick __bridge
+  ...`) que o `bin/nick-agent` chamava no lugar da lib, para o Rust rodar em uso real desde a
+  primeira fatia. A R5 (NS-81) levou o launcher para o binário e apagou a ponte inteira.
+- **Os recursos embutidos:** os templates do prompt (NS-78), o `permissions.json` (NS-79), o
+  `allow_hosts.txt` (NS-80) e o esqueleto do `nick.conf`, com os comentários das chaves (NS-82),
+  entram na compilação. Nada é lido de `share/nick/` nem do checkout.
+- **O invariante "um só lugar monta o comando de um agente":** só o `src/launcher/` monta e
+  executa o comando do `claude` e do `ai-jail` (um único `CommandBuilder::new`), e só o
+  `src/claude/` tem flag do `claude`. O teste estrutural de `nick/tests/agent.rs`
+  (`only_the_launcher_runs_the_command_of_an_agent`) prova isso, com controles positivos.
+
+### Decisões do analista (A1 a A3)
+
+- **A1: `EDITOR` com argumentos funciona, como no git.** O valor do `EDITOR` é o começo de um
+  script do `sh`. Isso muda o comportamento de antes (o valor inteiro era um só programa).
+- **A2: a ferramenta de paridade sai.** Não sobrou bash para comparar.
+- **A3: a guarda de referências mortas vale para o código de produção, não para comentários nem
+  testes.** Os nomes das peças removidas são recusados nos documentos e nas linhas de código de
+  produção. Comentários de histórico e testes que precisam do nome (a desinstalação de uma
+  instalação antiga) continuam podendo citá-los, como no critério do NS-78.
+
+### Diferenças de comportamento decididas (D1 a D4)
+
+- **D1: `EDITOR` com argumentos.** Antes, `EDITOR="code -w"` dava `Não consegui abrir o editor
+  code -w: comando não encontrado`. Agora abre `code -w <arquivo>`.
+- **D2: `EDITOR` com espaço no caminho.** Antes, `EDITOR="/opt/Meu Editor/ed"` funcionava. Agora o
+  `sh` divide pelo espaço, como no git, e o caminho vai entre aspas no valor
+  (`EDITOR="'/opt/Meu Editor/ed'"`).
+- **D3: mensagem do `sh` no terminal.** Com um editor que não existe, o `sh` imprime no stderr
+  enquanto a TUI está suspensa. O prefixo é o `$0`, o valor do `EDITOR`, e o texto exato depende
+  do `sh` da máquina: com `EDITOR="nao-existe -x"`, `nao-existe -x: 1: nao-existe: not found` no
+  dash e `nao-existe -x: linha 1: nao-existe: comando não encontrado` no bash como `sh`. A TUI
+  volta logo em seguida, com a mensagem do nick (`comando não encontrado`), que não mudou. O
+  stderr **não** é redirecionado, porque esconderia os erros do próprio editor.
+- **D4: o `share/nick/` só tem o manifesto.** O caminho dele não mudou.
+
+Não mudaram: os códigos e as mensagens do editor (`comando não encontrado` para 127, `não dá para
+executá-lo` para 126, `ele saiu com o código N`, `ele foi interrompido`, `o texto não é UTF-8`) e o
+fallback `nano` com `EDITOR` ausente ou vazio. Uma diferença a mais, a favor: um arquivo sem
+permissão de execução no `EDITOR` dava `comando não encontrado` (o `command -v` do bash não o
+achava) e agora dá `não dá para executá-lo` (126 do `sh`), a mensagem que já existia para esse caso.
+
+### O editor por `sh -c`
+
+O `editor.rs` roda:
+
+```rust
+let mut script = OsString::from(editor);
+script.push(" \"$@\"");
+Command::new("sh").arg("-c").arg(script).arg(editor).arg(file.path()).status();
+```
+
+O `$0` é o editor (o `sh` o usa nas mensagens), e o `$1` é o temporário. **Por quê:** é o modelo
+do git (`core.editor`/`GIT_EDITOR`) e do `less` (`$EDITOR "$@"`), que o usuário já conhece. O `sh`
+devolve 127 para um comando que não existe e 126 para um que não pode ser executado, então o
+mapeamento dos códigos ficou o mesmo e o `command -v` de antes saiu. O `editor_of` não divide o
+valor: quem divide é o `sh`. A mensagem `<rótulo> — abrindo <editor> ...` mostra o valor inteiro.
+
+### O instalador
+
+O `make install` instala só o `bin/nick` e o `share/nick/.nick-install` (o cabeçalho com a
+versão, o `bin/nick` e o próprio manifesto). A `share_files` e a cópia saíram. O binário continua
+sendo gravado por último. **O manifesto continua em `share/nick/`** porque é por ele que o
+`make uninstall` e a reinstalação reconhecem as instalações antigas: a remoção pelo manifesto
+(`remove_installed`, sem mudança) apaga o `share/nick/bin/nick-agent`, o `bin/nick-init`, a
+`lib/...` e o `auto_scrum/...` que uma versão antiga listou. A suíte do instalador prova isso com
+a árvore de uma instalação de antes do épico (commit `db746be`, lista literal no teste): o
+`make uninstall` remove tudo, a reinstalação deixa só a árvore nova, e um arquivo alheio em
+`share/nick/lib/` fica, com o aviso `Mantive ...`. O `nick/tests/install.rs` prova que o nick
+instalado abre um agente fora do checkout mesmo sem o manifesto (ele não lê nada do `share/nick/`).
+
+### A `lib/` sumiu
+
+A `lib/tests/assert.sh` foi para `tests/assert.sh`, sem mudar o conteúdo (os comentários dela
+ainda citam suítes e a `lib/` antigas, como histórico). Os `source` e as diretivas
+`# shellcheck source=` das suítes foram atualizados. A pasta `lib/` não existe mais, e o `bin/` só
+tem `bin/tests/` (fixtures e falsos).
+
+### A ferramenta de paridade saiu
+
+O `tests/parity/parity.sh` e o `tests/test_parity_tool.sh` cumpriram o papel nas R1 a R6 e
+saíram. Os relatórios ficam no `.nick/docs/` de cada fatia. Se um dia for preciso comparar duas
+implementações de novo (outro motor, por exemplo), a ferramenta está no histórico do git.
+
+### As guardas
+
+- **`nick/tests/agent.rs`** (`agent_command_violations`, `SHELL_RUNS`): exige um só
+  `Command::new("sh")`, no `editor.rs`, e recusa qualquer `Command::new("bash")` em produção,
+  inclusive no `editor.rs`. Os controles positivos cobrem `bash` no `editor.rs` e `sh` e `bash`
+  fora dele. Continua guardando o resto do invariante do NS-81.
+- **`tests/test_legacy_refs.sh`:** recusa `bin/nick-agent`, `bin/nick-init`, `lib/config`,
+  `lib/jail`, `lib/claude` e `prompt.sh` nos documentos (README, INSTALL, Makefile) e no código de
+  produção (`code_refs_scan`: `nick/src/**/*.rs` fora dos módulos de teste, sem as linhas de
+  comentário `//`; `install/install.sh` sem as linhas de comentário `#`), e recusa o
+  `Command::new("bash")` no código de produção de `nick/src`. Um módulo de teste é uma linha que
+  começa com `#[cfg(test)]` seguida (depois de outros atributos) de `mod <nome> {`: o corpo é
+  pulado até o `}` no começo de uma linha, e a varredura continua depois dele. Um `#[cfg(test)]`
+  sobre outro item (o `impl Host` só de teste do `launcher/mod.rs`, o `mod snapshot;` do
+  `projects.rs`) não pula nada: o item é lido como produção, e se um dia tiver uma string
+  recusada, a guarda falha de forma visível. **Review do NS-83:** a primeira versão parava no
+  primeiro `#[cfg(test)]` do arquivo e deixava de ler umas 700 linhas de produção do launcher
+  (o primeiro está na linha 61, sobre o `impl Host`) e a produção do `projects.rs`. O controle
+  positivo cobre esse desenho. A regra é
+  simples, em bash, de propósito: a guarda precisa fica no `agent.rs`, e as duas se completam. O
+  controle positivo, numa cópia `mktemp -d`, prova que ela acusa as linhas de produção e ignora o
+  comentário e o trecho de teste. A `lib` saiu do escopo da guarda antiga, com a pasta.
+- **`nick/src/deps.rs`:** um teste prova que um `PATH` sem `bash` nem `envsubst` não gera aviso. O
+  `bash` é requisito só do `make install` e do `make test` (INSTALL.md).
+
+### Impactos negativos (aceitos)
+
+- **`EDITOR` com espaço no caminho** deixa de funcionar sem aspas (D2), como no git.
+- **Mensagem do `sh` no terminal** com um editor inexistente (D3), apagada quando a TUI volta.
+- **Sem a ferramenta de paridade:** para comparar duas implementações de novo, será preciso
+  refazê-la ou recuperá-la do histórico.
+- **Instalações antigas fora do manifesto:** um `share/nick/` montado à mão, sem o
+  `.nick-install`, não é reconhecido pelo `make uninstall` (como antes).
+- **Do épico (seção 8 do plano):** inspecionar ou ajustar o launcher ou um template instalado
+  agora exige compilar, e as decisões antigas sobre o bash, nas seções acima, viraram histórico
+  (com as notas "Mudou no NS-xx").

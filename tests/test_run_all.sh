@@ -21,8 +21,8 @@ failures=0
 TEST_TMP="$(mktemp -d)"
 trap 'chmod -R u+rwx "$TEST_TMP" 2>/dev/null || true; rm -rf "$TEST_TMP"' EXIT
 
-# shellcheck source=SCRIPTDIR/../lib/tests/assert.sh
-source "$SCRIPT_DIR/../lib/tests/assert.sh"
+# shellcheck source=SCRIPTDIR/assert.sh
+source "$SCRIPT_DIR/assert.sh"
 
 # code_lines <file>: imprime as linhas de <file> que não são comentário de linha inteira.
 code_lines() {
@@ -129,7 +129,7 @@ case_dir="$(new_fixture excluded)"
 fake_suite "$case_dir/repo" "a/tests/test_ok.sh" 0
 # Cada um, se rodasse, gravaria o próprio caminho no log.
 excluded_paths=(
-  "lib/tests/assert.sh"
+  "tests/assert.sh"
   "a/tests/helper.sh"
   "a/test_fora.sh"
   "test_raiz.sh"

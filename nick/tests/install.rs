@@ -1,9 +1,9 @@
 //! End-to-end test of the local installer (NS-52): `make install` from a copy of the repository
 //! into a temporary prefix, the copy renamed (the checkout the binary was built from is gone), and
 //! the nick installed opening an agent in the PTY (tests/common), with the fake claude and ai-jail
-//! of bin/tests/fixtures/bin, a temporary HOME and XDG_STATE_HOME, from a cwd of its own. Then the
-//! positive control (a file missing from the prefix is an error that points at the prefix, never a
-//! fallback to a checkout) and `make uninstall`. It runs a real release build, in a target of its
+//! of bin/tests/fixtures/bin, a temporary HOME and XDG_STATE_HOME, from a cwd of its own, even
+//! with the manifest of share/nick/ gone (NS-83: the nick reads nothing of the prefix), and then
+//! `make uninstall`. It runs a real release build, in a target of its
 //! own under CARGO_TARGET_TMPDIR (cached between runs, out of the way of the build of
 //! `cargo test`).
 
@@ -18,15 +18,9 @@ use common::{DOWN, ENTER, Nick, World};
 
 /// What `make install` needs of the repository, from its root. The templates of
 /// auto_scrum/templates/ are embedded in the binary at build time (NS-78), so they are copied for
-/// the build, and nothing of auto_scrum/ is installed.
-const COPIED: [&str; 6] = [
-    "Makefile",
-    "install",
-    "bin",
-    "lib",
-    "auto_scrum/templates",
-    "nick",
-];
+/// the build, and nothing of auto_scrum/ is installed. Since the NS-83 nothing of bin/ nor lib/
+/// (gone) either: the install copies only the binary and writes the manifest.
+const COPIED: [&str; 4] = ["Makefile", "install", "auto_scrum/templates", "nick"];
 
 /// Copies `from` into `to` (a file or a directory, recursively), without any `target` dir.
 fn copy(from: &Path, to: &Path) {
@@ -113,16 +107,21 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     );
     let installed = prefix.join("bin/nick");
     assert!(installed.is_file());
-    assert!(prefix.join("share/nick/.nick-install").is_file());
-    // NS-81: the launcher is in the binary; nothing of bin/nick-agent nor of the bridge. NS-82:
-    // the config too; nothing of bin/nick-init nor of lib/config/: share/nick/ has only the mark.
-    assert!(!prefix.join("share/nick/bin/nick-agent").exists());
-    assert!(!prefix.join("share/nick/lib/config/bridge.sh").exists());
+    // NS-83: the prefix has the binary and the manifest, nothing else (the launcher since the
+    // NS-81, the config since the NS-82 and the rest are in the binary).
     assert_eq!(
-        files(&prefix.join("share/nick")),
-        [PathBuf::from(".nick-install")],
-        "only the mark in share/nick/"
+        files(&prefix),
+        [
+            PathBuf::from("bin/nick"),
+            PathBuf::from("share/nick/.nick-install")
+        ],
+        "the prefix has only the binary and the manifest"
     );
+    // NS-83: the nick reads nothing of share/nick/: the manifest goes away until the uninstall,
+    // and the nick still answers and opens an agent (steps 3 to 5).
+    let manifest = prefix.join("share/nick/.nick-install");
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    fs::remove_file(&manifest).unwrap();
 
     // 2. The checkout the binary came from is gone.
     let moved = world.root.join("src-movido");
@@ -231,7 +230,9 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 
-    // 6. make uninstall from the moved copy: the prefix loses the nick, the state stays.
+    // 6. make uninstall from the moved copy: the prefix loses the nick, the state stays. The
+    // manifest is back first: it is what make uninstall removes by.
+    fs::write(&manifest, manifest_bytes).unwrap();
     let out = make(&moved, &["uninstall", &prefix_arg]);
     assert!(
         out.status.success(),

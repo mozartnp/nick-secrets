@@ -7,7 +7,8 @@ qualquer terminal, sem `sudo` e sem precisar abrir a pasta do repositório para 
 
 Instale antes:
 
-- **git** e **make** (na maioria das distribuições já vêm instalados).
+- **git**, **make** e **bash** (na maioria das distribuições já vêm instalados): o
+  `make install` e o `make uninstall` são scripts bash. O nick instalado não precisa do bash.
 - **Rust**, pelo [rustup](https://rustup.rs). O `make install` usa o `cargo` para compilar o
   nick.
 - **Claude Code** ([`claude`](https://claude.ai/code)) no `PATH`: é ele que o nick abre como
@@ -29,8 +30,9 @@ make install
 
 O `make install` compila o nick e instala:
 
-- o programa em `~/.local/bin/nick` (com os modelos de prompt embutidos);
-- os scripts de que ele precisa em `~/.local/share/nick/`.
+- o programa em `~/.local/bin/nick`, com tudo de que ele precisa embutido;
+- um manifesto em `~/.local/share/nick/`, com a lista do que foi instalado, para o
+  `make uninstall`.
 
 Para instalar em outro lugar, passe o prefixo: `make install PREFIX=/outro/lugar` (o programa
 vai para `/outro/lugar/bin/nick`).
@@ -88,7 +90,8 @@ make uninstall
 ```
 
 (Use o mesmo `PREFIX` da instalação, se você passou um.) Saem só os arquivos que o
-`make install` instalou. Ficam:
+`make install` instalou, inclusive os de uma instalação feita por uma versão antiga do nick.
+Ficam:
 
 - o banco e os logs (seção 5): apague `~/.local/state/nick/` à mão se não quiser mais;
 - qualquer arquivo que você mesmo tenha posto dentro de `~/.local/share/nick/` (o

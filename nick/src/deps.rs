@@ -267,6 +267,28 @@ mod tests {
         assert_eq!(found.warning(&JailState::Unknown), None);
     }
 
+    /// NS-83: the nick runs no bash (the editor goes by sh), so bash is not looked up either: a
+    /// PATH with claude, ai-jail and bwrap, and neither bash nor envsubst (a new dir with only the
+    /// three), warns nothing.
+    #[test]
+    fn bash_is_not_a_dependency_of_the_nick() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["claude", "ai-jail", "bwrap"] {
+            exec(tmp.path(), name, 0o755);
+        }
+        let path = tmp.path().display().to_string();
+        let path = Some(OsStr::new(&path));
+        assert!(
+            !find_in_path("bash", path),
+            "bash is not in the PATH of the case"
+        );
+        let found = Deps::check(path);
+        assert_eq!(found, Deps::default());
+        for jail in [JailState::Unknown, JailState::Ok] {
+            assert_eq!(found.warning(&jail), None, "{jail:?}");
+        }
+    }
+
     #[test]
     fn nothing_missing_means_no_warning() {
         for jail in [JailState::Unknown, JailState::Ok] {

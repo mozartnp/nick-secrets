@@ -29,8 +29,8 @@ failures=0
 TEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 
-# shellcheck source=SCRIPTDIR/../lib/tests/assert.sh
-source "$SCRIPT_DIR/../lib/tests/assert.sh"
+# shellcheck source=SCRIPTDIR/assert.sh
+source "$SCRIPT_DIR/assert.sh"
 
 BASH_BIN="$(command -v bash)"
 

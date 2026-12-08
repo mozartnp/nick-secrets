@@ -341,9 +341,9 @@ em `auto_scrum.sh`), com nome fixo:
   `.nick/docs/${JIRA_ID}/plan.md`; `tech_leader_jira.md`, em `.nick/docs/<ID-do-ticket>/plan.md`,
   com texto literal — ver seção `tech_leader_jira`). É o padrão de `PLAN_PATH` em
   `ask_questions_development`/`ask_questions_review`, então normalmente não precisa ser
-  informado. O plano também precisa terminar com duas seções fixas: `## Critérios de aceite`
-  (obrigatória — herdada do ticket ou definida pelo Tech Leader) e `## Habilidades
-  necessárias`;
+  informado. O plano termina com três seções fixas, nesta ordem: `## Critérios de aceite`
+  (herdada do ticket ou definida pelo Tech Leader), `## Habilidades necessárias` e
+  `## Complexidade` (NS-71);
 - `review.md`: o resultado do Review (aprovado, ou lista de problemas), em `REVIEW_PATH`,
   calculado a partir de `JIRA_ID` em `ask_questions_review` (não é perguntado, pois é sempre
   o mesmo tipo de conteúdo);
@@ -717,7 +717,7 @@ uma vez, numa função `build_*_blocks()` em `auto_scrum.sh` — `build_po_block
 Exemplo: `TECH_LEADER_PLAN_RULES_BLOCK` (regra de perguntar se faltar informação técnica,
 regra de reaproveitar o que já existe antes de planejar algo novo — ver seção
 "Reaproveitar o que já existe antes de criar" —, metodologia TDD — trecho que depende de
-`TDD_ENABLED`, embutido via `TDD_BLOCK_TL`/`TDD_CRITERIA_BLOCK_TL` —, as duas seções finais
+`TDD_ENABLED`, embutido via `TDD_BLOCK_TL`/`TDD_CRITERIA_BLOCK_TL` —, as três seções finais
 obrigatórias) é montada em `build_tech_leader_blocks()` e usada tanto em `tech_leader.md`
 quanto em `tech_leader_jira.md` — antes da extração, esse parágrafo existia duplicado,
 palavra por palavra, nos dois arquivos.
@@ -9270,7 +9270,8 @@ Tarefa do épico NS-65 ("Múltiplos motores de agentes no nick"), a partir do sp
 plano está em `.nick/docs/NS-70/plan.md`. Cada agente tem um **motor**, `Claude` ou `Codex`,
 escolhido ao abri-lo e gravado no banco. O Claude continua o padrão e continua obrigatório. O Codex
 é opcional. **Fora do escopo:** retomar, vincular sessão e liberar ou prender a jail de um agente
-Codex (NS-85), e a sugestão automática de motor (NS-71 e NS-72).
+Codex (NS-85). A sugestão automática para Desenvolvimento entrou no NS-71 (ver
+"Rust no projeto: nota de complexidade e sugestão de motor (NS-71)").
 
 ### As decisões
 
@@ -9473,3 +9474,69 @@ iguais ao Claude). O argv que o nick gerou em cada modo está em
   isolamento (decisão do ticket).
 - **Todo agente na jail alcança o `auth.openai.com`** (decisão acima).
 - **Um agente Codex não é retomado** (nem vinculado, nem liberado ou preso na jail) até o NS-85.
+
+## Rust no projeto: nota de complexidade e sugestão de motor (NS-71)
+
+**D1.** Os dois prompts do Tech Leader pedem `## Complexidade` como terceira e última
+seção do plano, depois de critérios de aceite e habilidades necessárias. O bloco
+`TECH_LEADER_PLAN_RULES_BLOCK` usa o mesmo título e os mesmos rótulos que o parser de
+`complexity.rs`. O plano grava o bloco fora de cercas de código, com este formato:
+
+```markdown
+## Complexidade
+- Arquivos afetados: <quantidade aproximada>
+- Migração: <nenhuma, aditiva ou com transformação de dados>
+- Dependência nova: <não, ou qual>
+- Área sensível: <nenhuma, ou quais>
+- Testes na área: <sim, parcial ou não>
+- Pontos em aberto: <quantos>
+- Nota: <inteiro de 0 a 10>
+- Justificativa: <uma linha>
+```
+
+A escala vai de 0–2 (trivial, caminho óbvio e 1–2 arquivos), 3–4 (simples, poucos
+arquivos e padrão coberto por testes), 5–6 (moderado, vários módulos ou migração
+aditiva e decisão local fechada), 7–8 (difícil, mudança transversal, transformação
+de dados, área sensível, concorrência ou causa incerta) a 9–10 (muito difícil,
+arquitetura nova, alto risco ou incerteza). Migração aditiva pesa pouco, dependência
+nova pesa um pouco, transformação de dados e área sensível pesam muito, e falta
+de testes e pontos em aberto pesam moderadamente. A nota resulta da ponderação
+do conjunto.
+
+**D2.** Ao abrir o passo Motor de Desenvolvimento, o nick lê
+`<projeto>/.nick/docs/<chave>/plan.md` e exibe esse caminho. Tipo → Motor → Sessão →
+formulário continua nessa ordem. Se o operador informar outro plano no formulário,
+a sugestão continua baseada no caminho padrão. O app pula chaves provisórias e
+`docs::read_plan` recusa chaves inválidas antes de montar o caminho. A leitura aceita
+até 1 MiB para manter o painel responsivo. Um arquivo acima do limite usa o mesmo
+fallback de um plano ilegível.
+
+**D3.** Nota de 0 a 6 sugere Codex. A partir de 7, a sugestão é Claude. A sugestão
+também é Claude com os motivos "sem bloco de complexidade", "bloco inválido" e
+"plano não encontrado" para plano ausente ou ilegível. Nenhum sinal isolado veta
+o Codex. O 6 é um ponto de partida para maximizar o uso do Codex sem perder qualidade.
+Até a faixa moderada, o plano costuma deixar as decisões fechadas para Desenvolvimento.
+O operador decide com ↑/↓.
+
+Os impactos registrados no ticket são a sugestão de Codex para uma tarefa difícil
+quando a nota subestima a complexidade, o aumento dos dois prompts do Tech Leader
+e a escolha inicial do limite sem dados de uso. A justificativa visível ajuda o
+operador a avaliar a nota antes de aceitar. O registro da sugestão e da escolha
+permite calibrar o limite com o uso. [Ticket NS-71](https://marble-and-glass.atlassian.net/browse/NS-71)
+
+**D4.** Com Codex sugerido e ausente no PATH, o diálogo destaca a sugestão Codex,
+pré-seleciona Claude e exibe o aviso. A tentativa explícita de escolher Codex
+continua sujeita à verificação do NS-70.
+
+**D5.** A migração 13 adiciona `suggested_engine`, `complexity_score` e
+`complexity_status` para calibrar a escala e o limite. O mesmo INSERT grava esses
+dados e a escolha (coluna `engine`, com o DEFAULT Claude para vínculo). O status é
+`scored`, `missing`, `invalid` ou `no_plan`, com nota apenas para `scored`.
+Agentes anteriores e de outros tipos têm as três colunas novas `NULL`.
+A justificativa fica no plano. A sugestão acompanha o formulário e a confirmação
+de vínculo mesmo quando a escolha é diferente, o que permite comparar as duas
+sem guardar o texto do plano.
+
+**D6.** A seção de complexidade tem o mesmo texto com qualquer combinação de flags.
+Ela ensina a escala e os pesos sem citar os motores ou o limite. As instruções
+de metodologia fora da seção continuam seguindo `TDD_ENABLED`.

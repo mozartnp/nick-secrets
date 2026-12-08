@@ -28,6 +28,7 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::agents::{self, Agent, AgentState, Engine, Holder, OpenAgent, Owner};
 use crate::bindings::{self, Command, Place, Query};
+use crate::complexity::{self, Assessment, Suggestion};
 use crate::config;
 use crate::db::{
     Db, Epic, SETTING_RESERVED_SHORTCUT, SETTING_TREE_HIDE_DONE, SETTING_TREE_SHOW_HIDDEN,
@@ -253,6 +254,7 @@ pub enum Dialog {
     /// `kind`, of any engine and state. Both read when the step opens (the ui reads no disk),
     /// for its warnings.
     ChooseEngine {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -266,6 +268,7 @@ pub enum Dialog {
     /// the field of the id of a claude opened out of the nick; refused with Codex until the
     /// NS-85).
     ChooseSession {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -276,6 +279,7 @@ pub enum Dialog {
     /// NS-62: the id of the session of claude to link (`input`, one line); a refusal stays on the
     /// bar with the field open (the mold of `EditId`).
     LinkSession {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -286,6 +290,7 @@ pub enum Dialog {
     /// file changed `age` seconds ago, less than `LINK_RECENT_SECS`: it may be open in a claude
     /// out of the nick.
     ConfirmLinkInUse {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -297,6 +302,7 @@ pub enum Dialog {
     /// The form of `kind`: one value per field (stages.rs), `focus` the field being answered.
     /// NS-70: `engine`, the one of the step Motor, carried to the opening.
     StageForm {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -312,6 +318,7 @@ pub enum Dialog {
     /// The prompt bash built, before the launch: the `(s/N)` confirmation, with the prompt
     /// scrolled `scroll` lines down.
     ConfirmPrompt {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -588,6 +595,7 @@ pub enum ResumeJail {
 
 /// The fields of the step Motor (`Dialog::ChooseEngine`, NS-70), for its key handler.
 struct ChooseEngineStep {
+    suggestion: Option<Suggestion>,
     project: PathBuf,
     holder: Holder,
     precheck: Precheck,
@@ -600,6 +608,7 @@ struct ChooseEngineStep {
 /// What the form and the preview of a new agent carry from the steps before (NS-70: the engine
 /// joined them), for their key handlers.
 struct FormOf {
+    suggestion: Option<Suggestion>,
     project: PathBuf,
     holder: Holder,
     precheck: Precheck,
@@ -614,6 +623,7 @@ pub enum Opening<'a> {
     /// The flow of the NS-35: the type and the prompt confirmed on the preview, in a new session.
     /// NS-70: of the `engine` of the step Motor.
     Prompt {
+        suggestion: Option<&'a Suggestion>,
         kind: StageType,
         engine: Engine,
         log: &'a Path,
@@ -621,6 +631,7 @@ pub enum Opening<'a> {
     /// NS-62: the stage of the type chosen, the session pasted (the `session_id`, the key of the
     /// lock) and the last session of its chain (`--link-check`), opened by the resume.
     Linked {
+        suggestion: Option<&'a Suggestion>,
         stage: agents::Stage,
         session: &'a str,
         latest: &'a str,
@@ -655,6 +666,7 @@ pub enum Action {
     /// path in the database) and the prompt of `log` (confirmed on the preview); the loop calls
     /// `open_agent`.
     OpenAgent {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         kind: StageType,
@@ -666,6 +678,7 @@ pub enum Action {
     /// NS-62: check, by the launcher (`--link-check`), the `session` of claude pasted to link
     /// to a new agent of the stage of `kind` for `holder`; the loop calls `check_link`.
     CheckLink {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         kind: StageType,
@@ -675,6 +688,7 @@ pub enum Action {
     /// NS-62: open the agent linked to `session` (its chain goes to `latest`), confirmed on the
     /// warning of a recent conversation; the loop calls `open_agent` with `Opening::Linked`.
     OpenLinked {
+        suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
         kind: StageType,
@@ -1303,6 +1317,7 @@ impl App {
                 index,
             }) => self.key_choose_type(key, project, holder, precheck, types, index),
             Some(Dialog::ChooseEngine {
+                suggestion,
                 project,
                 holder,
                 precheck,
@@ -1313,6 +1328,7 @@ impl App {
             }) => self.key_choose_engine(
                 key,
                 ChooseEngineStep {
+                    suggestion,
                     project,
                     holder,
                     precheck,
@@ -1323,21 +1339,26 @@ impl App {
                 },
             ),
             Some(Dialog::ChooseSession {
+                suggestion,
                 project,
                 holder,
                 precheck,
                 kind,
                 engine,
                 index,
-            }) => self.key_choose_session(key, project, holder, precheck, kind, engine, index),
+            }) => self.key_choose_session(
+                key, project, holder, precheck, kind, engine, suggestion, index,
+            ),
             Some(Dialog::LinkSession {
+                suggestion,
                 project,
                 holder,
                 precheck,
                 kind,
                 input,
-            }) => self.key_link_session(key, project, holder, precheck, kind, input),
+            }) => self.key_link_session(key, project, holder, precheck, kind, suggestion, input),
             Some(Dialog::ConfirmLinkInUse {
+                suggestion,
                 project,
                 holder,
                 precheck,
@@ -1349,6 +1370,7 @@ impl App {
                 // Only s/S open; any other key cancels, writing nothing.
                 if is_yes(key) {
                     return Action::OpenLinked {
+                        suggestion,
                         project,
                         holder,
                         kind,
@@ -1361,6 +1383,7 @@ impl App {
                 Action::None
             }
             Some(Dialog::StageForm {
+                suggestion,
                 project,
                 holder,
                 precheck,
@@ -1372,6 +1395,7 @@ impl App {
             }) => self.key_stage_form(
                 key,
                 FormOf {
+                    suggestion,
                     project,
                     holder,
                     precheck,
@@ -1382,6 +1406,7 @@ impl App {
                 focus,
             ),
             Some(Dialog::ConfirmPrompt {
+                suggestion,
                 project,
                 holder,
                 precheck,
@@ -1392,6 +1417,7 @@ impl App {
             }) => self.key_confirm_prompt(
                 key,
                 FormOf {
+                    suggestion,
                     project,
                     holder,
                     precheck,
@@ -3356,12 +3382,30 @@ impl App {
                             return Action::None;
                         }
                     };
+                    let suggestion = (kind == StageType::Development).then(|| {
+                        let assessment = if holder.provisional {
+                            Assessment::NoPlan
+                        } else {
+                            docs::read_plan(&project, &holder.key)
+                                .map_or(Assessment::NoPlan, |plan| complexity::parse(&plan))
+                        };
+                        complexity::suggest(assessment)
+                    });
+                    let index = if self.deps.codex {
+                        suggestion
+                            .as_ref()
+                            .and_then(|s| Engine::ALL.iter().position(|&engine| engine == s.engine))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                     self.dialog = Some(Dialog::ChooseEngine {
+                        suggestion,
                         project,
                         holder,
                         precheck,
                         kind,
-                        index: 0,
+                        index,
                         codex_dir,
                         sibling,
                     });
@@ -3397,6 +3441,7 @@ impl App {
         precheck: Precheck,
         kind: StageType,
         engine: Engine,
+        suggestion: Option<Suggestion>,
         mut index: usize,
     ) -> Action {
         match key.code {
@@ -3414,6 +3459,7 @@ impl App {
                 );
                 let values = kind.initial_values(&holder.key, link.as_deref());
                 self.dialog = Some(Dialog::StageForm {
+                    suggestion,
                     plan_missing: plan_missing(&project, kind, &values),
                     values,
                     project,
@@ -3432,6 +3478,7 @@ impl App {
             KeyCode::Enter => {
                 self.status = None;
                 self.dialog = Some(Dialog::LinkSession {
+                    suggestion,
                     project,
                     holder,
                     precheck,
@@ -3445,6 +3492,7 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::ChooseSession {
+            suggestion,
             project,
             holder,
             precheck,
@@ -3473,6 +3521,7 @@ impl App {
                 } else {
                     self.status = None;
                     self.dialog = Some(Dialog::ChooseSession {
+                        suggestion: step.suggestion,
                         project: step.project,
                         holder: step.holder,
                         precheck: step.precheck,
@@ -3488,6 +3537,7 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::ChooseEngine {
+            suggestion: step.suggestion,
             project: step.project,
             holder: step.holder,
             precheck: step.precheck,
@@ -3504,6 +3554,7 @@ impl App {
     /// text kept, an id that is not a lowercase UUID (`launch::is_session_id`) or that is already
     /// the session of an agent, of any project and state (D4, `Db::agent_with_session`, named).
     /// Then the check of the launcher (`Action::CheckLink`). Esc closes it writing nothing.
+    #[allow(clippy::too_many_arguments)]
     fn key_link_session(
         &mut self,
         key: KeyEvent,
@@ -3511,6 +3562,7 @@ impl App {
         holder: Holder,
         precheck: Precheck,
         kind: StageType,
+        suggestion: Option<Suggestion>,
         mut input: String,
     ) -> Action {
         match key.code {
@@ -3530,6 +3582,7 @@ impl App {
                         Ok(None) => {
                             self.status = None;
                             return Action::CheckLink {
+                                suggestion,
                                 project,
                                 holder,
                                 kind,
@@ -3546,6 +3599,7 @@ impl App {
             }
         }
         self.dialog = Some(Dialog::LinkSession {
+            suggestion,
             project,
             holder,
             precheck,
@@ -3562,6 +3616,7 @@ impl App {
     /// A ready one changed less than `LINK_RECENT_SECS` ago asks first
     /// (`Dialog::ConfirmLinkInUse`); otherwise it opens by `open_agent` with `Opening::Linked`
     /// (the stage of `kind`: a resume has no prompt, and the type is not stored).
+    #[allow(clippy::too_many_arguments)]
     pub fn check_link(
         &mut self,
         project: &Path,
@@ -3569,6 +3624,7 @@ impl App {
         kind: StageType,
         session: &str,
         precheck: Precheck,
+        suggestion: Option<Suggestion>,
         launcher: &mut dyn AgentLauncher,
     ) {
         if !self.claude_found() {
@@ -3597,6 +3653,7 @@ impl App {
             ),
             Ok(LinkCheck::Ready { latest, age }) if age < LINK_RECENT_SECS => {
                 self.dialog = Some(Dialog::ConfirmLinkInUse {
+                    suggestion,
                     project: project.to_path_buf(),
                     holder: holder.clone(),
                     precheck,
@@ -3609,6 +3666,7 @@ impl App {
             }
             Ok(LinkCheck::Ready { latest, .. }) => {
                 let opening = Opening::Linked {
+                    suggestion: suggestion.as_ref(),
                     stage: kind.stage(),
                     session,
                     latest: &latest,
@@ -3624,6 +3682,7 @@ impl App {
         };
         self.status = Some(refusal);
         self.dialog = Some(Dialog::LinkSession {
+            suggestion,
             project: project.to_path_buf(),
             holder: holder.clone(),
             precheck,
@@ -3662,6 +3721,7 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::StageForm {
+            suggestion: of.suggestion,
             plan_missing: plan_missing(&of.project, kind, &values),
             project: of.project,
             holder: of.holder,
@@ -3728,6 +3788,7 @@ impl App {
     /// becomes the alert, with `Nada foi aberto.` on top; a success opens the preview.
     pub fn render_prompt(&mut self, launcher: &mut dyn AgentLauncher) {
         let Some(Dialog::StageForm {
+            suggestion,
             project,
             holder,
             precheck,
@@ -3754,6 +3815,7 @@ impl App {
         match launcher.render(&project, &request) {
             Ok(rendered) => {
                 self.dialog = Some(Dialog::ConfirmPrompt {
+                    suggestion,
                     project,
                     holder,
                     precheck,
@@ -3776,6 +3838,7 @@ impl App {
     ) -> Action {
         if is_yes(key) {
             return Action::OpenAgent {
+                suggestion: of.suggestion,
                 project: of.project,
                 holder: of.holder,
                 kind: of.kind,
@@ -3805,6 +3868,7 @@ impl App {
         }
         .min(max);
         self.dialog = Some(Dialog::ConfirmPrompt {
+            suggestion: of.suggestion,
             project: of.project,
             holder: of.holder,
             precheck: of.precheck,
@@ -3873,7 +3937,9 @@ impl App {
             return;
         };
         let opened = match opening {
-            Opening::Prompt { engine, .. } => agents::open(
+            Opening::Prompt {
+                engine, suggestion, ..
+            } => agents::open(
                 &self.db,
                 agents_dir,
                 holder.owner,
@@ -3882,8 +3948,11 @@ impl App {
                 &session_id,
                 &name,
                 &holder.key,
+                suggestion,
             ),
-            Opening::Linked { latest, .. } => agents::link(
+            Opening::Linked {
+                latest, suggestion, ..
+            } => agents::link(
                 &self.db,
                 agents_dir,
                 holder.owner,
@@ -3892,6 +3961,7 @@ impl App {
                 latest,
                 &name,
                 &holder.key,
+                suggestion,
             ),
         };
         let record = match opened {
@@ -3906,7 +3976,9 @@ impl App {
         // of its chain, NS-50).
         let session_id = record.agent.effective_session().to_string();
         let launch = match opening {
-            Opening::Prompt { kind, engine, log } => Launch::New {
+            Opening::Prompt {
+                kind, engine, log, ..
+            } => Launch::New {
                 kind,
                 engine,
                 prompt_file: log,
@@ -6612,6 +6684,151 @@ pub(crate) mod tests {
         (f, p)
     }
 
+    fn write_complexity_plan(project: &Path, score: &str) {
+        let dir = docs::docs_dir(project, "NS-1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(docs::PLAN_FILE_NAME), format!(
+            "## Complexidade\n- Arquivos afetados: 3\n- Migração: aditiva\n- Dependência nova: não\n- Área sensível: nenhuma\n- Testes na área: sim\n- Pontos em aberto: 0\n- Nota: {score}\n- Justificativa: três arquivos\n"
+        )).unwrap();
+    }
+
+    #[test]
+    fn development_suggests_an_engine_from_the_default_plan() {
+        use crate::complexity::Assessment;
+
+        for (kind, plan, codex, expected, index) in [
+            (
+                StageType::Development,
+                Some("4"),
+                true,
+                Some((Engine::Codex, "scored")),
+                1,
+            ),
+            (
+                StageType::Development,
+                Some("7"),
+                true,
+                Some((Engine::Claude, "scored")),
+                0,
+            ),
+            (
+                StageType::Development,
+                Some("4"),
+                false,
+                Some((Engine::Codex, "scored")),
+                0,
+            ),
+            (
+                StageType::Development,
+                Some("11"),
+                true,
+                Some((Engine::Claude, "invalid")),
+                0,
+            ),
+            (
+                StageType::Development,
+                Some(""),
+                true,
+                Some((Engine::Claude, "missing")),
+                0,
+            ),
+            (
+                StageType::Development,
+                None,
+                true,
+                Some((Engine::Claude, "no_plan")),
+                0,
+            ),
+            (StageType::Review, Some("4"), true, None, 0),
+            (StageType::TechLeader, Some("4"), true, None, 0),
+            (StageType::PoDiscussion, Some("4"), true, None, 0),
+        ] {
+            let (mut f, project) = with_agents();
+            f.app.deps.codex = codex;
+            if let Some("") = plan {
+                let dir = docs::docs_dir(&project, "NS-1");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(docs::PLAN_FILE_NAME), "# Plano").unwrap();
+            } else if let Some(score) = plan {
+                write_complexity_plan(&project, score);
+            }
+            f.g(&mut FakeLauncher::new(false));
+            let (types, _) = f.menu();
+            for _ in 0..types.iter().position(|&t| t == kind).unwrap() {
+                f.key(KeyCode::Down);
+            }
+            f.key(KeyCode::Enter);
+            let Some(Dialog::ChooseEngine {
+                suggestion,
+                index: selected,
+                ..
+            }) = f.app.dialog
+            else {
+                panic!("expected the engine step");
+            };
+            assert_eq!(selected, index);
+            assert_eq!(
+                suggestion
+                    .as_ref()
+                    .map(|s| (s.engine, s.assessment.status_and_score().0)),
+                expected
+            );
+            if let Some(Suggestion {
+                assessment:
+                    Assessment::Scored {
+                        score,
+                        justification,
+                    },
+                ..
+            }) = suggestion
+            {
+                assert_eq!(score.to_string(), plan.unwrap());
+                assert_eq!(justification, "três arquivos");
+            }
+        }
+    }
+
+    #[test]
+    fn opening_and_linking_development_keep_the_suggestion_when_claude_is_chosen() {
+        for linked_age in [None, Some(119), Some(120)] {
+            let (mut f, project) = with_agents();
+            write_complexity_plan(&project, "4");
+            f.app.deps.codex = true;
+            let mut launcher = FakeLauncher::new(false);
+            if let Some(age) = linked_age {
+                launcher.link = ready(LINK_ID, age);
+                f.g(&mut launcher);
+                f.choose_type_for_agent(StageType::Development);
+                f.key(KeyCode::Up);
+                f.key(KeyCode::Enter);
+                f.key(KeyCode::Down);
+                f.key(KeyCode::Enter);
+                let action = f.paste_link(LINK_ID);
+                f.run_link(action, &mut launcher);
+                if age < LINK_RECENT_SECS {
+                    let action = f.ch('s');
+                    f.run_linked(action, &mut launcher);
+                }
+            } else {
+                f.open_kind(StageType::Development, &mut launcher);
+            }
+            let agents = f.app.db.list_active_agents().unwrap();
+            assert_eq!(agents.len(), 1);
+            assert_eq!(agents[0].engine(), Engine::Claude);
+            assert_eq!(agents[0].suggested_engine, Some(Engine::Codex));
+            assert_eq!(agents[0].complexity_score, Some(4));
+            assert_eq!(agents[0].complexity_status.as_deref(), Some("scored"));
+        }
+        let (mut f, project) = with_agents();
+        write_complexity_plan(&project, "4");
+        f.open_kind(StageType::Review, &mut FakeLauncher::new(false));
+        let agents = f.app.db.list_active_agents().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].suggested_engine, None);
+        assert_eq!(agents[0].complexity_score, None);
+        assert_eq!(agents[0].complexity_status, None);
+    }
+
     /// The type each stage of the NS-33/NS-34 tests opens with now: PO by its discussion (one
     /// line), the others by their own type.
     fn kind_of(stage: Stage) -> StageType {
@@ -6697,9 +6914,14 @@ pub(crate) mod tests {
 
         /// `pick` with the engine `engine` (NS-70: ↓ on the step Motor for Codex).
         fn pick_with(&mut self, kind: StageType, engine: agents::Engine) {
-            self.open_engine_step(kind);
-            if engine == agents::Engine::Codex {
-                self.key(KeyCode::Down);
+            self.choose_type_for_agent(kind);
+            let current = Engine::ALL[self.engine_step().1];
+            if engine != current {
+                self.key(if engine == Engine::Codex {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                });
             }
             assert_eq!(self.key(KeyCode::Enter), Action::None);
             assert!(
@@ -6716,13 +6938,17 @@ pub(crate) mod tests {
 
         /// From the menu, ↓ until `kind` and Enter: the step Motor (NS-70), Claude selected.
         fn open_engine_step(&mut self, kind: StageType) {
+            self.choose_type_for_agent(kind);
+            assert_eq!(self.engine_step().1, 0, "Claude selected");
+        }
+
+        fn choose_type_for_agent(&mut self, kind: StageType) {
             let (types, _) = self.menu();
             let at = types.iter().position(|t| *t == kind).expect("in the menu");
             for _ in 0..at {
                 self.key(KeyCode::Down);
             }
             assert_eq!(self.key(KeyCode::Enter), Action::None);
-            assert_eq!(self.engine_step().1, 0, "Claude selected");
         }
 
         /// The kind, the index, `codex_dir` and `sibling` of the step Motor (NS-70).
@@ -6797,6 +7023,7 @@ pub(crate) mod tests {
             assert_eq!(self.fill_and_enter(), Action::RenderPrompt);
             self.app.render_prompt(launcher);
             let Action::OpenAgent {
+                suggestion,
                 project,
                 holder: ticket,
                 kind,
@@ -6812,6 +7039,7 @@ pub(crate) mod tests {
                 &project,
                 &ticket,
                 Opening::Prompt {
+                    suggestion: suggestion.as_ref(),
                     kind,
                     engine,
                     log: &log,
@@ -7206,6 +7434,7 @@ pub(crate) mod tests {
         f.app.render_prompt(&mut launcher);
         let action = f.mods(KeyCode::Char('S'), KeyModifiers::SHIFT);
         let Action::OpenAgent {
+            suggestion,
             project,
             holder: ticket,
             kind,
@@ -7224,6 +7453,7 @@ pub(crate) mod tests {
             &project,
             &ticket,
             Opening::Prompt {
+                suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
@@ -7255,6 +7485,7 @@ pub(crate) mod tests {
             ("--jira-id", "NS-7".to_string())
         );
         let Action::OpenAgent {
+            suggestion,
             project,
             holder: ticket,
             kind,
@@ -7269,6 +7500,7 @@ pub(crate) mod tests {
             &project,
             &ticket,
             Opening::Prompt {
+                suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
@@ -8736,6 +8968,7 @@ pub(crate) mod tests {
                 "outro",
                 "proj · Review · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         // A first key reads it (the refresh comes after the key), the next one reaches it.
@@ -9157,6 +9390,7 @@ pub(crate) mod tests {
                 "outro",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         f.ch('i');
@@ -9947,6 +10181,7 @@ pub(crate) mod tests {
                 "outro",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         f.app.select(NodeId::Project(f.pid("proj")));
@@ -9966,6 +10201,7 @@ pub(crate) mod tests {
                 "outro",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         assert_eq!(f.ch('s'), Action::None);
@@ -10070,6 +10306,7 @@ pub(crate) mod tests {
                     session,
                     "proj · Review · NS-1",
                     key,
+                    None,
                 )
                 .unwrap();
             self.app.tree.open(NodeId::Ticket(ticket));
@@ -10569,6 +10806,7 @@ pub(crate) mod tests {
                 "outra",
                 "outro",
                 "NS-2",
+                None,
             )
             .unwrap();
         f.app.db.resume_agent(other.id, SESSION_B).unwrap();
@@ -10723,6 +10961,7 @@ pub(crate) mod tests {
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         let Action::OpenAgent {
+            suggestion,
             project,
             holder: ticket,
             kind,
@@ -10738,6 +10977,7 @@ pub(crate) mod tests {
             &project,
             &ticket,
             Opening::Prompt {
+                suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
@@ -11391,6 +11631,7 @@ pub(crate) mod tests {
             "s-other",
             "n",
             "EPIC-1",
+            None,
         )
         .unwrap();
         f.app.select(NodeId::Epic(epic.id));
@@ -11485,6 +11726,7 @@ pub(crate) mod tests {
             "s-a",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         let _b = agents::open(
@@ -11496,6 +11738,7 @@ pub(crate) mod tests {
             "s-b",
             "n",
             "EPIC-1",
+            None,
         )
         .unwrap();
         f.app.refresh_tree();
@@ -11550,6 +11793,7 @@ pub(crate) mod tests {
             ("--jira-id", "EPIC-1".to_string())
         );
         let Action::OpenAgent {
+            suggestion,
             project,
             holder,
             kind,
@@ -11566,6 +11810,7 @@ pub(crate) mod tests {
             &project,
             &holder,
             Opening::Prompt {
+                suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
@@ -11996,6 +12241,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::ChooseEngine {
+                suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -12005,6 +12251,7 @@ pub(crate) mod tests {
                 sibling: true,
             },
             Dialog::ChooseSession {
+                suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -12013,6 +12260,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::LinkSession {
+                suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -12020,6 +12268,7 @@ pub(crate) mod tests {
                 input: String::new(),
             },
             Dialog::ConfirmLinkInUse {
+                suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -12029,6 +12278,7 @@ pub(crate) mod tests {
                 age: 30,
             },
             Dialog::StageForm {
+                suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -12039,6 +12289,7 @@ pub(crate) mod tests {
                 plan_missing: false,
             },
             Dialog::ConfirmPrompt {
+                suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -13510,6 +13761,7 @@ pub(crate) mod tests {
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         let Action::OpenAgent {
+            suggestion,
             project,
             holder,
             kind,
@@ -13526,6 +13778,7 @@ pub(crate) mod tests {
             &project,
             &holder,
             Opening::Prompt {
+                suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
@@ -13757,6 +14010,7 @@ pub(crate) mod tests {
                 "s-other-2",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         assert_eq!(f.ch('s'), Action::None);
@@ -13936,6 +14190,7 @@ pub(crate) mod tests {
         /// `Action::CheckLink` carried out with `launcher`, as the loop does.
         fn run_link(&mut self, action: Action, launcher: &mut FakeLauncher) {
             let Action::CheckLink {
+                suggestion,
                 project,
                 holder,
                 kind,
@@ -13945,8 +14200,9 @@ pub(crate) mod tests {
             else {
                 panic!("no CheckLink: {action:?} {:?}", self.app.dialog);
             };
-            self.app
-                .check_link(&project, &holder, kind, &session, precheck, launcher);
+            self.app.check_link(
+                &project, &holder, kind, &session, precheck, suggestion, launcher,
+            );
         }
 
         /// The whole link of `session` with the type `kind`, up to the check of the launcher.
@@ -13959,6 +14215,7 @@ pub(crate) mod tests {
         /// `Action::OpenLinked` carried out with `launcher`, as the loop does.
         fn run_linked(&mut self, action: Action, launcher: &mut FakeLauncher) {
             let Action::OpenLinked {
+                suggestion,
                 project,
                 holder,
                 kind,
@@ -13970,6 +14227,7 @@ pub(crate) mod tests {
                 panic!("no OpenLinked: {action:?}");
             };
             let opening = Opening::Linked {
+                suggestion: suggestion.as_ref(),
                 stage: kind.stage(),
                 session: &session,
                 latest: &latest,
@@ -14037,6 +14295,8 @@ pub(crate) mod tests {
             assert_eq!(
                 f.app.dialog,
                 Some(Dialog::StageForm {
+                    suggestion: (kind == StageType::Development)
+                        .then(|| complexity::suggest(Assessment::NoPlan)),
                     plan_missing: plan_missing(&p, kind, &values),
                     values,
                     project: p.clone(),
@@ -14156,6 +14416,7 @@ pub(crate) mod tests {
                 LINK_LATEST,
                 "outro · PO · O-1",
                 "O-1",
+                None,
             )
             .unwrap();
         f.app.db.stop_agent(archived.id).unwrap();
@@ -14171,6 +14432,7 @@ pub(crate) mod tests {
                 "s-x",
                 "outro · Review · O-1",
                 "O-1",
+                None,
             )
             .unwrap();
         f.app.db.resume_agent(swapped.id, swapped_session).unwrap();
@@ -14470,6 +14732,7 @@ pub(crate) mod tests {
                 LINK_LATEST,
                 "proj · PO · NS-2",
                 "NS-2",
+                None,
             )
             .unwrap();
         let before = crate::db::test_support::all_agents(&f.app.db);
@@ -14694,6 +14957,7 @@ pub(crate) mod tests {
                 input: t.clone(),
             },
             Dialog::LinkSession {
+                suggestion: None,
                 project: p.to_path_buf(),
                 holder: (&ticket).into(),
                 precheck: some_precheck(),
@@ -14701,6 +14965,7 @@ pub(crate) mod tests {
                 input: t.clone(),
             },
             Dialog::StageForm {
+                suggestion: None,
                 project: p.to_path_buf(),
                 holder: (&ticket).into(),
                 precheck: some_precheck(),
@@ -14722,6 +14987,7 @@ pub(crate) mod tests {
         let stored = f.app.db.get_agent(agent).unwrap().unwrap();
         let holder: Holder = (&ticket).into();
         let form = |kind: StageType, values: Vec<&str>, focus: usize| Dialog::StageForm {
+            suggestion: None,
             project: p.to_path_buf(),
             holder: holder.clone(),
             precheck: some_precheck(),
@@ -14768,6 +15034,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::ChooseSession {
+                suggestion: None,
                 project: p.to_path_buf(),
                 holder: holder.clone(),
                 precheck: some_precheck(),
@@ -14776,6 +15043,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::ConfirmLinkInUse {
+                suggestion: None,
                 project: p.to_path_buf(),
                 holder: holder.clone(),
                 precheck: some_precheck(),
@@ -14791,6 +15059,7 @@ pub(crate) mod tests {
             form(StageType::TechLeader, vec!["NS-1", "Título", ""], 2),
             form(StageType::TechLeaderJira, vec!["https://j/1", ""], 1),
             Dialog::ConfirmPrompt {
+                suggestion: None,
                 project: p.to_path_buf(),
                 holder: holder.clone(),
                 precheck: some_precheck(),
@@ -15633,6 +15902,7 @@ pub(crate) mod tests {
                 "e-1",
                 "proj · PO · EPIC-1",
                 "EPIC-1",
+                None,
             )
             .unwrap();
         f.app.db.stop_agent(agent.id).unwrap();

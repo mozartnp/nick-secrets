@@ -246,6 +246,7 @@ pub fn open(
     session_id: &str,
     name: &str,
     opened_key: &str,
+    suggestion: Option<&crate::complexity::Suggestion>,
 ) -> Result<OpenAgent, String> {
     if matches!(owner, Owner::Epic(_)) && !EPIC_STAGES.contains(&stage) {
         return Err(EPIC_STAGE_MESSAGE.into());
@@ -258,6 +259,7 @@ pub fn open(
             session_id,
             name,
             opened_key,
+            suggestion,
         )
     })
 }
@@ -356,6 +358,7 @@ pub fn link(
     latest: &str,
     name: &str,
     opened_key: &str,
+    suggestion: Option<&crate::complexity::Suggestion>,
 ) -> Result<OpenAgent, String> {
     let resume = (latest != session).then_some(latest);
     link_with(
@@ -364,7 +367,17 @@ pub fn link(
         stage,
         session,
         latest,
-        &mut || db.insert_linked_agent(owner, stage.key(), session, resume, name, opened_key),
+        &mut || {
+            db.insert_linked_agent(
+                owner,
+                stage.key(),
+                session,
+                resume,
+                name,
+                opened_key,
+                suggestion,
+            )
+        },
         &mut |session| db.agent_with_session(session),
     )
 }
@@ -798,6 +811,7 @@ mod tests {
                 session,
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
             assert_eq!(open.agent.engine, engine.key());
@@ -827,7 +841,15 @@ mod tests {
         let mut held_at_insert = None;
         let open = open_with(&f.dir, "s-1", &mut || {
             held_at_insert = Some(!lock_is_free(&lock));
-            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
+            f.db.insert_agent(
+                Owner::Ticket(f.ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
         })
         .unwrap();
         assert_eq!(held_at_insert, Some(true), "the lock is held at the insert");
@@ -848,6 +870,7 @@ mod tests {
             "s-1",
             "proj · Review · NS-1",
             "NS-1",
+            None,
         )
         .unwrap();
         assert_eq!(open.agent.stage, "review");
@@ -869,6 +892,7 @@ mod tests {
             "s-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         let mode = std::fs::metadata(&f.dir).unwrap().permissions().mode() & 0o777;
@@ -879,8 +903,16 @@ mod tests {
     fn a_failing_insert_leaves_no_lock() {
         let f = fixture();
         // A session id already stored: the UNIQUE constraint refuses it.
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
-            .unwrap();
+        f.db.insert_agent(
+            Owner::Ticket(f.ticket),
+            "po",
+            "claude",
+            "s-1",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
         f.db.stop_agent(1).unwrap();
         let err = open(
             &f.db,
@@ -891,6 +923,7 @@ mod tests {
             "s-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap_err();
         assert!(err.starts_with("Erro no banco do nick: "), "{err}");
@@ -913,6 +946,7 @@ mod tests {
             "s-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap_err();
         assert!(!err.is_empty());
@@ -932,6 +966,7 @@ mod tests {
             latest,
             "proj · Dev · NS-1",
             "NS-1",
+            None,
         )
     }
 
@@ -948,7 +983,15 @@ mod tests {
             "l-1",
             &mut || {
                 held_at_insert = Some(!lock_is_free(&lock));
-                f.db.insert_linked_agent(Owner::Ticket(f.ticket), "po", "l-1", None, "n", "NS-1")
+                f.db.insert_linked_agent(
+                    Owner::Ticket(f.ticket),
+                    "po",
+                    "l-1",
+                    None,
+                    "n",
+                    "NS-1",
+                    None,
+                )
             },
             &mut |_| unreachable!("no collision"),
         )
@@ -990,6 +1033,7 @@ mod tests {
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         f.db.stop_agent(owner.id).unwrap();
@@ -1076,6 +1120,7 @@ mod tests {
             "l-1",
             "proj · Dev · E-1",
             "E-1",
+            None,
         )
         .unwrap_err();
         assert_eq!(err, EPIC_STAGE_MESSAGE);
@@ -1090,6 +1135,7 @@ mod tests {
             "l-1",
             "proj · Tech Leader · E-1",
             "E-1",
+            None,
         )
         .unwrap();
         assert_eq!(open.agent.owner, Owner::Epic(epic.id), "control");
@@ -1107,6 +1153,7 @@ mod tests {
             "s-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         let lock = lock_path(&f.dir, "s-1");
@@ -1130,6 +1177,7 @@ mod tests {
             "s-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         f.db.connection().execute("DELETE FROM agents", []).unwrap();
@@ -1140,8 +1188,16 @@ mod tests {
     #[test]
     fn cleanup_ends_an_active_row_without_a_lock_file() {
         let f = fixture();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
-            .unwrap();
+        f.db.insert_agent(
+            Owner::Ticket(f.ticket),
+            "po",
+            "claude",
+            "s-1",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
         assert_eq!(cleanup(&f.db, &f.dir), Ok(1));
         assert_eq!(states(&f.db), pairs(&[("s-1", "stopped")]));
         assert!(
@@ -1155,8 +1211,16 @@ mod tests {
     #[test]
     fn cleanup_ends_an_active_row_whose_lock_is_free_and_removes_the_file() {
         let f = fixture();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
-            .unwrap();
+        f.db.insert_agent(
+            Owner::Ticket(f.ticket),
+            "po",
+            "claude",
+            "s-1",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
         create_agents_dir(&f.dir).unwrap();
         // A file left by a nick that died (kill -9): nobody holds it.
         drop(open_lock_file(&lock_path(&f.dir, "s-1")).unwrap());
@@ -1177,6 +1241,7 @@ mod tests {
             "s-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         f.db.insert_agent(
@@ -1186,6 +1251,7 @@ mod tests {
             "s-2",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         assert_eq!(cleanup(&f.db, &f.dir), Ok(1));
@@ -1201,8 +1267,16 @@ mod tests {
     fn cleanup_does_not_touch_ended_rows() {
         let f = fixture();
         let a =
-            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
-                .unwrap();
+            f.db.insert_agent(
+                Owner::Ticket(f.ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
+            .unwrap();
         f.db.stop_agent(a.id).unwrap();
         create_agents_dir(&f.dir).unwrap();
         // A stray file of an ended agent is not this cleanup's business.
@@ -1215,8 +1289,16 @@ mod tests {
     #[test]
     fn cleanup_keeps_an_agent_whose_lock_cant_be_opened() {
         let f = fixture();
-        f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-1", "n", "NS-1")
-            .unwrap();
+        f.db.insert_agent(
+            Owner::Ticket(f.ticket),
+            "po",
+            "claude",
+            "s-1",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
         create_agents_dir(&f.dir).unwrap();
         // A directory in place of the lock file: an I/O error, not a proof of death.
         std::fs::create_dir(lock_path(&f.dir, "s-1")).unwrap();
@@ -1311,6 +1393,7 @@ mod tests {
                 session,
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         f.db.stop_agent(agent.id).unwrap();
@@ -1348,6 +1431,7 @@ mod tests {
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         let _other = held_by_another(&f, "s-1");
@@ -1371,6 +1455,7 @@ mod tests {
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         let (open, _) = resume(&f.db, &f.dir, &agent, "s-1").unwrap();
@@ -1424,8 +1509,16 @@ mod tests {
         let b = stopped(&f, "s-2");
         f.db.archive_agent(b.id).unwrap();
         let c =
-            f.db.insert_agent(Owner::Ticket(f.ticket), "po", "claude", "s-3", "n", "NS-1")
-                .unwrap();
+            f.db.insert_agent(
+                Owner::Ticket(f.ticket),
+                "po",
+                "claude",
+                "s-3",
+                "n",
+                "NS-1",
+                None,
+            )
+            .unwrap();
         for agent in [a, b, c] {
             assert_eq!(delete(&f.db, &f.dir, &agent), Ok(()));
             assert!(!lock_path(&f.dir, &agent.session_id).exists());
@@ -1444,6 +1537,7 @@ mod tests {
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         let path = lock_path(&f.dir, "s-1");
@@ -1519,6 +1613,7 @@ mod tests {
                 "s-2",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -1543,6 +1638,9 @@ mod tests {
             opened_key: key.map(str::to_string),
             resume_session_id: None,
             engine: "claude".into(),
+            suggested_engine: None,
+            complexity_score: None,
+            complexity_status: None,
         }
     }
 
@@ -1605,6 +1703,7 @@ mod tests {
                 "s-1",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -1633,6 +1732,7 @@ mod tests {
                 &session,
                 &name,
                 "EPIC-1",
+                None,
             )
             .unwrap();
             assert_eq!(open.agent.owner, Owner::Epic(epic.id));
@@ -1654,6 +1754,7 @@ mod tests {
                 "no",
                 "n",
                 "EPIC-1",
+                None,
             )
             .unwrap_err();
             assert_eq!(err, EPIC_STAGE_MESSAGE);
@@ -1671,6 +1772,7 @@ mod tests {
             "d",
             "n",
             "NS-1",
+            None,
         );
         assert!(dev.is_ok());
     }

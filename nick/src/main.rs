@@ -574,6 +574,7 @@ impl Shell {
                 self.app.render_prompt(&mut launcher);
             }
             Action::OpenAgent {
+                suggestion,
                 project,
                 holder,
                 kind,
@@ -586,6 +587,7 @@ impl Shell {
                     &project,
                     &holder,
                     Opening::Prompt {
+                        suggestion: suggestion.as_ref(),
                         kind,
                         engine,
                         log: &log,
@@ -603,6 +605,7 @@ impl Shell {
             // NS-62: the check of the link out of the PTY, then (a conversation not recent) the
             // PTY of the linked agent, as `CheckResume`.
             Action::CheckLink {
+                suggestion,
                 project,
                 holder,
                 kind,
@@ -610,12 +613,20 @@ impl Shell {
                 precheck,
             } => {
                 let mut launcher = self.pty_launcher(guard)?;
-                self.app
-                    .check_link(&project, &holder, kind, &session, precheck, &mut launcher);
+                self.app.check_link(
+                    &project,
+                    &holder,
+                    kind,
+                    &session,
+                    precheck,
+                    suggestion,
+                    &mut launcher,
+                );
                 self.adopt_session(&mut launcher);
             }
             // NS-62: confirmed on the warning of a recent conversation.
             Action::OpenLinked {
+                suggestion,
                 project,
                 holder,
                 kind,
@@ -625,6 +636,7 @@ impl Shell {
             } => {
                 let mut launcher = self.pty_launcher(guard)?;
                 let opening = Opening::Linked {
+                    suggestion: suggestion.as_ref(),
                     stage: kind.stage(),
                     session: &session,
                     latest: &latest,

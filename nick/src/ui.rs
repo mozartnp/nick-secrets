@@ -1947,16 +1947,39 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             index,
             codex_dir,
             sibling,
+            suggestion,
             ..
         } => {
             let mut lines = vec![
                 Line::from(holder_line(holder)),
                 Line::from(format!("Tipo: {}", kind.label())),
                 Line::from(""),
-                Line::from("Qual motor vai rodar o agente?"),
             ];
+            if let Some(suggestion) = suggestion {
+                let width = inner_width.max(1);
+                let path = printable(&docs::plan_path(&holder.key));
+                for text in [
+                    crate::complexity::line(suggestion),
+                    format!("Lida de {path}. A decisão é sua."),
+                ] {
+                    lines.extend(wrap_words(&text, width).into_iter().map(Line::from));
+                }
+                if suggestion.engine == Engine::Codex && !app.deps.codex {
+                    lines.push(Line::styled(
+                        "O codex não está no PATH.",
+                        Style::new().fg(Color::Yellow),
+                    ));
+                }
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from("Qual motor vai rodar o agente?"));
             for (i, engine) in Engine::ALL.iter().enumerate() {
-                lines.push(choice_line(engine.label(), i == *index));
+                let label = if suggestion.as_ref().is_some_and(|s| s.engine == *engine) {
+                    format!("{} (sugerido)", engine.label())
+                } else {
+                    engine.label().to_string()
+                };
+                lines.push(choice_line(label, i == *index));
             }
             let mut warnings = Vec::new();
             if *sibling {
@@ -3833,6 +3856,7 @@ mod tests {
     fn engine_step(index: usize, codex_dir: bool, sibling: bool) -> Dialog {
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
         Dialog::ChooseEngine {
+            suggestion: None,
             project: PathBuf::from("/x/meu-proj"),
             holder: (&t).into(),
             precheck: precheck(false),
@@ -3904,6 +3928,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_engine_step_displays_and_wraps_the_suggestion() {
+        use crate::complexity::{Assessment, suggest};
+
+        let mut f = fixture();
+        for (assessment, index, codex, expected, label) in [
+            (
+                Assessment::Scored {
+                    score: 4,
+                    justification: "3 arquivos, migração aditiva, com testes".into(),
+                },
+                1,
+                true,
+                "Sugestão: Codex, nota 4 — 3 arquivos, migração aditiva, com testes",
+                "> Codex (sugerido)",
+            ),
+            (
+                Assessment::Scored {
+                    score: 4,
+                    justification: "3 arquivos, migração aditiva, com testes".into(),
+                },
+                0,
+                false,
+                "Sugestão: Codex, nota 4 — 3 arquivos, migração aditiva, com testes",
+                "  Codex (sugerido)",
+            ),
+            (
+                Assessment::Missing,
+                0,
+                true,
+                "Sugestão: Claude — sem bloco de complexidade",
+                "> Claude (sugerido)",
+            ),
+            (
+                Assessment::Invalid,
+                0,
+                true,
+                "Sugestão: Claude — bloco inválido",
+                "> Claude (sugerido)",
+            ),
+            (
+                Assessment::NoPlan,
+                0,
+                true,
+                "Sugestão: Claude — plano não encontrado",
+                "> Claude (sugerido)",
+            ),
+        ] {
+            let mut dialog = engine_step(index, false, false);
+            if let Dialog::ChooseEngine { suggestion, .. } = &mut dialog {
+                *suggestion = Some(suggest(assessment));
+            }
+            f.app.deps.codex = codex;
+            f.app.dialog = Some(dialog);
+            let wide = render_at(&f.app, 140, 30, None);
+            assert_has(&wide, expected);
+            assert_has(&wide, "Lida de .nick/docs/NS-1/plan.md. A decisão é sua.");
+            assert_has(&wide, label);
+            let narrow = render_at(&f.app, 40, 30, None);
+            assert_has(&narrow, label);
+            assert_has(&narrow, "Lida de .nick/docs/NS-1/plan.md.");
+            if expected.contains("nota 4") {
+                assert!(flat(&narrow).contains("migração aditiva, com testes"));
+            }
+            assert_eq!(flat(&narrow).contains("O codex não está no PATH."), !codex);
+        }
+    }
+
     fn engine_step_holder() -> Holder {
         (&ticket(1, "NS-1", "Corrigir o login", false, false)).into()
     }
@@ -3918,6 +4010,7 @@ mod tests {
             let t = ticket(1, "NS-1", "Corrigir o login", false, false);
             let mut f = fixture();
             f.app.dialog = Some(Dialog::ChooseSession {
+                suggestion: None,
                 project: PathBuf::from("/x/meu-proj"),
                 holder: (&t).into(),
                 precheck: precheck(false),
@@ -3941,6 +4034,7 @@ mod tests {
         let kind = StageType::Development;
         [
             Dialog::ChooseSession {
+                suggestion: None,
                 project: project.clone(),
                 holder: holder.clone(),
                 precheck: precheck(false),
@@ -3949,6 +4043,7 @@ mod tests {
                 index,
             },
             Dialog::LinkSession {
+                suggestion: None,
                 project: project.clone(),
                 holder: holder.clone(),
                 precheck: precheck(false),
@@ -3956,6 +4051,7 @@ mod tests {
                 input: input.into(),
             },
             Dialog::ConfirmLinkInUse {
+                suggestion: None,
                 project,
                 holder,
                 precheck: precheck(false),
@@ -4098,6 +4194,7 @@ mod tests {
         let mut f = fixture();
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
         f.app.dialog = Some(Dialog::StageForm {
+            suggestion: None,
             project: PathBuf::from("/x/meu-proj"),
             holder: (&t).into(),
             precheck: precheck(false),
@@ -4159,6 +4256,7 @@ mod tests {
         let mut f = fixture();
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
         f.app.dialog = Some(Dialog::ConfirmPrompt {
+            suggestion: None,
             project: PathBuf::from("/x/meu-proj"),
             holder: (&t).into(),
             precheck: precheck(jail),
@@ -4402,6 +4500,7 @@ mod tests {
                 &dir,
                 &(&t).into(),
                 crate::app::Opening::Prompt {
+                    suggestion: None,
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
@@ -4818,6 +4917,7 @@ mod tests {
                 &dir,
                 &(&t).into(),
                 crate::app::Opening::Prompt {
+                    suggestion: None,
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
@@ -5462,6 +5562,7 @@ mod tests {
                 "s-1",
                 "alfa · Dev · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(ended.id).unwrap();
@@ -5477,6 +5578,7 @@ mod tests {
                 "s-2",
                 "alfa · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         sql(
@@ -6107,6 +6209,7 @@ mod tests {
                 &dir,
                 &(&t).into(),
                 crate::app::Opening::Prompt {
+                    suggestion: None,
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
@@ -6262,6 +6365,7 @@ mod tests {
                 "s-x",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(ended.id).unwrap();
@@ -6342,6 +6446,7 @@ mod tests {
                 "s-x",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(ended.id).unwrap();
@@ -6507,6 +6612,7 @@ mod tests {
                 "s-x",
                 "proj · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(stopped.id).unwrap();
@@ -7160,6 +7266,7 @@ mod tests {
             &root.join("proj"),
             &Holder::from(&epic),
             crate::app::Opening::Prompt {
+                suggestion: None,
                 kind: StageType::TechLeader,
                 engine: crate::agents::Engine::Claude,
                 log: Path::new("/log.md"),
@@ -7899,6 +8006,7 @@ mod tests {
                 "s-1",
                 "alfa · Tech Leader · NS-11",
                 "NS-11",
+                None,
             )
             .unwrap();
         db.stop_agent(agent.id).unwrap();

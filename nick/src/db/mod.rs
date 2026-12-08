@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::agents::{AgentState, Engine};
+use crate::complexity::Suggestion;
 use crate::tickets::TicketStage;
 
 /// How long a statement waits for another nick that is writing to the same database before
@@ -278,6 +279,12 @@ pub struct Agent {
     pub resume_session_id: Option<String>,
     /// The engine (migration 12, NS-70), the raw key of the column (agents.rs: `Engine`).
     pub engine: String,
+    /// Migration 13 (NS-71): the engine suggested when opening a development agent.
+    pub suggested_engine: Option<Engine>,
+    /// Migration 13 (NS-71): the plan score, present only for a scored assessment.
+    pub complexity_score: Option<u8>,
+    /// Migration 13 (NS-71): the stored assessment key, absent for agents without a suggestion.
+    pub complexity_status: Option<String>,
 }
 
 impl Agent {
@@ -299,7 +306,17 @@ impl Agent {
 
 /// The columns of an agent, in the order of `agent_from_row`.
 const AGENT_COLUMNS: &str = "id, ticket_id, epic_id, stage, session_id, name, opened_at, state, \
-                             opened_key, resume_session_id, engine";
+                             opened_key, resume_session_id, engine, suggested_engine, \
+                             complexity_score, complexity_status";
+
+fn suggestion_columns(
+    suggestion: Option<&Suggestion>,
+) -> (Option<&'static str>, Option<u8>, Option<&'static str>) {
+    suggestion.map_or((None, None, None), |suggestion| {
+        let (status, score) = suggestion.assessment.status_and_score();
+        (Some(suggestion.engine.key()), score, Some(status))
+    })
+}
 
 fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
     let ticket: Option<i64> = row.get(1)?;
@@ -328,6 +345,12 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
         opened_key: row.get(8)?,
         resume_session_id: row.get(9)?,
         engine: row.get(10)?,
+        suggested_engine: row
+            .get::<_, Option<String>>(11)?
+            .as_deref()
+            .and_then(Engine::from_key),
+        complexity_score: row.get(12)?,
+        complexity_status: row.get(13)?,
     })
 }
 
@@ -889,6 +912,7 @@ impl Db {
     /// of its owner `opened_key` and its `engine` (NS-70: `Engine::key`), and returns it. A session
     /// ID already stored fails with the UNIQUE constraint (see `is_unique_violation`); an epic
     /// agent of Dev or Review, or an unknown engine, with the CHECK.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_agent(
         &self,
         owner: Owner,
@@ -897,14 +921,16 @@ impl Db {
         session_id: &str,
         name: &str,
         opened_key: &str,
+        suggestion: Option<&Suggestion>,
     ) -> rusqlite::Result<Agent> {
+        let (suggested_engine, score, status) = suggestion_columns(suggestion);
         let (ticket_id, epic_id) = owner.columns();
         self.conn.query_row(
             &format!(
                 "INSERT INTO agents \
                  (ticket_id, epic_id, stage, session_id, name, opened_at, state, opened_key, \
-                  engine) \
-                 VALUES (?1, ?7, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5, ?6, ?8) \
+                  engine, suggested_engine, complexity_score, complexity_status) \
+                 VALUES (?1, ?7, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5, ?6, ?8, ?9, ?10, ?11) \
                  RETURNING {AGENT_COLUMNS}"
             ),
             params![
@@ -915,7 +941,7 @@ impl Db {
                 AgentState::Active.key(),
                 opened_key,
                 epic_id,
-                engine
+                engine, suggested_engine, score, status
             ],
             agent_from_row,
         )
@@ -932,6 +958,7 @@ impl Db {
     /// `None` when some agent, of any project and state, has `session_id` or the last session as
     /// its `session_id` or `resume_session_id`: nothing is written. It never updates a row, so no
     /// agent ever gets its session swapped. An epic agent of Dev or Review fails with the CHECK.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_linked_agent(
         &self,
         owner: Owner,
@@ -940,7 +967,9 @@ impl Db {
         resume_session_id: Option<&str>,
         name: &str,
         opened_key: &str,
+        suggestion: Option<&Suggestion>,
     ) -> rusqlite::Result<Option<Agent>> {
+        let (suggested_engine, score, status) = suggestion_columns(suggestion);
         let (ticket_id, epic_id) = owner.columns();
         let latest = resume_session_id.unwrap_or(session_id);
         self.conn
@@ -948,8 +977,8 @@ impl Db {
                 &format!(
                     "INSERT INTO agents \
                      (ticket_id, epic_id, stage, session_id, resume_session_id, name, opened_at, \
-                      state, opened_key) \
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?7, ?8 \
+                      state, opened_key, suggested_engine, complexity_score, complexity_status) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?7, ?8, ?10, ?11, ?12 \
                      WHERE NOT EXISTS (SELECT 1 FROM agents \
                                        WHERE session_id IN (?4, ?9) \
                                           OR resume_session_id IN (?4, ?9)) \
@@ -964,7 +993,7 @@ impl Db {
                     name,
                     AgentState::Active.key(),
                     opened_key,
-                    latest
+                    latest, suggested_engine, score, status
                 ],
                 agent_from_row,
             )
@@ -1325,7 +1354,8 @@ pub(crate) mod test_support {
 mod tests {
     use super::migrations::{
         MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7,
-        MIGRATION_8, MIGRATION_9, MIGRATION_10, MIGRATION_11, MIGRATION_12, MIGRATIONS,
+        MIGRATION_8, MIGRATION_9, MIGRATION_10, MIGRATION_11, MIGRATION_12, MIGRATION_13,
+        MIGRATIONS,
     };
     use super::*;
 
@@ -1358,12 +1388,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_database_gets_version_12_with_auto_scrum_and_no_project() {
+    fn a_new_database_gets_version_13_with_auto_scrum_and_no_project() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 12);
+        assert_eq!(user_version(db.connection()), 13);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1398,7 +1428,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 12);
+        assert_eq!(user_version(db.connection()), 13);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1436,7 +1466,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 13;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 14;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1445,7 +1475,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 13, mais nova que a deste nick (12). \
+                "Erro: o banco {} está na versão 14, mais nova que a deste nick (13). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1634,7 +1664,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            12,
+            13,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -1876,6 +1906,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
 "
         );
         assert_eq!(MIGRATIONS[11], MIGRATION_12);
+        assert_eq!(MIGRATIONS[12], MIGRATION_13);
+        assert_eq!(MIGRATION_13, "\
+ALTER TABLE agents ADD COLUMN suggested_engine TEXT
+    CHECK (suggested_engine IS NULL OR suggested_engine IN ('claude', 'codex'));
+ALTER TABLE agents ADD COLUMN complexity_score INTEGER
+    CHECK (complexity_score IS NULL OR complexity_score BETWEEN 0 AND 10);
+ALTER TABLE agents ADD COLUMN complexity_status TEXT
+    CHECK (complexity_status IS NULL OR complexity_status IN ('scored', 'missing', 'invalid', 'no_plan'));
+");
     }
 
     #[test]
@@ -1884,13 +1923,13 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 13;")
+            .execute_batch("PRAGMA user_version = 14;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 13, mais nova que a deste nick (12). \
+                "Erro: o banco {} está na versão 14, mais nova que a deste nick (13). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2373,6 +2412,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "same",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap_err();
         assert!(is_unique_violation(&dup), "{dup:?}");
@@ -2385,7 +2425,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let (db, _, _) = with_ticket(&tmp);
         assert!(raw_agent(db.connection(), 99, "po", "s").is_err());
         assert!(
-            db.insert_agent(Owner::Ticket(99), "po", "claude", "s", "n", "NS-1")
+            db.insert_agent(Owner::Ticket(99), "po", "claude", "s", "n", "NS-1", None)
                 .is_err()
         );
         assert_eq!(agent_sessions(db.connection()), Vec::<String>::new());
@@ -2399,10 +2439,26 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let b = db.insert_project("auto_scrum", "b", "/b").unwrap();
         let ta = db.insert_ticket(a.id, "A-1", false, "t", None).unwrap();
         let tb = db.insert_ticket(b.id, "B-1", false, "t", None).unwrap();
-        db.insert_agent(Owner::Ticket(ta.id), "po", "claude", "a-1", "n", "NS-1")
-            .unwrap();
-        db.insert_agent(Owner::Ticket(ta.id), "review", "claude", "a-2", "n", "NS-1")
-            .unwrap();
+        db.insert_agent(
+            Owner::Ticket(ta.id),
+            "po",
+            "claude",
+            "a-1",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
+        db.insert_agent(
+            Owner::Ticket(ta.id),
+            "review",
+            "claude",
+            "a-2",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
         db.insert_agent(
             Owner::Ticket(tb.id),
             "development",
@@ -2410,6 +2466,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             "b-1",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         db.delete_project(a.id).unwrap();
@@ -2457,6 +2514,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-1",
                 "p · Tech Leader · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         assert_eq!(agent.owner, Owner::Ticket(ticket));
@@ -2485,6 +2543,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-1",
                 "p · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         let theirs = db
@@ -2495,6 +2554,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-2",
                 "q · PO · Q-1",
                 "Q-1",
+                None,
             )
             .unwrap();
         let swapped = db
@@ -2505,6 +2565,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-3",
                 "p · Review · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.resume_agent(swapped.id, "s-4").unwrap();
@@ -2516,6 +2577,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-5",
                 "p · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(archived.id).unwrap();
@@ -2551,6 +2613,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 None,
                 "p · Dev · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap()
             .unwrap();
@@ -2570,6 +2633,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 Some("l-3"),
                 "p · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap()
             .unwrap();
@@ -2596,6 +2660,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "a-open",
                 "q · PO · Q-1",
                 "Q-1",
+                None,
             )
             .unwrap();
         db.resume_agent(a.id, "a-resume").unwrap();
@@ -2630,6 +2695,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                     latest,
                     "p · PO · NS-1",
                     "NS-1",
+                    None,
                 )
                 .unwrap();
             assert_eq!(linked, None, "{what}");
@@ -2641,9 +2707,17 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         }
         // Control: free sessions are stored.
         assert!(
-            db.insert_linked_agent(Owner::Ticket(ticket), "po", "x-1", Some("x-2"), "n", "NS-1")
-                .unwrap()
-                .is_some()
+            db.insert_linked_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "x-1",
+                Some("x-2"),
+                "n",
+                "NS-1",
+                None
+            )
+            .unwrap()
+            .is_some()
         );
         assert_eq!(test_support::all_agents(&db).len(), 2);
     }
@@ -2654,14 +2728,30 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let (db, project, _) = with_ticket(&tmp);
         let epic = db.insert_epic(project, "E-1", false, "Um").unwrap();
         assert!(
-            db.insert_linked_agent(Owner::Epic(epic.id), "development", "l-1", None, "n", "E-1")
-                .is_err()
+            db.insert_linked_agent(
+                Owner::Epic(epic.id),
+                "development",
+                "l-1",
+                None,
+                "n",
+                "E-1",
+                None
+            )
+            .is_err()
         );
         assert_eq!(test_support::all_agents(&db), Vec::<Agent>::new());
         assert!(
-            db.insert_linked_agent(Owner::Epic(epic.id), "tech_leader", "l-1", None, "n", "E-1")
-                .unwrap()
-                .is_some(),
+            db.insert_linked_agent(
+                Owner::Epic(epic.id),
+                "tech_leader",
+                "l-1",
+                None,
+                "n",
+                "E-1",
+                None
+            )
+            .unwrap()
+            .is_some(),
             "control: Tech Leader is an epic stage"
         );
     }
@@ -2671,7 +2761,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, project, ticket) = with_ticket(&tmp);
         let first = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n1", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n1",
+                "NS-1",
+                None,
+            )
             .unwrap();
         let second = db
             .insert_agent(
@@ -2681,6 +2779,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-2",
                 "n2",
                 "NS-1",
+                None,
             )
             .unwrap();
         assert!(db.stop_agent(first.id).unwrap());
@@ -2726,7 +2825,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let (db, project, ticket) = with_ticket(&tmp);
         let other = db.insert_ticket(project, "NS-2", false, "t", None).unwrap();
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         let b = db
             .insert_agent(
@@ -2736,6 +2843,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-2",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap();
         let c = db
@@ -2746,6 +2854,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-3",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(b.id).unwrap();
@@ -2765,7 +2874,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             .insert_ticket(other.id, "NS-1", false, "t", None)
             .unwrap();
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         let b = db
             .insert_agent(
@@ -2775,6 +2892,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-2",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.insert_agent(
@@ -2784,6 +2902,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             "s-3",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         let c = db
@@ -2794,6 +2913,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-4",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(b.id).unwrap();
@@ -3177,7 +3297,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let (db, project, ticket) = with_ticket(&tmp);
         let other = db.insert_ticket(project, "NS-2", false, "t", None).unwrap();
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.insert_agent(
             Owner::Ticket(other.id),
@@ -3186,6 +3314,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             "s-2",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         let c = db
@@ -3196,6 +3325,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-3",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap();
         db.stop_agent(a.id).unwrap();
@@ -3219,7 +3349,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let other = db.insert_ticket(project, "NS-2", false, "t", None).unwrap();
         assert_eq!(db.count_active_agents(Owner::Ticket(ticket)).unwrap(), 0);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.insert_agent(
             Owner::Ticket(ticket),
@@ -3228,6 +3366,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             "s-2",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         db.insert_agent(
@@ -3237,6 +3376,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             "s-3",
             "n",
             "NS-1",
+            None,
         )
         .unwrap();
         assert_eq!(db.count_active_agents(Owner::Ticket(ticket)).unwrap(), 2);
@@ -3429,7 +3569,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, project, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         assert_eq!(db.get_agent(a.id).unwrap(), Some(a.clone()));
         assert_eq!(db.get_agent(999).unwrap(), None);
@@ -3451,7 +3599,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, project, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.stop_agent(a.id).unwrap();
         assert_eq!(db.resume_agent(a.id, "s-1").unwrap().0, AgentChange::Done);
@@ -3479,10 +3635,26 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, project, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         let other = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-2", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-2",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.stop_agent(other.id).unwrap();
         assert_eq!(db.archive_agent(a.id).unwrap(), AgentChange::Active);
@@ -3505,7 +3677,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, project, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         assert_eq!(db.unarchive_agent(a.id).unwrap(), AgentChange::Active);
         db.stop_agent(a.id).unwrap();
@@ -3523,7 +3703,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, _, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.connection()
             .execute("UPDATE agents SET state = 'future' WHERE id = ?1", [a.id])
@@ -3566,7 +3754,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             (Owner::Epic(epic.id), "s-5"),
             (Owner::Ticket(far_ticket.id), "s-6"),
         ] {
-            db.insert_agent(owner, "po", "claude", session, "n", "NS-1")
+            db.insert_agent(owner, "po", "claude", session, "n", "NS-1", None)
                 .unwrap();
         }
         Neighbours {
@@ -4233,6 +4421,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-1",
                 "n",
                 "NS-1",
+                None,
             )
             .unwrap();
         let e =
@@ -4243,6 +4432,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "s-2",
                 "n",
                 "EPIC-1",
+                None,
             )
             .unwrap();
         assert_eq!(t.owner, Owner::Ticket(f.in_e1.id));
@@ -4255,18 +4445,19 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
                 "claude",
                 "s-3",
                 "n",
-                "E"
+                "E",
+                None
             )
             .is_err(),
             "the CHECK of the stage of an epic agent"
         );
         assert!(
-            f.db.insert_agent(Owner::Epic(999), "po", "claude", "s-4", "n", "E")
+            f.db.insert_agent(Owner::Epic(999), "po", "claude", "s-4", "n", "E", None)
                 .is_err()
         );
         let other = f.db.insert_project("auto_scrum", "q", "/q").unwrap().id;
         let oe = f.db.insert_epic(other, "Q", false, "q").unwrap();
-        f.db.insert_agent(Owner::Epic(oe.id), "po", "claude", "s-5", "n", "Q")
+        f.db.insert_agent(Owner::Epic(oe.id), "po", "claude", "s-5", "n", "Q", None)
             .unwrap();
         assert_eq!(
             f.db.list_project_agents(f.project).unwrap(),
@@ -4282,17 +4473,41 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let f = with_epics(&tmp);
         let db = &f.db;
         let epic = db
-            .insert_agent(Owner::Epic(f.e1.id), "po", "claude", "s-1", "n", "E")
+            .insert_agent(Owner::Epic(f.e1.id), "po", "claude", "s-1", "n", "E", None)
             .unwrap();
-        db.insert_agent(Owner::Ticket(f.in_e1.id), "po", "claude", "s-2", "n", "T")
-            .unwrap();
+        db.insert_agent(
+            Owner::Ticket(f.in_e1.id),
+            "po",
+            "claude",
+            "s-2",
+            "n",
+            "T",
+            None,
+        )
+        .unwrap();
         let stopped = db
-            .insert_agent(Owner::Ticket(f.in_e1.id), "po", "claude", "s-3", "n", "T")
+            .insert_agent(
+                Owner::Ticket(f.in_e1.id),
+                "po",
+                "claude",
+                "s-3",
+                "n",
+                "T",
+                None,
+            )
             .unwrap();
         db.stop_agent(stopped.id).unwrap();
-        db.insert_agent(Owner::Ticket(f.loose.id), "po", "claude", "s-4", "n", "T")
-            .unwrap();
-        db.insert_agent(Owner::Epic(f.e2.id), "po", "claude", "s-5", "n", "T")
+        db.insert_agent(
+            Owner::Ticket(f.loose.id),
+            "po",
+            "claude",
+            "s-4",
+            "n",
+            "T",
+            None,
+        )
+        .unwrap();
+        db.insert_agent(Owner::Epic(f.e2.id), "po", "claude", "s-5", "n", "T", None)
             .unwrap();
         assert_eq!(db.count_active_agents(Owner::Epic(f.e1.id)).unwrap(), 1);
         assert_eq!(
@@ -4315,7 +4530,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let f = with_epics(&tmp);
         let a =
-            f.db.insert_agent(Owner::Epic(f.e1.id), "po", "claude", "s-1", "n", "E")
+            f.db.insert_agent(Owner::Epic(f.e1.id), "po", "claude", "s-1", "n", "E", None)
                 .unwrap();
         assert_eq!(f.db.hide_epic(f.e1.id).unwrap(), EpicHide::Active(1));
         assert_eq!(f.db.get_epic(f.e1.id).unwrap().unwrap().hidden_at, None);
@@ -4328,12 +4543,28 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let f = with_epics(&tmp);
         for session in ["s-1", "s-2"] {
-            f.db.insert_agent(Owner::Ticket(f.in_e1.id), "po", "claude", session, "n", "T")
-                .unwrap();
+            f.db.insert_agent(
+                Owner::Ticket(f.in_e1.id),
+                "po",
+                "claude",
+                session,
+                "n",
+                "T",
+                None,
+            )
+            .unwrap();
         }
         // An active agent of a ticket out of the epic does not count.
-        f.db.insert_agent(Owner::Ticket(f.loose.id), "po", "claude", "s-3", "n", "T")
-            .unwrap();
+        f.db.insert_agent(
+            Owner::Ticket(f.loose.id),
+            "po",
+            "claude",
+            "s-3",
+            "n",
+            "T",
+            None,
+        )
+        .unwrap();
         assert_eq!(f.db.hide_epic(f.e1.id).unwrap(), EpicHide::Active(2));
         assert_eq!(f.db.get_epic(f.e1.id).unwrap().unwrap().hidden_at, None);
         assert_eq!(f.db.hide_epic(f.e2.id).unwrap(), EpicHide::Done);
@@ -4349,7 +4580,7 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         f.db.set_ticket_hidden(hidden_ticket.id, true).unwrap();
         let before: Vec<Ticket> = f.db.list_tickets(f.project, true).unwrap();
         let stopped =
-            f.db.insert_agent(Owner::Epic(f.e1.id), "po", "claude", "s-1", "n", "E")
+            f.db.insert_agent(Owner::Epic(f.e1.id), "po", "claude", "s-1", "n", "E", None)
                 .unwrap();
         f.db.stop_agent(stopped.id).unwrap();
         assert_eq!(f.db.hide_epic(f.e1.id).unwrap(), EpicHide::Done);
@@ -4455,13 +4686,37 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, _, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         let b = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-2", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-2",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
-        db.insert_agent(Owner::Ticket(ticket), "po", "claude", "s-3", "n", "NS-1")
-            .unwrap();
+        db.insert_agent(
+            Owner::Ticket(ticket),
+            "po",
+            "claude",
+            "s-3",
+            "n",
+            "NS-1",
+            None,
+        )
+        .unwrap();
         let set = |id: i64, session: &str| {
             db.connection().execute(
                 "UPDATE agents SET resume_session_id = ?2 WHERE id = ?1",
@@ -4480,7 +4735,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, _, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.stop_agent(a.id).unwrap();
         // The same session as the effective one: nothing to swap, the column stays NULL.
@@ -4522,7 +4785,15 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, project, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.stop_agent(a.id).unwrap();
         db.archive_agent(a.id).unwrap();
@@ -4552,10 +4823,26 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
         let tmp = tempfile::tempdir().unwrap();
         let (db, _, ticket) = with_ticket(&tmp);
         let a = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-1", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-1",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         let b = db
-            .insert_agent(Owner::Ticket(ticket), "po", "claude", "s-2", "n", "NS-1")
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "po",
+                "claude",
+                "s-2",
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap();
         db.stop_agent(b.id).unwrap();
         assert_eq!(
@@ -5051,9 +5338,9 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
             f.db.insert_ticket(f.project, "NS-3", false, "t", Some(f.e2.id))
                 .unwrap();
         put_stage(&f.db, t.id, "done");
-        f.db.insert_agent(Owner::Epic(f.e2.id), "po", "claude", "s-1", "n", "E")
+        f.db.insert_agent(Owner::Epic(f.e2.id), "po", "claude", "s-1", "n", "E", None)
             .unwrap();
-        f.db.insert_agent(Owner::Ticket(t.id), "po", "claude", "s-2", "n", "T")
+        f.db.insert_agent(Owner::Ticket(t.id), "po", "claude", "s-2", "n", "T", None)
             .unwrap();
         f.db.connection()
             .execute("UPDATE epics SET hidden_at = 'x' WHERE id = ?1", [f.e2.id])
@@ -5786,7 +6073,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
             )
         };
         assert_eq!(agents_before.len(), 6, "six agents");
-        let db = Db::open(&path).unwrap();
+        let db = Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let conn = db.connection();
         assert_eq!(user_version(conn), 12);
         let mut columns = columns_before.clone();
@@ -5809,9 +6096,6 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
             .map(Result::unwrap)
             .collect();
         assert_eq!(engines, vec!["claude".to_string(); 6]);
-        for agent in db.list_active_agents().unwrap() {
-            assert_eq!(agent.engine(), crate::agents::Engine::Claude);
-        }
         let any: i64 = conn
             .query_row("SELECT id FROM agents ORDER BY id LIMIT 1", [], |row| {
                 row.get(0)
@@ -5829,6 +6113,112 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         }
         conn.execute("UPDATE agents SET engine = 'codex' WHERE id = ?1", [any])
             .unwrap();
+        conn.execute("UPDATE agents SET engine = 'claude' WHERE id = ?1", [any])
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        for agent in db.list_active_agents().unwrap() {
+            assert_eq!(agent.engine(), crate::agents::Engine::Claude);
+        }
+    }
+
+    #[test]
+    fn stores_suggestion_in_both_agent_inserts() {
+        use crate::complexity::{Assessment, suggest};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let ticket = db
+            .insert_ticket(project.id, "NS-1", false, "t", None)
+            .unwrap();
+        let owner = Owner::Ticket(ticket.id);
+        for (assessment, engine, status, score) in [
+            (
+                Assessment::Scored {
+                    score: 4,
+                    justification: "três arquivos".into(),
+                },
+                Engine::Codex,
+                "scored",
+                Some(4),
+            ),
+            (Assessment::Missing, Engine::Claude, "missing", None),
+            (Assessment::Invalid, Engine::Claude, "invalid", None),
+            (Assessment::NoPlan, Engine::Claude, "no_plan", None),
+        ] {
+            let suggestion = suggest(assessment);
+            let new = db
+                .insert_agent(
+                    owner,
+                    "development",
+                    "claude",
+                    status,
+                    "n",
+                    "NS-1",
+                    Some(&suggestion),
+                )
+                .unwrap();
+            let linked = db
+                .insert_linked_agent(
+                    owner,
+                    "development",
+                    &format!("linked-{status}"),
+                    None,
+                    "n",
+                    "NS-1",
+                    Some(&suggestion),
+                )
+                .unwrap()
+                .unwrap();
+            for agent in [new, linked] {
+                let saved = db.get_agent(agent.id).unwrap().unwrap();
+                assert_eq!(agent, saved);
+                assert_eq!(saved.engine(), Engine::Claude);
+                assert_eq!(saved.suggested_engine, Some(engine));
+                assert_eq!(saved.complexity_score, score);
+                assert_eq!(saved.complexity_status.as_deref(), Some(status));
+            }
+        }
+        let new = db
+            .insert_agent(owner, "po", "claude", "po", "n", "NS-1", None)
+            .unwrap();
+        let linked = db
+            .insert_linked_agent(owner, "po", "linked-po", None, "n", "NS-1", None)
+            .unwrap()
+            .unwrap();
+        for agent in [new, linked] {
+            assert_eq!(agent.suggested_engine, None);
+            assert_eq!(agent.complexity_score, None);
+            assert_eq!(agent.complexity_status, None);
+        }
+    }
+
+    #[test]
+    fn migration_13_preserves_agents_and_checks_suggestion_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nick.db");
+        populated_v10(&path);
+        Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
+        let db = Db::open(&path).unwrap();
+        let conn = db.connection();
+        assert_eq!(user_version(conn), 13);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM agents WHERE suggested_engine IS NULL
+                 AND complexity_score IS NULL AND complexity_status IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            6
+        );
+        for sql in [
+            "UPDATE agents SET suggested_engine = 'gpt'",
+            "UPDATE agents SET complexity_score = 11",
+            "UPDATE agents SET complexity_status = 'x'",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
     }
 
     /// `insert_agent` stores the engine it is given and the CHECK refuses another; a linked agent
@@ -5845,7 +6235,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         let has = |owner, stage| db.has_agent_of_stage(owner, stage).unwrap();
         assert!(!has(Owner::Ticket(t), "po"));
         let po = db
-            .insert_agent(Owner::Ticket(t), "po", "codex", "s-1", "n", "NS-1")
+            .insert_agent(Owner::Ticket(t), "po", "codex", "s-1", "n", "NS-1", None)
             .unwrap();
         assert!(has(Owner::Ticket(t), "po"));
         // Another stage, another ticket, the epic: not.
@@ -5857,8 +6247,16 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         assert!(has(Owner::Ticket(t), "po"));
         db.archive_agent(po.id).unwrap();
         assert!(has(Owner::Ticket(t), "po"));
-        db.insert_agent(Owner::Epic(e), "tech_leader", "claude", "s-2", "n", "NS-3")
-            .unwrap();
+        db.insert_agent(
+            Owner::Epic(e),
+            "tech_leader",
+            "claude",
+            "s-2",
+            "n",
+            "NS-3",
+            None,
+        )
+        .unwrap();
         assert!(has(Owner::Epic(e), "tech_leader"));
         assert!(!has(Owner::Ticket(t), "tech_leader"));
     }
@@ -5870,20 +6268,20 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         let p = db.insert_project("auto_scrum", "p", "/p").unwrap().id;
         let t = db.insert_ticket(p, "NS-1", false, "t", None).unwrap().id;
         let codex = db
-            .insert_agent(Owner::Ticket(t), "po", "codex", "s-1", "n", "NS-1")
+            .insert_agent(Owner::Ticket(t), "po", "codex", "s-1", "n", "NS-1", None)
             .unwrap();
         assert_eq!(codex.engine, "codex");
         assert_eq!(codex.engine(), crate::agents::Engine::Codex);
         let claude = db
-            .insert_agent(Owner::Ticket(t), "po", "claude", "s-2", "n", "NS-1")
+            .insert_agent(Owner::Ticket(t), "po", "claude", "s-2", "n", "NS-1", None)
             .unwrap();
         assert_eq!(claude.engine(), crate::agents::Engine::Claude);
         assert!(
-            db.insert_agent(Owner::Ticket(t), "po", "gpt", "s-3", "n", "NS-1")
+            db.insert_agent(Owner::Ticket(t), "po", "gpt", "s-3", "n", "NS-1", None)
                 .is_err()
         );
         let linked = db
-            .insert_linked_agent(Owner::Ticket(t), "po", "s-4", None, "n", "NS-1")
+            .insert_linked_agent(Owner::Ticket(t), "po", "s-4", None, "n", "NS-1", None)
             .unwrap()
             .unwrap();
         assert_eq!(linked.engine, "claude");

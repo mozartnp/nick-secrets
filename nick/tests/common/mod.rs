@@ -191,6 +191,7 @@ impl World {
             session_id,
             "x",
             "NS-1",
+            None,
         )
         .unwrap();
     }

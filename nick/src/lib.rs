@@ -13,6 +13,7 @@ pub mod app;
 pub mod bindings;
 pub mod claude;
 pub mod codex;
+pub mod complexity;
 pub mod config;
 pub mod db;
 pub mod deps;

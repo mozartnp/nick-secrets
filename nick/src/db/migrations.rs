@@ -391,6 +391,17 @@ ALTER TABLE agents ADD COLUMN engine TEXT NOT NULL DEFAULT 'claude'
     CHECK (engine IN ('claude', 'codex'));  -- NS-70: the engine of the agent
 ";
 
+/// NS-71: compare the suggestion with the choice to calibrate the scale and threshold.
+/// NULL means an agent without a suggestion (non-development or opened before NS-71).
+pub const MIGRATION_13: &str = "\
+ALTER TABLE agents ADD COLUMN suggested_engine TEXT
+    CHECK (suggested_engine IS NULL OR suggested_engine IN ('claude', 'codex'));
+ALTER TABLE agents ADD COLUMN complexity_score INTEGER
+    CHECK (complexity_score IS NULL OR complexity_score BETWEEN 0 AND 10);
+ALTER TABLE agents ADD COLUMN complexity_status TEXT
+    CHECK (complexity_status IS NULL OR complexity_status IN ('scored', 'missing', 'invalid', 'no_plan'));
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -405,4 +416,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_10,
     MIGRATION_11,
     MIGRATION_12,
+    MIGRATION_13,
 ];

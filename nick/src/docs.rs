@@ -1,6 +1,6 @@
 //! The docs dir of a ticket in a project, `<project>/.nick/docs/<ID>/` (NS-36), with no screen:
 //! its path, whether its artifacts (`plan.md`, `review.md`) exist right now, read from the disk
-//! at each call (nothing goes to the database, and their content is never read), the rename of
+//! at each call, the plan content for the engine suggestion (NS-71), the rename of
 //! the dir when the ID of the ticket is edited (`tickets::edit_id`) and, since the NS-81, the
 //! `.nick/` tree an agent needs when it opens (`prepare_nick_dir`, the old `config_dir_prepare` of
 //! bash) and, since the NS-82, the creation and the save of the `.nick/nick.conf` of the config
@@ -10,7 +10,7 @@
 //! silently replaces an empty directory at the destination, and the edition must never overwrite
 //! nor merge folders. The errors are the messages for the status bar, in PT-BR.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
@@ -41,6 +41,25 @@ pub fn dir_text(key: &str) -> String {
 /// `.nick/docs/<key>/plan.md`, relative to the project.
 pub fn plan_path(key: &str) -> String {
     format!("{}{PLAN_FILE_NAME}", dir_text(key))
+}
+
+/// Keeps an unusually large plan from monopolizing the panel during engine selection.
+const MAX_PLAN_BYTES: usize = 1024 * 1024;
+
+/// Reads the default plan for a Jira key, rejecting plans larger than `MAX_PLAN_BYTES`.
+pub fn read_plan(project: &Path, key: &str) -> io::Result<Vec<u8>> {
+    if !crate::tickets::jira_id_valid(key) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let path = docs_dir(project, key).join(PLAN_FILE_NAME);
+    let mut plan = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PLAN_BYTES as u64 + 1)
+        .read_to_end(&mut plan)?;
+    if plan.len() > MAX_PLAN_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(plan)
 }
 
 /// `.nick/docs/<key>/review.md`, relative to the project.
@@ -320,6 +339,45 @@ mod tests {
         fs::write(dir.join("plan.md"), "# plano\n").unwrap();
         fs::write(dir.join("review.md"), "# review\n").unwrap();
         fs::write(dir.join("prints/tela.txt"), "tela\n").unwrap();
+    }
+
+    #[test]
+    fn reads_only_an_existing_plan_for_a_valid_key() {
+        let (_tmp, root) = project();
+        with_docs(&root, "NS-1");
+        assert_eq!(read_plan(&root, "NS-1").unwrap(), b"# plano\n");
+        assert_eq!(
+            read_plan(&root, "NS-2").unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        fs::create_dir_all(docs_dir(&root, "NS-2").join(PLAN_FILE_NAME)).unwrap();
+        assert!(read_plan(&root, "NS-2").is_err());
+        for key in [".", "../docs/NS-1"] {
+            assert_eq!(
+                read_plan(&root, key).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn reads_a_plan_at_one_mib_and_rejects_one_byte_more() {
+        let (_tmp, root) = project();
+        with_docs(&root, "NS-1");
+        let file = docs_dir(&root, "NS-1").join(PLAN_FILE_NAME);
+        let bytes = vec![b'x'; 1024 * 1024];
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(read_plan(&root, "NS-1").unwrap(), bytes);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(bytes.len() as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            read_plan(&root, "NS-1").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     /// `snapshot` with the entries under `.nick/docs/<old>` moved to `.nick/docs/<new>`.

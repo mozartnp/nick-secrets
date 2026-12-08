@@ -14,6 +14,12 @@ docs.claude.com
 code.claude.com
 docs.anthropic.com
 
+# OpenAI: documentação do Codex e da API, e o login da conta (a renovação do login do ChatGPT no
+# Codex usa o auth.openai.com; o chatgpt.com e o api.openai.com o ai-jail já libera pro codex)
+developers.openai.com
+platform.openai.com
+auth.openai.com
+
 # AWS
 docs.aws.amazon.com
 

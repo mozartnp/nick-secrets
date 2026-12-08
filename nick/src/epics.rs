@@ -359,6 +359,7 @@ mod tests {
                 session,
                 "n",
                 "K",
+                None,
             )
             .unwrap()
         }

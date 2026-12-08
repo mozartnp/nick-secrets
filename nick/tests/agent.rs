@@ -14,7 +14,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use common::menu::{TYPE_LABELS, choose_engine, choose_type, open_menu};
+use common::menu::{TYPE_LABELS, choose_engine, choose_type, open_menu, selected_type};
 use common::{
     DOWN, ENTER, ESC, KITTY_OFF, KITTY_ON, Keyboard, LEFT, Nick, PANEL_COL, RIGHT, TAB, World,
     assert_in_order,
@@ -420,6 +420,76 @@ fn open_codex_dev(nick: &mut Nick) {
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o codex? (s/N)");
     nick.send("s");
+}
+
+#[test]
+fn the_development_engine_step_shows_the_plan_and_applies_the_selected_engine() {
+    let (world, project) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let dir = nick::docs::docs_dir(&project, "NS-1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(nick::docs::PLAN_FILE_NAME),
+        "## Complexidade
+- Arquivos afetados: 3
+- Migração: aditiva
+- Dependência nova: não
+- Área sensível: nenhuma
+- Testes na área: sim
+- Pontos em aberto: 0
+- Nota: 4
+- Justificativa: 3 arquivos, migração aditiva, com testes
+",
+    )
+    .unwrap();
+    let mut nick = spawn(&world, "", &[]);
+    open_tickets(&mut nick, "proj");
+    assert!(open_menu(&mut nick));
+    while selected_type(&nick) != Some("Desenvolvimento") {
+        let previous = selected_type(&nick);
+        nick.send(DOWN);
+        nick.wait_until("the selection to move", || selected_type(&nick) != previous);
+    }
+    nick.send(ENTER);
+    nick.keep_when(
+        "NS-71 Motor sugerido",
+        "Codex selected by the plan",
+        |screen| {
+            let text = screen.contents();
+            text.contains("> Codex (sugerido)")
+                && text.contains("Sugestão: Codex, nota 4")
+                && text.contains("Lida de .nick/docs/NS-1/plan.md.")
+        },
+    );
+    nick.send(common::UP);
+    nick.keep_when(
+        "NS-71 Motor escolhido",
+        "Claude selected by the operator",
+        |screen| {
+            let text = screen.contents();
+            text.contains("> Claude") && text.contains("Codex (sugerido)")
+        },
+    );
+    nick.send(ENTER);
+    nick.wait_for("Motor: Claude");
+    nick.send(ENTER);
+    nick.wait_until("the development form", || {
+        let screen = nick.screen();
+        screen.contains("Tipo: Desenvolvimento") && !screen.contains("Motor: Claude")
+    });
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    nick.send("s");
+    nick.wait_for("O agente proj · Dev · NS-1 terminou.");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+
+    let db = nick::db::Db::open(&world.db_path()).unwrap();
+    let session = &world.agents()[0].0;
+    let agent = db.agent_with_session(session).unwrap().unwrap();
+    assert_eq!(agent.engine(), nick::agents::Engine::Claude);
+    assert_eq!(agent.suggested_engine, Some(nick::agents::Engine::Codex));
+    assert_eq!(agent.complexity_score, Some(4));
+    assert_eq!(agent.complexity_status.as_deref(), Some("scored"));
 }
 
 /// The engine of each agent, in the order of the id.
@@ -4346,7 +4416,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 

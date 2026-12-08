@@ -36,7 +36,7 @@ Quem vai executar o plano é um(a) desenvolvedor(a) IA em outra sessão — não
 plano não deve exigir testes automatizados nem planejar infraestrutura de testes que o
 ticket não peça.
 
-O plano deve terminar com estas duas seções:
+O plano deve terminar com estas três seções, nesta ordem:
 ## Critérios de aceite
 Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
 cada um à luz do plano técnico. Se algum não fizer mais sentido, remova e explique o
@@ -46,6 +46,30 @@ Para cada critério, diga como ele será verificado (por exemplo, verificação 
 visual, com o passo a passo) — é por essa descrição que o review vai validá-lo.
 ## Habilidades necessárias
 As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço.
+## Complexidade
+Fora de bloco de código, com este formato exato (um item por linha, os rótulos sem mudança):
+- Arquivos afetados: <quantidade aproximada de arquivos criados ou alterados>
+- Migração: <nenhuma, aditiva ou com transformação de dados>
+- Dependência nova: <não, ou qual>
+- Área sensível: <nenhuma, ou quais: auth, pagamento, concorrência, segurança>
+- Testes na área: <sim, parcial ou não>
+- Pontos em aberto: <quantos>
+- Nota: <inteiro de 0 a 10>
+- Justificativa: <uma linha>
+
+A nota resume o tamanho do problema, nesta escala:
+- 0–2, trivial: mudança mecânica, 1–2 arquivos, caminho óbvio;
+- 3–4, simples: poucos arquivos, segue um padrão que já existe no código, testes cobrem a área;
+- 5–6, moderado: vários arquivos ou módulos, migração aditiva, uma decisão de design local já
+  fechada no plano;
+- 7–8, difícil: mudança transversal, migração com transformação ou backfill de dados, área
+  sensível, concorrência, bug de causa incerta;
+- 9–10, muito difícil: arquitetura nova, alto risco, muita incerteza.
+
+A nota não é uma soma dos sinais. Quanto cada um costuma pesar: migração aditiva pesa pouco;
+migração com transformação de dados pesa muito; dependência nova pesa um pouco; área sensível
+pesa muito; falta de testes na área pesa moderadamente; cada ponto em aberto pesa
+moderadamente. Nenhum sinal sozinho define a nota: pondere todos.
 
 
 

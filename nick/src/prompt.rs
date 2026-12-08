@@ -2,9 +2,11 @@
 //! old auto_scrum/prompt.sh.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::complexity;
 use crate::docs::{DOCS_DIR_NAME, EXCHANGE_DIR_NAME, NICK_DIR_NAME, PLAN_FILE_NAME};
 use crate::stages::StageType;
 
@@ -176,7 +178,7 @@ comportamento anterior se manteve; inclua essa verificação nos critérios de a
         &b.tdd_block_tl,
         "
 
-O plano deve terminar com estas duas seções:
+O plano deve terminar com estas três seções, nesta ordem:
 ## Critérios de aceite
 Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
 cada um à luz do plano técnico. Se algum não fizer mais sentido, remova e explique o
@@ -188,9 +190,46 @@ de review usa ela para validar o trabalho feito."
 ## Habilidades necessárias
 As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço."
             .as_bytes(),
+        complexity_section().as_bytes(),
     ]
     .concat();
     b
+}
+
+fn complexity_section() -> String {
+    let descriptions = [
+        "<quantidade aproximada de arquivos criados ou alterados>",
+        "<nenhuma, aditiva ou com transformação de dados>",
+        "<não, ou qual>",
+        "<nenhuma, ou quais: auth, pagamento, concorrência, segurança>",
+        "<sim, parcial ou não>",
+        "<quantos>",
+        "<inteiro de 0 a 10>",
+        "<uma linha>",
+    ];
+    let mut section = format!(
+        "\n{}\nFora de bloco de código, com este formato exato (um item por linha, os rótulos sem mudança):\n",
+        complexity::HEADING
+    );
+    for (label, description) in complexity::LABELS.into_iter().zip(descriptions) {
+        writeln!(section, "- {label}: {description}").expect("writing to a String cannot fail");
+    }
+    section.push_str(
+        "\nA nota resume o tamanho do problema, nesta escala:
+- 0–2, trivial: mudança mecânica, 1–2 arquivos, caminho óbvio;
+- 3–4, simples: poucos arquivos, segue um padrão que já existe no código, testes cobrem a área;
+- 5–6, moderado: vários arquivos ou módulos, migração aditiva, uma decisão de design local já
+  fechada no plano;
+- 7–8, difícil: mudança transversal, migração com transformação ou backfill de dados, área
+  sensível, concorrência, bug de causa incerta;
+- 9–10, muito difícil: arquitetura nova, alto risco, muita incerteza.
+
+A nota não é uma soma dos sinais. Quanto cada um costuma pesar: migração aditiva pesa pouco;
+migração com transformação de dados pesa muito; dependência nova pesa um pouco; área sensível
+pesa muito; falta de testes na área pesa moderadamente; cada ponto em aberto pesa
+moderadamente. Nenhum sinal sozinho define a nota: pondere todos.",
+    );
+    section
 }
 
 /// The answers of the stage questions, already resolved (the launcher fills the default plan
@@ -746,6 +785,64 @@ Análise obrigatória, independente do resultado:
 ## Critérios de aceite
 - [ ] ...";
 
+    #[test]
+    fn the_complexity_section_is_fixed_across_flags() {
+        let mut previous = None;
+        for stack in ["", "Rust"] {
+            for combinations in 0..16 {
+                let flag = |bit| {
+                    if combinations & (1 << bit) != 0 {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                };
+                let blocks = blocks(&flags(stack, flag(0), flag(1), flag(2), flag(3)));
+                let rules = text(&blocks.tech_leader_plan_rules_block);
+                let (_, section) = rules.split_once(crate::complexity::HEADING).unwrap();
+                for label in crate::complexity::LABELS {
+                    assert!(
+                        section
+                            .lines()
+                            .any(|line| line.starts_with(&format!("- {label}: ")))
+                    );
+                }
+                for forbidden in ["Codex", "Claude", "motor", "limite", "TDD", "${"] {
+                    assert!(!section.contains(forbidden), "{forbidden}");
+                }
+                if let Some(previous) = &previous {
+                    assert_eq!(section, previous);
+                }
+                previous = Some(section.to_owned());
+            }
+        }
+    }
+
+    const EXPECTED_COMPLEXITY: &str = "## Complexidade
+Fora de bloco de código, com este formato exato (um item por linha, os rótulos sem mudança):
+- Arquivos afetados: <quantidade aproximada de arquivos criados ou alterados>
+- Migração: <nenhuma, aditiva ou com transformação de dados>
+- Dependência nova: <não, ou qual>
+- Área sensível: <nenhuma, ou quais: auth, pagamento, concorrência, segurança>
+- Testes na área: <sim, parcial ou não>
+- Pontos em aberto: <quantos>
+- Nota: <inteiro de 0 a 10>
+- Justificativa: <uma linha>
+
+A nota resume o tamanho do problema, nesta escala:
+- 0–2, trivial: mudança mecânica, 1–2 arquivos, caminho óbvio;
+- 3–4, simples: poucos arquivos, segue um padrão que já existe no código, testes cobrem a área;
+- 5–6, moderado: vários arquivos ou módulos, migração aditiva, uma decisão de design local já
+  fechada no plano;
+- 7–8, difícil: mudança transversal, migração com transformação ou backfill de dados, área
+  sensível, concorrência, bug de causa incerta;
+- 9–10, muito difícil: arquitetura nova, alto risco, muita incerteza.
+
+A nota não é uma soma dos sinais. Quanto cada um costuma pesar: migração aditiva pesa pouco;
+migração com transformação de dados pesa muito; dependência nova pesa um pouco; área sensível
+pesa muito; falta de testes na área pesa moderadamente; cada ponto em aberto pesa
+moderadamente. Nenhum sinal sozinho define a nota: pondere todos.";
+
     fn tl_rules(tdd: &str, criteria: &str) -> String {
         format!(
             "Se faltar informação técnica essencial para montar o plano, pergunte antes de concluir —
@@ -755,14 +852,14 @@ não presuma.
 
 {tdd}
 
-O plano deve terminar com estas duas seções:
+O plano deve terminar com estas três seções, nesta ordem:
 ## Critérios de aceite
 Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
 cada um à luz do plano técnico. Se algum não fizer mais sentido, remova e explique o
 porquê; se faltar algo que o plano exige, adicione. Essa seção é obrigatória — a etapa
 de review usa ela para validar o trabalho feito.{criteria}
 ## Habilidades necessárias
-As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço."
+As habilidades que o(a) desenvolvedor(a) precisa para executar o serviço.\n{EXPECTED_COMPLEXITY}"
         )
     }
 

@@ -567,6 +567,9 @@ mod tests {
             opened_key: None,
             resume_session_id: None,
             engine: "claude".into(),
+            suggested_engine: None,
+            complexity_score: None,
+            complexity_status: None,
         }
     }
 

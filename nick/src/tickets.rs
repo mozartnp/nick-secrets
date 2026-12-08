@@ -1676,6 +1676,7 @@ mod tests {
                 "s-1",
                 "p · PO · NS-1",
                 "NS-1",
+                None,
             )
             .unwrap();
         let before = snapshot(&dir);

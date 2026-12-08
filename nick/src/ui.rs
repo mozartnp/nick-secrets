@@ -33,6 +33,7 @@ use crate::mascot::{
 use crate::paths::{count_of, printable};
 use crate::projects;
 use crate::stages::{self, Input, Rule};
+use crate::suggestion::{self, Reason};
 use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{NodeId, Visible};
 use crate::version;
@@ -1957,11 +1958,14 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             ];
             if let Some(suggestion) = suggestion {
                 let width = inner_width.max(1);
-                let path = printable(&docs::plan_path(&holder.key));
-                for text in [
-                    crate::complexity::line(suggestion),
-                    format!("Lida de {path}. A decisão é sua."),
-                ] {
+                let decision = match &suggestion.reason {
+                    Reason::Complexity(_) => {
+                        let path = printable(&docs::plan_path(&holder.key));
+                        format!("Lida de {path}. A decisão é sua.")
+                    }
+                    Reason::OppositeOfDev(_) | Reason::NoDev => "A decisão é sua.".into(),
+                };
+                for text in [suggestion::line(suggestion), decision] {
                     lines.extend(wrap_words(&text, width).into_iter().map(Line::from));
                 }
                 if suggestion.engine == Engine::Codex && !app.deps.codex {
@@ -3993,6 +3997,70 @@ mod tests {
                 assert!(flat(&narrow).contains("migração aditiva, com testes"));
             }
             assert_eq!(flat(&narrow).contains("O codex não está no PATH."), !codex);
+        }
+    }
+
+    #[test]
+    fn the_review_engine_step_explains_and_wraps_the_suggestion() {
+        use crate::suggestion::for_review;
+
+        let mut f = fixture();
+        for (last, codex, index, expected, label) in [
+            (
+                Some(Engine::Claude),
+                true,
+                1,
+                "Sugestão: Codex — oposto do Dev: Claude",
+                "> Codex (sugerido)",
+            ),
+            (
+                Some(Engine::Codex),
+                true,
+                0,
+                "Sugestão: Claude — oposto do Dev: Codex",
+                "> Claude (sugerido)",
+            ),
+            (
+                None,
+                true,
+                0,
+                "Sugestão: Claude — sem agente de Dev no ticket",
+                "> Claude (sugerido)",
+            ),
+            (
+                Some(Engine::Claude),
+                false,
+                0,
+                "Sugestão: Codex — oposto do Dev: Claude",
+                "  Codex (sugerido)",
+            ),
+        ] {
+            let mut dialog = engine_step(index, false, false);
+            if let Dialog::ChooseEngine {
+                kind, suggestion, ..
+            } = &mut dialog
+            {
+                *kind = StageType::Review;
+                *suggestion = Some(for_review(last));
+            }
+            f.app.deps.codex = codex;
+            f.app.dialog = Some(dialog);
+
+            let wide = render_at(&f.app, 140, 30, None);
+            assert_has(&wide, expected);
+            assert_has(&wide, "A decisão é sua.");
+            assert!(!flat(&wide).contains("Lida de"));
+            assert_has(&wide, label);
+
+            let narrow = render_at(&f.app, 40, 30, None);
+            assert_has(&narrow, label);
+            assert!(flat(&narrow).contains(expected));
+            assert!(!text(&narrow).contains(expected));
+            assert_eq!(flat(&narrow).contains("O codex não está no PATH."), !codex);
+            if !codex {
+                assert_has(&narrow, "> Claude");
+                assert!(!flat(&narrow).contains("> Codex (sugerido)"));
+            }
         }
     }
 

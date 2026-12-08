@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::agents::{AgentState, Engine};
-use crate::complexity::Suggestion;
+use crate::suggestion::Suggestion;
 use crate::tickets::TicketStage;
 
 /// How long a statement waits for another nick that is writing to the same database before
@@ -300,7 +300,7 @@ impl Agent {
     /// passes the CHECK of the migration 12, so only a broken database would have one, and every
     /// agent of before the NS-70 was one of claude.
     pub fn engine(&self) -> Engine {
-        Engine::from_key(&self.engine).unwrap_or(Engine::Claude)
+        Engine::from_stored(&self.engine)
     }
 }
 
@@ -313,8 +313,8 @@ fn suggestion_columns(
     suggestion: Option<&Suggestion>,
 ) -> (Option<&'static str>, Option<u8>, Option<&'static str>) {
     suggestion.map_or((None, None, None), |suggestion| {
-        let (status, score) = suggestion.assessment.status_and_score();
-        (Some(suggestion.engine.key()), score, Some(status))
+        let (status, score) = suggestion.complexity_columns();
+        (Some(suggestion.engine.key()), score, status)
     })
 }
 
@@ -1293,6 +1293,27 @@ impl Db {
             params![ticket_id, epic_id, stage],
             |row| row.get(0),
         )
+    }
+
+    /// The engine of the last agent inserted for this owner and stage, in any state.
+    pub fn last_engine_of_stage(
+        &self,
+        owner: Owner,
+        stage: &str,
+    ) -> rusqlite::Result<Option<Engine>> {
+        let (ticket_id, epic_id) = owner.columns();
+        self.conn
+            .query_row(
+                "SELECT engine FROM agents
+                 WHERE (ticket_id = ?1 OR epic_id = ?2) AND stage = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![ticket_id, epic_id, stage],
+                |row| {
+                    let key: String = row.get(0)?;
+                    Ok(Engine::from_stored(&key))
+                },
+            )
+            .optional()
     }
 
     /// Changes the key of the ticket from `old` to `new`; the key typed by the operator is never
@@ -6259,6 +6280,61 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         .unwrap();
         assert!(has(Owner::Epic(e), "tech_leader"));
         assert!(!has(Owner::Ticket(t), "tech_leader"));
+    }
+
+    #[test]
+    fn last_engine_of_stage_uses_the_highest_id_for_the_owner_and_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap().id;
+        let ticket =
+            |key| Owner::Ticket(db.insert_ticket(project, key, false, "t", None).unwrap().id);
+        let owner = ticket("NS-1");
+        let other = ticket("NS-2");
+        let stage = "development";
+        let last = |owner| db.last_engine_of_stage(owner, stage).unwrap();
+        let insert = |owner, stage, engine: Engine, session| {
+            db.insert_agent(owner, stage, engine.key(), session, "n", "NS-1", None)
+                .unwrap()
+        };
+
+        assert_eq!(last(owner), None);
+        insert(owner, "po", Engine::Codex, "po");
+        insert(owner, "review", Engine::Codex, "review");
+        insert(other, stage, Engine::Codex, "other");
+        assert_eq!(last(owner), None);
+
+        insert(owner, stage, Engine::Claude, "dev-1");
+        assert_eq!(last(owner), Some(Engine::Claude));
+        let codex = insert(owner, stage, Engine::Codex, "dev-2");
+        assert_eq!(last(owner), Some(Engine::Codex));
+        db.stop_agent(codex.id).unwrap();
+        assert_eq!(last(owner), Some(Engine::Codex));
+
+        let claude = insert(owner, stage, Engine::Claude, "dev-3");
+        db.stop_agent(claude.id).unwrap();
+        db.archive_agent(claude.id).unwrap();
+        db.connection()
+            .execute(
+                "UPDATE agents SET opened_at = '2026-12-08T12:00:00Z' WHERE stage = ?1",
+                [stage],
+            )
+            .unwrap();
+        assert_eq!(last(owner), Some(Engine::Claude));
+
+        // Give Codex the newest timestamp while Claude still has the highest id.
+        db.connection()
+            .execute(
+                "UPDATE agents SET opened_at = '2026-12-08T12:00:01Z' WHERE id = ?1",
+                [codex.id],
+            )
+            .unwrap();
+        assert_eq!(last(owner), Some(Engine::Claude));
+
+        db.insert_linked_agent(other, stage, "linked", None, "n", "NS-2", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(last(other), Some(Engine::Claude));
     }
 
     #[test]

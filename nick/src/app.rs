@@ -28,7 +28,7 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::agents::{self, Agent, AgentState, Engine, Holder, OpenAgent, Owner};
 use crate::bindings::{self, Command, Place, Query};
-use crate::complexity::{self, Assessment, Suggestion};
+use crate::complexity::{self, Assessment};
 use crate::config;
 use crate::db::{
     Db, Epic, SETTING_RESERVED_SHORTCUT, SETTING_TREE_HIDE_DONE, SETTING_TREE_SHOW_HIDDEN,
@@ -50,6 +50,7 @@ use crate::modules::ModuleKind;
 use crate::paths::{self, printable};
 use crate::projects::{self, Availability, Check, Project};
 use crate::stages::{self, Input, Rule, StageType};
+use crate::suggestion::{self, Suggestion};
 use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{LiveAgent, NodeId, Tree, TreeData, Visible};
 
@@ -3382,15 +3383,30 @@ impl App {
                             return Action::None;
                         }
                     };
-                    let suggestion = (kind == StageType::Development).then(|| {
-                        let assessment = if holder.provisional {
-                            Assessment::NoPlan
-                        } else {
-                            docs::read_plan(&project, &holder.key)
-                                .map_or(Assessment::NoPlan, |plan| complexity::parse(&plan))
-                        };
-                        complexity::suggest(assessment)
-                    });
+                    let suggestion = match kind {
+                        StageType::Development => {
+                            let assessment = if holder.provisional {
+                                Assessment::NoPlan
+                            } else {
+                                docs::read_plan(&project, &holder.key)
+                                    .map_or(Assessment::NoPlan, |plan| complexity::parse(&plan))
+                            };
+                            Some(complexity::suggest(assessment))
+                        }
+                        StageType::Review => {
+                            match self.db.last_engine_of_stage(
+                                holder.owner,
+                                agents::Stage::Development.key(),
+                            ) {
+                                Ok(last) => Some(suggestion::for_review(last)),
+                                Err(err) => {
+                                    self.status = Some(projects::db_error_message(&err));
+                                    return Action::None;
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let index = if self.deps.codex {
                         suggestion
                             .as_ref()
@@ -6701,45 +6717,51 @@ pub(crate) mod tests {
                 StageType::Development,
                 Some("4"),
                 true,
-                Some((Engine::Codex, "scored")),
+                Some((Engine::Codex, Some("scored"))),
                 1,
             ),
             (
                 StageType::Development,
                 Some("7"),
                 true,
-                Some((Engine::Claude, "scored")),
+                Some((Engine::Claude, Some("scored"))),
                 0,
             ),
             (
                 StageType::Development,
                 Some("4"),
                 false,
-                Some((Engine::Codex, "scored")),
+                Some((Engine::Codex, Some("scored"))),
                 0,
             ),
             (
                 StageType::Development,
                 Some("11"),
                 true,
-                Some((Engine::Claude, "invalid")),
+                Some((Engine::Claude, Some("invalid"))),
                 0,
             ),
             (
                 StageType::Development,
                 Some(""),
                 true,
-                Some((Engine::Claude, "missing")),
+                Some((Engine::Claude, Some("missing"))),
                 0,
             ),
             (
                 StageType::Development,
                 None,
                 true,
-                Some((Engine::Claude, "no_plan")),
+                Some((Engine::Claude, Some("no_plan"))),
                 0,
             ),
-            (StageType::Review, Some("4"), true, None, 0),
+            (
+                StageType::Review,
+                Some("4"),
+                true,
+                Some((Engine::Claude, None)),
+                0,
+            ),
             (StageType::TechLeader, Some("4"), true, None, 0),
             (StageType::PoDiscussion, Some("4"), true, None, 0),
         ] {
@@ -6770,15 +6792,15 @@ pub(crate) mod tests {
             assert_eq!(
                 suggestion
                     .as_ref()
-                    .map(|s| (s.engine, s.assessment.status_and_score().0)),
+                    .map(|s| (s.engine, s.complexity_columns().0)),
                 expected
             );
             if let Some(Suggestion {
-                assessment:
-                    Assessment::Scored {
+                reason:
+                    suggestion::Reason::Complexity(Assessment::Scored {
                         score,
                         justification,
-                    },
+                    }),
                 ..
             }) = suggestion
             {
@@ -6786,6 +6808,106 @@ pub(crate) mod tests {
                 assert_eq!(justification, "três arquivos");
             }
         }
+    }
+
+    fn insert_review_test_dev(f: &Fixture, engine: Engine, session: &str) -> Agent {
+        f.app
+            .db
+            .insert_agent(
+                Owner::Ticket(f.tnode_id("NS-1")),
+                Stage::Development.key(),
+                engine.key(),
+                session,
+                "Dev",
+                "NS-1",
+                None,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn review_suggests_the_opposite_of_the_latest_dev() {
+        use Engine::{Claude, Codex};
+
+        for (devs, codex, engine, reason, index) in [
+            (&[][..], true, Claude, suggestion::Reason::NoDev, 0),
+            (
+                &[(Claude, false)][..],
+                true,
+                Codex,
+                suggestion::Reason::OppositeOfDev(Claude),
+                1,
+            ),
+            (
+                &[(Codex, false)][..],
+                true,
+                Claude,
+                suggestion::Reason::OppositeOfDev(Codex),
+                0,
+            ),
+            (
+                &[(Claude, false), (Codex, true)][..],
+                true,
+                Claude,
+                suggestion::Reason::OppositeOfDev(Codex),
+                0,
+            ),
+            (
+                &[(Claude, false)][..],
+                false,
+                Codex,
+                suggestion::Reason::OppositeOfDev(Claude),
+                0,
+            ),
+        ] {
+            let (mut f, _) = with_agents();
+            for (i, &(dev, stopped)) in devs.iter().enumerate() {
+                let agent = insert_review_test_dev(&f, dev, &format!("dev-{i}"));
+                if stopped {
+                    f.app.db.stop_agent(agent.id).unwrap();
+                }
+            }
+            f.app.deps.codex = codex;
+            f.g(&mut FakeLauncher::new(false));
+            f.choose_type_for_agent(StageType::Review);
+            assert_eq!(f.engine_step().1, index);
+            assert!(
+                matches!(
+                    f.app.dialog,
+                    Some(Dialog::ChooseEngine { suggestion: Some(ref suggestion), .. })
+                        if *suggestion == Suggestion { engine, reason }
+                ),
+                "{:?}",
+                f.app.dialog
+            );
+        }
+    }
+
+    #[test]
+    fn a_failing_read_of_the_latest_dev_stops_on_the_bar() {
+        let (mut f, _) = with_agents();
+        f.g(&mut FakeLauncher::new(false));
+        let owner = Owner::Ticket(f.tnode_id("NS-1"));
+        // Keep the sibling query working while the engine lookup fails.
+        f.app
+            .db
+            .connection()
+            .execute_batch(
+                "CREATE TEMP VIEW agents AS SELECT ticket_id, epic_id, stage, id FROM main.agents",
+            )
+            .unwrap();
+        assert!(
+            !f.app
+                .db
+                .has_agent_of_stage(owner, Stage::Review.key())
+                .unwrap()
+        );
+        f.choose_type_for_agent(StageType::Review);
+        assert!(f.app.dialog.is_none(), "{:?}", f.app.dialog);
+        assert!(
+            f.status()
+                .is_some_and(|status| status.starts_with("Erro no banco do nick"))
+        );
     }
 
     #[test]
@@ -6819,14 +6941,73 @@ pub(crate) mod tests {
             assert_eq!(agents[0].complexity_score, Some(4));
             assert_eq!(agents[0].complexity_status.as_deref(), Some("scored"));
         }
-        let (mut f, project) = with_agents();
-        write_complexity_plan(&project, "4");
-        f.open_kind(StageType::Review, &mut FakeLauncher::new(false));
-        let agents = f.app.db.list_active_agents().unwrap();
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].suggested_engine, None);
-        assert_eq!(agents[0].complexity_score, None);
-        assert_eq!(agents[0].complexity_status, None);
+        for (kind, suggested) in [
+            (StageType::Review, Some(Engine::Claude)),
+            (StageType::TechLeader, None),
+        ] {
+            let (mut f, project) = with_agents();
+            write_complexity_plan(&project, "4");
+            f.open_kind(kind, &mut FakeLauncher::new(false));
+            let agents = f.app.db.list_active_agents().unwrap();
+            assert_eq!(agents.len(), 1);
+            assert_eq!(agents[0].suggested_engine, suggested);
+            assert_eq!(agents[0].complexity_score, None);
+            assert_eq!(agents[0].complexity_status, None);
+        }
+    }
+
+    #[test]
+    fn opening_and_linking_review_records_suggested_and_chosen_engines() {
+        for (dev, chosen, linked_age) in [
+            (Engine::Claude, Engine::Claude, None),
+            (Engine::Claude, Engine::Codex, None),
+            (Engine::Claude, Engine::Claude, Some(119)),
+            (Engine::Claude, Engine::Claude, Some(120)),
+            (Engine::Codex, Engine::Claude, Some(120)),
+        ] {
+            let (mut f, _) = with_agents();
+            let previous = insert_review_test_dev(&f, dev, "previous-dev");
+            f.app.deps.codex = true;
+            let mut launcher = FakeLauncher::new(false);
+            if let Some(age) = linked_age {
+                launcher.link = ready(LINK_ID, age);
+                f.g(&mut launcher);
+                f.choose_type_for_agent(StageType::Review);
+                if dev == Engine::Claude {
+                    f.key(KeyCode::Up);
+                }
+                f.key(KeyCode::Enter);
+                f.key(KeyCode::Down);
+                f.key(KeyCode::Enter);
+                let action = f.paste_link(LINK_ID);
+                f.run_link(action, &mut launcher);
+                if age < LINK_RECENT_SECS {
+                    let action = f.ch('s');
+                    f.run_linked(action, &mut launcher);
+                }
+            } else {
+                f.open_kind_with(StageType::Review, chosen, &mut launcher);
+            }
+
+            let review = f
+                .app
+                .db
+                .list_active_agents()
+                .unwrap()
+                .into_iter()
+                .find(|agent| agent.id != previous.id)
+                .expect("review persisted");
+            assert_eq!(review.stage, Stage::Review.key());
+            assert_eq!(review.engine(), chosen);
+            let expected = if dev == Engine::Claude {
+                Engine::Codex
+            } else {
+                Engine::Claude
+            };
+            assert_eq!(review.suggested_engine, Some(expected));
+            assert_eq!(review.complexity_score, None);
+            assert_eq!(review.complexity_status, None);
+        }
     }
 
     /// The type each stage of the NS-33/NS-34 tests opens with now: PO by its discussion (one
@@ -14295,8 +14476,14 @@ pub(crate) mod tests {
             assert_eq!(
                 f.app.dialog,
                 Some(Dialog::StageForm {
-                    suggestion: (kind == StageType::Development)
-                        .then(|| complexity::suggest(Assessment::NoPlan)),
+                    suggestion: match kind {
+                        StageType::Development => Some(complexity::suggest(Assessment::NoPlan)),
+                        StageType::Review => Some(Suggestion {
+                            engine: Engine::Claude,
+                            reason: suggestion::Reason::NoDev,
+                        }),
+                        _ => None,
+                    },
                     plan_missing: plan_missing(&p, kind, &values),
                     values,
                     project: p.clone(),

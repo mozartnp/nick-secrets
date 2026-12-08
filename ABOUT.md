@@ -9271,7 +9271,8 @@ plano está em `.nick/docs/NS-70/plan.md`. Cada agente tem um **motor**, `Claude
 escolhido ao abri-lo e gravado no banco. O Claude continua o padrão e continua obrigatório. O Codex
 é opcional. **Fora do escopo:** retomar, vincular sessão e liberar ou prender a jail de um agente
 Codex (NS-85). A sugestão automática para Desenvolvimento entrou no NS-71 (ver
-"Rust no projeto: nota de complexidade e sugestão de motor (NS-71)").
+"Rust no projeto: nota de complexidade e sugestão de motor (NS-71)"). A sugestão para Review
+entrou no NS-72.
 
 ### As decisões
 
@@ -9532,7 +9533,8 @@ continua sujeita à verificação do NS-70.
 `complexity_status` para calibrar a escala e o limite. O mesmo INSERT grava esses
 dados e a escolha (coluna `engine`, com o DEFAULT Claude para vínculo). O status é
 `scored`, `missing`, `invalid` ou `no_plan`, com nota apenas para `scored`.
-Agentes anteriores e de outros tipos têm as três colunas novas `NULL`.
+Agentes anteriores e agentes de PO e Tech Leader têm as três colunas novas `NULL`.
+Desde o NS-72, Review grava `suggested_engine` e deixa as colunas de complexidade `NULL`.
 A justificativa fica no plano. A sugestão acompanha o formulário e a confirmação
 de vínculo mesmo quando a escolha é diferente, o que permite comparar as duas
 sem guardar o texto do plano.
@@ -9540,3 +9542,37 @@ sem guardar o texto do plano.
 **D6.** A seção de complexidade tem o mesmo texto com qualquer combinação de flags.
 Ela ensina a escala e os pesos sem citar os motores ou o limite. As instruções
 de metodologia fora da seção continuam seguindo `TDD_ENABLED`.
+
+## Rust no projeto: Review sugere o motor oposto ao do Dev (NS-72)
+
+No passo Motor, Review sugere o motor oposto ao do último agente de Desenvolvimento
+do ticket. Sem agente de Dev no ticket, sugere Claude. O analista decidiu fazer
+o NS-72 sobre o merge do NS-71 na `main` para reaproveitar o fluxo de sugestão
+e a coluna `suggested_engine` da migração 13.
+
+- **D1.** O módulo `suggestion` guarda o motor sugerido e seu motivo: complexidade,
+  motor do último Dev ou ausência de Dev. A regra de complexidade continua em
+  `complexity::suggest`. A regra do motor oposto fica em `suggestion::for_review`.
+- **D2.** `Db::last_engine_of_stage` busca pelo dono e pela etapa e usa o maior
+  `id` porque dois agentes podem ter o mesmo `opened_at`. Dev ativo, parado,
+  arquivado ou vinculado conta. Um Dev apagado sai da consulta.
+- **D3.** O app calcula a sugestão ao confirmar o tipo. Uma falha na consulta
+  aparece na barra e interrompe a abertura do passo Motor.
+- **D4.** O diálogo mostra o motivo, marca a opção sugerida e informa que a
+  decisão é do operador. Quando sugere Codex e ele está ausente no PATH,
+  pré-seleciona Claude e mostra o aviso do NS-71.
+- **D5.** Sessões novas e vinculadas registram a sugestão e a escolha no mesmo
+  INSERT. As duas colunas de complexidade ficam `NULL`. O motivo fica no diálogo.
+  A gravação reaproveita a migração 13.
+- **D6.** O operador pode trocar a seleção com ↑/↓. O fluxo continua na ordem
+  Tipo → Motor → Sessão → formulário. Esc fecha o passo Motor. O aviso de agente
+  da mesma etapa e a verificação de Codex no PATH continuam valendo. A abertura
+  usa o launcher, o argv e o prompt existentes do Review.
+
+O usuário autorizou ajustar também `a_new_session_opens_the_form_of_before`, além dos
+dois testes antigos previstos no plano. A comparação integral continua e, no caso
+de Review sem Dev, espera a sugestão Claude com o motivo de ausência de Dev.
+
+Um Review sugerido em Claude após um Dev em Codex pode consumir a cota do Claude.
+Um Dev feito fora do nick, sem vínculo registrado no ticket, cai na sugestão
+Claude quando o ticket não tem outro Dev registrado.

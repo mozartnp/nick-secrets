@@ -31,6 +31,7 @@ pub mod paths;
 pub mod projects;
 pub mod prompt;
 pub mod stages;
+pub mod suggestion;
 pub mod terminal;
 pub mod tickets;
 pub mod tree;

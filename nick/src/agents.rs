@@ -105,6 +105,11 @@ impl Engine {
     pub fn from_key(key: &str) -> Option<Engine> {
         Engine::ALL.into_iter().find(|engine| engine.key() == key)
     }
+
+    /// Reads an agent's stored engine, defaulting to Claude for an unknown key.
+    pub(crate) fn from_stored(key: &str) -> Engine {
+        Self::from_key(key).unwrap_or(Self::Claude)
+    }
 }
 
 /// The state of an agent: the only source of the values of `agents.state` (the column has no
@@ -246,7 +251,7 @@ pub fn open(
     session_id: &str,
     name: &str,
     opened_key: &str,
-    suggestion: Option<&crate::complexity::Suggestion>,
+    suggestion: Option<&crate::suggestion::Suggestion>,
 ) -> Result<OpenAgent, String> {
     if matches!(owner, Owner::Epic(_)) && !EPIC_STAGES.contains(&stage) {
         return Err(EPIC_STAGE_MESSAGE.into());
@@ -358,7 +363,7 @@ pub fn link(
     latest: &str,
     name: &str,
     opened_key: &str,
-    suggestion: Option<&crate::complexity::Suggestion>,
+    suggestion: Option<&crate::suggestion::Suggestion>,
 ) -> Result<OpenAgent, String> {
     let resume = (latest != session).then_some(latest);
     link_with(

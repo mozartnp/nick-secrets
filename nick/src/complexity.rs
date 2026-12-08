@@ -1,7 +1,9 @@
 //! The Tech Leader plan's complexity section and its development engine suggestion (NS-71).
-//! This module parses plan bytes, chooses the suggested engine and formats the explanation.
+//! This module parses plan bytes and chooses the development engine. The explanation lives in
+//! the `suggestion` module.
 
 use crate::agents::Engine;
+use crate::suggestion::{Reason, Suggestion};
 
 /// The single threshold for suggesting Codex, including the upper bound.
 pub const CODEX_MAX_SCORE: u8 = 6;
@@ -125,47 +127,16 @@ fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
     (length >= 3).then(|| (marker, length, &line[length..]))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Suggestion {
-    pub engine: Engine,
-    pub assessment: Assessment,
-}
-
-impl Assessment {
-    pub(crate) fn status_and_score(&self) -> (&'static str, Option<u8>) {
-        match self {
-            Self::Scored { score, .. } => ("scored", Some(*score)),
-            Self::Missing => ("missing", None),
-            Self::Invalid => ("invalid", None),
-            Self::NoPlan => ("no_plan", None),
-        }
-    }
-}
-
 /// Chooses the suggested engine for the plan assessment.
 pub fn suggest(assessment: Assessment) -> Suggestion {
     let engine = match assessment {
         Assessment::Scored { score, .. } if score <= CODEX_MAX_SCORE => Engine::Codex,
         _ => Engine::Claude,
     };
-    Suggestion { engine, assessment }
-}
-
-/// Formats the suggestion with the score and justification or the fallback reason.
-pub fn line(suggestion: &Suggestion) -> String {
-    let engine = suggestion.engine.label();
-    let reason = match &suggestion.assessment {
-        Assessment::Scored {
-            score,
-            justification,
-        } => {
-            return format!("Sugestão: {engine}, nota {score} — {justification}");
-        }
-        Assessment::Missing => "sem bloco de complexidade",
-        Assessment::Invalid => "bloco inválido",
-        Assessment::NoPlan => "plano não encontrado",
-    };
-    format!("Sugestão: {engine} — {reason}")
+    Suggestion {
+        engine,
+        reason: Reason::Complexity(assessment),
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +240,7 @@ mod tests {
 mod suggestion_tests {
     use super::*;
     use crate::agents::Engine;
+    use crate::suggestion::line;
 
     #[test]
     fn suggests_by_score_and_explains_fallbacks() {

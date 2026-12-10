@@ -256,6 +256,15 @@ pub enum SessionSwap {
     Taken,
 }
 
+/// Result of associating an indexed Codex conversation with an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexSessionSet {
+    Set,
+    AlreadySet,
+    Taken,
+    Gone,
+}
+
 /// An agent of a ticket or of an epic, as stored (migrations 3, 6, 7 and 8). `stage` and `state` are
 /// the raw keys of the columns (agents.rs: `Stage`, `AgentState`; the state is only written from
 /// the enum).
@@ -285,6 +294,8 @@ pub struct Agent {
     pub complexity_score: Option<u8>,
     /// Migration 13 (NS-71): the stored assessment key, absent for agents without a suggestion.
     pub complexity_status: Option<String>,
+    /// The effective jail of the last Codex run (migration 14, NS-85).
+    pub last_jail: Option<bool>,
 }
 
 impl Agent {
@@ -307,7 +318,7 @@ impl Agent {
 /// The columns of an agent, in the order of `agent_from_row`.
 const AGENT_COLUMNS: &str = "id, ticket_id, epic_id, stage, session_id, name, opened_at, state, \
                              opened_key, resume_session_id, engine, suggested_engine, \
-                             complexity_score, complexity_status";
+                             complexity_score, complexity_status, last_jail";
 
 fn suggestion_columns(
     suggestion: Option<&Suggestion>,
@@ -351,6 +362,7 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
             .and_then(Engine::from_key),
         complexity_score: row.get(12)?,
         complexity_status: row.get(13)?,
+        last_jail: row.get(14)?,
     })
 }
 
@@ -947,22 +959,18 @@ impl Db {
         )
     }
 
-    /// Stores an agent of `owner` linked to a session of claude opened out of the nick (NS-62),
-    /// `active`, like `insert_agent` plus the `resume_session_id`; its engine is always `claude`
-    /// (the DEFAULT of the migration 12: only claude has sessions to link, NS-70)
-    /// (`resume_session_id`: the last session of its chain, NS-50, only when it differs from
-    /// `session_id`). The check "no agent has either session" is inside the same INSERT (`INSERT
-    /// ... SELECT ... WHERE NOT EXISTS`, one statement, atomic in SQLite): the UNIQUE of
-    /// `session_id` and the unique index of `resume_session_id` don't cross each other, and
-    /// another nick may link the same session between the check of the field and this write.
-    /// `None` when some agent, of any project and state, has `session_id` or the last session as
-    /// its `session_id` or `resume_session_id`: nothing is written. It never updates a row, so no
-    /// agent ever gets its session swapped. An epic agent of Dev or Review fails with the CHECK.
+    /// Stores an active agent linked to an external conversation (NS-62, NS-85).
+    /// Codex resumes by the pasted ID. Claude records the last session of its chain only when
+    /// different from the original ID. The INSERT checks both columns atomically because their
+    /// unique indexes do not cross each other. An existing owner of either session yields None
+    /// and writes nothing. The INSERT never updates an existing row. An epic agent of Dev or
+    /// Review fails the CHECK.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_linked_agent(
         &self,
         owner: Owner,
         stage: &str,
+        engine: Engine,
         session_id: &str,
         resume_session_id: Option<&str>,
         name: &str,
@@ -971,14 +979,18 @@ impl Db {
     ) -> rusqlite::Result<Option<Agent>> {
         let (suggested_engine, score, status) = suggestion_columns(suggestion);
         let (ticket_id, epic_id) = owner.columns();
+        let resume_session_id = match engine {
+            Engine::Claude => resume_session_id,
+            Engine::Codex => Some(session_id),
+        };
         let latest = resume_session_id.unwrap_or(session_id);
         self.conn
             .query_row(
                 &format!(
                     "INSERT INTO agents \
                      (ticket_id, epic_id, stage, session_id, resume_session_id, name, opened_at, \
-                      state, opened_key, suggested_engine, complexity_score, complexity_status) \
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?7, ?8, ?10, ?11, ?12 \
+                      state, opened_key, suggested_engine, complexity_score, complexity_status, engine) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?7, ?8, ?10, ?11, ?12, ?13 \
                      WHERE NOT EXISTS (SELECT 1 FROM agents \
                                        WHERE session_id IN (?4, ?9) \
                                           OR resume_session_id IN (?4, ?9)) \
@@ -993,7 +1005,7 @@ impl Db {
                     name,
                     AgentState::Active.key(),
                     opened_key,
-                    latest, suggested_engine, score, status
+                    latest, suggested_engine, score, status, engine.key()
                 ],
                 agent_from_row,
             )
@@ -1014,6 +1026,39 @@ impl Db {
                 agent_from_row,
             )
             .optional()
+    }
+
+    /// Assign a discovered session once. Check the other agents' original IDs in the same
+    /// statement, since the two unique indexes protect different columns.
+    pub fn set_codex_session(&self, id: i64, session: &str) -> rusqlite::Result<CodexSessionSet> {
+        let updated = self.conn.execute(
+            "UPDATE agents SET resume_session_id = ?2
+             WHERE id = ?1 AND engine = 'codex' AND resume_session_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM agents WHERE id != ?1 AND session_id = ?2)",
+            params![id, session],
+        );
+        match updated {
+            Ok(1) => Ok(CodexSessionSet::Set),
+            Ok(_) => Ok(match self.get_agent(id)? {
+                None => CodexSessionSet::Gone,
+                Some(agent)
+                    if agent.engine() != Engine::Codex || agent.resume_session_id.is_some() =>
+                {
+                    CodexSessionSet::AlreadySet
+                }
+                Some(_) => CodexSessionSet::Taken,
+            }),
+            Err(error) if is_unique_violation(&error) => Ok(CodexSessionSet::Taken),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_last_jail(&self, id: i64, jail: bool) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE agents SET last_jail = ?2 WHERE id = ?1 AND engine = 'codex'",
+            params![id, jail],
+        )?;
+        Ok(())
     }
 
     /// Marks the agent as `stopped` (only the state changes; the `end_agent` of before the
@@ -1376,7 +1421,7 @@ mod tests {
     use super::migrations::{
         MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7,
         MIGRATION_8, MIGRATION_9, MIGRATION_10, MIGRATION_11, MIGRATION_12, MIGRATION_13,
-        MIGRATIONS,
+        MIGRATION_14, MIGRATIONS,
     };
     use super::*;
 
@@ -1414,7 +1459,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 13);
+        assert_eq!(user_version(db.connection()), 14);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1449,7 +1494,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 13);
+        assert_eq!(user_version(db.connection()), 14);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1487,7 +1532,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 14;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 15;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1496,7 +1541,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 14, mais nova que a deste nick (13). \
+                "Erro: o banco {} está na versão 15, mais nova que a deste nick (14). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1685,7 +1730,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            13,
+            14,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -1939,18 +1984,27 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
     }
 
     #[test]
+    fn migration_14_is_pinned() {
+        assert_eq!(MIGRATIONS[13], MIGRATION_14);
+        assert_eq!(MIGRATION_14, "\
+ALTER TABLE agents ADD COLUMN last_jail INTEGER
+    CHECK (last_jail IS NULL OR last_jail IN (0, 1));  -- NS-85: the jail of the last run of a Codex agent
+");
+    }
+
+    #[test]
     fn a_database_one_version_newer_is_refused_too() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 14;")
+            .execute_batch("PRAGMA user_version = 15;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 14, mais nova que a deste nick (13). \
+                "Erro: o banco {} está na versão 15, mais nova que a deste nick (14). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2630,6 +2684,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
             .insert_linked_agent(
                 Owner::Ticket(ticket),
                 "development",
+                Engine::Claude,
                 "l-1",
                 None,
                 "p · Dev · NS-1",
@@ -2650,6 +2705,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
             .insert_linked_agent(
                 Owner::Ticket(ticket),
                 "po",
+                Engine::Claude,
                 "l-2",
                 Some("l-3"),
                 "p · PO · NS-1",
@@ -2712,6 +2768,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
                 .insert_linked_agent(
                     Owner::Ticket(ticket),
                     "po",
+                    Engine::Claude,
                     session,
                     latest,
                     "p · PO · NS-1",
@@ -2731,6 +2788,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
             db.insert_linked_agent(
                 Owner::Ticket(ticket),
                 "po",
+                Engine::Claude,
                 "x-1",
                 Some("x-2"),
                 "n",
@@ -2752,6 +2810,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
             db.insert_linked_agent(
                 Owner::Epic(epic.id),
                 "development",
+                Engine::Claude,
                 "l-1",
                 None,
                 "n",
@@ -2765,6 +2824,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
             db.insert_linked_agent(
                 Owner::Epic(epic.id),
                 "tech_leader",
+                Engine::Claude,
                 "l-1",
                 None,
                 "n",
@@ -4698,6 +4758,7 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
         for id in ids {
             let agent = db.get_agent(id).unwrap().unwrap();
             assert_eq!(agent.resume_session_id, None);
+            assert_eq!(agent.last_jail, None);
             assert_eq!(agent.effective_session(), agent.session_id);
         }
     }
@@ -6183,6 +6244,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
                 .insert_linked_agent(
                     owner,
                     "development",
+                    Engine::Claude,
                     &format!("linked-{status}"),
                     None,
                     "n",
@@ -6204,7 +6266,16 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
             .insert_agent(owner, "po", "claude", "po", "n", "NS-1", None)
             .unwrap();
         let linked = db
-            .insert_linked_agent(owner, "po", "linked-po", None, "n", "NS-1", None)
+            .insert_linked_agent(
+                owner,
+                "po",
+                Engine::Claude,
+                "linked-po",
+                None,
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap()
             .unwrap();
         for agent in [new, linked] {
@@ -6215,6 +6286,123 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
     }
 
     #[test]
+    fn a_codex_link_claims_both_session_columns_and_preserves_existing_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, _, ticket) = with_ticket(&tmp);
+        let owner = Owner::Ticket(ticket);
+        db.insert_agent(owner, "po", "claude", "owned", "n", "NS-1", None)
+            .unwrap();
+        let link = |id| {
+            db.insert_linked_agent(owner, "po", Engine::Codex, id, None, "n", "NS-1", None)
+                .unwrap()
+        };
+        assert_eq!(link("owned"), None);
+        let agent = link("codex-session").unwrap();
+        assert_eq!(agent.engine(), Engine::Codex);
+        assert_eq!(agent.session_id, "codex-session");
+        assert_eq!(agent.resume_session_id.as_deref(), Some("codex-session"));
+        assert_eq!(agent.last_jail, None);
+        let discovered = db
+            .insert_agent(owner, "po", "codex", "marker", "n", "NS-1", None)
+            .unwrap();
+        assert_eq!(
+            db.set_codex_session(discovered.id, "indexed").unwrap(),
+            CodexSessionSet::Set
+        );
+        assert_eq!(link("indexed"), None);
+        assert_eq!(
+            db.agent_with_session("indexed").unwrap().unwrap().id,
+            discovered.id
+        );
+    }
+
+    #[test]
+    fn only_codex_agents_store_the_jail_and_a_discovered_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, _, ticket) = with_ticket(&tmp);
+        let insert = |engine, id| {
+            db.insert_agent(
+                Owner::Ticket(ticket),
+                "development",
+                engine,
+                id,
+                "n",
+                "NS-1",
+                None,
+            )
+            .unwrap()
+        };
+        let codex = insert("codex", "nick-1");
+        let other = insert("codex", "nick-2");
+        let claude = insert("claude", "owned");
+        assert_eq!(
+            db.set_codex_session(codex.id, "owned").unwrap(),
+            CodexSessionSet::Taken
+        );
+        assert_eq!(
+            db.set_codex_session(codex.id, "session").unwrap(),
+            CodexSessionSet::Set
+        );
+        assert_eq!(
+            db.set_codex_session(codex.id, "another").unwrap(),
+            CodexSessionSet::AlreadySet
+        );
+        assert_eq!(
+            db.set_codex_session(other.id, "session").unwrap(),
+            CodexSessionSet::Taken
+        );
+        assert_eq!(
+            db.set_codex_session(claude.id, "another").unwrap(),
+            CodexSessionSet::AlreadySet
+        );
+        assert_eq!(
+            db.set_codex_session(0, "another").unwrap(),
+            CodexSessionSet::Gone
+        );
+        assert_eq!(
+            db.get_agent(codex.id).unwrap().unwrap().effective_session(),
+            "session"
+        );
+        assert_eq!(
+            db.get_agent(other.id).unwrap().unwrap().resume_session_id,
+            None
+        );
+        for jail in [true, false] {
+            db.set_last_jail(codex.id, jail).unwrap();
+            assert_eq!(
+                db.get_agent(codex.id).unwrap().unwrap().last_jail,
+                Some(jail)
+            );
+            db.set_last_jail(claude.id, jail).unwrap();
+            assert_eq!(db.get_agent(claude.id).unwrap().unwrap(), claude);
+        }
+    }
+
+    #[test]
+    fn migration_14_keeps_the_jail_unknown_for_existing_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nick.db");
+        populated_v10(&path);
+        Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(user_version(db.connection()), 14);
+        let unknown: i64 = db
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM agents WHERE last_jail IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unknown, 6);
+        assert!(
+            db.connection()
+                .execute("UPDATE agents SET last_jail = 2", [])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn migration_13_preserves_agents_and_checks_suggestion_columns() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nick.db");
@@ -6222,7 +6410,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 13);
+        assert_eq!(user_version(conn), 14);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL
@@ -6331,9 +6519,18 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
             .unwrap();
         assert_eq!(last(owner), Some(Engine::Claude));
 
-        db.insert_linked_agent(other, stage, "linked", None, "n", "NS-2", None)
-            .unwrap()
-            .unwrap();
+        db.insert_linked_agent(
+            other,
+            stage,
+            Engine::Claude,
+            "linked",
+            None,
+            "n",
+            "NS-2",
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(last(other), Some(Engine::Claude));
     }
 
@@ -6357,7 +6554,16 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
                 .is_err()
         );
         let linked = db
-            .insert_linked_agent(Owner::Ticket(t), "po", "s-4", None, "n", "NS-1", None)
+            .insert_linked_agent(
+                Owner::Ticket(t),
+                "po",
+                Engine::Claude,
+                "s-4",
+                None,
+                "n",
+                "NS-1",
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(linked.engine, "claude");

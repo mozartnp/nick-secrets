@@ -5,7 +5,9 @@
 # fake claude beside it. With --version as its only argument it prints
 # "codex-cli ${FAKE_CODEX_VERSION:-0.174.0}" (the output of the real one) and exits with 0, writing
 # nothing else. Otherwise it writes its own argv (one argument per line) to $FAKE_CODEX_LOG and
-# appends "codex" to $FAKE_ORDER_LOG (each only if set). Then, by $FAKE_CODEX_MODE:
+# appends "codex" to $FAKE_ORDER_LOG (each only if set). A resume prints RESUMED <id> and
+# MESSAGE when the optional prompt is present. The tests populate the SQLite index themselves.
+# Then, by $FAKE_CODEX_MODE:
 #   (empty)  prints the marker OK-CODEX in red (\e[31mOK-CODEX\e[0m) and exits with 0;
 #   sleep    prints READY and waits until it is ended;
 #   exit     prints BYE and exits with $FAKE_CODEX_EXIT (default 0).
@@ -20,6 +22,21 @@ if [ -n "${FAKE_CODEX_LOG:-}" ]; then
 fi
 if [ -n "${FAKE_ORDER_LOG:-}" ]; then
   echo "codex" >> "$FAKE_ORDER_LOG"
+fi
+
+if [ "${1:-}" = "resume" ]; then
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    shift
+  done
+  if [ "$#" -lt 2 ]; then
+    echo "fake codex: resume requires -- followed by a session ID" >&2
+    exit 2
+  fi
+  printf 'RESUMED %s\n' "$2"
+  if [ "$#" -gt 2 ]; then
+    echo "MESSAGE"
+  fi
 fi
 
 case "${FAKE_CODEX_MODE:-}" in

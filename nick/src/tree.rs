@@ -570,6 +570,7 @@ mod tests {
             suggested_engine: None,
             complexity_score: None,
             complexity_status: None,
+            last_jail: None,
         }
     }
 

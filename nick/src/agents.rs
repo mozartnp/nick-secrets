@@ -1,5 +1,5 @@
 //! The rules of the agents of a ticket, with no screen (in the mold of tickets.rs): the stages,
-//! the name given to `claude --name`, opening and ending the record of an agent, the lock that
+//! naming, opening, linking and ending the record of an agent, the lock that
 //! proves its nick is alive, and the cleanup when the nick opens (ABOUT.md, "Rust no projeto:
 //! agentes na casca `nick` (NS-33)").
 //!
@@ -227,12 +227,6 @@ pub struct OpenAgent {
     lock_path: PathBuf,
 }
 
-/// The refusal of resuming, linking, or releasing from (or jailing in) the jail a Codex agent
-/// (NS-70): each of them opens codex by a resume, which comes in the NS-85. One text, for the
-/// app (the first barrier) and the launcher (the second).
-pub const CODEX_RESUME_MESSAGE: &str = "Retomar, vincular ou liberar e prender a jail de um agente \
-     Codex ainda não é possível: isso vem no NS-85.";
-
 /// The refusal of opening an agent of another stage in an epic (NS-40).
 pub const EPIC_STAGE_MESSAGE: &str = "O épico só tem agentes de PO e de Tech Leader.";
 
@@ -337,28 +331,52 @@ fn held_message(agents_dir: &Path, session_id: &str) -> String {
 /// The refusal of linking a session that already belongs to an agent (NS-62), named when its
 /// row could be read (`Agent::name` already has the project: `<project> · <Stage> · <ID>`).
 pub fn owned_message(session: &str, owner: Option<&Agent>) -> String {
-    let whose = match owner {
-        Some(agent) => format!("ao agente {}", agent.name),
-        None => "a um agente".to_string(),
-    };
+    let whose = session_owner(owner);
     format!("A sessão {session} já pertence {whose}. O vínculo nunca troca a sessão de um agente.")
 }
 
-/// Opens the record of an agent of `owner` linked to the session `session` of a claude opened
+fn session_owner(owner: Option<&Agent>) -> String {
+    match owner {
+        Some(agent) => format!("ao agente {}", agent.name),
+        None => "a um agente".to_string(),
+    }
+}
+
+pub fn codex_session_taken(agent: &Agent, session: &str, owner: Option<&Agent>) -> String {
+    use crate::paths::printable;
+    let name = printable(&agent.name);
+    let session = printable(session);
+    let whose = printable(&session_owner(owner));
+    format!(
+        "A sessão {session} do codex já pertence {whose}. O agente {name} não pode ser retomado pelo nick. \
+         A conversa continua no codex e pode ser aberta à mão com codex resume."
+    )
+}
+
+/// Explain why a Codex agent cannot yet be resumed by the nick.
+pub fn codex_session_missing(agent: &Agent, reason: &str) -> String {
+    let name = crate::paths::printable(&agent.name);
+    format!(
+        "Não achei a sessão do codex do agente {name}: {reason}. Ele não pode ser retomado pelo nick. \
+         A conversa continua no codex e pode ser aberta à mão com codex resume."
+    )
+}
+
+/// Opens the record of an agent of `owner` linked to the session `session` of an engine opened
 /// out of the nick (NS-62), in the mold of `open`: an epic only has agents of
 /// `stages::EPIC_STAGES` (refused before the lock); the lock is the one of `session` (the
 /// `session_id`, fixed: NS-50) and is taken before the insert; the row is inserted only when no
 /// agent, of any project and state, has `session` or `latest` (the last session of its chain), as
 /// a `session_id` or a `resume_session_id` (`Db::insert_linked_agent`, one statement), and
-/// `latest` is stored as the session of the resume only when it differs. A collision lets go of
-/// the lock and its file and says which agent has the session; nothing is ever written over an
-/// agent.
+/// Codex stores the pasted ID as the resume session. Claude stores `latest` when it differs.
+/// A collision releases the lock and its file and names the owner. No existing row is updated.
 #[allow(clippy::too_many_arguments)]
 pub fn link(
     db: &Db,
     agents_dir: &Path,
     owner: Owner,
     stage: Stage,
+    engine: Engine,
     session: &str,
     latest: &str,
     name: &str,
@@ -376,6 +394,7 @@ pub fn link(
             db.insert_linked_agent(
                 owner,
                 stage.key(),
+                engine,
                 session,
                 resume,
                 name,
@@ -967,6 +986,7 @@ mod tests {
             &f.dir,
             Owner::Ticket(f.ticket),
             Stage::Development,
+            Engine::Claude,
             session,
             latest,
             "proj · Dev · NS-1",
@@ -991,6 +1011,7 @@ mod tests {
                 f.db.insert_linked_agent(
                     Owner::Ticket(f.ticket),
                     "po",
+                    Engine::Claude,
                     "l-1",
                     None,
                     "n",
@@ -1121,6 +1142,7 @@ mod tests {
             &f.dir,
             Owner::Epic(epic.id),
             Stage::Development,
+            Engine::Claude,
             "l-1",
             "l-1",
             "proj · Dev · E-1",
@@ -1136,6 +1158,7 @@ mod tests {
             &f.dir,
             Owner::Epic(epic.id),
             Stage::TechLeader,
+            Engine::Claude,
             "l-1",
             "l-1",
             "proj · Tech Leader · E-1",
@@ -1646,6 +1669,7 @@ mod tests {
             suggested_engine: None,
             complexity_score: None,
             complexity_status: None,
+            last_jail: None,
         }
     }
 

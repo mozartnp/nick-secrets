@@ -402,6 +402,12 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
     CHECK (complexity_status IS NULL OR complexity_status IN ('scored', 'missing', 'invalid', 'no_plan'));
 ";
 
+/// NS-85: the effective jail of the last run of a Codex agent.
+pub const MIGRATION_14: &str = "\
+ALTER TABLE agents ADD COLUMN last_jail INTEGER
+    CHECK (last_jail IS NULL OR last_jail IN (0, 1));  -- NS-85: the jail of the last run of a Codex agent
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -417,4 +423,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_11,
     MIGRATION_12,
     MIGRATION_13,
+    MIGRATION_14,
 ];

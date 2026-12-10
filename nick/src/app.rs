@@ -266,8 +266,7 @@ pub enum Dialog {
     },
     /// NS-62: after the type `kind` (NS-70: and the `engine`), the session of the agent: `Sessão
     /// nova` (index 0, the default: the form, as before) or `Vincular sessão existente` (index 1:
-    /// the field of the id of a claude opened out of the nick; refused with Codex until the
-    /// NS-85).
+    /// the ID field for a session opened out of the nick).
     ChooseSession {
         suggestion: Option<Suggestion>,
         project: PathBuf,
@@ -277,9 +276,10 @@ pub enum Dialog {
         engine: Engine,
         index: usize,
     },
-    /// NS-62: the id of the session of claude to link (`input`, one line); a refusal stays on the
+    /// NS-62: the id of the session to link (`input`, one line); a refusal stays on the
     /// bar with the field open (the mold of `EditId`).
     LinkSession {
+        engine: Engine,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -288,9 +288,10 @@ pub enum Dialog {
         input: String,
     },
     /// NS-62, D8: the `(s/N)` confirmation of linking `session` (its chain goes to `latest`) whose
-    /// file changed `age` seconds ago, less than `LINK_RECENT_SECS`: it may be open in a claude
+    /// file changed `age` seconds ago, less than `LINK_RECENT_SECS`: it may be open in the engine
     /// out of the nick.
     ConfirmLinkInUse {
+        engine: Engine,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -632,6 +633,7 @@ pub enum Opening<'a> {
     /// NS-62: the stage of the type chosen, the session pasted (the `session_id`, the key of the
     /// lock) and the last session of its chain (`--link-check`), opened by the resume.
     Linked {
+        engine: Engine,
         suggestion: Option<&'a Suggestion>,
         stage: agents::Stage,
         session: &'a str,
@@ -676,9 +678,10 @@ pub enum Action {
         log: PathBuf,
         precheck: Precheck,
     },
-    /// NS-62: check, by the launcher (`--link-check`), the `session` of claude pasted to link
+    /// NS-62: check, by the launcher, the `session` pasted to link
     /// to a new agent of the stage of `kind` for `holder`; the loop calls `check_link`.
     CheckLink {
+        engine: Engine,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -689,6 +692,7 @@ pub enum Action {
     /// NS-62: open the agent linked to `session` (its chain goes to `latest`), confirmed on the
     /// warning of a recent conversation; the loop calls `open_agent` with `Opening::Linked`.
     OpenLinked {
+        engine: Engine,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -717,6 +721,8 @@ pub enum Action {
         id: i64,
         release: bool,
     },
+    /// Discover the session of a live Codex agent before asking to restart it.
+    CheckJailToggle(i64),
     /// Quit, ending every agent (confirmed): the loop terminates every session and calls
     /// `end_all_records`.
     QuitEndingAgents,
@@ -1351,14 +1357,18 @@ impl App {
                 key, project, holder, precheck, kind, engine, suggestion, index,
             ),
             Some(Dialog::LinkSession {
+                engine,
                 suggestion,
                 project,
                 holder,
                 precheck,
                 kind,
                 input,
-            }) => self.key_link_session(key, project, holder, precheck, kind, suggestion, input),
+            }) => self.key_link_session(
+                key, project, holder, precheck, kind, engine, suggestion, input,
+            ),
             Some(Dialog::ConfirmLinkInUse {
+                engine,
                 suggestion,
                 project,
                 holder,
@@ -1371,6 +1381,7 @@ impl App {
                 // Only s/S open; any other key cancels, writing nothing.
                 if is_yes(key) {
                     return Action::OpenLinked {
+                        engine,
                         suggestion,
                         project,
                         holder,
@@ -2224,7 +2235,7 @@ impl App {
             }
             Command::ToggleJail => {
                 if let NodeId::Agent(id) = self.selected {
-                    self.jail_key(id);
+                    return self.jail_key(id);
                 }
             }
             Command::DeleteAgent => {
@@ -2366,11 +2377,6 @@ impl App {
             self.status = Some(unknown_state_message(&agent));
             return Action::None;
         };
-        // NS-70: a Codex agent is resumed only in the NS-85 (`r`, and `l` on a stopped one).
-        if agent.engine() == Engine::Codex {
-            self.status = Some(agents::CODEX_RESUME_MESSAGE.into());
-            return Action::None;
-        }
         if state == AgentState::Archived {
             self.status = Some(format!(
                 "O agente {} está arquivado. Desarquive (o) antes de retomar.",
@@ -2433,20 +2439,38 @@ impl App {
 
     /// `l` on the node of an agent (NS-57): the red `(s/N)` confirmation when `jail_toggle` allows
     /// it; nothing otherwise, not even a status (the help has no `l` then).
-    fn jail_key(&mut self, id: i64) {
+    fn jail_key(&mut self, id: i64) -> Action {
+        if self.jail_toggle(id).is_none() {
+            return Action::None;
+        }
+        if self.agent(id).is_some_and(|running| {
+            let agent = &running.record.agent;
+            agent.engine() == Engine::Codex && agent.resume_session_id.is_none()
+        }) {
+            return Action::CheckJailToggle(id);
+        }
+        self.confirm_jail_toggle(id);
+        Action::None
+    }
+
+    pub fn check_jail_toggle(&mut self, id: i64, launcher: &mut dyn AgentLauncher) {
+        let Some(running) = self.agent(id) else {
+            return;
+        };
+        let agent = running.record.agent.clone();
+        let Some(project) = self.project_row(running.project_id) else {
+            return;
+        };
+        match self.ensure_codex_session(&project.project.path, &agent, launcher) {
+            Ok(_) => self.confirm_jail_toggle(id),
+            Err(message) => self.status = Some(message),
+        }
+    }
+
+    fn confirm_jail_toggle(&mut self, id: i64) {
         let Some(release) = self.jail_toggle(id) else {
             return;
         };
-        // NS-70: releasing or jailing again reopens the agent by the resume, which Codex has
-        // only in the NS-85; refused on the bar, live or stopped.
-        let engine = self
-            .agent(id)
-            .map(|agent| agent.record.agent.engine())
-            .or_else(|| self.agent_record(id).map(Agent::engine));
-        if engine == Some(Engine::Codex) {
-            self.status = Some(agents::CODEX_RESUME_MESSAGE.into());
-            return;
-        }
         let Some(name) = self
             .agent(id)
             .map(|agent| agent.name.clone())
@@ -3051,7 +3075,7 @@ impl App {
         holder: &Holder,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.claude_found() {
+        if !self.program_found(Engine::Claude) {
             return;
         }
         match launcher.check(project) {
@@ -3084,11 +3108,15 @@ impl App {
 
     /// Whether claude was in the PATH when the nick opened (NS-52); when not, the refusal on the
     /// bar, before any call to the launcher (not even `--check`).
-    fn claude_found(&mut self) -> bool {
-        if self.deps.claude {
+    fn program_found(&mut self, engine: Engine) -> bool {
+        let (found, message) = match engine {
+            Engine::Claude => (self.deps.claude, deps::NO_CLAUDE_MESSAGE),
+            Engine::Codex => (self.deps.codex, crate::codex::MISSING_MESSAGE),
+        };
+        if found {
             return true;
         }
-        self.status = Some(deps::NO_CLAUDE_MESSAGE.to_string());
+        self.status = Some(message.to_string());
         false
     }
 
@@ -3106,7 +3134,7 @@ impl App {
         jail: ResumeJail,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.claude_found() {
+        if !self.program_found(agent.engine()) {
             return;
         }
         let precheck = match launcher.check(project) {
@@ -3118,7 +3146,22 @@ impl App {
         {
             row.jail = Some(precheck.jail);
         }
-        match launcher.has_conversation(project, agent.effective_session()) {
+        let discovered;
+        let agent = if agent.engine() == Engine::Codex && agent.resume_session_id.is_none() {
+            match self.ensure_codex_session(project, agent, launcher) {
+                Ok(agent) => {
+                    discovered = agent;
+                    &discovered
+                }
+                Err(message) => {
+                    self.status = Some(message);
+                    return;
+                }
+            }
+        } else {
+            agent
+        };
+        match launcher.has_conversation(project, agent.effective_session(), agent.engine()) {
             Err(message) => self.agent_failed(&message),
             Ok(Some(latest)) => {
                 self.resume_agent(project, agent, &latest, precheck, jail, launcher);
@@ -3139,6 +3182,115 @@ impl App {
         // (review of the NS-39, point 4). A resumed one was read by `start_running`.
         if self.agent(agent.id).is_none() && self.dialog.is_none() {
             self.refresh_tree();
+        }
+    }
+
+    fn ensure_codex_session(
+        &self,
+        project: &Path,
+        agent: &Agent,
+        launcher: &mut dyn AgentLauncher,
+    ) -> Result<Agent, String> {
+        use crate::codex::index::Lookup;
+        use crate::db::CodexSessionSet;
+
+        let reread = || {
+            self.db
+                .get_agent(agent.id)
+                .map_err(|err| projects::db_error_message(&err))?
+                .ok_or_else(|| agents::gone_message(&agent.name))
+        };
+        let current = reread()?;
+        if current.resume_session_id.is_some() {
+            return Ok(current);
+        }
+        let lookup = launcher
+            .codex_session(project, &agent.session_id)
+            .map_err(|error| agents::codex_session_missing(agent, &printable(&error)))?;
+        let reason = match lookup.result {
+            Lookup::Found(session) => {
+                match self
+                    .db
+                    .set_codex_session(agent.id, &session)
+                    .map_err(|err| projects::db_error_message(&err))?
+                {
+                    CodexSessionSet::Set | CodexSessionSet::AlreadySet => return reread(),
+                    CodexSessionSet::Gone => return Err(agents::gone_message(&agent.name)),
+                    CodexSessionSet::Taken => {
+                        let owner = self
+                            .db
+                            .agent_with_session(&session)
+                            .map_err(|err| projects::db_error_message(&err))?;
+                        return Err(agents::codex_session_taken(agent, &session, owner.as_ref()));
+                    }
+                }
+            }
+            Lookup::NoIndex => format!(
+                "o índice do codex ({}) não existe",
+                printable(&lookup.path.display().to_string())
+            ),
+            Lookup::Unreadable(error) => format!(
+                "não consegui ler o índice do codex ({}): o formato pode ter mudado numa versão nova do codex",
+                printable(&error),
+            ),
+            Lookup::NotFound => format!(
+                "nenhuma sessão do índice do codex tem o marcador {} nesta pasta",
+                printable(&crate::codex::marker(&agent.session_id)),
+            ),
+            Lookup::Ambiguous(count) => {
+                format!("{count} sessões do codex têm o marcador do agente")
+            }
+        };
+        Err(agents::codex_session_missing(agent, &reason))
+    }
+
+    /// Discover the session after the PTY stopped so Codex has had time to index its prompt.
+    pub fn record_codex_session(&mut self, id: i64, launcher: &mut dyn AgentLauncher) {
+        let agent = match self.db.get_agent(id) {
+            Ok(Some(agent))
+                if agent.engine() == Engine::Codex && agent.resume_session_id.is_none() =>
+            {
+                agent
+            }
+            Ok(_) => return,
+            Err(err) => {
+                self.append_status(&projects::db_error_message(&err));
+                return;
+            }
+        };
+        let owner_project = match agent.owner {
+            Owner::Ticket(id) => self
+                .db
+                .get_ticket(id)
+                .map(|row| row.map(|ticket| ticket.project_id)),
+            Owner::Epic(id) => self
+                .db
+                .get_epic(id)
+                .map(|row| row.map(|epic| epic.project_id)),
+        };
+        let project_id = match owner_project {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(error) => {
+                self.append_status(&projects::db_error_message(&error));
+                return;
+            }
+        };
+        let Some(project) = self.project_row(project_id) else {
+            return;
+        };
+        if let Err(message) = self.ensure_codex_session(&project.project.path, &agent, launcher) {
+            self.append_status(&message);
+        }
+    }
+
+    fn append_status(&mut self, message: &str) {
+        match &mut self.status {
+            Some(status) => {
+                status.push(' ');
+                status.push_str(message);
+            }
+            None => self.status = Some(message.to_string()),
         }
     }
 
@@ -3217,6 +3369,7 @@ impl App {
             opened_key: opened.as_deref(),
             holder_key: holder_key(&holder),
             jail_off: jail == ResumeJail::Off,
+            last_jail: record.agent.last_jail,
         };
         let id = record.agent.id;
         let name = record.agent.name.clone();
@@ -3228,7 +3381,7 @@ impl App {
         // Review NS-57, P2: the message of the jail it runs in now (the check of this resume),
         // not the one asked: back in a project whose jail is off now, it runs out of it.
         let project_jail = check.jail;
-        self.start_running(
+        let jail_write = self.start_running(
             record,
             name.clone(),
             &holder,
@@ -3264,6 +3417,9 @@ impl App {
             ));
         }
         self.status = Some(message);
+        if let Err(err) = jail_write {
+            self.append_status(&projects::db_error_message(&err));
+        }
     }
 
     /// The keys of the warning of a lost conversation (NS-39): `a` archives (no second
@@ -3487,13 +3643,10 @@ impl App {
                 });
                 return Action::None;
             }
-            // NS-70: the link resumes a conversation, which Codex has only in the NS-85.
-            KeyCode::Enter if engine == Engine::Codex => {
-                self.status = Some(agents::CODEX_RESUME_MESSAGE.into());
-            }
             KeyCode::Enter => {
                 self.status = None;
                 self.dialog = Some(Dialog::LinkSession {
+                    engine,
                     suggestion,
                     project,
                     holder,
@@ -3578,6 +3731,7 @@ impl App {
         holder: Holder,
         precheck: Precheck,
         kind: StageType,
+        engine: Engine,
         suggestion: Option<Suggestion>,
         mut input: String,
     ) -> Action {
@@ -3598,6 +3752,7 @@ impl App {
                         Ok(None) => {
                             self.status = None;
                             return Action::CheckLink {
+                                engine,
                                 suggestion,
                                 project,
                                 holder,
@@ -3615,6 +3770,7 @@ impl App {
             }
         }
         self.dialog = Some(Dialog::LinkSession {
+            engine,
             suggestion,
             project,
             holder,
@@ -3638,26 +3794,30 @@ impl App {
         project: &Path,
         holder: &Holder,
         kind: StageType,
+        engine: Engine,
         session: &str,
         precheck: Precheck,
         suggestion: Option<Suggestion>,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.claude_found() {
+        if !self.program_found(engine) {
             return;
         }
         let shown = || printable(&project.display().to_string());
-        let refusal = match launcher.link_check(project, session) {
+        let (location, format) = match engine {
+            Engine::Claude => ("na pasta do claude deste projeto", "arquivo do claude"),
+            Engine::Codex => ("no índice do codex deste projeto", "índice do codex"),
+        };
+        let refusal = match launcher.link_check(project, session, engine) {
             Err(message) => return self.agent_failed(&message),
             Ok(LinkCheck::Missing) => format!(
-                "Não achei a conversa {} na pasta do claude deste projeto. Confira o ID e se a \
+                "Não achei a conversa {} {location}. Confira o ID e se a \
                  conversa foi aberta em {}.",
                 printable(session),
                 shown()
             ),
             Ok(LinkCheck::UnknownCwd) => format!(
-                "Não consegui ler a pasta (cwd) gravada na conversa {}: o formato do arquivo do \
-                 claude pode ter mudado. Nada foi vinculado.",
+                "Não consegui ler a pasta (cwd) gravada na conversa {}: o formato do {format} pode ter mudado. Nada foi vinculado.",
                 printable(session)
             ),
             Ok(LinkCheck::OtherCwd(cwd)) => format!(
@@ -3669,6 +3829,7 @@ impl App {
             ),
             Ok(LinkCheck::Ready { latest, age }) if age < LINK_RECENT_SECS => {
                 self.dialog = Some(Dialog::ConfirmLinkInUse {
+                    engine,
                     suggestion,
                     project: project.to_path_buf(),
                     holder: holder.clone(),
@@ -3682,6 +3843,7 @@ impl App {
             }
             Ok(LinkCheck::Ready { latest, .. }) => {
                 let opening = Opening::Linked {
+                    engine,
                     suggestion: suggestion.as_ref(),
                     stage: kind.stage(),
                     session,
@@ -3698,6 +3860,7 @@ impl App {
         };
         self.status = Some(refusal);
         self.dialog = Some(Dialog::LinkSession {
+            engine,
             suggestion,
             project: project.to_path_buf(),
             holder: holder.clone(),
@@ -3967,12 +4130,16 @@ impl App {
                 suggestion,
             ),
             Opening::Linked {
-                latest, suggestion, ..
+                engine,
+                latest,
+                suggestion,
+                ..
             } => agents::link(
                 &self.db,
                 agents_dir,
                 holder.owner,
                 stage,
+                engine,
                 &session_id,
                 latest,
                 &name,
@@ -3999,13 +4166,13 @@ impl App {
                 engine,
                 prompt_file: log,
             },
-            // A link is always of Claude (the step of the session refuses it with Codex).
-            Opening::Linked { .. } => Launch::Resume {
+            Opening::Linked { engine, .. } => Launch::Resume {
                 stage,
-                engine: Engine::Claude,
+                engine,
                 opened_key: Some(&holder.key),
                 holder_key: holder_key(holder),
                 jail_off: false,
+                last_jail: None,
             },
         };
         if let Err(err) = launcher.spawn(project, id, &session_id, &name, launch) {
@@ -4021,7 +4188,7 @@ impl App {
             }
             Owner::Epic(_) => Ok(None),
         };
-        self.start_running(record, name.clone(), holder, check, false);
+        let jail_write = self.start_running(record, name.clone(), holder, check, false);
         let advance = match advance {
             Ok(message) => message,
             Err(message) => Some(message),
@@ -4050,6 +4217,9 @@ impl App {
                 Some(message)
             }
         };
+        if let Err(err) = jail_write {
+            self.append_status(&projects::db_error_message(&err));
+        }
     }
 
     /// An agent whose PTY started (opened, or resumed: NS-39) joins the running ones, with the
@@ -4064,8 +4234,14 @@ impl App {
         holder: &Holder,
         check: Precheck,
         jail_off: bool,
-    ) {
+    ) -> rusqlite::Result<()> {
         let id = record.agent.id;
+        let jail = check.jail && !jail_off;
+        let jail_write = if record.agent.engine() == Engine::Codex {
+            self.db.set_last_jail(id, jail)
+        } else {
+            Ok(())
+        };
         let project = self
             .project_of_holder(holder)
             .map_or(String::new(), |p| p.name.clone());
@@ -4076,7 +4252,7 @@ impl App {
             project,
             owner: holder.owner,
             project_id: holder.project_id,
-            jail: check.jail && !jail_off,
+            jail,
             project_jail: check.jail,
             warning: check.warning,
             seen_text: String::new(),
@@ -4087,6 +4263,7 @@ impl App {
         self.refresh_tree();
         self.show(id);
         self.focus = Focus::Terminal;
+        jail_write
     }
 
     /// Takes the agent `id` out of the running ones. When it was the shown one, the agent
@@ -6533,8 +6710,12 @@ pub(crate) mod tests {
         resume_epics: Vec<bool>,
         /// The `jail_off` of each resume (NS-57: `--no-jail`).
         jail_offs: Vec<bool>,
+        resume_jails: Vec<Option<bool>>,
+        codex_checks: Vec<String>,
+        codex_lookup: crate::codex::index::Lookup,
         /// The sessions whose conversation was asked for (NS-39).
         conversations: Vec<String>,
+        conversation_engines: Vec<Engine>,
         check: Result<Precheck, String>,
         render: Result<Rendered, String>,
         conversation: Result<bool, String>,
@@ -6542,6 +6723,7 @@ pub(crate) mod tests {
         latest: Option<String>,
         /// The sessions whose link was checked (NS-62: `--link-check`).
         link_checks: Vec<String>,
+        link_engines: Vec<Engine>,
         /// The answer of `link_check` (NS-62).
         link: Result<LinkCheck, String>,
         spawn: Result<(), SpawnError>,
@@ -6572,7 +6754,11 @@ pub(crate) mod tests {
                 resumes: Vec::new(),
                 resume_epics: Vec::new(),
                 jail_offs: Vec::new(),
+                resume_jails: Vec::new(),
+                codex_checks: Vec::new(),
+                codex_lookup: crate::codex::index::Lookup::NotFound,
                 conversations: Vec::new(),
+                conversation_engines: Vec::new(),
                 check: Ok(Precheck {
                     jail,
                     jira: false,
@@ -6584,6 +6770,7 @@ pub(crate) mod tests {
                 conversation: Ok(true),
                 latest: None,
                 link_checks: Vec::new(),
+                link_engines: Vec::new(),
                 link: Ok(LinkCheck::Missing),
                 spawn: Ok(()),
             }
@@ -6605,8 +6792,10 @@ pub(crate) mod tests {
             &mut self,
             _: &Path,
             session_id: &str,
+            engine: Engine,
         ) -> Result<Option<String>, String> {
             self.conversations.push(session_id.to_string());
+            self.conversation_engines.push(engine);
             let found = self.conversation.clone()?;
             Ok(found.then(|| {
                 self.latest
@@ -6615,9 +6804,27 @@ pub(crate) mod tests {
             }))
         }
 
-        fn link_check(&mut self, _: &Path, session_id: &str) -> Result<LinkCheck, String> {
+        fn link_check(
+            &mut self,
+            _: &Path,
+            session_id: &str,
+            engine: Engine,
+        ) -> Result<LinkCheck, String> {
             self.link_checks.push(session_id.to_string());
+            self.link_engines.push(engine);
             self.link.clone()
+        }
+
+        fn codex_session(
+            &mut self,
+            _: &Path,
+            session: &str,
+        ) -> Result<launch::CodexLookup, String> {
+            self.codex_checks.push(session.to_owned());
+            Ok(launch::CodexLookup {
+                path: PathBuf::from(crate::codex::index::INDEX_FILE),
+                result: self.codex_lookup.clone(),
+            })
         }
 
         fn spawn(
@@ -6645,9 +6852,11 @@ pub(crate) mod tests {
                     holder_key:
                         holder @ (HolderKey::Ticket(ticket_key) | HolderKey::Epic(ticket_key)),
                     jail_off,
+                    last_jail,
                 } => {
                     self.engines.push(engine);
                     self.jail_offs.push(jail_off);
+                    self.resume_jails.push(last_jail);
                     self.resume_epics.push(matches!(holder, HolderKey::Epic(_)));
                     self.resumes.push((
                         stage,
@@ -10522,6 +10731,7 @@ pub(crate) mod tests {
             launcher.conversations,
             std::slice::from_ref(&agent.session_id)
         );
+        assert_eq!(launcher.conversation_engines, [Engine::Claude]);
         assert_eq!(
             launcher.resumes,
             [(
@@ -12441,6 +12651,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::LinkSession {
+                engine: Engine::Claude,
                 suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
@@ -12449,6 +12660,7 @@ pub(crate) mod tests {
                 input: String::new(),
             },
             Dialog::ConfirmLinkInUse {
+                engine: Engine::Claude,
                 suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
@@ -14371,6 +14583,7 @@ pub(crate) mod tests {
         /// `Action::CheckLink` carried out with `launcher`, as the loop does.
         fn run_link(&mut self, action: Action, launcher: &mut FakeLauncher) {
             let Action::CheckLink {
+                engine,
                 suggestion,
                 project,
                 holder,
@@ -14382,7 +14595,7 @@ pub(crate) mod tests {
                 panic!("no CheckLink: {action:?} {:?}", self.app.dialog);
             };
             self.app.check_link(
-                &project, &holder, kind, &session, precheck, suggestion, launcher,
+                &project, &holder, kind, engine, &session, precheck, suggestion, launcher,
             );
         }
 
@@ -14396,6 +14609,7 @@ pub(crate) mod tests {
         /// `Action::OpenLinked` carried out with `launcher`, as the loop does.
         fn run_linked(&mut self, action: Action, launcher: &mut FakeLauncher) {
             let Action::OpenLinked {
+                engine,
                 suggestion,
                 project,
                 holder,
@@ -14408,6 +14622,7 @@ pub(crate) mod tests {
                 panic!("no OpenLinked: {action:?}");
             };
             let opening = Opening::Linked {
+                engine,
                 suggestion: suggestion.as_ref(),
                 stage: kind.stage(),
                 session: &session,
@@ -14690,6 +14905,7 @@ pub(crate) mod tests {
             launcher.link = answer;
             f.link(StageType::Development, LINK_ID, &mut launcher);
             assert_eq!(launcher.link_checks, [LINK_ID]);
+            assert_eq!(launcher.link_engines, [Engine::Claude]);
             assert_eq!(f.status().map(str::to_string), Some(message));
             assert_eq!(f.link_input(), LINK_ID, "the field reopens with the id");
             assert!(launcher.spawns.is_empty(), "no PTY");
@@ -15144,6 +15360,7 @@ pub(crate) mod tests {
                 input: t.clone(),
             },
             Dialog::LinkSession {
+                engine: Engine::Claude,
                 suggestion: None,
                 project: p.to_path_buf(),
                 holder: (&ticket).into(),
@@ -15230,6 +15447,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::ConfirmLinkInUse {
+                engine: Engine::Claude,
                 suggestion: None,
                 project: p.to_path_buf(),
                 holder: holder.clone(),
@@ -15793,10 +16011,8 @@ pub(crate) mod tests {
         assert_eq!(agent.engine(), agents::Engine::Claude);
     }
 
-    /// `Vincular sessão existente` with Codex: refused on the bar (the NS-85), the step of the
-    /// session open; with Claude, the field of before.
     #[test]
-    fn linking_a_session_is_refused_with_codex() {
+    fn codex_link_opens_the_session_field_and_resumes_an_old_conversation() {
         let (mut f, _) = with_agents();
         let mut launcher = FakeLauncher::new(false);
         f.g(&mut launcher);
@@ -15805,52 +16021,234 @@ pub(crate) mod tests {
         f.key(KeyCode::Enter);
         f.key(KeyCode::Down);
         assert_eq!(f.key(KeyCode::Enter), Action::None);
-        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
-        assert!(matches!(
-            f.app.dialog,
-            Some(Dialog::ChooseSession {
-                index: 1,
-                engine: agents::Engine::Codex,
-                ..
-            })
-        ));
+        assert_eq!(f.status(), None);
+        assert!(matches!(f.app.dialog, Some(Dialog::LinkSession { .. })));
         assert!(launcher.link_checks.is_empty());
+        launcher.link = Ok(LinkCheck::Ready {
+            latest: CODEX_SESSION.into(),
+            age: LINK_RECENT_SECS,
+        });
+        let action = f.paste_link(CODEX_SESSION);
+        f.run_link(action, &mut launcher);
+        assert_eq!(launcher.engines, [Engine::Codex]);
+        assert_eq!(launcher.resume_jails, [None]);
+        let agent = f.app.db.get_agent(launcher.ids[0]).unwrap().unwrap();
+        assert_eq!(agent.session_id, CODEX_SESSION);
+        assert_eq!(agent.resume_session_id.as_deref(), Some(CODEX_SESSION));
     }
 
-    /// `r` and `l` on a stopped Codex agent, and `l` on a live one: refused on the bar with the
-    /// message of the NS-85, before any check or launch, nothing written.
     #[test]
-    fn r_and_l_on_a_codex_agent_are_refused_until_the_ns_85() {
+    fn codex_link_refusals_keep_the_id_in_the_field() {
+        for (result, reason) in [
+            (LinkCheck::Missing, "no índice do codex deste projeto"),
+            (LinkCheck::UnknownCwd, "formato do índice do codex"),
+            (LinkCheck::OtherCwd("/outro".into()), "foi aberta em /outro"),
+        ] {
+            let (mut f, _) = with_agents();
+            let mut launcher = FakeLauncher::new(false);
+            f.g(&mut launcher);
+            f.open_engine_step(StageType::Development);
+            f.key(KeyCode::Down);
+            f.key(KeyCode::Enter);
+            f.key(KeyCode::Down);
+            f.key(KeyCode::Enter);
+            launcher.link = Ok(result);
+            let action = f.paste_link(CODEX_SESSION);
+            f.run_link(action, &mut launcher);
+            assert!(f.status().unwrap().contains(reason));
+            assert!(matches!(
+                &f.app.dialog,
+                Some(Dialog::LinkSession { engine: Engine::Codex, input, .. }) if input == CODEX_SESSION
+            ));
+            assert_eq!(launcher.link_checks, [CODEX_SESSION]);
+            assert_eq!(launcher.link_engines, [Engine::Codex]);
+            assert!(launcher.spawns.is_empty());
+        }
+    }
+
+    const CODEX_SESSION: &str = "01a25336-098b-76c1-8bbe-5ae48613245f";
+
+    #[test]
+    fn a_stopped_codex_agent_resumes_its_discovered_session() {
         let (mut f, mut launcher, id) = stopped_codex_agent();
-        let checks = launcher.checks.len();
-        let before = f.snapshot();
-        assert!(!f.r(&mut launcher));
-        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
-        f.app.status = None;
-        assert_eq!(f.ch('l'), Action::None);
-        assert_eq!(f.app.dialog, None);
-        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
-        assert_eq!(launcher.checks.len(), checks);
-        assert_eq!(f.snapshot(), before);
-        assert_eq!(f.state_of(id), "stopped");
-        // A live one.
+        let saved = f.app.db.get_agent(id).unwrap().unwrap();
+        assert_eq!(saved.last_jail, Some(true));
+        launcher.codex_lookup = crate::codex::index::Lookup::Found(CODEX_SESSION.into());
+        assert!(f.r(&mut launcher));
+        assert_eq!(launcher.codex_checks, [saved.session_id]);
+        assert_eq!(launcher.conversations, [CODEX_SESSION]);
+        assert_eq!(launcher.conversation_engines, [Engine::Codex]);
+        assert_eq!(launcher.engines, [Engine::Codex, Engine::Codex]);
+        assert_eq!(launcher.spawns[1].1, CODEX_SESSION);
+        assert_eq!(launcher.resume_jails, [Some(true)]);
+        assert_eq!(
+            f.app.db.get_agent(id).unwrap().unwrap().effective_session(),
+            CODEX_SESSION
+        );
+    }
+
+    #[test]
+    fn codex_lookup_failures_keep_the_agent_stopped_and_retryable() {
+        use crate::codex::index::Lookup;
+        let (mut f, mut launcher, id) = stopped_codex_agent();
+        for (lookup, reason) in [
+            (
+                Lookup::NotFound,
+                "nenhuma sessão do índice do codex tem o marcador",
+            ),
+            (Lookup::NoIndex, "não existe"),
+            (
+                Lookup::Unreadable("coluna ausente".into()),
+                "coluna ausente",
+            ),
+            (Lookup::Ambiguous(2), "2 sessões do codex têm o marcador"),
+        ] {
+            launcher.codex_lookup = lookup;
+            assert!(f.r(&mut launcher));
+            assert!(f.status().unwrap().contains(reason));
+            assert!(f.status().unwrap().ends_with("com codex resume."));
+            assert_eq!(f.state_of(id), "stopped");
+            assert_eq!(
+                f.app.db.get_agent(id).unwrap().unwrap().resume_session_id,
+                None
+            );
+            assert!(launcher.conversations.is_empty());
+            assert_eq!(launcher.spawns.len(), 1);
+        }
+        assert_eq!(launcher.codex_checks.len(), 4);
+    }
+
+    #[test]
+    fn codex_end_records_the_session_or_appends_the_refusal_to_the_bar() {
+        let (mut f, mut launcher, id) = stopped_codex_agent();
+        f.app.status = Some("Agente encerrado.".into());
+        f.app.record_codex_session(id, &mut launcher);
+        assert!(
+            f.status()
+                .unwrap()
+                .starts_with("Agente encerrado. Não achei")
+        );
+        launcher.codex_lookup = crate::codex::index::Lookup::Found(CODEX_SESSION.into());
+        f.app.status = Some("Agente encerrado.".into());
+        f.app.record_codex_session(id, &mut launcher);
+        assert_eq!(f.status(), Some("Agente encerrado."));
+        assert_eq!(
+            f.app.db.get_agent(id).unwrap().unwrap().effective_session(),
+            CODEX_SESSION
+        );
+
+        let (mut f, mut launcher, id) = stopped_agent();
+        f.app.record_codex_session(id, &mut launcher);
+        assert!(launcher.codex_checks.is_empty());
+    }
+
+    #[test]
+    fn codex_refuses_a_discovered_session_that_belongs_to_another_agent() {
+        let (mut f, mut launcher, id) = stopped_codex_agent();
+        let agent = f.app.db.get_agent(id).unwrap().unwrap();
+        f.app
+            .db
+            .insert_agent(
+                agent.owner,
+                "po",
+                "claude",
+                CODEX_SESSION,
+                "Dono da sessão",
+                "NS-2",
+                None,
+            )
+            .unwrap();
+        launcher.codex_lookup = crate::codex::index::Lookup::Found(CODEX_SESSION.into());
+        assert!(f.r(&mut launcher));
+        assert!(f.status().unwrap().starts_with(&format!(
+            "A sessão {CODEX_SESSION} do codex já pertence ao agente Dono da sessão."
+        )));
+        assert!(launcher.conversations.is_empty());
+        assert_eq!(launcher.spawns.len(), 1);
+    }
+
+    #[test]
+    fn codex_resume_uses_its_program_and_reports_a_lost_conversation() {
+        let (mut f, mut launcher, id) = stopped_codex_agent();
+        f.app.db.set_codex_session(id, CODEX_SESSION).unwrap();
+        f.app.deps.codex = false;
+        assert!(f.r(&mut launcher));
+        assert_eq!(f.status(), Some(crate::codex::MISSING_MESSAGE));
+        assert!(launcher.conversations.is_empty());
+        f.app.deps.codex = true;
+        f.app.deps.claude = false;
+        launcher.conversation = Ok(false);
+        assert!(f.r(&mut launcher));
+        assert!(
+            matches!(f.app.dialog, Some(Dialog::ConversationLost { agent, .. }) if agent.engine() == Engine::Codex)
+        );
+        assert_eq!(launcher.conversations, [CODEX_SESSION]);
+        assert_eq!(launcher.conversation_engines, [Engine::Codex]);
+        assert!(launcher.codex_checks.is_empty());
+    }
+
+    #[test]
+    fn l_keeps_a_live_codex_agent_when_its_session_is_missing() {
         let (mut f, _) = with_agents();
         let mut launcher = FakeLauncher::new(true);
-        f.select(f.tnode("NS-2"));
-        f.open_kind_with(StageType::TechLeader, agents::Engine::Codex, &mut launcher);
+        f.open_kind_with(StageType::Development, Engine::Codex, &mut launcher);
+        let id = launcher.ids[0];
         f.shortcut();
-        f.select(Fixture::anode(launcher.ids[0]));
-        assert_eq!(f.ch('l'), Action::None);
+        assert_eq!(f.ch('l'), Action::CheckJailToggle(id));
+        f.app.check_jail_toggle(id, &mut launcher);
+        assert!(f.status().unwrap().contains("Ele não pode ser retomado"));
         assert_eq!(f.app.dialog, None);
-        assert_eq!(f.status(), Some(agents::CODEX_RESUME_MESSAGE));
-        assert_eq!(launcher.spawns.len(), 1, "not restarted");
-        // Control: a Claude one opens the confirmation, as before.
-        let (mut f, _, _) = stopped_agent();
+        assert_eq!(f.state_of(id), "active");
+        assert_eq!(launcher.spawns.len(), 1);
+        assert!(f.app.agent(id).is_some());
+    }
+
+    #[test]
+    fn l_on_a_codex_agent_confirms_and_restarts_with_the_requested_jail() {
+        let (mut f, mut launcher, id) = stopped_codex_agent();
+        f.app.db.set_codex_session(id, CODEX_SESSION).unwrap();
         f.ch('l');
         assert!(matches!(
             f.app.dialog,
-            Some(Dialog::ConfirmJailToggle { .. })
+            Some(Dialog::ConfirmJailToggle { release: true, .. })
         ));
+        let Action::CheckResume {
+            project,
+            agent,
+            jail,
+        } = f.ch('s')
+        else {
+            panic!("no resume")
+        };
+        f.app.check_resume(&project, &agent, jail, &mut launcher);
+        assert_eq!(
+            f.app.db.get_agent(id).unwrap().unwrap().last_jail,
+            Some(false)
+        );
+        f.shortcut();
+        f.ch('l');
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ConfirmJailToggle { release: false, .. })
+        ));
+        assert!(matches!(
+            f.ch('s'),
+            Action::ToggleJail { release: false, .. }
+        ));
+        let Action::CheckResume {
+            project,
+            agent,
+            jail,
+        } = f.app.agent_stopped_for_jail(id, false)
+        else {
+            panic!("no resume")
+        };
+        f.app.check_resume(&project, &agent, jail, &mut launcher);
+        assert_eq!(
+            f.app.db.get_agent(id).unwrap().unwrap().last_jail,
+            Some(true)
+        );
+        assert_eq!(launcher.jail_offs, [true, false]);
     }
 
     /// A Codex agent is deleted as any other (NS-68), and the bar cites the folder of codex.

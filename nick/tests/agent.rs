@@ -8,7 +8,10 @@
 //! (tests/common/menu.rs), the form and the preview of the prompt (`open_agent`). Rule of the
 //! NS-32: after an ESC, wait for a text that only exists in the next state.
 
+#[path = "../src/codex/test_support.rs"]
+mod codex_test_support;
 mod common;
+use nick::codex::index::INDEX_FILE;
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -546,7 +549,7 @@ fn a_codex_agent_with_a_relative_codex_home_is_refused() {
 /// Out of the jail: the nick runs `codex` (never claude) in the project, with the mode of Dev out
 /// of the jail, the marker of its session first in the prompt and the rules written into
 /// `$CODEX_HOME/rules/nick.rules`; the agent is stored as Codex and its node says so; ended, `r`
-/// is refused with the message of the NS-85.
+/// reports the missing index without spawning another agent.
 #[test]
 fn a_codex_agent_out_of_the_jail_runs_codex_with_its_rules() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
@@ -588,12 +591,13 @@ fn a_codex_agent_out_of_the_jail_runs_codex_with_its_rules() {
         read(&rules),
         "the rules of the binary"
     );
-    // The node shows the engine; `r` is refused before any check.
+    // The node shows the engine; no index means there is no resume.
     let (_, row) = nick.selected_row().expect("a selection");
     assert!(row.contains("Dev  parado  Codex"), "{row}");
     nick.send("r");
-    nick.wait_for_flat("vem no NS-85");
-    nick.keep_screen("NS-70: r num agente Codex, recusado (NS-85)");
+    nick.wait_for_flat("não existe. Ele não pode ser retomado pelo nick.");
+    assert_eq!(read(&codex_log), argv);
+    nick.keep_screen("NS-85: índice ausente, retomada recusada");
     assert_eq!(world.agents()[0].3, "stopped");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -632,6 +636,172 @@ fn a_codex_agent_in_the_jail_goes_through_ai_jail_with_its_rules_mapped() {
     assert_eq!(read(&rules_dir.join("nick.rules")), read(&rules));
     assert!(!world.home().join(".codex").exists(), "nothing in the home");
     assert_eq!(engines(&world), ["codex"]);
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+const CODEX_SESSION: &str = "01a25336-098b-76c1-8bbe-5ae48613245f";
+
+fn keep_codex_conversation(project: &Path, home: &Path, title: &str) {
+    fs::create_dir_all(home).unwrap();
+    let rollout = home.join("rollout.jsonl");
+    fs::write(&rollout, "").unwrap();
+    codex_test_support::index(
+        &home.join(INDEX_FILE),
+        &[(
+            CODEX_SESSION,
+            project.canonicalize().unwrap().to_str().unwrap(),
+            title,
+            rollout.to_str().unwrap(),
+        )],
+    );
+}
+
+#[test]
+fn codex_session_can_be_released_jailed_and_resumed_after_x() {
+    let (world, project) = world_with(&["JAIL_ENABLED=\"true\""]);
+    let argv = world.root.join("codex.argv");
+    let order = world.root.join("order");
+    let home = world.root.join("codex-home");
+    let mut nick = spawn(
+        &world,
+        "",
+        &[
+            ("FAKE_CODEX_LOG", argv.to_str().unwrap()),
+            ("FAKE_CODEX_MODE", "sleep"),
+            ("FAKE_ORDER_LOG", order.to_str().unwrap()),
+            ("CODEX_HOME", home.to_str().unwrap()),
+        ],
+    );
+    open_tickets(&mut nick, "proj");
+    open_codex_dev(&mut nick);
+    nick.wait_for_panel("READY");
+    let launch = read(&argv);
+    let marker = launch
+        .split_once("\n--\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(marker, nick::codex::marker(&world.agents()[0].0));
+    nick.send(SHORTCUT);
+    let launches = read(&order);
+    nick.send("l");
+    nick.wait_for_flat("não existe. Ele não pode ser retomado pelo nick.");
+    nick.wait_for_panel("READY");
+    assert_eq!(world.agents()[0].3, "active");
+    assert_eq!(read(&order), launches);
+    nick.keep_screen("NS-85: agente vivo preservado sem índice");
+    keep_codex_conversation(&project, &home, marker);
+    confirm_jail_toggle(
+        &mut nick,
+        " Liberar da jail ",
+        "SEM a proteção da jail",
+        "NS-85: confirmar liberação",
+    );
+    nick.wait_for_panel(OFF_JAIL);
+    nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+    assert!(read(&argv).contains(nick::codex::JAIL_OFF_NOTICE));
+    assert_eq!(
+        read(&order)
+            .lines()
+            .filter(|line| *line != "ai-jail -- true")
+            .collect::<Vec<_>>(),
+        ["ai-jail", "codex", "codex"]
+    );
+    nick.keep_screen("NS-85: retomado fora da jail");
+    nick.send(SHORTCUT);
+    confirm_jail_toggle(
+        &mut nick,
+        " Prender na jail ",
+        "Ele reinicia e volta para a jail",
+        "NS-85: confirmar retorno à jail",
+    );
+    nick.wait_for_flat("foi retomado na jail");
+    nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+    assert!(read(&argv).contains("Ambiente: você está rodando dentro do sandbox ai-jail"));
+    assert_eq!(
+        read(&order)
+            .lines()
+            .filter(|line| *line != "ai-jail -- true")
+            .collect::<Vec<_>>(),
+        ["ai-jail", "codex", "codex", "ai-jail", "codex"]
+    );
+    nick.send(SHORTCUT);
+    nick.send("x");
+    nick.wait_for("(s/N)");
+    nick.send("s");
+    nick.wait_for_flat("foi encerrado.");
+    nick.send("r");
+    nick.wait_for_flat("foi retomado.");
+    nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+    let expected = include_str!("../../bin/tests/fixtures/argv/codex_resume_jail_development.txt")
+        .lines()
+        .filter(|line| !line.starts_with("mcp_servers."))
+        .collect::<Vec<_>>();
+    let mut normalized = Vec::new();
+    // The project has no MCP servers, so remove their paired -c from the fixture as well.
+    for (at, line) in expected.iter().enumerate() {
+        if *line == "-c"
+            && expected
+                .get(at + 1)
+                .is_some_and(|next| ["-c", "--"].contains(next))
+        {
+            continue;
+        }
+        match *line {
+            "<sessao>" => normalized.push(CODEX_SESSION),
+            "<mensagem>" => {}
+            arg => normalized.push(arg),
+        }
+    }
+    assert_eq!(read(&argv).lines().collect::<Vec<_>>(), normalized);
+    assert!(!nick.screen().contains("MESSAGE"));
+    nick.keep_screen("NS-85: retomado na jail sem mensagem");
+    nick.send(SHORTCUT);
+    nick.send("q");
+    nick.wait_for("Encerrar e sair?");
+    nick.send("s");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+#[test]
+fn codex_session_can_be_linked_from_its_index() {
+    let (world, project) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let argv = world.root.join("codex.argv");
+    let home = world.root.join("codex-home");
+    keep_codex_conversation(&project, &home, "Conversa externa");
+    let mut nick = spawn(
+        &world,
+        "",
+        &[
+            ("FAKE_CODEX_LOG", argv.to_str().unwrap()),
+            ("CODEX_HOME", home.to_str().unwrap()),
+        ],
+    );
+    open_tickets(&mut nick, "proj");
+    assert!(open_menu(&mut nick));
+    choose_engine(&mut nick, "Desenvolvimento");
+    nick.send(DOWN);
+    nick.wait_for("> Codex");
+    nick.send(ENTER);
+    nick.wait_for("Motor: Codex");
+    nick.send(DOWN);
+    nick.wait_for("> Vincular sessão existente");
+    nick.send(ENTER);
+    nick.wait_for("ID da sessão do codex:");
+    nick.keep_screen("NS-85: campo do vínculo");
+    nick.send(CODEX_SESSION);
+    nick.send(ENTER);
+    nick.wait_for_flat("Abrir mesmo assim? (s/N)");
+    nick.keep_screen("NS-85: confirmação de vínculo recente");
+    nick.send("s");
+    nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+    nick.wait_for_flat("terminou.");
+    assert!(read(&argv).contains("regras de permissão do nick (deny e ask)"));
+    assert_eq!(engines(&world), ["codex"]);
+    assert_eq!(world.agents()[0].0, CODEX_SESSION);
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }
@@ -2057,7 +2227,8 @@ const CLAUDE_FLAGS: [&str; 6] = [
 /// The flags and the keys of the config of codex (NS-70, plan 3.9), as the start of a literal:
 /// only in src/codex/ (`codex::args`). The `"-c"` and the `"-s"` alone are not here: `sh -c` is
 /// run by editor.rs.
-const CODEX_FLAGS: [&str; 11] = [
+const CODEX_FLAGS: [&str; 12] = [
+    "\"resume\"",
     "\"--sandbox\"",
     "\"danger-full-access\"",
     "\"workspace-write\"",
@@ -2077,6 +2248,49 @@ fn codex_flag_violations(code: &str) -> Vec<&'static str> {
         .into_iter()
         .filter(|flag| code.contains(flag))
         .collect()
+}
+
+fn codex_index_references(code: &str) -> bool {
+    let sql = code
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    [
+        "state_5.sqlite",
+        "from threads",
+        "into threads",
+        "update threads",
+        "table threads",
+    ]
+    .into_iter()
+    .any(|text| sql.contains(text))
+}
+
+#[test]
+fn only_codex_reads_its_index_and_opens_it_read_only() {
+    for (name, code) in production_sources() {
+        if !in_codex(&name) {
+            assert!(!codex_index_references(&code), "{name}");
+        }
+        if src_file(&name) == "codex/index.rs" {
+            assert!(code.contains("SQLITE_OPEN_READ_ONLY"));
+            for forbidden in [
+                "Connection::open(",
+                "SQLITE_OPEN_READ_WRITE",
+                "SQLITE_OPEN_CREATE",
+                ".execute(",
+                ".execute_batch(",
+            ] {
+                assert!(!code.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+    assert!(codex_index_references(
+        r#"Connection::open("state_5.sqlite")"#
+    ));
+    assert!(codex_index_references("SELECT id FROM     threads"));
+    assert!(!codex_index_references("SELECT id FROM agents"));
 }
 
 /// The flags of claude written as a literal (`"--resume"`) in `code`, the production code of a
@@ -4416,7 +4630,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 

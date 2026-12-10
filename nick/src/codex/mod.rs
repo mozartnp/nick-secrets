@@ -13,6 +13,8 @@
 //! (`write_rules`) on every opening of a Codex agent: in a folder of the nick mapped read-only over
 //! `~/.codex/rules` with the jail (`jail::codex_options`), or into `rules_target` without it.
 
+pub mod index;
+
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -120,8 +122,23 @@ pub fn args(
     prompt: &[u8],
     mcp: Mcp,
 ) -> Vec<OsString> {
-    let mut argv: Vec<OsString> = Vec::new();
-    let mut config = |value: String| argv.extend(["-c".into(), value.into()]);
+    let mut argv = mode_args(stage, jail_on);
+    argv.extend([
+        "-c".into(),
+        format!(
+            "developer_instructions={}",
+            toml_basic_string(&String::from_utf8_lossy(instructions))
+        )
+        .into(),
+    ]);
+    append_project_args(&mut argv, mcp);
+    let mut first = format!("{}\n", marker(session_id)).into_bytes();
+    first.extend_from_slice(prompt);
+    argv.extend(["--".into(), OsString::from_vec(first)]);
+    argv
+}
+
+fn mode_args(stage: Stage, jail_on: bool) -> Vec<OsString> {
     let development = stage == Stage::Development;
     // Spike NS-69, step 2, and manual proof 12 of the NS-70: the sandbox of codex (bwrap) does not
     // start inside the one of ai-jail (even `ls` fails in `read-only`), so with the jail the
@@ -137,7 +154,7 @@ pub fn args(
     // start); `--no-daemon` says so and drops the warning.
     // Review of the NS-70, finding 2: without the override, the `approval_policy` of the
     // `config.toml` of the user is the one in effect.
-    let mut mode: Vec<OsString> = vec![
+    vec![
         "--no-daemon".into(),
         "--sandbox".into(),
         sandbox.into(),
@@ -145,11 +162,11 @@ pub fn args(
         "approval_policy=\"on-request\"".into(),
         "--disable".into(),
         "apps".into(),
-    ];
-    config(format!(
-        "developer_instructions={}",
-        toml_basic_string(&String::from_utf8_lossy(instructions))
-    ));
+    ]
+}
+
+fn append_project_args(argv: &mut Vec<OsString>, mcp: Mcp) {
+    let mut config = |value: String| argv.extend(["-c".into(), value.into()]);
     config("project_doc_fallback_filenames=[\"CLAUDE.md\"]".into());
     config("mcp_oauth_credentials_store=\"file\"".into());
     if mcp.jira {
@@ -158,17 +175,66 @@ pub fn args(
     if mcp.sentry {
         config(format!("mcp_servers.sentry.url=\"{SENTRY_MCP_URL}\""));
     }
-    let mut first = format!("{}\n", marker(session_id)).into_bytes();
-    first.extend_from_slice(prompt);
-    mode.extend(argv);
-    mode.extend(["--".into(), OsString::from_vec(first)]);
-    mode
+}
+
+pub fn resume_args(
+    stage: Stage,
+    jail_on: bool,
+    session: &str,
+    message: Option<&[u8]>,
+    mcp: Mcp,
+) -> Vec<OsString> {
+    let mut argv = vec!["resume".into()];
+    argv.extend(mode_args(stage, jail_on));
+    append_project_args(&mut argv, mcp);
+    argv.extend(["--".into(), session.into()]);
+    if let Some(message) = message {
+        argv.push(OsString::from_vec(message.to_vec()));
+    }
+    argv
+}
+
+pub const RESUME_HEADER: &str = "[nick] Aviso na retomada desta conversa. Leia, responda só \"ok\" e aguarde a próxima instrução do usuário.";
+pub const JAIL_OFF_NOTICE: &str = "A jail do nick (ai-jail) está desligada nesta retomada. O aviso de jail anterior deixa de valer até o operador prender o agente de novo. As regras de permissão do nick e o sandbox do próprio codex continuam valendo.";
+
+pub fn resume_message(
+    last_jail: Option<bool>,
+    jail_on: bool,
+    jail_notice: &[u8],
+    id_notice: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let mut message = RESUME_HEADER.as_bytes().to_vec();
+    let mut append = |part: &[u8]| {
+        message.extend_from_slice(b"\n\n");
+        message.extend_from_slice(&crate::jail::command_substitution(part.to_vec()));
+    };
+    if last_jail.is_none() {
+        append(permission_notice().as_bytes());
+    }
+    if last_jail != Some(jail_on) {
+        match (last_jail, jail_on) {
+            (_, true) => append(jail_notice),
+            (Some(true), false) => append(JAIL_OFF_NOTICE.as_bytes()),
+            _ => {}
+        }
+    }
+    if let Some(id_notice) = id_notice {
+        append(id_notice);
+    }
+    (message.len() > RESUME_HEADER.len()).then_some(message)
 }
 
 /// Where the rules go without the jail: `${CODEX_HOME:-$HOME/.codex}/rules/nick.rules` (an empty
 /// value counts as missing, as the `CLAUDE_CONFIG_DIR` of claude). Without both, or with a
 /// relative `CODEX_HOME`, an error.
 pub fn rules_target(codex_home: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String> {
+    Ok(home_dir(codex_home, home)?
+        .join("rules")
+        .join(RULES_FILE_NAME))
+}
+
+/// The configuration home selected by Codex and used by the launcher.
+pub fn home_dir(codex_home: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String> {
     let dir = match (codex_home.filter(|dir| !dir.is_empty()), home) {
         // Review of the NS-70, finding 1: codex resolves a relative `CODEX_HOME` from its own
         // folder (the project), not from where the nick was started.
@@ -189,7 +255,7 @@ pub fn rules_target(codex_home: Option<&OsStr>, home: Option<&OsStr>) -> Result<
             );
         }
     };
-    Ok(dir.join("rules").join(RULES_FILE_NAME))
+    Ok(dir)
 }
 
 /// Writes `RULES` into `path`, creating its folder when missing, only when the file has another
@@ -725,5 +791,127 @@ mod tests {
     #[test]
     fn the_marker_is_the_id_of_the_agent_in_brackets() {
         assert_eq!(marker(SESSION), format!("[nick-agent {SESSION}]"));
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    #[test]
+    fn resume_argv_matches_the_four_skeletons() {
+        let fixtures = [
+            (
+                Stage::Po,
+                false,
+                include_str!("../../../bin/tests/fixtures/argv/codex_resume.txt"),
+            ),
+            (
+                Stage::Development,
+                false,
+                include_str!("../../../bin/tests/fixtures/argv/codex_resume_development.txt"),
+            ),
+            (
+                Stage::Po,
+                true,
+                include_str!("../../../bin/tests/fixtures/argv/codex_resume_jail.txt"),
+            ),
+            (
+                Stage::Development,
+                true,
+                include_str!("../../../bin/tests/fixtures/argv/codex_resume_jail_development.txt"),
+            ),
+        ];
+        for (stage, jail, fixture) in fixtures {
+            let mcp = Mcp {
+                jira: jail,
+                sentry: jail,
+            };
+            let argv = resume_args(stage, jail, "session", Some(b"-message"), mcp);
+            let expected: Vec<OsString> = fixture
+                .lines()
+                .map(|line| {
+                    match line {
+                        "<sessao>" => "session",
+                        "<mensagem>" => "-message",
+                        line => line,
+                    }
+                    .into()
+                })
+                .collect();
+            assert_eq!(argv, expected);
+            assert_eq!(
+                resume_args(stage, jail, "session", None, mcp),
+                &expected[..expected.len() - 1]
+            );
+            assert_eq!(argv.iter().filter(|arg| *arg == "--").count(), 1);
+            assert!(
+                !argv
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("never"))
+            );
+        }
+    }
+
+    #[test]
+    fn resume_preserves_the_message_bytes_after_the_session() {
+        let session = "01a25336-098b-76c1-8bbe-5ae48613245f";
+        let message = b"-aviso\n\xff";
+        let argv = resume_args(
+            Stage::Development,
+            false,
+            session,
+            Some(message),
+            Mcp::default(),
+        );
+        assert_eq!(
+            argv.first().map(OsString::as_os_str),
+            Some(OsStr::new("resume"))
+        );
+        assert!(argv.ends_with(&[
+            "--".into(),
+            session.into(),
+            OsString::from_vec(message.to_vec())
+        ]));
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("developer_instructions"))
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn notices_describe_only_the_changes_and_put_the_key_change_last() {
+        let permission = permission_notice();
+        let permission = permission.trim_end_matches('\n');
+        for (last, now, parts) in [
+            (None, false, vec![permission]),
+            (None, true, vec![permission, "jail"]),
+            (Some(false), true, vec!["jail"]),
+            (Some(true), false, vec![JAIL_OFF_NOTICE]),
+            (Some(false), false, vec![]),
+            (Some(true), true, vec![]),
+        ] {
+            for id_notice in [None, Some("chave")] {
+                let mut expected = parts.clone();
+                expected.extend(id_notice);
+                let expected = (!expected.is_empty()).then(|| {
+                    expected.insert(0, RESUME_HEADER);
+                    expected.join("\n\n").into_bytes()
+                });
+                assert_eq!(
+                    resume_message(last, now, b"jail\n", id_notice.map(str::as_bytes)),
+                    expected
+                );
+            }
+        }
     }
 }

@@ -3024,34 +3024,31 @@ fn no_source_names_bin_nick_init_nor_lib_config() {
     assert_eq!(init_violations(&production(history)), Vec::<&str>::new());
 }
 
-/// The README and the INSTALL.md, read from the disk.
-fn docs() -> (String, String) {
+#[test]
+fn jail_documentation_matches_the_requirements() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    (
-        fs::read_to_string(root.join("README.md")).unwrap(),
-        fs::read_to_string(root.join("INSTALL.md")).unwrap(),
-    )
-}
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let guide = fs::read_to_string(root.join("docs/ai-jail.md")).unwrap();
+    let faq = fs::read_to_string(root.join("FAQ.md")).unwrap();
+    assert!(readme.contains("## Sandbox (ai-jail)"));
+    assert!(readme.contains("](docs/ai-jail.md)"));
+    assert!(readme.contains("](FAQ.md)"));
+    assert!(guide.contains("## Requisitos"));
+    assert!(guide.contains("](../FAQ.md#sandbox-ai-jail)"));
+    assert!(faq.contains("## Sandbox (ai-jail)"));
+    assert!(faq.contains("](docs/ai-jail.md#requisitos)"));
 
-#[test]
-fn every_install_command_of_the_requirements_is_in_the_readme_and_the_install() {
-    let (readme, install) = docs();
     for command in nick::jail::INSTALL_COMMANDS {
-        assert!(readme.contains(command), "README.md: {command}");
-        assert!(install.contains(command), "INSTALL.md: {command}");
+        assert!(guide.contains(command), "docs/ai-jail.md: {command}");
     }
-}
-
-#[test]
-fn the_readme_tells_the_levels_and_the_options_of_the_jail() {
-    let (readme, _) = docs();
     let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".cache/ms-playwright")).unwrap();
     let env = nick::jail::Env {
         home: Some(home.path().as_os_str().to_owned()),
         ..nick::jail::Env::default()
     };
     for level in ["restrito", "medio", "brando"] {
-        assert!(readme.contains(&format!("\"{level}\"")), "{level}");
+        assert!(guide.contains(&format!("\"{level}\"")), "{level}");
         let options: Vec<String> = nick::jail::options(level.as_bytes(), b"x.io", b"1", &env)
             .into_iter()
             .map(|option| option.into_string().unwrap())
@@ -3060,21 +3057,37 @@ fn the_readme_tells_the_levels_and_the_options_of_the_jail() {
         // Guard: the base, --allow-host and --forward-port at least.
         assert!(options.len() >= JAIL_BASE_OPTIONS.len() + 2, "{options:?}");
         for option in options {
-            assert!(readme.contains(&option), "{level}: {option}");
+            assert!(guide.contains(&option), "{level}: {option}");
         }
     }
     let min = nick::jail::VERSION_MIN;
     let series = min.split('.').next().unwrap();
-    assert!(readme.contains(&format!("{min} ou mais nova da série {series}.x")));
-    // The error of the check points to these sections.
-    assert!(readme.contains("## Sandbox (ai-jail)"));
-    assert!(readme.contains("### Problemas comuns"));
+    assert!(guide.contains(&format!("{min} ou mais nova da série {series}.x")));
     // ai-jail 3.x.
-    assert!(!readme.contains("trust_project_config = "));
-    assert!(readme.contains("~/.config/ai-jail/projects/"));
-    assert!(readme.contains("ai-jail configure claude"));
-    assert!(readme.contains("~/.config/ai-jail/config.toml"));
-    assert!(readme.contains("validação de binário confiável"));
+    assert!(!guide.contains("trust_project_config = "));
+    assert!(guide.contains("~/.config/ai-jail/projects/"));
+    assert!(guide.contains("ai-jail configure claude"));
+    assert!(guide.contains("~/.config/ai-jail/config.toml"));
+    assert!(faq.contains("validação de binário confiável"));
+}
+
+#[test]
+fn codex_documentation_matches_the_requirements() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let guide = fs::read_to_string(root.join("docs/motores.md")).unwrap();
+    assert!(readme.contains("](docs/motores.md#claude)"));
+    assert!(readme.contains("](docs/motores.md#codex)"));
+    assert!(guide.lines().any(|line| line == "## Claude"));
+    assert!(guide.lines().any(|line| line == "## Codex"));
+    for reference in [
+        nick::codex::VERSION_MIN,
+        nick::codex::RULES_FILE_NAME,
+        nick::codex::JIRA_MCP_URL,
+        nick::codex::SENTRY_MCP_URL,
+    ] {
+        assert!(guide.contains(reference), "docs/motores.md: {reference}");
+    }
 }
 
 // ---- structure: the stage of a ticket and the writes in a project (NS-36) ----
@@ -5412,7 +5425,7 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
         "A jail não funciona nesta máquina",
         "[falta] ai-jail",
         "[falta] bwrap (bubblewrap)",
-        "Veja o INSTALL.md.",
+        "Veja o README.md.",
     ] {
         assert!(flat.contains(text), "{text}: {flat}");
     }
@@ -5450,7 +5463,7 @@ fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
     let flat = nick.flat_screen();
     assert!(flat.contains("[falta] ai-jail"), "{flat}");
     assert!(flat.contains("[falta] bwrap (bubblewrap)"), "{flat}");
-    assert!(flat.contains("· Veja o INSTALL.md."), "{flat}");
+    assert!(flat.contains("· Veja o README.md."), "{flat}");
     assert!(!flat.contains("Sem o claude"));
     nick.keep_screen("NS-75: sem ai-jail e bwrap, os requisitos da jail na barra de status");
     open_tickets(&mut nick, "proj");

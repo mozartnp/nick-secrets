@@ -3,5 +3,5 @@ Requisitos da jail (JAIL_ENABLED="true") — sistema detectado: Linux (outra dis
   [falta] bwrap (bubblewrap)  →  instale o pacote bubblewrap da sua distribuição
 Versão suportada do ai-jail: 3.2.0 ou mais nova da série 3.x.
 O nick não instala nada: rode os comandos acima você mesmo.
-Ubuntu 24.04+ e Debian 13+ podem bloquear user namespaces sem privilégio (AppArmor): veja os problemas comuns na seção "Sandbox (ai-jail)" do README.
+Ubuntu 24.04+ e Debian 13+ podem bloquear user namespaces sem privilégio (AppArmor): veja a seção "Sandbox (ai-jail)" do FAQ.md.
 Depois de instalar, confira com: ai-jail --dry-run claude (na raiz do projeto alvo; não grava nada).

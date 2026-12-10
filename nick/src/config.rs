@@ -108,7 +108,7 @@ ligada — só "false" desliga."#,
         comment: r#"JAIL_ENABLED: "true" roda o claude de todas as etapas dentro do sandbox ai-jail: escrita
 só no diretório do projeto, o resto do sistema somente leitura e ~/.ssh, ~/.gnupg, ~/.aws
 e dados de navegador escondidos. Precisa do ai-jail e, no Linux, do bubblewrap (bwrap),
-instalados por você — veja a seção "Requisitos da jail (opcional)" do INSTALL.md (o nick
+instalados por você — veja a seção "Requisitos" de docs/ai-jail.md (o nick
 avisa ao abrir se falta algo) e a seção "Sandbox (ai-jail)" do README. Se ligada e a jail
 não funcionar nesta máquina, o nick não abre o agente e mostra o erro. A rede da jail é
 filtrada, e ela libera os MCPs remotos: mcp.atlassian.com quando JIRA_ENABLED="true" e

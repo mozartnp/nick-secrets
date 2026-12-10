@@ -2,7 +2,7 @@
 #
 # test_legacy_refs: guarda de referências mortas (NS-75). O auto_scrum.sh e o modo
 # --requisitos-jail dele saíram do repositório; nenhum documento ou código que continua valendo
-# pode citá-los. A varredura cobre README.md, INSTALL.md, Makefile, bin/, install/ e nick/src/,
+# pode citá-los. A varredura cobre README.md, FAQ.md, docs/ai-jail.md, docs/motores.md, Makefile, bin/, install/ e nick/src/,
 # com as subpastas de teste (bin/tests/, install/tests/; até o NS-83 também a lib/). Ficam de fora o
 # ABOUT.md (histórico), a .nick/ (configuração e docs dos tickets) e o nick/target/ (build). Esta
 # suíte mora em tests/ da raiz, a única pasta de suíte fora da varredura, então pode citar as
@@ -43,15 +43,15 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 source "$ROOT_DIR/tests/assert.sh"
 
 # As strings proibidas.
-LEGACY_REFS=(auto_scrum.sh --requisitos-jail)
+LEGACY_REFS=(auto_scrum.sh --requisitos-jail INSTALL.md)
 # O escopo, relativo à raiz: arquivos e pastas (as pastas com tudo o que há dentro).
-LEGACY_SCOPE=(README.md INSTALL.md Makefile bin install nick/src)
+DOC_SCOPE=(README.md FAQ.md docs/ai-jail.md docs/motores.md Makefile)
+LEGACY_SCOPE=("${DOC_SCOPE[@]}" bin install nick/src)
 
 # As strings proibidas só nos documentos (NS-78, NS-79 com a lib/claude, NS-80 com a lib/jail,
 # NS-81 com o bin/nick-agent e a ponte, NS-82 com o bin/nick-init e NS-83 com a lib/config) e o
 # escopo delas. O nick-agent e o nick-init já cobrem o bin/nick-agent e o bin/nick-init.
 DOC_REFS=(prompt.sh envsubst lib/claude claude.sh lib/jail jail.sh nick-agent __bridge nick-init lib/config)
-DOC_SCOPE=(README.md INSTALL.md Makefile)
 
 # As strings proibidas no código de produção (NS-83, decisão A3): em nick/src/ (fora dos módulos
 # #[cfg(test)], fora de comentários) e no install/install.sh (fora de comentários). Só em nick/src/
@@ -138,7 +138,14 @@ doc_refs_scan() {
   refs_scan "$1" "${DOC_REFS[@]}" -- "${DOC_SCOPE[@]}"
 }
 
-echo "== referências mortas: nada no escopo cita o auto_scrum.sh nem o --requisitos-jail =="
+install_doc_present() {
+  if [ -e "$1/INSTALL.md" ] || [ -L "$1/INSTALL.md" ]; then
+    printf '%s\n' INSTALL.md
+  fi
+}
+
+echo "== referências mortas: ${LEGACY_REFS[*]} =="
+assert_eq "" "$(install_doc_present "$ROOT_DIR")" "INSTALL.md foi removido"
 for scope_item in "${LEGACY_SCOPE[@]}"; do
   assert_exists "$ROOT_DIR/$scope_item" "guarda: $scope_item existe (a varredura não pula nada do repositório)"
 done
@@ -148,30 +155,38 @@ echo
 echo "== controle positivo: uma cópia com arquivos plantados faz a guarda acusar =="
 copy="$TEST_TMP/copy"
 mkdir -p "$copy/lib/config" "$copy/bin/tests" "$copy/install/tests" "$copy/nick/src" \
-  "$copy/nick/target" "$copy/.nick/docs" "$copy/tests"
-: > "$copy/README.md"
-: > "$copy/INSTALL.md"
-: > "$copy/Makefile"
+  "$copy/nick/target" "$copy/.nick/docs" "$copy/tests" "$copy/docs"
+for file in "${DOC_SCOPE[@]}" bin/tests/test_x.sh install/tests/test_y.sh nick/src/a.rs; do
+  : > "$copy/$file"
+done
 assert_eq "" "$(legacy_refs_scan "$copy")" "controle: a cópia sem nada plantado está limpa"
+assert_eq "" "$(install_doc_present "$copy")" "controle: a cópia começa sem INSTALL.md"
+: > "$copy/INSTALL.md"
+assert_eq "INSTALL.md" "$(install_doc_present "$copy")" "controle: o INSTALL.md plantado é detectado"
 printf '%s\n' 'x' 'veja auto_scrum.sh --requisitos-jail' > "$copy/bin/tests/test_x.sh"
 printf '%s\n' '// o auto_scrum.sh fazia isso' > "$copy/nick/src/a.rs"
-printf '%s\n' 'Rode --requisitos-jail.' > "$copy/INSTALL.md"
+printf '%s\n' 'Rode --requisitos-jail.' > "$copy/docs/ai-jail.md"
 printf '%s\n' 'auto_scrum.sh' > "$copy/install/tests/test_y.sh"
 printf '%s\n' 'test: auto_scrum.sh' > "$copy/Makefile"
 printf '%s\n' 'auto_scrum.sh' > "$copy/README.md"
+printf '%s\n' 'Veja INSTALL.md.' > "$copy/FAQ.md"
+printf '%s\n' 'Veja INSTALL.md.' > "$copy/docs/motores.md"
 # Fora do escopo: nenhum destes pode aparecer (a lib/ saiu do escopo no NS-83, com a pasta).
 printf '%s\n' '# rode o auto_scrum.sh' > "$copy/lib/config/keys.sh"
-printf '%s\n' 'auto_scrum.sh --requisitos-jail' > "$copy/ABOUT.md"
+printf '%s\n' 'auto_scrum.sh --requisitos-jail' 'Historicamente: INSTALL.md.' > "$copy/ABOUT.md"
+assert_contains "$(refs_scan "$copy" INSTALL.md -- ABOUT.md)" \
+  'ABOUT.md:2:Historicamente: INSTALL.md.' "controle: a referência histórica foi plantada no ABOUT.md"
 printf '%s\n' 'auto_scrum.sh' > "$copy/.nick/docs/plan.md"
 printf '%s\n' 'auto_scrum.sh' > "$copy/nick/target/build.rs"
 printf '%s\n' 'auto_scrum.sh' > "$copy/tests/test_legacy_refs.sh"
 planted="$(legacy_refs_scan "$copy")"
 for planted_line in "bin/tests/test_x.sh:2:veja auto_scrum.sh --requisitos-jail" \
-  "nick/src/a.rs:1:// o auto_scrum.sh fazia isso" "INSTALL.md:1:Rode --requisitos-jail." "install/tests/test_y.sh:1:auto_scrum.sh" \
+  "nick/src/a.rs:1:// o auto_scrum.sh fazia isso" "docs/ai-jail.md:1:Rode --requisitos-jail." "install/tests/test_y.sh:1:auto_scrum.sh" \
+  "FAQ.md:1:Veja INSTALL.md." "docs/motores.md:1:Veja INSTALL.md." \
   "Makefile:1:test: auto_scrum.sh" "README.md:1:auto_scrum.sh"; do
   assert_contains "$planted" "$planted_line" "controle: a guarda acusa $planted_line"
 done
-assert_eq "6" "$(grep -c . <<< "$planted" || true)" "controle: seis citações, uma por arquivo plantado no escopo"
+assert_eq "8" "$(grep -c . <<< "$planted" || true)" "controle: oito citações, uma por arquivo plantado no escopo"
 for outside in ABOUT.md .nick/ nick/target/ tests/ lib/; do
   assert_eq "" "$(grep -F -- "$outside" <<< "$planted" | grep -vE '^(bin|install)/tests/' || true)" "controle: $outside fica fora da varredura"
 done
@@ -184,18 +199,20 @@ done
 assert_eq "" "$(doc_refs_scan "$ROOT_DIR")" "nenhuma citação de ${DOC_REFS[*]} em ${DOC_SCOPE[*]}"
 # Controle positivo: numa cópia, os documentos plantados são acusados, e o código e os testes não.
 doc_copy="$TEST_TMP/doc_copy"
-mkdir -p "$doc_copy/nick/src" "$doc_copy/bin/tests"
+mkdir -p "$doc_copy/nick/src" "$doc_copy/bin/tests" "$doc_copy/docs"
 : > "$doc_copy/Makefile"
-printf '%s\n' 'Requer o envsubst.' 'o nick chama o nick __bridge' > "$doc_copy/INSTALL.md"
+printf '%s\n' 'Requer o envsubst.' 'o nick chama o nick __bridge' > "$doc_copy/FAQ.md"
+printf '%s\n' 'envsubst' > "$doc_copy/docs/ai-jail.md"
+printf '%s\n' '__bridge' > "$doc_copy/docs/motores.md"
 printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' 'as regras ficam em lib/claude/permissions.json' 'a lista padrão fica em lib/jail/allow_hosts.txt' 'o launcher é o bin/nick-agent' 'crie a configuração com o bin/nick-init' 'o registro fica na lib/config' > "$doc_copy/README.md"
 printf '%s\n' 'test: bash auto_scrum/prompt.sh' > "$doc_copy/Makefile"
 printf '%s\n' '// repete o envsubst' > "$doc_copy/nick/src/prompt.rs"
 printf '%s\n' 'echo auto_scrum/prompt.sh' 'source lib/claude/claude.sh' 'source lib/jail/jail.sh' 'bin/nick-agent __bridge' 'bin/nick-init' > "$doc_copy/bin/tests/test_x.sh"
 doc_planted="$(doc_refs_scan "$doc_copy")"
-for planted_line in "INSTALL.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "README.md:5:o launcher é o bin/nick-agent" "README.md:6:crie a configuração com o bin/nick-init" "README.md:7:o registro fica na lib/config" "INSTALL.md:2:o nick chama o nick __bridge" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
+for planted_line in "docs/ai-jail.md:1:envsubst" "docs/motores.md:1:__bridge" "FAQ.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "README.md:5:o launcher é o bin/nick-agent" "README.md:6:crie a configuração com o bin/nick-init" "README.md:7:o registro fica na lib/config" "FAQ.md:2:o nick chama o nick __bridge" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
   assert_contains "$doc_planted" "$planted_line" "controle: a guarda dos documentos acusa $planted_line"
 done
-assert_eq "9" "$(grep -c . <<< "$doc_planted" || true)" "controle: nove citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
+assert_eq "11" "$(grep -c . <<< "$doc_planted" || true)" "controle: onze citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
 
 echo
 echo "== NS-83: o código de produção não cita as peças removidas nem roda bash =="

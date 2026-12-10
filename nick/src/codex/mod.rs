@@ -50,7 +50,7 @@ pub const SENTRY_MCP_URL: &str = "https://mcp.sentry.dev/mcp";
 
 /// The refusal of a Codex agent when codex is not in the PATH (claude keeps working).
 pub const MISSING_MESSAGE: &str =
-    "O codex não está no PATH: instale-o (ver INSTALL.md) ou escolha o Claude.";
+    "O codex não está no PATH: instale-o (ver docs/motores.md#codex) ou escolha o Claude.";
 
 /// The name of the rules in the notice of the NS-41 for codex: the rules are the nick's (the
 /// translation of the ones of Claude Code), so the notice names neither engine.
@@ -321,13 +321,13 @@ pub fn check_program(path: Option<&OsStr>, run: &RunVersion) -> Result<(), Strin
         None => {
             return Err(format!(
                 "Erro: o codex em {shown} não respondeu ao --version a tempo. Confira a \
-                 instalação (ver INSTALL.md) ou escolha o Claude."
+                 instalação (ver docs/motores.md#codex) ou escolha o Claude."
             ));
         }
         Some(Err(err)) => {
             return Err(format!(
                 "Erro: não consegui rodar o codex em {shown}: {err}. Confira a instalação (ver \
-                 INSTALL.md) ou escolha o Claude."
+                 docs/motores.md#codex) ou escolha o Claude."
             ));
         }
         Some(Ok(output)) => output,
@@ -344,7 +344,7 @@ pub fn check_program(path: Option<&OsStr>, run: &RunVersion) -> Result<(), Strin
         )),
         None => Err(format!(
             "Erro: não consegui ler a versão do codex em {shown} (o codex --version respondeu \
-             \"{}\"). O nick precisa do codex {VERSION_MIN} ou mais novo (ver INSTALL.md).",
+             \"{}\"). O nick precisa do codex {VERSION_MIN} ou mais novo (ver docs/motores.md#codex).",
             String::from_utf8_lossy(&stdout)
         )),
     }

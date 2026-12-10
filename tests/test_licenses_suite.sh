@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # test_licenses_suite: testes em bash puro (sem framework) da licença do nick (NS-74): os
-# arquivos da licença (LICENSE, nick/Cargo.toml, README.md e INSTALL.md), a suíte que confere
+# arquivos da licença (LICENSE, nick/Cargo.toml, README.md), a suíte que confere
 # as licenças das dependências do crate nick/ (nick/tests/test_licenses.sh) e a lista de
 # licenças aceitas (nick/deny.toml). Duas partes:
 # - Parte A: a suíte com ferramentas falsas (nunca roda o cargo nem o cargo-deny reais; mesmo
@@ -64,11 +64,10 @@ assert_eq "true" "$(is_true grep -qx '## Licença' "$ROOT_DIR/README.md")" "o RE
 assert_contains "$readme_license" "GPL-3.0-only" "a seção ## Licença do README.md cita a GPL-3.0-only"
 assert_contains "$readme_license" "Copyright (C) 2026 Mozart Pinho" "a seção ## Licença do README.md tem o aviso de copyright"
 assert_contains "$readme_license" "LICENSE" "a seção ## Licença do README.md remete ao LICENSE"
-install_text="$(file_of "$ROOT_DIR/INSTALL.md")"
-assert_contains "$install_text" "cargo-deny" "o INSTALL.md cita o cargo-deny"
-assert_contains "$install_text" "make dev-deps" "o INSTALL.md manda rodar o make dev-deps"
-readme_tests="$(awk '/^## / { inside = ($0 == "## Testes") } inside' "$ROOT_DIR/README.md")"
-assert_contains "$readme_tests" "cargo-deny" "a seção ## Testes do README.md diz que o make test exige o cargo-deny"
+readme_tests="$(awk '/^## / { inside = ($0 == "## Testes do nick") } inside' "$ROOT_DIR/README.md")"
+assert_contains "$readme_tests" "cargo-deny" "a seção ## Testes do nick do README.md cita o cargo-deny"
+assert_contains "$readme_tests" "make dev-deps" "a seção ## Testes do nick do README.md manda rodar o make dev-deps"
+assert_contains "$readme_tests" "make test" "a seção ## Testes do nick do README.md manda rodar o make test"
 assert_eq "true" "$([ -n "$DENY_VERSION" ] && echo true || echo false)" "install/dev_deps.txt fixa a versão do cargo-deny (obtido: '$DENY_VERSION')"
 
 echo

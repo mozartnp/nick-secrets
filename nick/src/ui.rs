@@ -1643,10 +1643,11 @@ pub const CODEX_DIR_WARNING: &str = "Aviso: este projeto tem uma pasta .codex/. 
 pub const SESSION_CHOICES: [&str; 2] = ["Sessão nova", "Vincular sessão existente"];
 
 /// The question of the link of a conversation changed `age` seconds ago (NS-62, D11).
-fn link_in_use_question(session: &str, age: u64) -> String {
+fn link_in_use_question(session: &str, age: u64, engine: crate::agents::Engine) -> String {
+    let program = engine.key();
     format!(
-        "A conversa {} mudou há {age} s. Ela pode estar aberta num claude fora do nick, e dois \
-         claude na mesma sessão podem estragar a conversa. Abrir mesmo assim? (s/N)",
+        "A conversa {} mudou há {age} s. Ela pode estar aberta num {program} fora do nick, e dois \
+         {program} na mesma sessão podem estragar a conversa. Abrir mesmo assim? (s/N)",
         printable(session)
     )
 }
@@ -2019,17 +2020,28 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             }
             (" Abrir agente ", lines, None)
         }
-        Dialog::LinkSession { holder, input, .. } => {
+        Dialog::LinkSession {
+            holder,
+            input,
+            engine,
+            ..
+        } => {
             let (mut lines, cursor) = text_field_lines(
                 holder_line(holder),
-                "ID da sessão do claude:".into(),
+                format!("ID da sessão do {}:", engine.key()),
                 field(input),
             );
             lines.push(Line::from(""));
-            lines.push(Line::from("O ID aparece no /status do claude."));
+            lines.push(Line::from(match engine {
+                crate::agents::Engine::Claude => "O ID aparece no /status do claude.",
+                crate::agents::Engine::Codex => {
+                    "O ID aparece quando o codex fecha (\"codex resume <id>\")."
+                }
+            }));
             (" Abrir agente ", lines, cursor)
         }
         Dialog::ConfirmLinkInUse {
+            engine,
             holder,
             session,
             age,
@@ -2039,7 +2051,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             vec![
                 Line::from(holder_line(holder)),
                 Line::from(""),
-                Line::from(link_in_use_question(session, *age)),
+                Line::from(link_in_use_question(session, *age, *engine)),
             ],
             None,
         ),
@@ -2140,15 +2152,19 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             ))],
             None,
         ),
-        Dialog::ConversationLost { agent, .. } => (
-            " Conversa não encontrada ",
-            vec![Line::from(format!(
-                "A conversa do agente {} não existe mais no claude (o histórico foi apagado ou \
+        Dialog::ConversationLost { agent, .. } => {
+            let engine = agent.engine();
+            let mut message = format!(
+                "A conversa do agente {} não existe mais no {} (o histórico foi apagado ou \
                  o projeto mudou de pasta). Nada foi aberto.",
-                printable(&agent.name)
-            ))],
-            None,
-        ),
+                printable(&agent.name),
+                engine.key(),
+            );
+            if engine == crate::agents::Engine::Codex {
+                message.push_str(" A conversa do codex continua em ~/.codex.");
+            }
+            (" Conversa não encontrada ", vec![Line::from(message)], None)
+        }
         Dialog::ConfirmArchive { agent } => (
             " Arquivar agente ",
             vec![Line::from(format!(
@@ -4111,6 +4127,7 @@ mod tests {
                 index,
             },
             Dialog::LinkSession {
+                engine: crate::agents::Engine::Claude,
                 suggestion: None,
                 project: project.clone(),
                 holder: holder.clone(),
@@ -4119,6 +4136,7 @@ mod tests {
                 input: input.into(),
             },
             Dialog::ConfirmLinkInUse {
+                engine: crate::agents::Engine::Claude,
                 suggestion: None,
                 project,
                 holder,
@@ -4220,6 +4238,27 @@ mod tests {
             last_line(&buffer).trim(),
             "s abrir · qualquer outra tecla cancela"
         );
+    }
+
+    #[test]
+    fn codex_link_dialogs_show_the_program_at_forty_columns() {
+        let mut f = fixture();
+        let [_, mut field, mut warning] = link_dialogs(0, "", LINKED, 37);
+        let Dialog::LinkSession { engine, .. } = &mut field else {
+            unreachable!()
+        };
+        *engine = crate::agents::Engine::Codex;
+        let Dialog::ConfirmLinkInUse { engine, .. } = &mut warning else {
+            unreachable!()
+        };
+        *engine = crate::agents::Engine::Codex;
+        f.app.dialog = Some(field);
+        let buffer = render_at(&f.app, 40, 30, None);
+        assert_has(&buffer, "ID da sessão do codex:");
+        assert!(flat(&buffer).contains("codex resume <id>"));
+        f.app.dialog = Some(warning);
+        let buffer = render_at(&f.app, 40, 30, None);
+        assert!(flat(&buffer).contains("num codex fora do nick"));
     }
 
     /// The three dialogs are common ones (cyan): none is irreversible nor touches the jail, and
@@ -4524,12 +4563,30 @@ mod tests {
             unreachable!("open_agent does not render")
         }
 
-        fn has_conversation(&mut self, _: &Path, _: &str) -> Result<Option<String>, String> {
+        fn has_conversation(
+            &mut self,
+            _: &Path,
+            _: &str,
+            _: crate::agents::Engine,
+        ) -> Result<Option<String>, String> {
             unreachable!("open_agent does not check the conversation")
         }
 
-        fn link_check(&mut self, _: &Path, _: &str) -> Result<crate::launch::LinkCheck, String> {
+        fn link_check(
+            &mut self,
+            _: &Path,
+            _: &str,
+            _: crate::agents::Engine,
+        ) -> Result<crate::launch::LinkCheck, String> {
             unreachable!("open_agent does not check a link")
+        }
+
+        fn codex_session(
+            &mut self,
+            _: &Path,
+            _: &str,
+        ) -> Result<crate::launch::CodexLookup, String> {
+            unreachable!("the UI fixture does not launch Codex")
         }
 
         fn spawn(
@@ -6805,6 +6862,31 @@ mod tests {
             last_line(&buffer).trim(),
             "s arquivar · qualquer outra tecla cancela"
         );
+    }
+
+    #[test]
+    fn the_lost_codex_conversation_names_its_engine_and_home() {
+        let (mut f, _) = with_tree();
+        let mut agent = ns1_agents(&f)[0].clone();
+        agent.engine = "codex".into();
+        let Owner::Ticket(ticket_id) = agent.owner else {
+            unreachable!()
+        };
+        f.app.dialog = Some(Dialog::ConversationLost {
+            project: PathBuf::from("/alfa"),
+            agent,
+            holder: f.app.ticket(ticket_id).unwrap().into(),
+            precheck: Precheck {
+                jail: false,
+                jira: false,
+                sentry: false,
+                jira_url: None,
+                warning: None,
+            },
+        });
+        let text = flat(&render_at(&f.app, 40, 30, None));
+        assert!(text.contains("não existe mais no codex"));
+        assert!(text.contains("A conversa do codex continua em ~/.codex."));
     }
 
     /// NS-68, D3: the two questions of deleting an agent, red (no cyan cell), with the title,

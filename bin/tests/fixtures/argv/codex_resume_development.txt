@@ -1,0 +1,15 @@
+resume
+--no-daemon
+--sandbox
+workspace-write
+-c
+approval_policy="on-request"
+--disable
+apps
+-c
+project_doc_fallback_filenames=["CLAUDE.md"]
+-c
+mcp_oauth_credentials_store="file"
+--
+<sessao>
+<mensagem>

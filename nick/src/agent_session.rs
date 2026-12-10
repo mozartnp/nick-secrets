@@ -939,6 +939,7 @@ mod tests {
             opened_key: Some("NS-1"),
             holder_key: HolderKey::Ticket("NS-9"),
             jail_off: false,
+            last_jail: None,
         };
         let mut session = case.spawn_launch(AGENT_ID, "", &[], (24, 80), tx, launch);
         assert_eq!(wait_exit(&session), 0);
@@ -975,6 +976,7 @@ mod tests {
             opened_key: None,
             holder_key: HolderKey::Ticket("NS-9"),
             jail_off: false,
+            last_jail: None,
         };
         let mut session = case.spawn_launch(AGENT_ID, "", &[], (24, 80), tx, launch);
         assert_eq!(wait_exit(&session), 0);
@@ -1002,6 +1004,7 @@ mod tests {
             opened_key: Some("EPIC-1"),
             holder_key: HolderKey::Epic("EPIC-2"),
             jail_off: false,
+            last_jail: None,
         };
         let mut session = case.spawn_launch(AGENT_ID, "", &[], (24, 80), tx, launch);
         assert_eq!(wait_exit(&session), 0);
@@ -1035,6 +1038,7 @@ mod tests {
                 opened_key: None,
                 holder_key: HolderKey::Ticket("NS-9"),
                 jail_off,
+                last_jail: None,
             };
             let extra = [("FAKE_JAIL_LOG", jail_log.as_str())];
             let mut session = case.spawn_launch(AGENT_ID, "", &extra, (24, 80), tx, launch);

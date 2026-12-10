@@ -7028,7 +7028,7 @@ transferência, e a ajuda da árvore, das Configurações e dos diálogos.
 
 > **Mudou no NS-70** (seção "Rust no projeto: motor por agente e agentes Codex (NS-70)"): entre o
 > tipo e a sessão há o passo Motor (`Dialog::ChooseEngine`), com Claude selecionado. O passo
-> Sessão mostra o motor e recusa `Vincular sessão existente` com o Codex (NS-85).
+> Sessão mostra o motor. O vínculo com Codex foi acrescentado no NS-85 (ver a seção do ticket).
 
 > **Mudou no NS-67** (seção "Rust no projeto: colagem nos formulários e campos longos no editor
 > (NS-67)"): a colagem do ID chega inteira (`Event::Paste`), com o bracketed paste ligado fora do
@@ -9269,8 +9269,8 @@ Tarefa do épico NS-65 ("Múltiplos motores de agentes no nick"), a partir do sp
 (relatório em `.nick/docs/NS-69/relatorio.md`, seção 6: as decisões do analista de 2026-12-08). O
 plano está em `.nick/docs/NS-70/plan.md`. Cada agente tem um **motor**, `Claude` ou `Codex`,
 escolhido ao abri-lo e gravado no banco. O Claude continua o padrão e continua obrigatório. O Codex
-é opcional. **Fora do escopo:** retomar, vincular sessão e liberar ou prender a jail de um agente
-Codex (NS-85). A sugestão automática para Desenvolvimento entrou no NS-71 (ver
+é opcional. Retomar, vincular e trocar a jail de um agente Codex entraram no NS-85 (ver a seção
+do ticket). A sugestão automática para Desenvolvimento entrou no NS-71 (ver
 "Rust no projeto: nota de complexidade e sugestão de motor (NS-71)"). A sugestão para Review
 entrou no NS-72.
 
@@ -9316,8 +9316,8 @@ entrou no NS-72.
   `ALL` a ordem do diálogo). `Agent::engine()` lê a coluna; um valor desconhecido vira `Claude`
   (o CHECK não deixa isso acontecer).
 - **Migração 12:** `agents.engine TEXT NOT NULL DEFAULT 'claude' CHECK (engine IN ('claude',
-  'codex'))`. Os agentes existentes ficam Claude. O `insert_linked_agent` (NS-62) grava sempre
-  `claude`, pelo DEFAULT.
+  'codex'))`. Os agentes existentes ficam Claude. Desde o NS-85, `insert_linked_agent` recebe o
+  motor escolhido.
 - **O passo Motor** (`Dialog::ChooseEngine`): ↑/↓ escolhem, Enter confirma. Dois avisos, lidos ao
   abrir o passo (a UI não lê o disco): o de um agente da mesma etapa, com qualquer motor
   selecionado, e o da pasta `<projeto>/.codex/`, só com o Codex selecionado ("se você confiar
@@ -9328,10 +9328,7 @@ entrou no NS-72.
   `ConfirmPrompt` (a pergunta da prévia cita o programa: `Confirma o envio para o codex? (s/N)`),
   `Action::OpenAgent` e `Opening::Prompt`. O `open_agent` grava o motor (`agents::open`) e o leva
   ao launcher (`Launch::New { engine }`).
-- **As recusas do NS-85**, com uma única mensagem (`agents::CODEX_RESUME_MESSAGE`), na barra e
-  sem chamar o launcher: `Vincular sessão existente` com o Codex, `r` num agente Codex
-  (`ask_resume_with`, que cobre também o `l` de um parado) e `l` num agente Codex vivo
-  (`jail_key`). O launcher recusa a retomada de um agente Codex também (segunda barreira).
+- **Retomada, vínculo e troca de jail** seguem os fluxos descritos na seção do NS-85.
 - **Apagar (NS-68) funciona** com o Codex. A mensagem cita a pasta do motor: `A conversa do codex
   continua em ~/.codex.`
 - **A árvore** mostra o motor de todo agente, Claude incluído, **depois** do estado e do
@@ -9474,7 +9471,7 @@ iguais ao Claude). O argv que o nick gerou em cada modo está em
   apagá-las durante a sessão (são regravadas na abertura seguinte). Grade contra erro, não
   isolamento (decisão do ticket).
 - **Todo agente na jail alcança o `auth.openai.com`** (decisão acima).
-- **Um agente Codex não é retomado** (nem vinculado, nem liberado ou preso na jail) até o NS-85.
+- **Retomada de Codex** depende do formato do índice, como descrito na seção do NS-85.
 
 ## Rust no projeto: nota de complexidade e sugestão de motor (NS-71)
 
@@ -9531,7 +9528,7 @@ continua sujeita à verificação do NS-70.
 
 **D5.** A migração 13 adiciona `suggested_engine`, `complexity_score` e
 `complexity_status` para calibrar a escala e o limite. O mesmo INSERT grava esses
-dados e a escolha (coluna `engine`, com o DEFAULT Claude para vínculo). O status é
+dados e a escolha (coluna `engine`, que recebe o motor escolhido também no vínculo desde o NS-85). O status é
 `scored`, `missing`, `invalid` ou `no_plan`, com nota apenas para `scored`.
 Agentes anteriores e agentes de PO e Tech Leader têm as três colunas novas `NULL`.
 Desde o NS-72, Review grava `suggested_engine` e deixa as colunas de complexidade `NULL`.
@@ -9576,3 +9573,54 @@ de Review sem Dev, espera a sugestão Claude com o motivo de ausência de Dev.
 Um Review sugerido em Claude após um Dev em Codex pode consumir a cota do Claude.
 Um Dev feito fora do nick, sem vínculo registrado no ticket, cai na sugestão
 Claude quando o ticket não tem outro Dev registrado.
+
+
+## Rust no projeto: retomar, vincular e liberar a jail de um agente Codex (NS-85)
+
+O fluxo de retomada e a confirmação de troca de jail do NS-57 agora servem aos dois motores.
+O vínculo usa a etapa, o motor e a sessão escolhidos pelo operador. O plano do ticket está em
+`.nick/docs/NS-85/plan.md`.
+
+- **T1.** O prompt de abertura continua começando com `[nick-agent <session_id>]`.
+  O Codex escolhe seu próprio ID. O nick procura o prefixo exato em `threads.title` e compara
+  `threads.cwd` com o caminho físico do projeto. Só aceita exatamente uma linha com ID UUID
+  minúsculo. Essa regra distingue agentes abertos no mesmo projeto.
+- **T2.** O `/clear` do Codex cria uma sessão independente. A retomada do agente volta à
+  conversa antiga. O operador pode abrir a conversa criada pelo `/clear` pelo ID que o Codex
+  mostra ao sair, com `codex resume`.
+- **T3.** Os avisos seguem como mensagem em `codex resume … -- <id> [mensagem]`. As
+  `developer_instructions` novas são ignoradas pelo Codex na retomada. O aviso de mudança da
+  pasta do ticket ou do épico vai por último.
+- **A1.** A migração 14 adiciona `agents.last_jail`, que aceita NULL, 0 ou 1. O nick grava a
+  jail efetiva de cada execução do Codex. Na retomada, compara a jail anterior com a atual para
+  avisar só quando mudou. O override do `l` dura até o fim da execução.
+- **D1.** `session_id` é a identidade e a trava do nick. `resume_session_id` guarda o ID usado
+  pelo Codex. Um agente Codex é retomável quando tem essa sessão gravada. A atribuição verifica
+  as duas colunas de outros agentes para impedir colisões entre seus índices únicos.
+- **D2.** Ao terminar a execução, o nick procura e grava a sessão ainda desconhecida. A tentativa
+  ocorre também a cada `r` ou `l` enquanto faltar o ID, inclusive depois de uma interrupção do
+  nick. No `l` de um Codex vivo sem sessão gravada, a busca precede a confirmação. Se falhar,
+  o nick mostra o motivo na barra e preserva o processo vivo.
+- **D3.** O vínculo do Codex grava o UUID colado nas duas colunas de sessão, com `last_jail` NULL
+  até a primeira execução. A checagem de dono do NS-62 continua atômica no INSERT.
+- **D4.** Com `last_jail` NULL a mensagem inclui o aviso do NS-41 e, se a jail está ligada, o
+  aviso da jail. Isso cobre tanto o vínculo de conversas externas quanto agentes antigos.
+- **D5.** Retomada e vínculo conferem `threads.id`, `cwd` e a presença do arquivo de
+  `rollout_path`. O vínculo usa o mtime do rollout para avisar sobre uma sessão recente.
+- **D6.** `src/codex/index.rs` lê `state_5.sqlite` só para leitura, por parâmetros e com
+  espera máxima configurada em 500 ms para um bloqueio SQLite. Erros de formato ou leitura são
+  exibidos ao operador.
+- **D7.** A busca usa a pasta do Codex calculada por `home_dir` e tenta `$HOME/.codex`
+  quando a primeira pasta não tem índice ou o `CODEX_HOME` é relativo. O primeiro índice
+  presente decide. A pasta padrão também cobre o Codex aberto na jail. A gravação das regras
+  fora da jail continua exigindo `CODEX_HOME` absoluto quando definido.
+
+O formato interno pode mudar numa versão nova do Codex. A descoberta depende de o marcador
+continuar no título até a primeira gravação do ID. Na retomada, cada aviso enviado como mensagem
+solicita uma resposta curta ao modelo e pode consumir cota. Revalidar a descoberta e o
+comportamento após `/clear` ao fim da onda 1 do NS-65. Se o Codex oferecer `--session-id`
+ou vínculo entre sessões, rever a busca pelo marcador e a regra de retomada após `/clear`.
+
+Os testes estruturais mantêm o subcomando `resume` em `src/codex/` e a execução no launcher.
+Também verificam que o SQL do índice fica no módulo do Codex e que a abertura usa modo somente
+leitura.

@@ -24,6 +24,7 @@ mod prompt_log;
 
 use crate::agents::Engine;
 use crate::claude;
+use crate::codex::{self, index};
 use crate::config::{self, Legacy};
 use crate::docs;
 use crate::jail;
@@ -349,14 +350,71 @@ fn claude_config_dir(host: &Host) -> Result<OsString, String> {
     }
 }
 
+fn codex_index(host: &Host) -> Result<PathBuf, String> {
+    let home = host.home.as_deref();
+    let fallback = || codex::home_dir(None, home);
+    let primary = codex::home_dir(host.codex_home.as_deref(), home)
+        .or_else(|error| fallback().map_err(|_| error))?
+        .join(index::INDEX_FILE);
+    if !matches!(primary.try_exists(), Ok(false)) {
+        return Ok(primary);
+    }
+    if let Ok(fallback) = fallback().map(|home| home.join(index::INDEX_FILE))
+        && fallback != primary
+        && !matches!(fallback.try_exists(), Ok(false))
+    {
+        return Ok(fallback);
+    }
+    Ok(primary)
+}
+
+pub fn codex_session(
+    project: &Path,
+    session_id: &str,
+    host: &Host,
+) -> Result<crate::launch::CodexLookup, String> {
+    let project = physical(project)?;
+    let path = codex_index(host)?;
+    let result = index::find_by_marker(
+        &path,
+        &codex::marker(session_id),
+        project.as_os_str().as_bytes(),
+    );
+    Ok(crate::launch::CodexLookup { path, result })
+}
+
+fn validate_codex_session(session: &str) -> Result<(), String> {
+    if !is_session_id(session.as_bytes()) {
+        return Err(format!(
+            "Erro: a sessão do codex '{}' não é um UUID.",
+            crate::paths::printable(session)
+        ));
+    }
+    Ok(())
+}
+
+fn codex_thread(host: &Host, session: &str) -> Result<Option<index::Thread>, String> {
+    validate_codex_session(session)?;
+    index::thread(&codex_index(host)?, session)
+}
+
 /// Whether claude keeps the conversation `session` of a session run with the cwd at `project`
 /// (the `--has-conversation` of the old script, NS-39): `None` when its file is gone, or the last
 /// session of its chain (NS-50: the `continued-in` records). Needs no config and writes nothing.
 pub fn has_conversation(
     project: &Path,
     session: &str,
+    engine: Engine,
     host: &Host,
 ) -> Result<Option<String>, String> {
+    if engine == Engine::Codex {
+        let dir = physical(project)?;
+        let found = codex_thread(host, session)?.is_some_and(|thread| {
+            thread.cwd.as_deref() == Some(dir.as_os_str().as_bytes())
+                && thread.rollout.is_some_and(|path| path.is_file())
+        });
+        return Ok(found.then(|| session.to_owned()));
+    }
     if session.is_empty() {
         return Err(
             "Erro: informe o --has-conversation <uuid> (não vazio), sem outros argumentos."
@@ -379,7 +437,33 @@ pub fn has_conversation(
 /// and, when it is this project, the last session of its chain and how long ago its file changed
 /// (the `stat` of the link itself, as `stat -c %Y`; 0 when in the future). `session` must be a
 /// lowercase UUID (it becomes a file name). Needs no config and writes nothing.
-pub fn link_check(project: &Path, session: &str, host: &Host) -> Result<LinkCheck, String> {
+pub fn link_check(
+    project: &Path,
+    session: &str,
+    engine: Engine,
+    host: &Host,
+) -> Result<LinkCheck, String> {
+    if engine == Engine::Codex {
+        let dir = physical(project)?;
+        let Some(thread) = codex_thread(host, session)? else {
+            return Ok(LinkCheck::Missing);
+        };
+        let Some(file) = thread.rollout.filter(|path| path.is_file()) else {
+            return Ok(LinkCheck::Missing);
+        };
+        let Some(cwd) = thread.cwd.filter(|cwd| !cwd.is_empty()) else {
+            return Ok(LinkCheck::UnknownCwd);
+        };
+        if cwd != dir.as_os_str().as_bytes() {
+            return Ok(LinkCheck::OtherCwd(
+                String::from_utf8_lossy(&cwd).into_owned(),
+            ));
+        }
+        return Ok(LinkCheck::Ready {
+            latest: session.to_owned(),
+            age: conversation_age(&file)?,
+        });
+    }
     if !is_session_id(session.as_bytes()) {
         return Err(
             "Erro: informe o --link-check <uuid> (um UUID minúsculo), sem outros argumentos."
@@ -402,23 +486,27 @@ pub fn link_check(project: &Path, session: &str, host: &Host) -> Result<LinkChec
     }
     let latest = claude::conversation_latest(&config_dir, dir.as_os_str(), session);
     let latest_file = claude::conversation_file(&config_dir, dir.as_os_str(), &latest);
+    Ok(LinkCheck::Ready {
+        latest: latest.to_string_lossy().into_owned(),
+        age: conversation_age(&latest_file)?,
+    })
+}
+
+fn conversation_age(file: &Path) -> Result<u64, String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
     let mtime = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(&latest_file).map(|meta| meta.mtime())
+        std::fs::symlink_metadata(file).map(|meta| meta.mtime())
     };
     let Ok(mtime) = mtime else {
         return Err(format!(
             "Erro: não consegui ler a data da conversa {}.",
-            latest_file.display()
+            file.display()
         ));
     };
-    Ok(LinkCheck::Ready {
-        latest: latest.to_string_lossy().into_owned(),
-        age: (now - mtime).max(0) as u64,
-    })
+    Ok((now - mtime).max(0) as u64)
 }
 
 /// The six answers the old script took (`--render <type> <answers>`), whatever the type.
@@ -677,14 +765,6 @@ pub fn prepare(
     name: &str,
     host: &Host,
 ) -> Result<AgentCommand, String> {
-    // NS-70: a Codex agent is never resumed here (the NS-85); the app refuses it first.
-    if let Launch::Resume {
-        engine: Engine::Codex,
-        ..
-    } = launch
-    {
-        return Err(crate::agents::CODEX_RESUME_MESSAGE.to_string());
-    }
     if session_id.is_empty() {
         let flag = claude::session_flag(matches!(launch, Launch::Resume { .. }));
         return Err(format!("Erro: informe o {flag} <uuid> (não vazio)."));
@@ -696,11 +776,15 @@ pub fn prepare(
     let prompt = match launch {
         Launch::New { prompt_file, .. } => Some(read_prompt(prompt_file)?),
         Launch::Resume {
+            engine,
             opened_key,
             holder_key,
             ..
         } => {
             resume_ids(opened_key, holder_key)?;
+            if engine == Engine::Codex {
+                validate_codex_session(session_id)?;
+            }
             None
         }
     };
@@ -714,21 +798,40 @@ pub fn prepare(
         stderr.extend_from_slice(message.as_bytes());
         failure(&stderr)
     })?;
-    if let (
-        Launch::New {
-            kind,
-            engine: Engine::Codex,
-            ..
-        },
-        Some(prompt),
-    ) = (launch, &prompt)
-    {
-        let codex = Codex {
+    let codex = match (launch, &prompt) {
+        (
+            Launch::New {
+                kind,
+                engine: Engine::Codex,
+                ..
+            },
+            Some(prompt),
+        ) => Some(Codex {
             stage: kind.stage(),
             jail_on,
             session_id,
-            prompt,
-        };
+            session: CodexSession::New(prompt),
+        }),
+        (
+            Launch::Resume {
+                stage,
+                engine: Engine::Codex,
+                last_jail,
+                ..
+            },
+            _,
+        ) => Some(Codex {
+            stage,
+            jail_on,
+            session_id,
+            session: CodexSession::Resume {
+                last_jail,
+                id_notice: resume_id_notice(launch),
+            },
+        }),
+        _ => None,
+    };
+    if let Some(codex) = codex {
         return prepare_codex(dir, &codex, &checked, host).map_err(|message| {
             stderr.extend_from_slice(message.as_bytes());
             failure(&stderr)
@@ -759,24 +862,9 @@ pub fn prepare(
         },
         None => claude::Session::Resume { id: session_id },
     };
-    if let Launch::Resume {
-        opened_key: Some(opened),
-        holder_key,
-        ..
-    } = launch
-    {
-        let (key, holder) = match holder_key {
-            HolderKey::Ticket(key) => (key, prompt::Holder::Ticket),
-            HolderKey::Epic(key) => (key, prompt::Holder::Epic),
-        };
-        if !opened.is_empty() && opened != key {
-            notice.extend_from_slice(b"\n\n");
-            notice.extend_from_slice(&prompt::resume_id_notice(
-                opened.as_bytes(),
-                key.as_bytes(),
-                holder,
-            ));
-        }
+    if let Some(id_notice) = resume_id_notice(launch) {
+        notice.extend_from_slice(b"\n\n");
+        notice.extend_from_slice(&id_notice);
     }
     let claude_args = claude::args(stage, OsStr::from_bytes(&notice), session, name);
     let command = if jail_on {
@@ -803,6 +891,23 @@ pub fn prepare(
     Ok(command)
 }
 
+fn resume_id_notice(launch: Launch) -> Option<Vec<u8>> {
+    let Launch::Resume {
+        opened_key: Some(opened),
+        holder_key,
+        ..
+    } = launch
+    else {
+        return None;
+    };
+    let (key, holder) = match holder_key {
+        HolderKey::Ticket(key) => (key, prompt::Holder::Ticket),
+        HolderKey::Epic(key) => (key, prompt::Holder::Epic),
+    };
+    (!opened.is_empty() && opened != key)
+        .then(|| prompt::resume_id_notice(opened.as_bytes(), key.as_bytes(), holder))
+}
+
 /// How long the nick waits for the `codex --version` of a Codex agent (NS-70): a codex that hangs
 /// must not hold the TUI (the real one answers in milliseconds).
 pub const CODEX_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -812,7 +917,15 @@ struct Codex<'a> {
     stage: crate::agents::Stage,
     jail_on: bool,
     session_id: &'a str,
-    prompt: &'a [u8],
+    session: CodexSession<'a>,
+}
+
+enum CodexSession<'a> {
+    New(&'a [u8]),
+    Resume {
+        last_jail: Option<bool>,
+        id_notice: Option<Vec<u8>>,
+    },
 }
 
 /// The command of a new Codex agent (NS-70), after the checks of `prepare` (the config and the
@@ -836,10 +949,6 @@ fn prepare_codex(
         run_with_time_limit(command, CODEX_VERSION_TIMEOUT)
     })?;
     let values = &checked.values;
-    let mut notice = crate::codex::permission_notice()
-        .trim_end_matches('\n')
-        .as_bytes()
-        .to_vec();
     let jail_options = if codex.jail_on {
         let Some(rules_dir) = host.codex_rules_dir.as_deref() else {
             return Err(
@@ -851,31 +960,62 @@ fn prepare_codex(
         };
         let options = jail::codex_options(rules_dir, &host.jail)?;
         crate::codex::write_rules(&rules_dir.join(crate::codex::RULES_FILE_NAME))?;
-        let jail_notice = jail::agent_notice(
-            Engine::Codex,
-            &checked.hosts,
-            values.get("JAIL_FORWARD_PORTS"),
-            &host.jail,
-        );
-        notice.extend_from_slice(b"\n\n");
-        notice.extend_from_slice(&jail::command_substitution(jail_notice));
         Some(options)
     } else {
         let target = crate::codex::rules_target(host.codex_home.as_deref(), host.home.as_deref())?;
         crate::codex::write_rules(&target)?;
         None
     };
-    let codex_args = crate::codex::args(
-        codex.stage,
-        codex.jail_on,
-        &notice,
-        codex.session_id,
-        codex.prompt,
-        crate::codex::Mcp {
-            jira: values.is_true("JIRA_ENABLED"),
-            sentry: values.is_true("SENTRY_ENABLED"),
-        },
-    );
+    let jail_notice = if codex.jail_on {
+        jail::agent_notice(
+            Engine::Codex,
+            &checked.hosts,
+            values.get("JAIL_FORWARD_PORTS"),
+            &host.jail,
+        )
+    } else {
+        Vec::new()
+    };
+    let mcp = crate::codex::Mcp {
+        jira: values.is_true("JIRA_ENABLED"),
+        sentry: values.is_true("SENTRY_ENABLED"),
+    };
+    let codex_args = match &codex.session {
+        CodexSession::New(prompt) => {
+            let permission = crate::codex::permission_notice();
+            let mut notice = permission.trim_end_matches('\n').as_bytes().to_vec();
+            if codex.jail_on {
+                notice.extend_from_slice(b"\n\n");
+                notice.extend_from_slice(&jail::command_substitution(jail_notice));
+            }
+            crate::codex::args(
+                codex.stage,
+                codex.jail_on,
+                &notice,
+                codex.session_id,
+                prompt,
+                mcp,
+            )
+        }
+        CodexSession::Resume {
+            last_jail,
+            id_notice,
+        } => {
+            let message = crate::codex::resume_message(
+                *last_jail,
+                codex.jail_on,
+                &jail_notice,
+                id_notice.as_deref(),
+            );
+            crate::codex::resume_args(
+                codex.stage,
+                codex.jail_on,
+                codex.session_id,
+                message.as_deref(),
+                mcp,
+            )
+        }
+    };
     Ok(match jail_options {
         Some(options) => {
             let mut args = jail::options(
@@ -2131,23 +2271,242 @@ mod tests {
         );
     }
 
-    /// The resume of a Codex agent is refused by the launcher too (the second barrier: the first
-    /// is the app), before anything of the project, with the message of the NS-85.
     #[test]
-    fn the_resume_of_a_codex_agent_is_refused() {
+    fn codex_lookup_prefers_the_first_index_and_can_use_the_default_home() {
+        let world = World::new();
+        let project = world.project("p", None);
+        let cwd = project.canonicalize().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let home = Path::new(world.host.home.as_deref().unwrap()).join(".codex");
+        let primary = Path::new(world.host.codex_home.as_deref().unwrap());
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(primary).unwrap();
+        let marker = codex::marker("local");
+        let default_index = codex::test_support::index(
+            &home.join(index::INDEX_FILE),
+            &[(SESSION, cwd, &marker, "/rollout")],
+        );
+
+        for host in [
+            &world.host,
+            &Host {
+                codex_home: Some("".into()),
+                ..world.host.clone()
+            },
+            &Host {
+                codex_home: Some("relative".into()),
+                ..world.host.clone()
+            },
+        ] {
+            let lookup = codex_session(&project, "local", host).unwrap();
+            assert_eq!(lookup.path, default_index);
+            assert_eq!(lookup.result, index::Lookup::Found(SESSION.into()));
+        }
+        let file = codex::test_support::index(&primary.join(index::INDEX_FILE), &[]);
+        let lookup = codex_session(&project, "local", &world.host).unwrap();
+        assert_eq!(lookup.path, file);
+        assert_eq!(lookup.result, index::Lookup::NotFound);
+        std::fs::write(&file, "broken").unwrap();
+        assert!(matches!(
+            codex_session(&project, "local", &world.host)
+                .unwrap()
+                .result,
+            index::Lookup::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn codex_conversations_need_the_same_physical_directory_and_a_rollout() {
+        let world = World::new();
+        let project = world.project("p", None);
+        let cwd = project.canonicalize().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let home = Path::new(world.host.codex_home.as_deref().unwrap());
+        std::fs::create_dir_all(home).unwrap();
+        let rollout = world.root.join("rollout.jsonl");
+        std::fs::write(&rollout, "").unwrap();
+        let rollout_path = rollout.to_str().unwrap();
+        let other = "01a25336-098b-76c1-8bbe-5ae48613245f";
+        let unknown = "01a25336-098b-76c1-8bbe-5ae486132450";
+        let missing = "01a25336-098b-76c1-8bbe-5ae486132451";
+        let has = |id| has_conversation(&project, id, Engine::Codex, &world.host);
+        let link = |id| link_check(&project, id, Engine::Codex, &world.host);
+        assert_eq!(has(SESSION), Ok(None));
+        assert_eq!(link(SESSION), Ok(LinkCheck::Missing));
+        let file = codex::test_support::index(
+            &home.join(index::INDEX_FILE),
+            &[
+                (SESSION, cwd, "same", rollout_path),
+                (other, "/other", "other", rollout_path),
+                (unknown, "", "unknown", rollout_path),
+                (missing, cwd, "missing", "/rollout-missing"),
+            ],
+        );
+        assert_eq!(has(SESSION), Ok(Some(SESSION.into())));
+        assert!(
+            matches!(link(SESSION), Ok(LinkCheck::Ready { latest, age: 0..=2 }) if latest == SESSION)
+        );
+        for id in [
+            other,
+            unknown,
+            missing,
+            "01a25336-098b-76c1-8bbe-5ae486132452",
+        ] {
+            assert_eq!(has(id), Ok(None));
+        }
+        assert_eq!(link(other), Ok(LinkCheck::OtherCwd("/other".into())));
+        assert_eq!(link(unknown), Ok(LinkCheck::UnknownCwd));
+        assert_eq!(link(missing), Ok(LinkCheck::Missing));
+        assert!(has("invalid").is_err());
+        assert!(link("invalid").is_err());
+        std::fs::write(file, "broken").unwrap();
+        assert!(has(SESSION).is_err());
+        assert!(link(SESSION).is_err());
+    }
+
+    fn resume_codex(
+        stage: Stage,
+        jail_off: bool,
+        last_jail: Option<bool>,
+        key: &str,
+    ) -> Launch<'_> {
+        Launch::Resume {
+            stage,
+            engine: Engine::Codex,
+            opened_key: Some("NS-1"),
+            holder_key: HolderKey::Ticket(key),
+            jail_off,
+            last_jail,
+        }
+    }
+
+    #[test]
+    fn codex_prepare_resume_matches_the_argv_fixtures() {
         let world = World::new().with_codex(Some("0.174.0"));
-        let proj = world.project("p", None);
+        for (stage, jail, jail_off, file) in [
+            (Stage::Po, false, false, "codex_resume.txt"),
+            (
+                Stage::Development,
+                false,
+                false,
+                "codex_resume_development.txt",
+            ),
+            (Stage::Po, true, false, "codex_resume_jail.txt"),
+            (
+                Stage::Development,
+                true,
+                false,
+                "codex_resume_jail_development.txt",
+            ),
+            (
+                Stage::Development,
+                true,
+                true,
+                "codex_resume_development.txt",
+            ),
+        ] {
+            let effective = jail && !jail_off;
+            let config = full_conf(
+                if jail { "true" } else { "false" },
+                if effective { ALL_ON } else { "" },
+            );
+            let project = world.project("p", Some(&config));
+            let launch = resume_codex(stage, jail_off, Some(effective), "NS-1");
+            let command = prepare(&project, launch, SESSION, NAME, &world.host).unwrap();
+            let mut expected =
+                expected_codex_argv(&world, effective, stage == Stage::Development, "unused");
+            let program = expected.iter().position(|arg| arg == "codex").unwrap();
+            expected.truncate(program + 1);
+            for line in fixture(&format!("argv/{file}")).lines() {
+                match line {
+                    "<sessao>" => expected.push(SESSION.into()),
+                    "<mensagem>" => {}
+                    line => expected.push(line.into()),
+                }
+            }
+            assert_eq!(
+                command.argv(),
+                expected,
+                "{stage:?}, jail={jail}, jail_off={jail_off}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_prepare_resume_sends_the_first_jail_notice_and_key_change() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let project = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let launch = resume_codex(Stage::Po, false, None, "NS-2");
+        let argv = prepare(&project, launch, SESSION, NAME, &world.host)
+            .unwrap()
+            .argv();
+        let id_notice = prompt::resume_id_notice(b"NS-1", b"NS-2", prompt::Holder::Ticket);
+        let expected = format!(
+            "{}\n\n{}\n\n{}",
+            codex::RESUME_HEADER,
+            expected_codex_notice(true),
+            String::from_utf8_lossy(&id_notice).trim_end_matches('\n'),
+        );
+        assert_eq!(argv.last(), Some(&OsString::from(expected)));
+        assert_eq!(argv[argv.len() - 2], SESSION);
+    }
+
+    #[test]
+    fn codex_prepare_resume_refuses_invalid_ids_and_unsupported_programs_before_writing_rules() {
+        for (version, session, reason) in [
+            (
+                Some("0.174.0"),
+                "invalid",
+                "Erro: a sessão do codex 'invalid' não é um UUID.",
+            ),
+            (None, SESSION, codex::MISSING_MESSAGE),
+            (Some("0.173.9"), SESSION, "mais antiga que a mínima"),
+        ] {
+            let world = World::new().with_codex(version);
+            let project = world.project("p", Some(&full_conf("false", "")));
+            let error = prepare(
+                &project,
+                resume_codex(Stage::Po, false, None, "NS-1"),
+                session,
+                NAME,
+                &world.host,
+            )
+            .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(!world.root.join("codex-home/rules").exists());
+            assert!(!world.root.join("state/codex").exists());
+        }
+    }
+
+    #[test]
+    fn a_codex_resume_uses_the_recorded_jail_in_its_message() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let proj = world.project("p", Some(&full_conf("false", ALL_ON)));
         let launch = Launch::Resume {
             stage: Stage::Po,
             engine: Engine::Codex,
             opened_key: Some("NS-1"),
             holder_key: HolderKey::Ticket("NS-1"),
             jail_off: false,
+            last_jail: Some(true),
         };
-        assert_eq!(
-            prepare(&proj, launch, SESSION, NAME, &world.host).map(|c| c.argv()),
-            Err(crate::agents::CODEX_RESUME_MESSAGE.to_string())
+        let resume = prepare(&proj, launch, SESSION, NAME, &world.host);
+        assert!(resume.is_ok(), "{resume:?}");
+        let argv = resume.unwrap().argv();
+        assert_eq!(&argv[..2], &["codex", "resume"]);
+        assert_eq!(argv[argv.len() - 2], SESSION);
+        assert!(
+            argv.last()
+                .unwrap()
+                .to_string_lossy()
+                .contains(crate::codex::JAIL_OFF_NOTICE)
         );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("developer_instructions"))
+        );
+        assert!(world.root.join("codex-home/rules/nick.rules").is_file());
     }
 
     #[test]
@@ -2314,6 +2673,7 @@ mod tests {
             opened_key,
             holder_key,
             jail_off,
+            last_jail: None,
         }
     }
 
@@ -2640,7 +3000,7 @@ mod tests {
         let link = world.root.join("atalho");
         std::os::unix::fs::symlink(&proj, &link).unwrap();
         assert_eq!(
-            has_conversation(&link, SESSION, &world.host),
+            has_conversation(&link, SESSION, Engine::Claude, &world.host),
             Ok(None),
             "no config needed"
         );
@@ -2648,7 +3008,7 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join(format!("{SESSION}.jsonl")), "{}\n").unwrap();
         assert_eq!(
-            has_conversation(&link, SESSION, &world.host),
+            has_conversation(&link, SESSION, Engine::Claude, &world.host),
             Ok(Some(SESSION.to_string()))
         );
         let next = "0f8e4c2a-9b1d-4e6f-a3c5-7d9e1b2f4a61";
@@ -2659,12 +3019,12 @@ mod tests {
         .unwrap();
         fs::write(folder.join(format!("{next}.jsonl")), "{}\n").unwrap();
         assert_eq!(
-            has_conversation(&link, SESSION, &world.host),
+            has_conversation(&link, SESSION, Engine::Claude, &world.host),
             Ok(Some(next.to_string()))
         );
         assert_eq!(fs::read_dir(&proj).unwrap().count(), 0, "nothing written");
         assert_eq!(
-            has_conversation(&proj, "", &world.host),
+            has_conversation(&proj, "", Engine::Claude, &world.host),
             Err(
                 "Erro: informe o --has-conversation <uuid> (não vazio), sem outros argumentos."
                     .to_string()
@@ -2690,17 +3050,17 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join(format!("{SESSION}.jsonl")), "{}\n").unwrap();
         assert_eq!(
-            has_conversation(&proj, SESSION, &world.host),
+            has_conversation(&proj, SESSION, Engine::Claude, &world.host),
             Ok(Some(SESSION.to_string()))
         );
         world.host.claude_config_dir = None;
         assert_eq!(
-            has_conversation(&proj, SESSION, &world.host),
+            has_conversation(&proj, SESSION, Engine::Claude, &world.host),
             Ok(Some(SESSION.to_string()))
         );
         world.host.home = None;
         assert!(
-            has_conversation(&proj, SESSION, &world.host)
+            has_conversation(&proj, SESSION, Engine::Claude, &world.host)
                 .unwrap_err()
                 .starts_with("Erro: ")
         );
@@ -2720,7 +3080,7 @@ mod tests {
         let proj = world.project("meu-app", None);
         let other = world.project("meu_app", None);
         assert_eq!(
-            link_check(&proj, SESSION, &world.host),
+            link_check(&proj, SESSION, Engine::Claude, &world.host),
             Ok(LinkCheck::Missing)
         );
         let folder = claude_folder(&world, &proj);
@@ -2733,16 +3093,18 @@ mod tests {
         let file = folder.join(format!("{SESSION}.jsonl"));
         fs::write(&file, "{}\n").unwrap();
         assert_eq!(
-            link_check(&proj, SESSION, &world.host),
+            link_check(&proj, SESSION, Engine::Claude, &world.host),
             Ok(LinkCheck::UnknownCwd)
         );
         fs::write(&file, conversation(&other)).unwrap();
         assert_eq!(
-            link_check(&proj, SESSION, &world.host),
+            link_check(&proj, SESSION, Engine::Claude, &world.host),
             Ok(LinkCheck::OtherCwd(other.display().to_string()))
         );
         fs::write(&file, conversation(&proj)).unwrap();
-        let Ok(LinkCheck::Ready { latest, age }) = link_check(&proj, SESSION, &world.host) else {
+        let Ok(LinkCheck::Ready { latest, age }) =
+            link_check(&proj, SESSION, Engine::Claude, &world.host)
+        else {
             panic!("ready");
         };
         assert_eq!(latest, SESSION);
@@ -2756,7 +3118,7 @@ mod tests {
             .set_modified(future)
             .unwrap();
         assert_eq!(
-            link_check(&proj, SESSION, &world.host),
+            link_check(&proj, SESSION, Engine::Claude, &world.host),
             Ok(LinkCheck::Ready {
                 latest: SESSION.to_string(),
                 age: 0
@@ -2765,7 +3127,7 @@ mod tests {
         assert_eq!(fs::read_dir(&proj).unwrap().count(), 0, "nothing written");
         for bad in ["X", "", &SESSION.to_uppercase(), &format!("{SESSION}\n")] {
             assert_eq!(
-                link_check(&proj, bad, &world.host),
+                link_check(&proj, bad, Engine::Claude, &world.host),
                 Err(
                     "Erro: informe o --link-check <uuid> (um UUID minúsculo), sem outros \
                      argumentos."
@@ -2797,7 +3159,9 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let Ok(LinkCheck::Ready { latest, age }) = link_check(&proj, SESSION, &world.host) else {
+        let Ok(LinkCheck::Ready { latest, age }) =
+            link_check(&proj, SESSION, Engine::Claude, &world.host)
+        else {
             panic!("ready");
         };
         assert_eq!(latest, next);

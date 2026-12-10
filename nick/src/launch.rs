@@ -3,7 +3,7 @@
 //! agent, so the TUI state (app.rs) is tested with a fake one that only records the calls. The
 //! real one, `TerminalAgentLauncher`, calls the launcher of the nick (`crate::launcher`, NS-81: in
 //! the process, the old bin/nick-agent in Rust), which reads the config of the project, checks the
-//! jail, builds the prompt and the argv of claude and of ai-jail; the TUI never builds that command
+//! jail, builds the prompt and the argv of the engine and of ai-jail; the TUI never builds that command
 //! itself. Before the form, the check of the project says whether the agent runs in the jail,
 //! which stage types the project offers (Jira, Sentry) and the base of the Jira links (NS-53); the
 //! render builds the prompt into its log (NS-35), which the TUI reads for the preview; the launch
@@ -18,8 +18,8 @@ use crate::launcher::{self, Host};
 use crate::stages::StageType;
 
 /// How an agent starts (NS-39): a new one, with the prompt `launcher::render` built, or the
-/// resume of a stopped one in its own conversation, with no prompt. The launcher decides the
-/// argv of claude (the auto mode by the type or the stage, the notices: `launcher::prepare`).
+/// resume of a stopped one in its own conversation. The launcher decides the argv and any
+/// notices of the chosen engine (`launcher::prepare`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launch<'a> {
     /// The type, the engine (NS-70) and the prompt file (the log of the render, NS-35).
@@ -32,14 +32,14 @@ pub enum Launch<'a> {
     /// (`agents::opened_key`), and the key of its ticket or epic now (an agent of an epic:
     /// NS-40); when they differ, the launcher tells the agent the new folder. `jail_off` (NS-57):
     /// the jail of the project off for this opening only (the operator released the agent, with
-    /// `l`), after its check. NS-70: the engine of the agent; a Codex one is refused (its resume
-    /// comes in the NS-85).
+    /// `l`), after its check. For Codex, `last_jail` determines which notice to send (NS-85).
     Resume {
         stage: Stage,
         engine: Engine,
         opened_key: Option<&'a str>,
         holder_key: HolderKey<'a>,
         jail_off: bool,
+        last_jail: Option<bool>,
     },
 }
 
@@ -65,7 +65,7 @@ pub struct Precheck {
     pub warning: Option<String>,
 }
 
-/// Whether `value` is a session id as claude writes it: a lowercase UUID (8-4-4-4-12 hex digits).
+/// Whether `value` is a session id as Claude and Codex write it: a lowercase UUID (8-4-4-4-12 hex digits).
 /// Also the check of the session id the operator pastes to link (NS-62), before the launcher.
 pub(crate) fn is_session_id(value: &[u8]) -> bool {
     value.len() == 36
@@ -125,24 +125,37 @@ pub enum SpawnError {
     Pty(String),
 }
 
-/// Opens an agent: the check before the form, the render of the prompt and the launch in the
-/// PTY, all by the launcher of the nick (`crate::launcher`, NS-81), with the project as given.
+/// Result of searching the Codex index, with the selected path for diagnostics.
+pub struct CodexLookup {
+    pub path: PathBuf,
+    pub result: crate::codex::index::Lookup,
+}
+
+/// Checks the project and conversations, renders a prompt and launches an agent in a PTY
+/// through the nick launcher (`crate::launcher`, NS-81).
 pub trait AgentLauncher {
     /// The check of the project (`launcher::check`).
     fn check(&mut self, project: &Path) -> Result<Precheck, String>;
     /// The prompt of a form (`launcher::render`).
     fn render(&mut self, project: &Path, request: &RenderRequest) -> Result<Rendered, String>;
-    /// Whether claude still keeps the conversation `session_id` of the project
+    /// Whether the engine still keeps the conversation `session_id` of the project
     /// (`launcher::has_conversation`, NS-39): `None` when it is lost, or the last session of its
-    /// chain (NS-50).
+    /// chain for Claude (NS-50) or its indexed ID for Codex (NS-85).
     fn has_conversation(
         &mut self,
         project: &Path,
         session_id: &str,
+        engine: Engine,
     ) -> Result<Option<String>, String>;
-    /// Whether the conversation of a claude opened out of the nick can be linked to an agent of
+    /// Whether a conversation opened out of the nick can be linked to an agent of
     /// the project (`launcher::link_check`, NS-62).
-    fn link_check(&mut self, project: &Path, session_id: &str) -> Result<LinkCheck, String>;
+    fn link_check(
+        &mut self,
+        project: &Path,
+        session_id: &str,
+        engine: Engine,
+    ) -> Result<LinkCheck, String>;
+    fn codex_session(&mut self, project: &Path, session_id: &str) -> Result<CodexLookup, String>;
     /// Starts the agent whose row has the id `agent_id` (its events carry it) in a PTY: a new one
     /// or a resume (NS-39), prepared by `launcher::prepare` and run by `launcher::pty_command`.
     fn spawn(
@@ -194,12 +207,22 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
         &mut self,
         project: &Path,
         session_id: &str,
+        engine: Engine,
     ) -> Result<Option<String>, String> {
-        launcher::has_conversation(project, session_id, &self.host)
+        launcher::has_conversation(project, session_id, engine, &self.host)
     }
 
-    fn link_check(&mut self, project: &Path, session_id: &str) -> Result<LinkCheck, String> {
-        launcher::link_check(project, session_id, &self.host)
+    fn link_check(
+        &mut self,
+        project: &Path,
+        session_id: &str,
+        engine: Engine,
+    ) -> Result<LinkCheck, String> {
+        launcher::link_check(project, session_id, engine, &self.host)
+    }
+
+    fn codex_session(&mut self, project: &Path, session_id: &str) -> Result<CodexLookup, String> {
+        launcher::codex_session(project, session_id, &self.host)
     }
 
     fn spawn(

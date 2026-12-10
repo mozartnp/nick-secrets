@@ -605,6 +605,7 @@ impl Shell {
             // NS-62: the check of the link out of the PTY, then (a conversation not recent) the
             // PTY of the linked agent, as `CheckResume`.
             Action::CheckLink {
+                engine,
                 suggestion,
                 project,
                 holder,
@@ -617,6 +618,7 @@ impl Shell {
                     &project,
                     &holder,
                     kind,
+                    engine,
                     &session,
                     precheck,
                     suggestion,
@@ -626,6 +628,7 @@ impl Shell {
             }
             // NS-62: confirmed on the warning of a recent conversation.
             Action::OpenLinked {
+                engine,
                 suggestion,
                 project,
                 holder,
@@ -636,6 +639,7 @@ impl Shell {
             } => {
                 let mut launcher = self.pty_launcher(guard)?;
                 let opening = Opening::Linked {
+                    engine,
                     suggestion: suggestion.as_ref(),
                     stage: kind.stage(),
                     session: &session,
@@ -673,22 +677,29 @@ impl Shell {
             Action::EndAgent(id) => {
                 self.terminate_session(id);
                 self.app.agent_ended_by_operator(id);
+                self.record_codex_session(id);
             }
             // NS-68: the end of the `x`, then the delete.
             Action::DeleteAgent(id) => {
                 self.terminate_session(id);
                 self.app.delete_agent_after_end(id);
             }
+            Action::CheckJailToggle(id) => {
+                let mut lookup = self.lookup_launcher();
+                self.app.check_jail_toggle(id, &mut lookup);
+            }
             Action::ToggleJail { id, release } => {
                 // NS-57: the end of the `x`, then the resume in the same conversation, out of
                 // the jail or back in it. The Exited of the old session, already in the channel,
                 // is of another generation: the new one with the same id ignores it (D8).
                 self.terminate_session(id);
+                let action = self.app.agent_stopped_for_jail(id, release);
+                self.record_codex_session(id);
                 if let Action::CheckResume {
                     project,
                     agent,
                     jail,
-                } = self.app.agent_stopped_for_jail(id, release)
+                } = action
                 {
                     self.check_resume(guard, &project, &agent, jail)?;
                 }
@@ -771,6 +782,7 @@ impl Shell {
         self.sizes.remove(&id);
         session.wait();
         self.app.agent_ended(id, code);
+        self.record_codex_session(id);
         // The clear asks the terminal for the cursor position: the input thread is paused so
         // the answer is not read as a key.
         gate.close();
@@ -779,16 +791,24 @@ impl Shell {
         cleared
     }
 
+    fn lookup_launcher(&self) -> TerminalAgentLauncher<LoopEvent> {
+        TerminalAgentLauncher::new(self.tx.clone(), Box::new(|_| (1, 1)), self.host.clone())
+    }
+
+    fn record_codex_session(&mut self, id: i64) {
+        let mut lookup = self.lookup_launcher();
+        self.app.record_codex_session(id, &mut lookup);
+    }
+
     /// Ends every agent: all the process groups at once (SIGTERM, SIGKILL after a single
     /// grace of 2 s, wait), then every record (`stopped`, the locks released).
     fn end_all(&mut self) {
-        let mut sessions: Vec<AgentSession> = self
-            .sessions
-            .drain(..)
-            .map(|(_, session)| session)
-            .collect();
+        let (ids, mut sessions): (Vec<_>, Vec<_>) = self.sessions.drain(..).unzip();
         agent_session::terminate_all(&mut sessions);
         self.exit_error = self.app.end_all_records().err();
+        for id in ids {
+            self.record_codex_session(id);
+        }
     }
 
     /// SIGTERM/SIGHUP: every agent is ended (`end_all`), and the terminal is restored by the

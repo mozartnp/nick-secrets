@@ -522,7 +522,7 @@ pub fn landlock_state(output: &[u8]) -> &'static str {
 /// (3.x: >= 3.2.0 and < 4.0.0). The options were checked against 3.2.0 only, and the approval
 /// screen that made the nick adopt them came with a major release, so a new major needs a new
 /// check (ABOUT.md). The single source of the number: the check, the messages, the requirements
-/// and the test of the README read it from here.
+/// and the documentation test read it from here.
 pub const VERSION_MIN: &str = "3.2.0";
 
 /// The X.Y.Z version in `output`, the stdout of `ai-jail --version` (`ai-jail 3.2.0`, one final
@@ -573,7 +573,7 @@ pub fn version_supported(output: &[u8]) -> bool {
 }
 
 /// The install and update commands the requirements show, the single source of "what to install
-/// and how" (the README and the INSTALL.md repeat them, a test checks they match). The nick only
+/// and how" (a test checks docs/ai-jail.md against them). The nick only
 /// shows them: it never runs an installer nor downloads anything.
 pub const CMD_JAIL_ARCH: &str = "yay -S ai-jail-bin";
 pub const CMD_JAIL_CARGO: &str = "cargo install --locked ai-jail";
@@ -765,7 +765,7 @@ pub fn requirements(
         "O nick não instala nada: rode os comandos acima você mesmo.\n".as_bytes(),
     );
     if bwrap_cmd.is_some() {
-        out.extend_from_slice("Ubuntu 24.04+ e Debian 13+ podem bloquear user namespaces sem privilégio (AppArmor): veja os problemas comuns na seção \"Sandbox (ai-jail)\" do README.\n".as_bytes());
+        out.extend_from_slice("Ubuntu 24.04+ e Debian 13+ podem bloquear user namespaces sem privilégio (AppArmor): veja a seção \"Sandbox (ai-jail)\" do FAQ.md.\n".as_bytes());
         out.extend_from_slice("Depois de instalar, confira com: ai-jail --dry-run claude (na raiz do projeto alvo; não grava nada).\n".as_bytes());
     }
     out
@@ -1081,7 +1081,7 @@ fn check_error(conf: &[u8], shared: &[u8], failure: Failure, probe: &Probe) -> V
             "  1. atualize o ai-jail para uma versão suportada (comando na lista abaixo);\n"
         }
         Failure::Output(_) => {
-            "  1. corrija o problema acima (veja \"Problemas comuns\" na seção \"Sandbox (ai-jail)\"\n     do README) ou instale o que falta (lista abaixo);\n"
+            "  1. corrija o problema acima (veja a seção \"Sandbox (ai-jail)\"\n     do FAQ.md) ou instale o que falta (lista abaixo);\n"
         }
     };
     err.extend_from_slice(way_out.as_bytes());
@@ -2562,7 +2562,7 @@ mod tests {
     const INSTALL: &str = "  1. instale o que falta (lista abaixo);\n";
     const UPDATE: &str =
         "  1. atualize o ai-jail para uma versão suportada (comando na lista abaixo);\n";
-    const FIX: &str = "  1. corrija o problema acima (veja \"Problemas comuns\" na seção \"Sandbox (ai-jail)\"\n     do README) ou instale o que falta (lista abaixo);\n";
+    const FIX: &str = "  1. corrija o problema acima (veja a seção \"Sandbox (ai-jail)\"\n     do FAQ.md) ou instale o que falta (lista abaixo);\n";
 
     #[test]
     fn the_check_stops_without_ai_jail() {

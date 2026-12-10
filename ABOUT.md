@@ -9624,3 +9624,19 @@ ou vínculo entre sessões, rever a busca pelo marcador e a regra de retomada ap
 Os testes estruturais mantêm o subcomando `resume` em `src/codex/` e a execução no launcher.
 Também verificam que o SQL do índice fica no módulo do Codex e que a abertura usa modo somente
 leitura.
+
+## Documentação para o primeiro uso (NS-84)
+
+O README concentra a instalação, o roteiro do primeiro agente, a configuração do projeto
+e os comandos para testar o código do nick. O GIF acompanha o roteiro e deve ser capturado com o nick real, usando
+um projeto fictício e estado isolado. Controle de captura e imagens intermediárias ficam
+fora dos arquivos versionados.
+
+O guia `docs/ai-jail.md` concentra os requisitos por plataforma e os detalhes do sandbox.
+A guarda Rust compara o guia com os comandos, a versão mínima e as opções do código.
+O guia `docs/motores.md` reúne os requisitos, o login, as regras e os MCPs de Claude e Codex.
+O README aponta para a seção de cada motor. O `FAQ.md` responde por sintoma e encaminha a configuração aos guias.
+
+Nas cópias descartáveis para testes, leve `README.md`, `FAQ.md` e `docs/` na estrutura
+original. As guardas leem os dois guias e o FAQ no disco. O `INSTALL.md` foi removido
+neste ticket. As seções históricas anteriores registram a estrutura de suas versões.

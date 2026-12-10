@@ -125,7 +125,7 @@ impl Deps {
     /// The warning of the status bar when something is missing (None when nothing is). With the
     /// jail judged by its requirements (`jail` not `Unknown`), ai-jail and bwrap leave the list
     /// of the PATH: a broken jail shows its requirements instead, ending with " · Veja o
-    /// INSTALL.md." (no period right after a command, which would be copied with it).
+    /// README.md." (no period right after a command, which would be copied with it).
     pub fn warning(&self, jail: &JailState) -> Option<String> {
         let by_path = *jail == JailState::Unknown;
         let missing: Vec<&str> = [
@@ -157,8 +157,8 @@ impl Deps {
             );
         }
         match broken {
-            Some(text) => parts.push(format!("{text} · Veja o INSTALL.md.")),
-            None => parts.push("Veja o INSTALL.md.".into()),
+            Some(text) => parts.push(format!("{text} · Veja o README.md.")),
+            None => parts.push("Veja o README.md.".into()),
         }
         Some(parts.join(" "))
     }
@@ -396,7 +396,7 @@ mod tests {
         let broken = JailState::from_requirements(Some(lines(ARCH_BROKEN)));
         let expected_jail = "A jail não funciona nesta máquina (sistema detectado: Linux (Arch)): \
              [atualizar] ai-jail 2.14.0  →  yay -S ai-jail-bin · [falta] bwrap (bubblewrap)  →  \
-             sudo pacman -S bubblewrap · Veja o INSTALL.md.";
+             sudo pacman -S bubblewrap · Veja o README.md.";
         // bwrap out of the PATH: no "Faltam no PATH" for the jail, the requirements instead.
         assert_eq!(
             deps(true, true, false).warning(&broken).as_deref(),
@@ -407,7 +407,7 @@ mod tests {
             deps(true, true, true).warning(&broken).as_deref(),
             Some(expected_jail)
         );
-        // claude keeps its phrase, first; the INSTALL.md stays at the end.
+        // claude keeps its phrase, first; the README.md stays at the end.
         assert_eq!(
             deps(false, false, false).warning(&broken).as_deref(),
             Some(
@@ -425,7 +425,7 @@ mod tests {
             deps(false, true, true).warning(&JailState::Ok).as_deref(),
             Some(
                 "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
-                 Veja o INSTALL.md."
+                 Veja o README.md."
             )
         );
     }
@@ -439,7 +439,7 @@ mod tests {
                 .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail, bwrap. Sem a jail, só abrem agentes os projetos com \
-                 JAIL_ENABLED=\"false\". Veja o INSTALL.md."
+                 JAIL_ENABLED=\"false\". Veja o README.md."
             )
         );
     }
@@ -452,7 +452,7 @@ mod tests {
                 .as_deref(),
             Some(
                 "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
-                 Veja o INSTALL.md."
+                 Veja o README.md."
             )
         );
         assert_eq!(
@@ -461,7 +461,7 @@ mod tests {
                 .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail. Sem a jail, só abrem agentes os projetos com \
-                 JAIL_ENABLED=\"false\". Veja o INSTALL.md."
+                 JAIL_ENABLED=\"false\". Veja o README.md."
             )
         );
         assert_eq!(
@@ -470,7 +470,7 @@ mod tests {
                 .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail, bwrap. Sem a jail, só abrem agentes os projetos com \
-                 JAIL_ENABLED=\"false\". Veja o INSTALL.md."
+                 JAIL_ENABLED=\"false\". Veja o README.md."
             )
         );
         assert_eq!(
@@ -480,7 +480,7 @@ mod tests {
             Some(
                 "Faltam no PATH: claude, ai-jail, bwrap. Sem o claude, o nick não abre agentes. \
                  Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\". Veja o \
-                 INSTALL.md."
+                 README.md."
             )
         );
     }

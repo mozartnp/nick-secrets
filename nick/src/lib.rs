@@ -19,6 +19,7 @@ pub mod db;
 pub mod deps;
 pub mod docs;
 pub mod editor;
+pub mod engines;
 pub mod epics;
 pub mod jail;
 pub mod keys;

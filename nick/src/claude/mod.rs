@@ -23,6 +23,9 @@ use crate::agents::Stage;
 use crate::config::decode_one;
 use crate::launch::is_session_id;
 
+pub const MISSING_MESSAGE: &str =
+    "O claude não está no PATH: instale-o (ver docs/motores.md#claude) ou use outro motor.";
+
 /// The content of `permissions.json`, as it is.
 pub const SETTINGS: &str = include_str!("permissions.json");
 
@@ -369,6 +372,14 @@ mod tests {
             _ => std::ffi::OsString::from(line),
         })
         .collect()
+    }
+
+    #[test]
+    fn the_refusal_without_claude_is_literal() {
+        assert_eq!(
+            MISSING_MESSAGE,
+            "O claude não está no PATH: instale-o (ver docs/motores.md#claude) ou use outro motor."
+        );
     }
 
     /// NS-81: the argv of claude, as the exec_claude of bin/nick-agent built it: the rules, the

@@ -43,6 +43,12 @@ pub const CLAUDE_CHOICE: &str = "> Claude";
 /// On the menu, ↓ until `label` is selected (each ↓ waits for the selection to move), and
 /// Enter: the step Motor (NS-70), with `Claude` selected.
 pub fn choose_engine(nick: &mut Nick, label: &str) {
+    select_type(nick, label);
+    nick.wait_for(CLAUDE_CHOICE);
+}
+
+/// Confirm the type without assuming which engine is selected next.
+pub fn select_type(nick: &mut Nick, label: &str) {
     nick.wait_until("a type selected", || selected_type(nick).is_some());
     while selected_type(nick) != Some(label) {
         let before = selected_type(nick);
@@ -52,7 +58,6 @@ pub fn choose_engine(nick: &mut Nick, label: &str) {
         });
     }
     nick.send(ENTER);
-    nick.wait_for(CLAUDE_CHOICE);
 }
 
 /// `choose_engine` and Enter on `Claude` (NS-70: one Enter more than before): the choice of the

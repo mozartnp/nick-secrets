@@ -24,7 +24,7 @@
 - **Versão do ai-jail não suportada:** o nick não abre o agente e mostra a versão encontrada e
   a suportada. Atualize com o comando que ele mostra ou consulte os
   [requisitos](docs/ai-jail.md#requisitos).
-- **`claude` não encontrado dentro da jail:** o `$HOME` da jail é privado, então um `claude`
+- **`claude` ou `codex` não encontrado dentro da jail:** o `$HOME` da jail é privado. Um motor
   instalado dentro do home (ex: `~/.local/bin`) pode não ser visível. Instale-o num caminho
   do sistema ou libere o diretório dele com `ro_maps` na configuração global do ai-jail.
 - **Serviço da máquina em `localhost` inacessível** (banco, servidor de desenvolvimento): a
@@ -38,8 +38,9 @@
   nick monta), confira quais diretórios entram no [home privado](docs/ai-jail.md#o-que-o-agente-acessa).
   O agente avisa qual caminho faltou.
 - **MCP (Jira, Sentry) sem conexão.** Confira a configuração e o login no
-  [guia do Claude](docs/motores.md#mcps-do-jira-e-do-sentry). O token pode ser renovado de
-  dentro da jail. Para um servidor remoto próprio, coloque o host em `JAIL_ALLOW_HOSTS`.
+  [guia do Claude](docs/motores.md#mcps-do-jira-e-do-sentry) ou no
+  [guia do Codex](docs/motores.md#mcps-do-jira-e-do-sentry-1). O token pode ser renovado
+  de dentro da jail. Para um servidor remoto próprio, coloque o host em `JAIL_ALLOW_HOSTS`.
   Um MCP local que sobe via `npx` ou `uvx` precisa também de acesso aos diretórios de cache.
   Configure `rw_maps` em `~/.config/ai-jail/config.toml`.
 - **Documentação ou site recusado** ("proxy refused the connection" no WebFetch): o agente avisa qual host faltou.
@@ -61,6 +62,14 @@
 
 Confira se o diretório `bin` do prefixo de instalação está no PATH do seu shell e abra
 outro terminal para rodar `nick --version`. Veja [Instalação](README.md#instalação).
+
+## Um motor não aparece ao abrir agente
+
+Basta ter pelo menos um motor no PATH, Claude ou Codex. No módulo, pressione `c` e confira
+**Motores ativos** em **Configurações**. Se o motor foi desativado, use `c` para Claude ou
+`x` para Codex. No modo automático (`a`), só aparecem os programas encontrados ao iniciar.
+Confira `claude --version` ou `codex --version` no terminal em que abre o Nick. Se precisar,
+siga o [guia de motores](docs/motores.md) e reabra o Nick após ajustar o PATH.
 
 ## O Codex não abre ou pede login no MCP
 

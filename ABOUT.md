@@ -2955,6 +2955,10 @@ a estimativa do `wrapped_rows` dos diálogos, para não sobrar linha vazia. O
 > TUI (`TerminalGuard::enter` e a volta do `suspend`); o `terminal::restore` continua desligando os
 > dois.
 
+> **Mudou no NS-87** (seção "Rust no projeto: motores ativos e preferido (NS-87)"):
+> para abrir, basta um motor ativo no PATH. Para retomar, o nick procura o programa
+> do agente, mesmo se o motor estiver desativado em Configurações.
+
 > **Mudou no NS-52** (seção "Rust no projeto: instalador local (NS-52)"): o launcher não é mais
 > fixado na compilação. Ele fica sob a raiz dos arquivos do nick, achada pela localização do
 > binário (`resources.rs`). A regra de segurança continua: nenhuma variável de ambiente troca o
@@ -9265,6 +9269,10 @@ implementações de novo (outro motor, por exemplo), a ferramenta está no hist�
 
 ## Rust no projeto: motor por agente e agentes Codex (NS-70)
 
+> **Mudou no NS-87** (seção "Rust no projeto: motores ativos e preferido (NS-87)"):
+> o Claude deixou de ser obrigatório. Basta um dos motores e a barra passou a considerar
+> também `Deps.codex`. A pré-seleção segue a sugestão ou a preferência.
+
 Tarefa do épico NS-65 ("Múltiplos motores de agentes no nick"), a partir do spike NS-69
 (relatório em `.nick/docs/NS-69/relatorio.md`, seção 6: as decisões do analista de 2026-12-08). O
 plano está em `.nick/docs/NS-70/plan.md`. Cada agente tem um **motor**, `Claude` ou `Codex`,
@@ -9542,6 +9550,9 @@ de metodologia fora da seção continuam seguindo `TDD_ENABLED`.
 
 ## Rust no projeto: Review sugere o motor oposto ao do Dev (NS-72)
 
+> **Mudou no NS-87** (seção "Rust no projeto: motores ativos e preferido (NS-87)"):
+> sem Dev, Review sugere o preferido efetivo. Com Dev, continua sugerindo o oposto.
+
 No passo Motor, Review sugere o motor oposto ao do último agente de Desenvolvimento
 do ticket. Sem agente de Dev no ticket, sugere Claude. O analista decidiu fazer
 o NS-72 sobre o merge do NS-71 na `main` para reaproveitar o fluxo de sugestão
@@ -9640,3 +9651,47 @@ O README aponta para a seção de cada motor. O `FAQ.md` responde por sintoma e 
 Nas cópias descartáveis para testes, leve `README.md`, `FAQ.md` e `docs/` na estrutura
 original. As guardas leem os dois guias e o FAQ no disco. O `INSTALL.md` foi removido
 neste ticket. As seções históricas anteriores registram a estrutura de suas versões.
+
+## Rust no projeto: motores ativos e preferido (NS-87)
+
+- **D1.** `engines.rs` calcula ativos, preferido, disponíveis e motivo da ausência em
+  ordem de `Engine::ALL`. `Deps` registra os programas encontrados na abertura. No automático
+  os ativos são os instalados. Uma escolha explícita pode incluir um programa ausente.
+- **D2.** Em `settings`, sem migração, `active_engines` aceita `claude`, `codex` ou
+  `claude,codex`. Sem linha vale o automático. `preferred_engine` aceita um motor.
+  Valores inválidos geram aviso e usam o padrão. O banco é gravado antes da memória.
+  O preferido efetivo é o gravado se ativo ou o primeiro ativo. Sem ativos a função
+  retorna o primeiro de `Engine::ALL`, a tela mostra `Motor preferido: nenhum` e a abertura
+  fica bloqueada. A preferência gravada sobrevive à desativação, sem precisar de transação
+  entre as chaves.
+- **D3.** Configurações vale para todos os projetos. Cada instância lê as escolhas ao abrir.
+  `c` e `x` alternam Claude e Codex a partir do conjunto atual, preservando o último.
+  `m` troca o preferido com dois ativos. `a` apaga só a escolha dos ativos para permitir
+  voltar à detecção pelo PATH. A tela identifica o automático e os programas ausentes.
+- **D4.** A barra avisa se não há motores instalados ou se falta um ativado explicitamente.
+  O aviso vem antes do texto da jail, que mantém as regras anteriores.
+- **D5.** Sem ativo instalado, a abertura para antes do launcher e explica se falta instalar
+  um motor ou se o instalado está desativado.
+- **D6.** O passo Motor guarda os ativos, mesmo com um só. Pré-seleciona a sugestão ou,
+  sem ela, o preferido. Se indisponível, explica e seleciona o primeiro ativo instalado.
+  Enter num ausente mantém o passo aberto. O aviso de `.codex/` segue a seleção.
+- **D7.** Dev mantém a complexidade. Review sugere o oposto do último Dev ou, sem Dev,
+  o preferido. Tanto a sessão nova quanto o vínculo gravam a sugestão original.
+- **D8.** A escolha não restringe agentes existentes. Retomar e trocar a jail continuam
+  dependendo do programa do agente. Na conversa perdida, `n` cria outro agente e usa D5 e D6.
+- **D9.** A recusa de cada motor orienta a instalar ou corrigir o próprio programa ou usar
+  outro motor. Os comandos de lançamento permanecem iguais.
+- **D10.** Com um só instalado no automático, a barra não alerta sobre o outro. Se ele for
+  sugerido, o diálogo explica em estilo normal por que a seleção é diferente.
+
+### Impactos do NS-87
+
+- Com um só motor disponível, Dev e Review usam o mesmo fornecedor, mesmo quando
+  a sugestão de Review indica o outro.
+- Quem usa só o Codex depende da versão mínima aceita pelo nick (NS-70). Para retomar,
+  trocar a jail ou vincular, o nick precisa identificar a sessão no índice local e
+  encontrar o arquivo da conversa (NS-85). Depois de `/clear`, a retomada pelo nick
+  volta à conversa anterior.
+- A escolha explícita persiste em todos os projetos. Quem esquecer que desativou um
+  motor pode interpretar a ausência dele no passo Motor como falha de detecção.
+  Em Configurações, dá para reativá-lo ou voltar ao automático com `a`.

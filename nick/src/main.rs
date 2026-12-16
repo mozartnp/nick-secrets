@@ -129,7 +129,8 @@ fn main() -> ExitCode {
         .into_iter()
         .chain(shortcut)
         .chain(filters)
-        .chain(deps.warning(&jail))
+        .chain(app.load_engines())
+        .chain(deps.warning(&jail, &app.engines))
         .collect();
     if !messages.is_empty() {
         app.set_status(messages.join(" "));

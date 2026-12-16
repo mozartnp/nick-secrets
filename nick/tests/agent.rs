@@ -3076,6 +3076,9 @@ fn codex_documentation_matches_the_requirements() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
     let guide = fs::read_to_string(root.join("docs/motores.md")).unwrap();
+    assert!(readme.contains("pelo menos um motor"));
+    assert!(!readme.contains("exige o [Claude Code]"));
+    assert!(!readme.contains("**Codex** é opcional"));
     assert!(readme.contains("](docs/motores.md#claude)"));
     assert!(readme.contains("](docs/motores.md#codex)"));
     assert!(guide.lines().any(|line| line == "## Claude"));
@@ -5379,11 +5382,17 @@ fn the_log_of_the_prompt_goes_to_the_state_dir_of_the_project() {
 // ---- NS-52: the programs of the PATH, checked when the nick opens ----
 
 /// A PATH of one directory with a link to every program of the PATH of the tests except
-/// `without`, and the fake claude when `fake_claude` (so the launcher works, but the programs
+/// `without`, and only the requested fake engines (so the launcher works, but the programs
 /// `without` are missing for real, even when this machine has them).
-fn path_without(world: &World, without: &[&str], fake_claude: bool) -> String {
+fn path_without(world: &World, without: &[&str], fake_claude: bool, fake_codex: bool) -> String {
     let bin = world.root.join("path_without");
     fs::create_dir_all(&bin).unwrap();
+    if fake_codex {
+        symlink(common::fake_bin().join("codex"), bin.join("codex")).unwrap();
+    }
+    if !without.contains(&"ai-jail") {
+        symlink(common::fake_bin().join("ai-jail"), bin.join("ai-jail")).unwrap();
+    }
     if fake_claude {
         symlink(common::fake_bin().join("claude"), bin.join("claude")).unwrap();
     }
@@ -5394,7 +5403,10 @@ fn path_without(world: &World, without: &[&str], fake_claude: bool) -> String {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let skip = without.iter().any(|w| name == *w) || name == "claude";
+            let skip = without.iter().any(|w| name == *w)
+                || name == "claude"
+                || name == "codex"
+                || name == "ai-jail";
             let target = bin.join(&name);
             if !skip && fs::symlink_metadata(&target).is_err() {
                 symlink(entry.path(), target).unwrap();
@@ -5404,7 +5416,105 @@ fn path_without(world: &World, without: &[&str], fake_claude: bool) -> String {
     bin.display().to_string()
 }
 
-/// An empty PATH (the nick needs nothing from it to open): the TUI opens with the three missing
+#[test]
+fn only_codex_opens_resumes_and_links_with_or_without_jail() {
+    for jail in [false, true] {
+        for link in [false, true] {
+            let (world, project) = world_with(&[&format!("JAIL_ENABLED=\"{jail}\"")]);
+            let path = path_without(&world, &[], false, true);
+            let home = world.root.join("codex-home");
+            let mut nick = spawn(
+                &world,
+                "",
+                &[("PATH", &path), ("CODEX_HOME", home.to_str().unwrap())],
+            );
+            nick.wait_for(" Navegação ");
+            assert!(!nick.flat_screen().to_lowercase().contains("claude"));
+            nick.keep_screen(&format!("NS-87 só Codex jail={jail} vínculo={link}"));
+            open_tickets(&mut nick, "proj");
+            assert!(open_menu(&mut nick));
+            common::menu::select_type(&mut nick, "Desenvolvimento");
+            nick.wait_for("> Codex");
+            nick.wait_for_flat("O claude não está no PATH.");
+            nick.keep_screen("NS-87 sugestão indisponível");
+            nick.send(ENTER);
+            nick.wait_for("Motor: Codex");
+            if link {
+                keep_codex_conversation(&project, &home, "externa");
+                nick.send(DOWN);
+                nick.wait_for("> Vincular sessão existente");
+                nick.send(ENTER);
+                nick.wait_for("ID da sessão do codex:");
+                nick.send(CODEX_SESSION);
+                nick.send(ENTER);
+                nick.wait_for_flat("Abrir mesmo assim? (s/N)");
+                nick.send("s");
+            } else {
+                nick.send(ENTER);
+                nick.wait_until("Dev form", || {
+                    nick.screen().contains("Tipo: Desenvolvimento")
+                        && !nick.screen().contains("Motor: Codex")
+                });
+                nick.send(ENTER);
+                nick.wait_for("Confirma o envio para o codex? (s/N)");
+                nick.send("s");
+                nick.wait_for("OK-CODEX");
+                nick.wait_for_flat("terminou.");
+                keep_codex_conversation(
+                    &project,
+                    &home,
+                    &nick::codex::marker(&world.agents()[0].0),
+                );
+                nick.send("r");
+            }
+            nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+            nick.wait_for_flat("terminou.");
+            nick.keep_screen(&format!("NS-87 Codex retomado jail={jail} vínculo={link}"));
+            assert_eq!(engines(&world), ["codex"]);
+            assert_eq!(logs(&world).jail.exists(), jail);
+            nick.send("q");
+            assert_eq!(nick.wait_exit(), Some(0));
+        }
+    }
+}
+
+#[test]
+fn engine_settings_survive_restart_in_another_project() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let other = world.project("beta", &["JAIL_ENABLED=\"false\""]);
+    world.register(&other);
+    world.ticket(&other, "NS-2", "test");
+    let mut nick = spawn(&world, "", &[]);
+    nick.open_project("proj");
+    nick.select("auto_scrum");
+    nick.send("c");
+    nick.wait_for_tree("Motor preferido: Claude");
+    nick.send("m");
+    nick.wait_for_tree("Motor preferido: Codex");
+    nick.send("c");
+    nick.wait_for_tree("Motores ativos: Codex");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+    let mut nick = spawn(&world, "", &[]);
+    nick.wait_for(" Navegação ");
+    nick.send("c");
+    nick.wait_for_tree("Motores ativos: Codex");
+    nick.wait_for_tree("Motor preferido: Codex");
+    nick.keep_screen("NS-87 configurações persistidas");
+    nick.send(ESC);
+    open_tickets(&mut nick, "beta");
+    assert!(open_menu(&mut nick));
+    common::menu::select_type(&mut nick, TYPE_OF_STAGE[1]);
+    nick.wait_for("> Codex");
+    assert!(!nick.screen().contains("Claude"));
+    nick.keep_screen("NS-87 outro projeto");
+    nick.send(ESC);
+    nick.wait_for_flat("g abrir agente");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// An empty PATH (the nick needs nothing from it to open): the TUI opens with the programs missing
 /// (four until the NS-78, with envsubst) on the bar, `g` is refused without calling the launcher,
 /// and `q` quits with 0.
 #[test]
@@ -5418,10 +5528,10 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
     // NS-81: the requirements of the jail no longer need a bash in the PATH (they ran by bash
     // bin/nick-agent before, and an empty PATH left them unknown, with the general warning of
     // ai-jail and bwrap); now they say what is missing, with the command to install it.
-    nick.wait_for_flat("Faltam no PATH: claude.");
+    nick.wait_for_flat("Nenhum motor de agente no PATH:");
     let flat = nick.flat_screen();
     for text in [
-        "Sem o claude, o nick não abre agentes.",
+        "instale o Claude ou o Codex (ver docs/motores.md).",
         "A jail não funciona nesta máquina",
         "[falta] ai-jail",
         "[falta] bwrap (bubblewrap)",
@@ -5433,11 +5543,14 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
     assert!(!flat.contains("envsubst"), "{flat}");
     assert!(!flat.contains("gettext"), "{flat}");
     nick.keep_screen("NS-52: PATH vazio, aviso ao abrir");
+    nick.send("c");
+    nick.wait_for_tree("Motor preferido: nenhum");
+    nick.keep_screen("NS-87 nenhum motor no PATH");
+    nick.send(ESC);
     open_tickets(&mut nick, "proj");
     nick.send("g");
     nick.wait_for_flat(
-        "Não dá para abrir agentes: o claude não foi encontrado no PATH. Instale o Claude Code e \
-         abra o nick de novo.",
+        "Não dá para abrir agentes: nenhum motor foi encontrado no PATH. Instale o Claude ou o Codex e abra o nick de novo.",
     );
     nick.keep_screen("NS-52: PATH vazio, g recusado");
     assert!(!nick.screen().contains("Qual tipo de conversa"));
@@ -5455,7 +5568,7 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
 #[test]
 fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let path = path_without(&world, &["ai-jail", "bwrap"], true);
+    let path = path_without(&world, &["ai-jail", "bwrap"], true, false);
     let mut nick = spawn(&world, "exit", &[("PATH", &path)]);
     // NS-75: the requirements of the jail (`launcher::jail_requirements`) in the place of
     // the generic phrase of the PATH.
@@ -5465,6 +5578,7 @@ fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
     assert!(flat.contains("[falta] bwrap (bubblewrap)"), "{flat}");
     assert!(flat.contains("· Veja o README.md."), "{flat}");
     assert!(!flat.contains("Sem o claude"));
+    assert!(!flat.to_lowercase().contains("codex"));
     nick.keep_screen("NS-75: sem ai-jail e bwrap, os requisitos da jail na barra de status");
     open_tickets(&mut nick, "proj");
     assert!(open_menu(&mut nick), "{}", nick.screen());
@@ -5489,7 +5603,7 @@ fn without_the_jail_a_project_with_the_jail_off_opens_its_agent() {
 #[test]
 fn without_the_jail_a_project_with_the_jail_on_keeps_the_error() {
     let (world, proj) = world_with(&["JAIL_ENABLED=\"true\""]);
-    let path = path_without(&world, &["ai-jail", "bwrap"], true);
+    let path = path_without(&world, &["ai-jail", "bwrap"], true, false);
     let before = common::snapshot(&proj);
     let mut nick = spawn(&world, "exit", &[("PATH", &path)]);
     nick.wait_for_flat("A jail não funciona nesta máquina (sistema detectado:");
@@ -5533,7 +5647,7 @@ fn an_ai_jail_that_hangs_never_holds_the_nick_on_its_way_up() {
     let path = format!(
         "{}:{}",
         jail_dir.display(),
-        path_without(&world, &["ai-jail", "bwrap"], true)
+        path_without(&world, &["ai-jail", "bwrap"], true, false)
     );
     let start = std::time::Instant::now();
     let mut nick = spawn(

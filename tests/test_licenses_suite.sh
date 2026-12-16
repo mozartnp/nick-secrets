@@ -282,7 +282,7 @@ echo
 echo "== estrutural =="
 assert_exists "$LICENSES_SUITE" "a suíte fica em nick/tests/test_licenses.sh (test_*.sh direto num tests/: o tests/run_all.sh a acha sozinho)"
 assert_eq "#!/usr/bin/env bash" "$(head -n 1 "$LICENSES_SUITE" 2> /dev/null || true)" "nick/tests/test_licenses.sh começa com o shebang #!/usr/bin/env bash"
-assert_eq "set -euo pipefail" "$(code_lines "$LICENSES_SUITE" 2> /dev/null | grep -m 1 -v '^$' || true)" "a 1ª linha de código de nick/tests/test_licenses.sh é set -euo pipefail"
+assert_eq "set -euo pipefail" "$(grep -m 1 -v '^$' < <(code_lines "$LICENSES_SUITE" 2> /dev/null) || true)" "a 1ª linha de código de nick/tests/test_licenses.sh é set -euo pipefail"
 assert_eq "" "$(code_lines "$LICENSES_SUITE" 2> /dev/null | grep -n '\[\[' || true)" "nick/tests/test_licenses.sh usa [ ], não [[ ]]"
 assert_eq "true" "$([ -x "$LICENSES_SUITE" ] && [ -x "$SCRIPT_DIR/test_licenses_suite.sh" ] && echo true || echo false)" "as duas suítes têm bit de execução"
 if [ -n "$DENY_VERSION" ]; then

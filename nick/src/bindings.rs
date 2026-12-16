@@ -268,6 +268,10 @@ pub enum Command {
     DeleteAgent,
     CaptureShortcut,
     ResetShortcut,
+    ToggleClaude,
+    ToggleCodex,
+    NextPreferredEngine,
+    AutomaticEngines,
     CloseSettings,
 }
 
@@ -311,6 +315,10 @@ impl Command {
         Command::DeleteAgent,
         Command::CaptureShortcut,
         Command::ResetShortcut,
+        Command::ToggleClaude,
+        Command::ToggleCodex,
+        Command::NextPreferredEngine,
+        Command::AutomaticEngines,
         Command::CloseSettings,
     ];
 }
@@ -638,14 +646,38 @@ pub const BINDINGS: &[Binding] = &[
     shown(
         &[Place::Settings],
         "t",
-        "trocar",
+        "trocar atalho",
         letter!('t', Command::CaptureShortcut),
     ),
     shown(
         &[Place::Settings],
         "p",
-        "voltar ao padrão",
+        "atalho padrão",
         letter!('p', Command::ResetShortcut),
+    ),
+    shown(
+        &[Place::Settings],
+        "c",
+        "Claude",
+        letter!('c', Command::ToggleClaude),
+    ),
+    shown(
+        &[Place::Settings],
+        "x",
+        "Codex",
+        letter!('x', Command::ToggleCodex),
+    ),
+    shown(
+        &[Place::Settings],
+        "m",
+        "preferido",
+        letter!('m', Command::NextPreferredEngine),
+    ),
+    shown(
+        &[Place::Settings],
+        "a",
+        "auto",
+        letter!('a', Command::AutomaticEngines),
     ),
     shown(
         &[Place::Settings],
@@ -881,11 +913,15 @@ mod tests {
             Command::CaptureShortcut => 35,
             Command::ResetShortcut => 36,
             Command::CloseSettings => 37,
+            Command::ToggleClaude => 38,
+            Command::ToggleCodex => 39,
+            Command::NextPreferredEngine => 40,
+            Command::AutomaticEngines => 41,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 38;
+    const COMMANDS: usize = 42;
 
     #[test]
     fn all_has_every_command_once() {
@@ -1104,7 +1140,10 @@ mod tests {
                 (KeyCode::Up, None),
                 (KeyCode::Enter, None),
                 (ch('f'), None),
-                (ch('a'), None),
+                (ch('c'), Some(C::ToggleClaude)),
+                (ch('x'), Some(C::ToggleCodex)),
+                (ch('m'), Some(C::NextPreferredEngine)),
+                (ch('a'), Some(C::AutomaticEngines)),
             ] {
                 assert_eq!(
                     at(Place::Settings, key(code, m)),
@@ -1235,7 +1274,7 @@ mod tests {
     /// A key of a place or of the terminal is not swallowed by a context asked for before it
     /// (`no_key_is_twice_on_a_place` only sees one query): a row whose every key is taken before
     /// would do nothing, in silence. A row partly taken is listed here on purpose: the `c` of the
-    /// module and of the epic takes any modifier (`Mods::Any`), and its Ctrl+C quits, as before
+    /// module, project, epic and settings takes any modifier (`Mods::Any`), and its Ctrl+C quits, as before
     /// the NS-59. The reserved shortcut of the rows "{atalho} alternar" and "{atalho} voltar à
     /// lista" is the one of `Always` (help only), so it is out.
     #[test]
@@ -1269,6 +1308,7 @@ mod tests {
                 (Query::Place(Place::Module), Command::OpenSettings),
                 (Query::Place(Place::Project), Command::ProjectConfig),
                 (Query::Place(Place::Epic), Command::CompleteOrReopenEpic),
+                (Query::Place(Place::Settings), Command::ToggleClaude),
             ]
         );
     }

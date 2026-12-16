@@ -29,11 +29,12 @@ impl Suggestion {
     }
 }
 
-/// Suggests the opposite engine of the last Dev, or Claude when there is no Dev.
-pub fn for_review(last_dev: Option<Engine>) -> Suggestion {
+/// Suggests the opposite engine of the last Dev, or the preferred one when there is no Dev.
+pub fn for_review(last_dev: Option<Engine>, preferred: Engine) -> Suggestion {
     let engine = match last_dev {
         Some(Engine::Claude) => Engine::Codex,
-        Some(Engine::Codex) | None => Engine::Claude,
+        Some(Engine::Codex) => Engine::Claude,
+        None => preferred,
     };
     let reason = last_dev.map_or(Reason::NoDev, Reason::OppositeOfDev);
     Suggestion { engine, reason }
@@ -89,7 +90,7 @@ mod tests {
                 "Sugestão: Claude — sem agente de Dev no ticket",
             ),
         ] {
-            let suggestion = for_review(last);
+            let suggestion = for_review(last, Engine::Claude);
             assert_eq!(suggestion, Suggestion { engine, reason });
             assert_eq!(line(&suggestion), expected);
             assert_eq!(suggestion.complexity_columns(), (None, None));

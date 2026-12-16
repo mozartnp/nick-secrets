@@ -15,10 +15,10 @@ revisa o resultado. Você decide quando iniciar cada etapa.
 
 - Para instalar a partir de um clone, tenha **Git**, **Make**, **Bash** e **Rust/Cargo**
   (por exemplo, via [rustup](https://rustup.rs)).
-- Para abrir um novo agente, o Nick exige o [Claude Code](docs/motores.md#claude) no PATH,
-  mesmo quando você escolhe o Codex. Faça login no `claude` para usar o motor Claude.
-- O **Codex** é opcional. Para usar esse motor, instale o `codex` no PATH e faça login
-  seguindo o [guia do Codex](docs/motores.md#codex).
+- Para abrir agentes, instale pelo menos um motor no PATH e faça login nele.
+  Escolha [Claude Code](docs/motores.md#claude) ou [Codex CLI](docs/motores.md#codex).
+  No módulo, pressione `c` para definir os motores ativos e o preferido em **Configurações**
+  para todos os projetos.
 - Para preencher campos longos, o nick usa o editor de `$EDITOR` ou, se estiver vazio,
   o `nano`. O valor aceita argumentos, por exemplo `EDITOR="code -w"`.
 - Para isolar agentes por projeto, use o [sandbox ai-jail](#sandbox-ai-jail).
@@ -53,7 +53,7 @@ Abra outro terminal e rode `nick --version`. A saída mostra a versão e o commi
    Use `Tab` para trocar de campo e `Enter` para confirmar. Para usar um ticket existente,
    abra o projeto com `→` ou `Enter` e selecione o ticket com as setas.
 4. No ticket, pressione `g` (**abrir agente**). Escolha o tipo, por exemplo **PO - Criar
-   ticket** como no GIF, confirme o motor **Claude** e selecione **Sessão nova**. Em cada
+   ticket** como no GIF, escolha o motor e selecione **Sessão nova**. Em cada
    escolha, use `↑`/`↓` e `Enter`.
 5. No formulário de **PO - Criar ticket**, preencha o título e use `Tab` para ir à
    descrição. Pressione `Enter` para abrir o editor, escreva a descrição, salve e saia.

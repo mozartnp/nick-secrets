@@ -21,6 +21,8 @@ const BUSY_TIMEOUT_MS: u32 = 5000;
 
 /// The key of the reserved shortcut in `settings` (NS-34); its value is `Shortcut::to_db`.
 pub const SETTING_RESERVED_SHORTCUT: &str = "reserved_shortcut";
+pub const SETTING_ACTIVE_ENGINES: &str = "active_engines";
+pub const SETTING_PREFERRED_ENGINE: &str = "preferred_engine";
 
 /// The keys of the filters of the tree remembered between openings (NS-54, D6): `"1"` when on;
 /// no row is the default (off), as the migration 4 says. The `v` is not remembered.

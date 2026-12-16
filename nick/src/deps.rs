@@ -1,11 +1,5 @@
-//! The programs the nick needs from the PATH (NS-52): claude (the agents) and ai-jail with bwrap
-//! (the jail). Until the NS-78 envsubst too (the prompts, by bash); the nick binary builds them
-//! now (prompt.rs). Checked once, when the nick opens, with
-//! the PATH received by parameter (only main.rs reads the environment). A missing one never
-//! stops the nick: the status bar says what is missing and what stops working. Without claude no
-//! agent opens (app.rs refuses before the launcher). Without the jail the nick does not turn it
-//! off: a project with `JAIL_ENABLED="true"` keeps the error of the check of the jail
-//! (`jail::check`).
+//! Agent engines and jail programs are detected once at startup (NS-87).
+//! Missing jail programs never disable the project jail.
 //!
 //! The jail is also judged by `launcher::jail_requirements` (NS-75; `bin/nick-agent
 //! --jail-requirements` until the NS-81; run once by main.rs):
@@ -15,6 +9,8 @@
 //! does not answer as expected (`JailState::Unknown`), the warning is the one of the PATH, as
 //! before: it never goes away because of a failure of the launcher.
 
+use crate::agents::Engine;
+use crate::engines::EngineSettings;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -46,8 +42,6 @@ pub struct Deps {
     pub claude: bool,
     pub ai_jail: bool,
     pub bwrap: bool,
-    /// NS-70: codex, optional: without it the step Motor refuses Codex, and the status bar says
-    /// nothing (`warning` leaves it out).
     pub codex: bool,
 }
 
@@ -112,6 +106,13 @@ impl JailState {
 }
 
 impl Deps {
+    pub fn has(&self, engine: Engine) -> bool {
+        match engine {
+            Engine::Claude => self.claude,
+            Engine::Codex => self.codex,
+        }
+    }
+
     /// Looks each program up in `path`.
     pub fn check(path: Option<&OsStr>) -> Deps {
         Deps {
@@ -122,14 +123,30 @@ impl Deps {
         }
     }
 
+    pub fn engine_warning(&self, settings: &EngineSettings) -> Option<String> {
+        if !self.claude && !self.codex {
+            return Some("Nenhum motor de agente no PATH: instale o Claude ou o Codex (ver docs/motores.md).".into());
+        }
+        settings
+            .active(self)
+            .into_iter()
+            .find(|&e| !self.has(e))
+            .map(|e| {
+                format!(
+                    "O {} está ativo nas Configurações, mas o {} não está no PATH.",
+                    e.label(),
+                    e.key()
+                )
+            })
+    }
+
     /// The warning of the status bar when something is missing (None when nothing is). With the
     /// jail judged by its requirements (`jail` not `Unknown`), ai-jail and bwrap leave the list
     /// of the PATH: a broken jail shows its requirements instead, ending with " · Veja o
     /// README.md." (no period right after a command, which would be copied with it).
-    pub fn warning(&self, jail: &JailState) -> Option<String> {
+    pub fn warning(&self, jail: &JailState, settings: &EngineSettings) -> Option<String> {
         let by_path = *jail == JailState::Unknown;
         let missing: Vec<&str> = [
-            (self.claude, "claude"),
             (self.ai_jail || !by_path, "ai-jail"),
             (self.bwrap || !by_path, "bwrap"),
         ]
@@ -142,14 +159,11 @@ impl Deps {
             _ => None,
         };
         if missing.is_empty() && broken.is_none() {
-            return None;
+            return self.engine_warning(settings);
         }
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<String> = self.engine_warning(settings).into_iter().collect();
         if !missing.is_empty() {
             parts.push(format!("Faltam no PATH: {}.", missing.join(", ")));
-        }
-        if !self.claude {
-            parts.push("Sem o claude, o nick não abre agentes.".into());
         }
         if by_path && (!self.ai_jail || !self.bwrap) {
             parts.push(
@@ -164,13 +178,10 @@ impl Deps {
     }
 }
 
-/// Why an agent does not open without claude.
-pub const NO_CLAUDE_MESSAGE: &str = "Não dá para abrir agentes: o claude não foi encontrado no \
-     PATH. Instale o Claude Code e abra o nick de novo.";
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::fs;
     use std::path::PathBuf;
 
@@ -252,8 +263,6 @@ mod tests {
         );
     }
 
-    /// NS-70: codex is looked up (the step Motor refuses Codex without it), but it is optional:
-    /// its absence warns nothing, with any state of the jail, and its presence changes no warning.
     #[test]
     fn codex_is_looked_up_but_its_absence_warns_nothing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -264,15 +273,69 @@ mod tests {
         let found = Deps::check(Some(OsStr::new(&path)));
         assert!(!found.codex);
         for jail in [JailState::Unknown, JailState::Ok] {
-            assert_eq!(found.warning(&jail), None, "{jail:?}");
+            assert_eq!(
+                found.warning(&jail, &EngineSettings::default()),
+                None,
+                "{jail:?}"
+            );
         }
-        let broken = JailState::Broken("x".into());
-        let mut without = deps(false, false, false);
-        without.codex = false;
-        for jail in [JailState::Unknown, broken] {
-            let warning = without.warning(&jail).unwrap();
-            assert!(!warning.contains("codex"), "{warning}");
-            assert_eq!(Some(warning), deps(false, false, false).warning(&jail));
+    }
+
+    #[test]
+    fn engine_warnings_with_each_jail_state() {
+        for jail in [
+            JailState::Unknown,
+            JailState::Ok,
+            JailState::Broken("jail".into()),
+        ] {
+            for (claude, codex, choice, message) in [
+                (
+                    false,
+                    false,
+                    None,
+                    "Nenhum motor de agente no PATH: instale o Claude ou o Codex (ver docs/motores.md).",
+                ),
+                (
+                    false,
+                    false,
+                    Some("codex"),
+                    "Nenhum motor de agente no PATH: instale o Claude ou o Codex (ver docs/motores.md).",
+                ),
+                (
+                    true,
+                    false,
+                    Some("claude,codex"),
+                    "O Codex está ativo nas Configurações, mas o codex não está no PATH.",
+                ),
+                (
+                    false,
+                    true,
+                    Some("claude"),
+                    "O Claude está ativo nas Configurações, mas o claude não está no PATH.",
+                ),
+                (false, true, None, ""),
+                (true, false, Some("claude"), ""),
+            ] {
+                let deps = Deps {
+                    claude,
+                    codex,
+                    ..Deps::default()
+                };
+                let settings = EngineSettings {
+                    chosen: choice.and_then(crate::engines::parse),
+                    preferred: None,
+                };
+                let suffix = if matches!(jail, JailState::Broken(_)) {
+                    "jail · Veja o README.md."
+                } else {
+                    ""
+                };
+                let expected = format!("{message} {suffix}").trim().to_string();
+                assert_eq!(
+                    deps.warning(&jail, &settings),
+                    (!expected.is_empty()).then_some(expected)
+                );
+            }
         }
     }
 
@@ -302,7 +365,10 @@ mod tests {
                 ..Deps::default()
             }
         );
-        assert_eq!(found.warning(&JailState::Unknown), None);
+        assert_eq!(
+            found.warning(&JailState::Unknown, &EngineSettings::default()),
+            None
+        );
     }
 
     /// NS-83: the nick runs no bash (the editor goes by sh), so bash is not looked up either: a
@@ -329,15 +395,27 @@ mod tests {
             }
         );
         for jail in [JailState::Unknown, JailState::Ok] {
-            assert_eq!(found.warning(&jail), None, "{jail:?}");
+            assert_eq!(
+                found.warning(&jail, &EngineSettings::default()),
+                None,
+                "{jail:?}"
+            );
         }
     }
 
     #[test]
     fn nothing_missing_means_no_warning() {
         for jail in [JailState::Unknown, JailState::Ok] {
-            assert_eq!(Deps::default().warning(&jail), None, "{jail:?}");
-            assert_eq!(deps(true, true, true).warning(&jail), None, "{jail:?}");
+            assert_eq!(
+                Deps::default().warning(&jail, &EngineSettings::default()),
+                None,
+                "{jail:?}"
+            );
+            assert_eq!(
+                deps(true, true, true).warning(&jail, &EngineSettings::default()),
+                None,
+                "{jail:?}"
+            );
         }
     }
 
@@ -399,34 +477,33 @@ mod tests {
              sudo pacman -S bubblewrap · Veja o README.md.";
         // bwrap out of the PATH: no "Faltam no PATH" for the jail, the requirements instead.
         assert_eq!(
-            deps(true, true, false).warning(&broken).as_deref(),
+            deps(true, true, false)
+                .warning(&broken, &EngineSettings::default())
+                .as_deref(),
             Some(expected_jail)
         );
         // ai-jail in the PATH but out of the supported version (no warning before NS-75).
         assert_eq!(
-            deps(true, true, true).warning(&broken).as_deref(),
+            deps(true, true, true)
+                .warning(&broken, &EngineSettings::default())
+                .as_deref(),
             Some(expected_jail)
         );
-        // claude keeps its phrase, first; the README.md stays at the end.
         assert_eq!(
-            deps(false, false, false).warning(&broken).as_deref(),
-            Some(
-                format!(
-                    "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. {expected_jail}"
-                )
-                .as_str()
-            )
+            deps(false, false, false)
+                .warning(&broken, &EngineSettings::default())
+                .as_deref(),
+            Some(expected_jail)
         );
     }
 
     #[test]
-    fn a_working_jail_leaves_only_claude() {
+    fn a_working_jail_and_codex_need_no_warning() {
         assert_eq!(
-            deps(false, true, true).warning(&JailState::Ok).as_deref(),
-            Some(
-                "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
-                 Veja o README.md."
-            )
+            deps(false, true, true)
+                .warning(&JailState::Ok, &EngineSettings::default())
+                .as_deref(),
+            None
         );
     }
 
@@ -435,7 +512,7 @@ mod tests {
         // The launcher did not run (or said something unexpected): the warning never goes away.
         assert_eq!(
             deps(true, false, false)
-                .warning(&JailState::Unknown)
+                .warning(&JailState::Unknown, &EngineSettings::default())
                 .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail, bwrap. Sem a jail, só abrem agentes os projetos com \
@@ -448,16 +525,13 @@ mod tests {
     fn the_warning_lists_what_is_missing_and_what_stops_working() {
         assert_eq!(
             deps(false, true, true)
-                .warning(&JailState::Unknown)
+                .warning(&JailState::Unknown, &EngineSettings::default())
                 .as_deref(),
-            Some(
-                "Faltam no PATH: claude. Sem o claude, o nick não abre agentes. \
-                 Veja o README.md."
-            )
+            None
         );
         assert_eq!(
             deps(true, false, true)
-                .warning(&JailState::Unknown)
+                .warning(&JailState::Unknown, &EngineSettings::default())
                 .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail. Sem a jail, só abrem agentes os projetos com \
@@ -466,7 +540,7 @@ mod tests {
         );
         assert_eq!(
             deps(true, false, false)
-                .warning(&JailState::Unknown)
+                .warning(&JailState::Unknown, &EngineSettings::default())
                 .as_deref(),
             Some(
                 "Faltam no PATH: ai-jail, bwrap. Sem a jail, só abrem agentes os projetos com \
@@ -475,22 +549,13 @@ mod tests {
         );
         assert_eq!(
             deps(false, false, false)
-                .warning(&JailState::Unknown)
+                .warning(&JailState::Unknown, &EngineSettings::default())
                 .as_deref(),
             Some(
-                "Faltam no PATH: claude, ai-jail, bwrap. Sem o claude, o nick não abre agentes. \
+                "Faltam no PATH: ai-jail, bwrap. \
                  Sem a jail, só abrem agentes os projetos com JAIL_ENABLED=\"false\". Veja o \
                  README.md."
             )
-        );
-    }
-
-    #[test]
-    fn the_refusal_without_claude_is_literal() {
-        assert_eq!(
-            NO_CLAUDE_MESSAGE,
-            "Não dá para abrir agentes: o claude não foi encontrado no PATH. Instale o Claude \
-             Code e abra o nick de novo."
         );
     }
 }

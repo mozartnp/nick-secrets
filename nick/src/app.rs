@@ -31,10 +31,10 @@ use crate::bindings::{self, Command, Place, Query};
 use crate::complexity::{self, Assessment};
 use crate::config;
 use crate::db::{
-    Db, Epic, SETTING_RESERVED_SHORTCUT, SETTING_TREE_HIDE_DONE, SETTING_TREE_SHOW_HIDDEN,
-    SessionSwap, StageChangeRow,
+    Db, Epic, SETTING_ACTIVE_ENGINES, SETTING_PREFERRED_ENGINE, SETTING_RESERVED_SHORTCUT,
+    SETTING_TREE_HIDE_DONE, SETTING_TREE_SHOW_HIDDEN, SessionSwap, StageChangeRow,
 };
-use crate::deps::{self, Deps};
+use crate::deps::Deps;
 use crate::docs::{self, Artifacts};
 use crate::editor::{EditorOutcome, EditorRunner};
 use crate::epics;
@@ -250,11 +250,12 @@ pub enum Dialog {
         index: usize,
     },
     /// NS-70 (decision P2 of the plan): after the type `kind`, the engine of the agent, among
-    /// `Engine::ALL` (`index` selected; 0, Claude, the default). `codex_dir`: the project has a
+    /// active `engines` (`index` selected). `codex_dir`: the project has a
     /// `.codex/` folder; `sibling`: the ticket or the epic already has an agent of the stage of
     /// `kind`, of any engine and state. Both read when the step opens (the ui reads no disk),
     /// for its warnings.
     ChooseEngine {
+        engines: Vec<Engine>,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -597,6 +598,7 @@ pub enum ResumeJail {
 
 /// The fields of the step Motor (`Dialog::ChooseEngine`, NS-70), for its key handler.
 struct ChooseEngineStep {
+    engines: Vec<Engine>,
     suggestion: Option<Suggestion>,
     project: PathBuf,
     holder: Holder,
@@ -865,8 +867,9 @@ pub struct App {
     /// The state directory the prompt logs go under (NS-52: `paths::prompt_logs_dir`); None
     /// until `with_prompt_logs`.
     pub(crate) prompt_logs: Option<PathBuf>,
-    /// The programs of the PATH (NS-52, deps.rs): without claude no agent opens. Everything
-    /// present until `with_deps`.
+    /// Global choices for new agents, loaded before the startup warnings.
+    pub engines: crate::engines::EngineSettings,
+    /// Programs detected on startup. All present until `with_deps`.
     pub(crate) deps: Deps,
     /// The agents running, in the order they were opened.
     pub(crate) agents: Vec<RunningAgent>,
@@ -927,6 +930,7 @@ impl App {
             config_reader: Box::new(|_| Err(String::new())),
             agents_dir: None,
             prompt_logs: None,
+            engines: Default::default(),
             deps: Deps::default(),
             agents: Vec::new(),
             shown: None,
@@ -1197,11 +1201,7 @@ impl App {
                 Ok(None) => false,
                 Ok(Some(value)) if value == "1" => true,
                 Ok(Some(value)) => {
-                    messages.push(format!(
-                        "A configuração {key} gravada no banco ({}) não é válida. Usando o \
-                         padrão.",
-                        printable(&value)
-                    ));
+                    messages.push(invalid_setting_message(key, &value));
                     false
                 }
             };
@@ -1212,6 +1212,72 @@ impl App {
             }
         }
         (!messages.is_empty()).then(|| messages.join(" "))
+    }
+
+    pub fn load_engines(&mut self) -> Option<String> {
+        let mut messages = Vec::new();
+        self.engines = Default::default();
+        for key in [SETTING_ACTIVE_ENGINES, SETTING_PREFERRED_ENGINE] {
+            let value = match self.db.get_setting(key) {
+                Err(err) => return Some(projects::db_error_message(&err)),
+                Ok(None) => continue,
+                Ok(Some(value)) => value,
+            };
+            let valid = if key == SETTING_ACTIVE_ENGINES {
+                self.engines.chosen = crate::engines::parse(&value);
+                self.engines.chosen.is_some()
+            } else {
+                self.engines.preferred = Engine::from_key(&value);
+                self.engines.preferred.is_some()
+            };
+            if !valid {
+                messages.push(invalid_setting_message(key, &value));
+            }
+        }
+        (!messages.is_empty()).then(|| messages.join(" "))
+    }
+
+    fn toggle_engine(&mut self, engine: Engine) {
+        match self.engines.toggled(engine, &self.deps) {
+            Ok(next) => self.store_engines(Some(next)),
+            Err(message) => self.status = Some(message.into()),
+        }
+    }
+
+    fn store_engines(&mut self, chosen: Option<Vec<Engine>>) {
+        let result = match &chosen {
+            Some(set) => self
+                .db
+                .set_setting(SETTING_ACTIVE_ENGINES, &crate::engines::encode(set)),
+            None => self.db.delete_setting(SETTING_ACTIVE_ENGINES),
+        };
+        match result {
+            Ok(()) => {
+                self.engines.chosen = chosen;
+                self.status = self.deps.engine_warning(&self.engines);
+            }
+            Err(err) => self.status = Some(projects::db_error_message(&err)),
+        }
+    }
+
+    fn next_preferred(&mut self) {
+        let current = self.engines.preferred(&self.deps);
+        let Some(next) = self
+            .engines
+            .active(&self.deps)
+            .into_iter()
+            .find(|&e| e != current)
+        else {
+            self.status = Some("Ative dois motores para trocar o preferido.".into());
+            return;
+        };
+        match self.db.set_setting(SETTING_PREFERRED_ENGINE, next.key()) {
+            Ok(()) => {
+                self.engines.preferred = Some(next);
+                self.status = self.deps.engine_warning(&self.engines);
+            }
+            Err(err) => self.status = Some(projects::db_error_message(&err)),
+        }
     }
 
     /// Stores a filter of the tree (NS-54, D6): `"1"` when on, out of the default; back to the
@@ -1324,6 +1390,7 @@ impl App {
                 index,
             }) => self.key_choose_type(key, project, holder, precheck, types, index),
             Some(Dialog::ChooseEngine {
+                engines,
                 suggestion,
                 project,
                 holder,
@@ -1335,6 +1402,7 @@ impl App {
             }) => self.key_choose_engine(
                 key,
                 ChooseEngineStep {
+                    engines,
                     suggestion,
                     project,
                     holder,
@@ -2259,6 +2327,10 @@ impl App {
                 }
                 Err(err) => self.status = Some(projects::db_error_message(&err)),
             },
+            Command::ToggleClaude => self.toggle_engine(Engine::Claude),
+            Command::ToggleCodex => self.toggle_engine(Engine::Codex),
+            Command::NextPreferredEngine => self.next_preferred(),
+            Command::AutomaticEngines => self.store_engines(None),
             Command::CloseSettings => {
                 self.screen = Screen::Tree;
                 self.status = None;
@@ -3075,7 +3147,7 @@ impl App {
         holder: &Holder,
         launcher: &mut dyn AgentLauncher,
     ) {
-        if !self.program_found(Engine::Claude) {
+        if !self.can_open_agent() {
             return;
         }
         match launcher.check(project) {
@@ -3106,17 +3178,38 @@ impl App {
         }
     }
 
-    /// Whether claude was in the PATH when the nick opened (NS-52); when not, the refusal on the
-    /// bar, before any call to the launcher (not even `--check`).
-    fn program_found(&mut self, engine: Engine) -> bool {
-        let (found, message) = match engine {
-            Engine::Claude => (self.deps.claude, deps::NO_CLAUDE_MESSAGE),
-            Engine::Codex => (self.deps.codex, crate::codex::MISSING_MESSAGE),
-        };
-        if found {
+    fn can_open_agent(&mut self) -> bool {
+        if !self.engines.usable(&self.deps).is_empty() {
             return true;
         }
-        self.status = Some(message.to_string());
+        self.status = Some(if !self.deps.claude && !self.deps.codex {
+            "Não dá para abrir agentes: nenhum motor foi encontrado no PATH. Instale o Claude ou o Codex e abra o nick de novo.".into()
+        } else {
+            let (missing, disabled) = if self.deps.claude {
+                (Engine::Codex, Engine::Claude)
+            } else {
+                (Engine::Claude, Engine::Codex)
+            };
+            format!(
+                "Não dá para abrir agentes: o {} não está no PATH, e o {} está desativado nas Configurações.",
+                missing.key(),
+                disabled.label()
+            )
+        });
+        false
+    }
+
+    fn program_found(&mut self, engine: Engine) -> bool {
+        if self.deps.has(engine) {
+            return true;
+        }
+        self.status = Some(
+            match engine {
+                Engine::Claude => crate::claude::MISSING_MESSAGE,
+                Engine::Codex => crate::codex::MISSING_MESSAGE,
+            }
+            .into(),
+        );
         false
     }
 
@@ -3448,6 +3541,9 @@ impl App {
                 self.status = Some(tickets::REJECTED_AGENT_MESSAGE.into());
             }
             KeyCode::Char('n') => {
+                if !self.can_open_agent() {
+                    return Action::None;
+                }
                 let types: Vec<StageType> = StageType::menu(precheck.jira, precheck.sentry)
                     .into_iter()
                     .filter(|kind| kind.stage().key() == agent.stage)
@@ -3554,7 +3650,10 @@ impl App {
                                 holder.owner,
                                 agents::Stage::Development.key(),
                             ) {
-                                Ok(last) => Some(suggestion::for_review(last)),
+                                Ok(last) => Some(suggestion::for_review(
+                                    last,
+                                    self.engines.preferred(&self.deps),
+                                )),
                                 Err(err) => {
                                     self.status = Some(projects::db_error_message(&err));
                                     return Action::None;
@@ -3563,15 +3662,17 @@ impl App {
                         }
                         _ => None,
                     };
-                    let index = if self.deps.codex {
-                        suggestion
-                            .as_ref()
-                            .and_then(|s| Engine::ALL.iter().position(|&engine| engine == s.engine))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let engines = self.engines.active(&self.deps);
+                    let target = self
+                        .engines
+                        .target(suggestion.as_ref().map(|s| s.engine), &self.deps);
+                    let selected = self.engines.preselect(target, &self.deps);
+                    let index = engines
+                        .iter()
+                        .position(|&e| Some(e) == selected)
+                        .unwrap_or(0);
                     self.dialog = Some(Dialog::ChooseEngine {
+                        engines,
                         suggestion,
                         project,
                         holder,
@@ -3673,21 +3774,17 @@ impl App {
     }
 
     /// The step Motor (NS-70, decision P2 of the plan), after the type: ↑/↓ choose among
-    /// `Engine::ALL`; Enter goes to the session with the engine selected, except Codex without
-    /// codex in the PATH (`Deps.codex`, read at the opening of the nick), refused on the bar with
-    /// the step open; Esc closes it writing nothing, as on the session.
+    /// the active engines. A missing program leaves the step open.
     fn key_choose_engine(&mut self, key: KeyEvent, mut step: ChooseEngineStep) -> Action {
-        let last = Engine::ALL.len() - 1;
+        let last = step.engines.len() - 1;
         match key.code {
             KeyCode::Esc => {
                 self.status = None;
                 return Action::None;
             }
             KeyCode::Enter => {
-                let engine = Engine::ALL[step.index.min(last)];
-                if engine == Engine::Codex && !self.deps.codex {
-                    self.status = Some(crate::codex::MISSING_MESSAGE.into());
-                } else {
+                let engine = step.engines[step.index.min(last)];
+                if self.program_found(engine) {
                     self.status = None;
                     self.dialog = Some(Dialog::ChooseSession {
                         suggestion: step.suggestion,
@@ -3706,6 +3803,7 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::ChooseEngine {
+            engines: step.engines,
             suggestion: step.suggestion,
             project: step.project,
             holder: step.holder,
@@ -5169,6 +5267,13 @@ fn paste_line(text: &mut String, pasted: &str) {
             c => text.push(c),
         }
     }
+}
+
+fn invalid_setting_message(key: &str, value: &str) -> String {
+    format!(
+        "A configuração {key} gravada no banco ({}) não é válida. Usando o padrão.",
+        printable(value)
+    )
 }
 
 /// The refusal of acting on an agent in a state this nick does not know (the column has no
@@ -6686,7 +6791,7 @@ pub(crate) mod tests {
     // ---- agents (NS-33; the flow of the stages, NS-35) ----
 
     use crate::agents::{self, Stage};
-    use crate::deps::{Deps, NO_CLAUDE_MESSAGE};
+    use crate::deps::Deps;
     use crate::editor::{EditorOutcome, EditorRunner};
     use crate::launch::{AgentLauncher, LinkCheck, Precheck, RenderRequest, Rendered, SpawnError};
     use crate::stages::StageType;
@@ -7166,6 +7271,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unavailable_suggestions_survive_open_and_link() {
+        for kind in [StageType::Development, StageType::Review] {
+            for disabled in [true, false] {
+                for link in [true, false] {
+                    let (mut f, project) = with_agents();
+                    write_complexity_plan(&project, "4");
+                    if kind == StageType::Review {
+                        insert_review_test_dev(&f, Engine::Claude, "dev");
+                    }
+                    f.app.deps.codex = disabled;
+                    if disabled {
+                        f.app.engines.chosen = Some(vec![Engine::Claude]);
+                    }
+                    let mut launcher = FakeLauncher::new(false);
+                    if link {
+                        launcher.link = ready(LINK_ID, 120);
+                        f.link(kind, LINK_ID, &mut launcher);
+                    } else {
+                        f.open_kind(kind, &mut launcher);
+                    }
+                    let row = f
+                        .app
+                        .db
+                        .list_active_agents()
+                        .unwrap()
+                        .into_iter()
+                        .find(|a| a.stage == kind.stage().key())
+                        .unwrap();
+                    assert_eq!(row.engine(), Engine::Claude);
+                    assert_eq!(row.suggested_engine, Some(Engine::Codex));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn opening_and_linking_review_records_suggested_and_chosen_engines() {
         for (dev, chosen, linked_age) in [
             (Engine::Claude, Engine::Claude, None),
@@ -7305,7 +7446,10 @@ pub(crate) mod tests {
         /// `pick` with the engine `engine` (NS-70: ↓ on the step Motor for Codex).
         fn pick_with(&mut self, kind: StageType, engine: agents::Engine) {
             self.choose_type_for_agent(kind);
-            let current = Engine::ALL[self.engine_step().1];
+            let Some(Dialog::ChooseEngine { engines, index, .. }) = &self.app.dialog else {
+                panic!()
+            };
+            let current = engines[*index];
             if engine != current {
                 self.key(if engine == Engine::Codex {
                     KeyCode::Down
@@ -12349,7 +12493,7 @@ pub(crate) mod tests {
         );
     }
 
-    // ---- NS-52: no agent without claude in the PATH ----
+    // ---- NS-87: availability of agent engines ----
 
     /// The deps with claude missing (the rest present).
     fn no_claude() -> Deps {
@@ -12359,13 +12503,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// `g` without claude: the refusal on the bar and no call to the launcher, not even the
-    /// check; with claude (the default), the check of today.
     #[test]
-    fn without_claude_a_new_agent_is_refused_before_the_launcher() {
+    fn new_agents_require_a_usable_engine() {
         for epic in [false, true] {
             let (mut f, _) = if epic { with_epic() } else { with_agents() };
-            f.app.deps = no_claude();
+            f.app.deps = Deps {
+                codex: false,
+                ..no_claude()
+            };
             let mut launcher = FakeLauncher::new(false);
             if !epic {
                 f.on_ticket();
@@ -12377,12 +12522,29 @@ pub(crate) mod tests {
                 }
                 other => panic!("no CheckAgent: {other:?}"),
             }
-            assert_eq!(f.status(), Some(NO_CLAUDE_MESSAGE), "epic: {epic}");
+            assert_eq!(
+                f.status(),
+                Some(
+                    "Não dá para abrir agentes: nenhum motor foi encontrado no PATH. Instale o Claude ou o Codex e abra o nick de novo."
+                )
+            );
             assert_eq!(f.app.dialog, None, "epic: {epic}");
             assert!(launcher.checks.is_empty(), "epic: {epic}");
             assert!(launcher.renders.is_empty() && launcher.spawns.is_empty());
-            // With claude: the check, and the menu.
-            f.app.deps = Deps::default();
+            f.app.deps = no_claude();
+            f.app.engines.chosen = Some(vec![Engine::Claude]);
+            let Action::CheckAgent { project, holder } = f.ch('g') else {
+                panic!()
+            };
+            f.app.check_agent(&project, &holder, &mut launcher);
+            assert!(launcher.checks.is_empty());
+            assert_eq!(
+                f.status(),
+                Some(
+                    "Não dá para abrir agentes: o claude não está no PATH, e o Codex está desativado nas Configurações."
+                )
+            );
+            f.app.engines.chosen = None;
             f.app.status = None;
             match f.ch('g') {
                 Action::CheckAgent { project, holder } => {
@@ -12392,6 +12554,19 @@ pub(crate) mod tests {
             }
             assert_eq!(launcher.checks.len(), 1, "epic: {epic}");
             assert!(matches!(f.app.dialog, Some(Dialog::ChooseType { .. })));
+            f.choose_type_for_agent(StageType::TechLeader);
+            for code in [KeyCode::Down, KeyCode::Up] {
+                f.key(code);
+                assert_eq!(f.engine_step().1, 0);
+            }
+            f.key(KeyCode::Enter);
+            assert!(matches!(
+                f.app.dialog,
+                Some(Dialog::ChooseSession {
+                    engine: Engine::Codex,
+                    ..
+                })
+            ));
         }
     }
 
@@ -12405,10 +12580,15 @@ pub(crate) mod tests {
             } else {
                 stopped_agent()
             };
+            f.app.engines.chosen = Some(vec![Engine::Codex]);
             let checks = launcher.checks.len();
             f.app.deps = no_claude();
             assert!(f.r(&mut launcher), "epic: {epic}");
-            assert_eq!(f.status(), Some(NO_CLAUDE_MESSAGE), "epic: {epic}");
+            assert_eq!(
+                f.status(),
+                Some(crate::claude::MISSING_MESSAGE),
+                "epic: {epic}"
+            );
             assert_eq!(launcher.checks.len(), checks, "epic: {epic}");
             assert!(launcher.conversations.is_empty(), "epic: {epic}");
             assert!(launcher.resumes.is_empty(), "epic: {epic}");
@@ -12462,6 +12642,64 @@ pub(crate) mod tests {
         f.ch('o');
         f.ch('s');
         assert_eq!(f.state_of(id), "archived");
+    }
+
+    #[test]
+    fn lost_conversation_uses_only_active_engines_for_a_new_agent() {
+        for installed in [true, false] {
+            let (mut f, mut launcher, _) = stopped_epic_agent();
+            f.app.engines.chosen = Some(vec![Engine::Codex]);
+            f.app.deps.codex = installed;
+            launcher.conversation = Ok(false);
+            f.r(&mut launcher);
+            f.ch('n');
+            if installed {
+                f.choose_type_for_agent(StageType::TechLeader);
+                f.key(KeyCode::Enter);
+                assert!(matches!(
+                    f.app.dialog,
+                    Some(Dialog::ChooseSession {
+                        engine: Engine::Codex,
+                        ..
+                    })
+                ));
+            } else {
+                assert!(f.app.dialog.is_none());
+                assert_eq!(
+                    f.status(),
+                    Some(
+                        "Não dá para abrir agentes: o codex não está no PATH, e o Claude está desativado nas Configurações."
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_engine_without_suggestion_or_previous_dev() {
+        for kind in [
+            StageType::PoDiscussion,
+            StageType::TechLeader,
+            StageType::Review,
+        ] {
+            let (mut f, _) = with_agents();
+            f.app.engines.preferred = Some(Engine::Codex);
+            f.g(&mut FakeLauncher::new(false));
+            f.choose_type_for_agent(kind);
+            assert_eq!(f.engine_step().1, 1);
+            if kind == StageType::Review {
+                assert!(matches!(
+                    f.app.dialog,
+                    Some(Dialog::ChooseEngine {
+                        suggestion: Some(Suggestion {
+                            engine: Engine::Codex,
+                            reason: suggestion::Reason::NoDev
+                        }),
+                        ..
+                    })
+                ));
+            }
+        }
     }
 
     #[test]
@@ -12632,6 +12870,7 @@ pub(crate) mod tests {
                 index: 0,
             },
             Dialog::ChooseEngine {
+                engines: Engine::ALL.to_vec(),
                 suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
@@ -12883,14 +13122,15 @@ pub(crate) mod tests {
         fn state(&self) -> String {
             let app = &self.app;
             self.scrub(format!(
-                "{:?} | {:?} | {:?} | {:?} | {:?} | hidden {} | active {}",
+                "{:?} | {:?} | {:?} | {:?} | {:?} | hidden {} | active {} | engines {:?}",
                 app.dialog,
                 app.status,
                 app.screen,
                 app.selected,
                 app.focus,
                 app.tree.show_hidden,
-                app.tree.only_active
+                app.tree.only_active,
+                app.engines
             ))
         }
 
@@ -13072,7 +13312,16 @@ pub(crate) mod tests {
             (stage, "jk"),
             (mover, "jk"),
             (preview, "jksn"),
-            (settings, "tp"),
+            (settings, "tpcxm"),
+            (
+                || {
+                    let mut f = fixture();
+                    f.ch('c');
+                    f.ch('x');
+                    f
+                },
+                "a",
+            ),
             (lost, "an"),
         ] {
             for small in letters.chars() {
@@ -13889,6 +14138,69 @@ pub(crate) mod tests {
         f.ch('f');
         assert!(f.app.tree.show_hidden);
         assert!(f.status().unwrap().contains("no such table: settings"));
+    }
+
+    #[test]
+    fn engine_settings_persist_and_fail_safely() {
+        let mut f = fixture();
+        let a = &mut f.app;
+        assert_eq!(a.load_engines(), None);
+        assert_eq!(a.engines.chosen, None);
+        a.next_preferred();
+        a.toggle_engine(Engine::Codex);
+        assert_eq!(a.engines.preferred(&a.deps), Engine::Claude);
+        a.toggle_engine(Engine::Claude);
+        assert_eq!(
+            a.status.as_deref(),
+            Some("Pelo menos um motor precisa ficar ativo.")
+        );
+        a.next_preferred();
+        assert!(a.status.is_some());
+        let mut again = App::new(Db::open(&f.root.join("nick.db")).unwrap(), None, None);
+        assert_eq!(again.load_engines(), None);
+        assert_eq!(again.engines.chosen, Some(vec![Engine::Claude]));
+        assert_eq!(again.engines.preferred, Some(Engine::Codex));
+        a.deps.codex = false;
+        a.toggle_engine(Engine::Codex);
+        assert!(
+            a.status
+                .as_ref()
+                .unwrap()
+                .contains("codex não está no PATH")
+        );
+        assert_eq!(a.engines.preferred(&a.deps), Engine::Codex);
+        a.store_engines(None);
+        assert_eq!(a.db.get_setting("active_engines").unwrap(), None);
+        assert_eq!(a.engines.chosen, None);
+        assert_eq!(a.engines.preferred, Some(Engine::Codex));
+        for key in ["active_engines", "preferred_engine"] {
+            a.db.set_setting(key, "bad").unwrap();
+            assert_eq!(
+                a.load_engines(),
+                Some(format!(
+                    "A configuração {key} gravada no banco (bad) não é válida. Usando o padrão."
+                ))
+            );
+            a.db.delete_setting(key).unwrap();
+        }
+        assert_eq!(a.engines.preferred, None);
+        assert_eq!(a.engines.chosen, None);
+        a.toggle_engine(Engine::Codex);
+        a.db.connection()
+            .execute_batch("DROP TABLE settings")
+            .unwrap();
+        for change in [
+            App::next_preferred as fn(&mut App),
+            |a| a.store_engines(None),
+            |a| a.toggle_engine(Engine::Claude),
+        ] {
+            a.status = None;
+            change(a);
+            assert!(a.status.as_ref().unwrap().contains("no such table"));
+            assert_eq!(a.engines.chosen, Some(Engine::ALL.to_vec()));
+            assert_eq!(a.engines.preferred, None);
+        }
+        assert!(a.load_engines().unwrap().contains("no such table"));
     }
 
     #[test]
@@ -14931,7 +15243,7 @@ pub(crate) mod tests {
         let action = f.paste_link(LINK_ID);
         f.app.deps = no_claude();
         f.run_link(action, &mut launcher);
-        assert_eq!(f.status(), Some(NO_CLAUDE_MESSAGE));
+        assert_eq!(f.status(), Some(crate::claude::MISSING_MESSAGE));
         assert!(launcher.link_checks.is_empty());
     }
 
@@ -15898,11 +16210,33 @@ pub(crate) mod tests {
         ));
     }
 
-    /// Codex chosen without codex in the PATH (read at the opening of the nick): refused on the
-    /// bar, with the step open on Codex; Claude still goes on.
+    #[test]
+    fn missing_preferred_claude_falls_back_to_codex_and_refuses_enter_on_claude() {
+        let (mut f, _) = with_agents();
+        f.app.deps = no_claude();
+        f.app.engines.chosen = Some(Engine::ALL.to_vec());
+        f.g(&mut FakeLauncher::new(false));
+        f.choose_type_for_agent(StageType::TechLeader);
+        assert_eq!(f.engine_step().1, 1);
+        f.key(KeyCode::Up);
+        f.key(KeyCode::Enter);
+        assert_eq!(f.status(), Some(crate::claude::MISSING_MESSAGE));
+        assert_eq!(f.engine_step().1, 0);
+        f.key(KeyCode::Down);
+        f.key(KeyCode::Enter);
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ChooseSession {
+                engine: Engine::Codex,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn codex_without_codex_in_the_path_is_refused_on_the_step_motor() {
         let (mut f, _) = with_agents();
+        f.app.engines.chosen = Some(Engine::ALL.to_vec());
         f.app.deps.codex = false;
         let mut launcher = FakeLauncher::new(false);
         f.g(&mut launcher);

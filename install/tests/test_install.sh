@@ -276,7 +276,7 @@ case_dir="$TEST_TMP/cargo_default_target"
 fake_root="$case_dir/repo"
 mkdir -p "$fake_root/nick"
 # NS-83: só o install/ (o install.sh não lê mais nada do checkout além do nick/ do cargo).
-cp -r "$ROOT_DIR/install" "$fake_root/"
+cp -R "$ROOT_DIR/install" "$fake_root/"
 mkdir -p "$case_dir/cwd" "$case_dir/home"
 rc=0
 (cd "$case_dir/cwd" && env -u CARGO_TARGET_DIR HOME="$case_dir/home" \

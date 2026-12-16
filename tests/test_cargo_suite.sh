@@ -113,7 +113,7 @@ echo
 echo "== estrutural =="
 assert_exists "$CARGO_SUITE" "a suíte fica em nick/tests/test_cargo.sh (test_*.sh direto num tests/: o tests/run_all.sh a acha sozinho)"
 assert_eq "#!/usr/bin/env bash" "$(head -n 1 "$CARGO_SUITE" 2> /dev/null || true)" "nick/tests/test_cargo.sh começa com o shebang #!/usr/bin/env bash"
-assert_eq "set -euo pipefail" "$(code_lines "$CARGO_SUITE" | grep -m 1 -v '^$' || true)" "a 1ª linha de código de nick/tests/test_cargo.sh é set -euo pipefail"
+assert_eq "set -euo pipefail" "$(grep -m 1 -v '^$' < <(code_lines "$CARGO_SUITE") || true)" "a 1ª linha de código de nick/tests/test_cargo.sh é set -euo pipefail"
 assert_eq "" "$(code_lines "$CARGO_SUITE" | grep -n '\[\[' || true)" "nick/tests/test_cargo.sh usa [ ], não [[ ]]"
 assert_eq "true" "$([ -x "$CARGO_SUITE" ] && [ -x "$SCRIPT_DIR/test_cargo_suite.sh" ] && echo true || echo false)" "as duas suítes têm bit de execução"
 

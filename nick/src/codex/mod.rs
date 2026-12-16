@@ -48,9 +48,9 @@ pub const VERSION_MIN: &str = "0.174.0";
 pub const JIRA_MCP_URL: &str = "https://mcp.atlassian.com/v2/mcp";
 pub const SENTRY_MCP_URL: &str = "https://mcp.sentry.dev/mcp";
 
-/// The refusal of a Codex agent when codex is not in the PATH (claude keeps working).
+/// The refusal of a Codex agent when codex is not in the PATH.
 pub const MISSING_MESSAGE: &str =
-    "O codex não está no PATH: instale-o (ver docs/motores.md#codex) ou escolha o Claude.";
+    "O codex não está no PATH: instale-o (ver docs/motores.md#codex) ou use outro motor.";
 
 /// The name of the rules in the notice of the NS-41 for codex: the rules are the nick's (the
 /// translation of the ones of Claude Code), so the notice names neither engine.
@@ -321,13 +321,13 @@ pub fn check_program(path: Option<&OsStr>, run: &RunVersion) -> Result<(), Strin
         None => {
             return Err(format!(
                 "Erro: o codex em {shown} não respondeu ao --version a tempo. Confira a \
-                 instalação (ver docs/motores.md#codex) ou escolha o Claude."
+                 instalação (ver docs/motores.md#codex) ou use outro motor."
             ));
         }
         Some(Err(err)) => {
             return Err(format!(
                 "Erro: não consegui rodar o codex em {shown}: {err}. Confira a instalação (ver \
-                 docs/motores.md#codex) ou escolha o Claude."
+                 docs/motores.md#codex) ou use outro motor."
             ));
         }
         Some(Ok(output)) => output,
@@ -339,7 +339,7 @@ pub fn check_program(path: Option<&OsStr>, run: &RunVersion) -> Result<(), Strin
     match version_of(&stdout).filter(|_| output.status.success()) {
         Some(version) => Err(format!(
             "Erro: o codex em {shown} é a versão {}, mais antiga que a mínima do nick \
-             ({VERSION_MIN}). Atualize-o (codex update) ou escolha o Claude.",
+             ({VERSION_MIN}). Atualize-o (codex update) ou use outro motor.",
             String::from_utf8_lossy(&version)
         )),
         None => Err(format!(

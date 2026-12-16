@@ -1,6 +1,29 @@
 # Motores de agentes
 
+Basta instalar e autenticar um dos dois motores, [Claude](#claude) ou [Codex](#codex).
+O Nick procura os programas no PATH ao iniciar. Depois de instalar um motor, reabra o Nick.
+
+## Motores ativos e preferido
+
+No módulo, pressione `c` para abrir **Configurações**. A escolha vale para todos os projetos.
+No modo automático, ficam ativos os motores encontrados no PATH. Use `c` para alternar Claude
+e `x` para alternar Codex. Pelo menos um deve ficar ativo. Use `m` para trocar o preferido e
+`a` para voltar ao automático. A preferência volta a valer quando o motor é reativado.
+
+Ao abrir ou vincular, confira o passo Motor. Sem sugestão, o Nick seleciona o preferido
+(Claude se ambos estiverem ativos e você ainda não tiver escolhido). Se o motor indicado
+estiver indisponível, o Nick explica o motivo e seleciona o primeiro ativo instalado.
+Desativar um motor preserva a retomada dos agentes existentes enquanto ele estiver instalado.
+
+Com um só motor, a revisão fica com o mesmo fornecedor do desenvolvimento. Se usar só Codex,
+observe a versão mínima e as regras abaixo. Para retomar ou trocar a jail, o Nick precisa
+localizar a sessão no índice local do Codex e encontrar o arquivo da conversa. O vínculo
+também depende desse índice e arquivo. O comando `/clear` cria outra conversa e a retomada
+pelo Nick volta à anterior.
+
 ## Claude
+
+### Instalação e login
 
 1. Instale o [Claude Code](https://claude.ai/code) e confira se `claude --version` funciona
    no seu terminal.
@@ -23,14 +46,14 @@ navegador para concluir o login.
 
 ## Codex
 
-Para abrir uma sessão com o Codex, escolha **Codex** no passo do motor. A TUI avisa
-se o executável estiver fora do `PATH` ao escolher esse motor.
+### Instalação e login
 
 1. Instale o Codex CLI pelo guia oficial: <https://developers.openai.com/codex>.
 2. Faça o login uma vez, fora do nick e da jail, com `codex login`. Com a jail ligada, o agente usa esse mesmo
    login (a pasta `~/.codex` é montada na jail).
 3. Confira a versão: `codex --version`. O nick exige a **0.174.0 ou mais nova** e recusa abrir o
    agente com uma versão menor ou que ele não consiga ler.
+4. No Nick, escolha **Codex** no passo do motor ao abrir o agente.
 
 ### Permissões
 

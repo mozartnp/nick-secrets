@@ -831,18 +831,47 @@ fn selected_style() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-/// "Configurações": the reserved shortcut, with `(padrão)` when the database has none, and the
-/// version of this nick (NS-52).
+/// Global shortcut and engines, followed by the version of this nick.
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let default = if app.shortcut_stored {
         ""
     } else {
         " (padrão)"
     };
+    let active = app.engines.active(&app.deps);
+    let labels = if active.is_empty() {
+        "nenhum encontrado no PATH".to_string()
+    } else {
+        active
+            .iter()
+            .map(|&e| {
+                if app.deps.has(e) {
+                    e.label().to_string()
+                } else {
+                    format!("{} (fora do PATH)", e.label())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mode = if app.engines.chosen.is_none() {
+        " (automático)"
+    } else {
+        ""
+    };
     let lines = vec![
         Line::raw(format!(
             "Atalho para alternar entre a lista e o terminal: {}{default}",
             app.shortcut().label()
+        )),
+        Line::raw(format!("Motores ativos: {labels}{mode}")),
+        Line::raw(format!(
+            "Motor preferido: {}",
+            if active.is_empty() {
+                "nenhum"
+            } else {
+                app.engines.preferred(&app.deps).label()
+            }
         )),
         // The version and the commit of this nick (NS-52).
         Line::raw(format!("Versão: {}", version::long())),
@@ -1944,6 +1973,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             (" Abrir agente ", lines, None)
         }
         Dialog::ChooseEngine {
+            engines,
             holder,
             kind,
             index,
@@ -1969,16 +1999,31 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 for text in [suggestion::line(suggestion), decision] {
                     lines.extend(wrap_words(&text, width).into_iter().map(Line::from));
                 }
-                if suggestion.engine == Engine::Codex && !app.deps.codex {
-                    lines.push(Line::styled(
-                        "O codex não está no PATH.",
-                        Style::new().fg(Color::Yellow),
-                    ));
-                }
+            }
+            let target = app
+                .engines
+                .target(suggestion.as_ref().map(|s| s.engine), &app.deps);
+            let absence = app.engines.absence(target, &app.deps);
+            if let Some(reason) = &absence {
+                let message = match reason {
+                    crate::engines::Absence::Disabled => {
+                        format!("O {} está desativado nas Configurações.", target.label())
+                    }
+                    crate::engines::Absence::NotInPath => {
+                        format!("O {} não está no PATH.", target.key())
+                    }
+                };
+                lines.extend(
+                    wrap_words(&message, inner_width.max(1))
+                        .into_iter()
+                        .map(Line::from),
+                );
+            }
+            if suggestion.is_some() || absence.is_some() {
                 lines.push(Line::from(""));
             }
             lines.push(Line::from("Qual motor vai rodar o agente?"));
-            for (i, engine) in Engine::ALL.iter().enumerate() {
+            for (i, engine) in engines.iter().enumerate() {
                 let label = if suggestion.as_ref().is_some_and(|s| s.engine == *engine) {
                     format!("{} (sugerido)", engine.label())
                 } else {
@@ -1990,7 +2035,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             if *sibling {
                 warnings.push(sibling_warning(holder));
             }
-            if *codex_dir && Engine::ALL.get(*index) == Some(&Engine::Codex) {
+            if *codex_dir && engines.get(*index) == Some(&Engine::Codex) {
                 warnings.push(CODEX_DIR_WARNING.to_string());
             }
             for warning in warnings {
@@ -3876,6 +3921,7 @@ mod tests {
     fn engine_step(index: usize, codex_dir: bool, sibling: bool) -> Dialog {
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
         Dialog::ChooseEngine {
+            engines: Engine::ALL.to_vec(),
             suggestion: None,
             project: PathBuf::from("/x/meu-proj"),
             holder: (&t).into(),
@@ -4017,6 +4063,42 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_targets_explain_the_fallback_on_the_engine_step() {
+        for (target, other) in [
+            (Engine::Claude, Engine::Codex),
+            (Engine::Codex, Engine::Claude),
+        ] {
+            for disabled in [true, false] {
+                let mut f = fixture();
+                let mut dialog = engine_step(0, true, false);
+                let Dialog::ChooseEngine {
+                    engines,
+                    suggestion,
+                    ..
+                } = &mut dialog
+                else {
+                    unreachable!()
+                };
+                *engines = vec![other];
+                *suggestion = Some(crate::suggestion::for_review(Some(other), target));
+                let message = if disabled {
+                    f.app.engines.chosen = Some(vec![other]);
+                    format!("O {} está desativado nas Configurações.", target.label())
+                } else {
+                    f.app.deps.claude = target != Engine::Claude;
+                    f.app.deps.codex = target != Engine::Codex;
+                    format!("O {} não está no PATH.", target.key())
+                };
+                f.app.dialog = Some(dialog);
+                let screen = flat(&render_at(&f.app, 40, 30, None));
+                assert!(screen.contains(&message), "{screen}");
+                assert!(screen.contains(&format!("> {}", other.label())));
+                assert_eq!(screen.contains("pasta .codex/"), other == Engine::Codex);
+            }
+        }
+    }
+
+    #[test]
     fn the_review_engine_step_explains_and_wraps_the_suggestion() {
         use crate::suggestion::for_review;
 
@@ -4057,7 +4139,7 @@ mod tests {
             } = &mut dialog
             {
                 *kind = StageType::Review;
-                *suggestion = Some(for_review(last));
+                *suggestion = Some(for_review(last, Engine::Claude));
             }
             f.app.deps.codex = codex;
             f.app.dialog = Some(dialog);
@@ -4828,13 +4910,59 @@ mod tests {
         );
         assert_eq!(
             last_line(&buffer).trim(),
-            "t trocar · p voltar ao padrão · Esc voltar · q sair"
+            "t trocar atalho · p atalho padrão · c Claude · x Codex · m preferido · a auto · Esc voltar · q sair"
         );
         f.app.shortcut = Shortcut::from_db("alt+x").unwrap();
         f.app.shortcut_stored = true;
         let buffer = render(&f.app);
         assert!(column(&buffer).contains("Atalho para alternar entre a lista e o terminal: Alt+X"));
         assert!(find(&buffer, "(padrão)").is_none());
+    }
+
+    #[test]
+    fn engines_in_settings() {
+        let mut f = fixture();
+        f.app.screen = Screen::Settings;
+        for (claude, codex, choice, active, preferred) in [
+            (true, true, None, "Claude, Codex (automático)", "Claude"),
+            (false, true, None, "Codex (automático)", "Codex"),
+            (
+                false,
+                false,
+                None,
+                "nenhum encontrado no PATH (automático)",
+                "nenhum",
+            ),
+            (
+                true,
+                false,
+                Some("claude,codex"),
+                "Claude, Codex (fora do PATH)",
+                "Claude",
+            ),
+            (
+                false,
+                true,
+                Some("claude"),
+                "Claude (fora do PATH)",
+                "Claude",
+            ),
+        ] {
+            f.app.deps.claude = claude;
+            f.app.deps.codex = codex;
+            f.app.engines.chosen = choice.and_then(crate::engines::parse);
+            let buffer = render(&f.app);
+            let column = (1..10)
+                .map(|y| list_row(&buffer, y))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                column.contains(&format!(
+                    "Motores ativos: {active} Motor preferido: {preferred}"
+                )),
+                "{column}"
+            );
+        }
     }
 
     #[test]
@@ -6161,7 +6289,7 @@ mod tests {
         f.app.screen = Screen::Settings;
         assert_eq!(
             help_text(&f.app),
-            "t trocar · p voltar ao padrão · Esc voltar · q sair"
+            "t trocar atalho · p atalho padrão · c Claude · x Codex · m preferido · a auto · Esc voltar · q sair"
         );
         // With the focus on the terminal: the way back, the new line (NS-49) and the
         // Shift+clique (NS-56).
@@ -6520,8 +6648,8 @@ mod tests {
         }
     }
 
-    /// NS-57, D9: the helps with `l` are shorter than the longest one of before, so the rows the
-    /// help reserves (and the size of every terminal) stay the same at any width.
+    /// Neither the jail toggle (NS-57) nor Settings (NS-87) may reserve more help rows
+    /// than the original tree nodes at any width.
     #[test]
     fn the_longest_help_is_still_the_one_of_before() {
         let f = fixture();
@@ -6534,7 +6662,6 @@ mod tests {
             Place::StoppedAgent,
             Place::ArchivedAgent,
             Place::ElsewhereAgent,
-            Place::Settings,
         ];
         let count = Some("9, 9 com saída nova".to_string());
         for width in 20..=200 {

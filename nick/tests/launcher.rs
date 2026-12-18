@@ -34,6 +34,7 @@ fn answers(kind: StageType) -> Vec<(&'static str, String)> {
             ("--jira-link", "https://jira.example.com/browse/SC-1"),
             ("--description", "extra do jira"),
         ],
+        StageType::PoEpicPlan => vec![("--jira-id", "EPIC-1"), ("--title", "tema")],
         StageType::PoSentry => vec![("--sentry-link", "https://sentry.example.com/issues/1")],
         StageType::TechLeader => vec![
             ("--jira-id", "SC-1"),

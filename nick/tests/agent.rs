@@ -2642,6 +2642,7 @@ fn prompt_violations(source: &str) -> Vec<String> {
         "po_discussion",
         "po_jira",
         "po_sentry",
+        "po_epic_plan",
         "tech_leader",
         "tech_leader_jira",
         "development",
@@ -4482,6 +4483,49 @@ fn an_epic_from_its_creation_to_the_resume_of_its_agent() {
     nick.wait_for("READY");
     nick.wait_for_flat("O agente proj · PO · EPIC-1 foi retomado.");
     assert_resumed(&world, &session, "proj · PO · EPIC-1");
+    nick.send("z");
+    nick.wait_for("O agente proj · PO · EPIC-1 terminou.");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+#[test]
+fn epic_plan_from_path_opens_and_resumes_as_po() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "1")]);
+    nick.open_project("proj");
+    new_epic(&mut nick, "Plano longo", "EPIC-1");
+    assert!(open_menu(&mut nick));
+    nick.keep_screen("NS-66 menu do épico");
+    choose_type(&mut nick, "PO - Criar ou revisar plano do épico");
+    nick.wait_for("Caminho de um plano existente");
+    nick.send(TAB);
+    nick.send(TAB);
+    nick.send("fonte.md");
+    nick.wait_for("fonte.md");
+    nick.keep_screen("NS-66 formulário");
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    nick.send("\x1b[F");
+    nick.wait_for("fonte.md");
+    nick.keep_screen("NS-66 entrada na prévia");
+    for _ in 0..12 {
+        nick.send("\x1b[A");
+    }
+    nick.wait_for(".nick/docs/EPIC-1/po_plan.md");
+    nick.keep_screen("NS-66 destino na prévia");
+    nick.send("s");
+    nick.wait_for("READY");
+    let (session, stage, ..) = world.agents().remove(0);
+    assert_eq!(stage, "po");
+    nick.send("z");
+    nick.wait_for("O agente proj · PO · EPIC-1 terminou.");
+    keep_conversation(&world, &proj, &session);
+    fs::remove_file(logs(&world).claude).unwrap();
+    nick.send("r");
+    nick.wait_for("READY");
+    assert_resumed(&world, &session, "proj · PO · EPIC-1");
+    nick.keep_screen("NS-66 retomada");
     nick.send("z");
     nick.wait_for("O agente proj · PO · EPIC-1 terminou.");
     nick.send("q");
@@ -6559,7 +6603,7 @@ fn the_guard_of_src_claude_finds_each_piece() {
 #[test]
 fn the_notice_of_the_ns_41_is_not_in_the_launcher_the_templates_nor_prompt_rs() {
     let mut texts = templates();
-    assert_eq!(texts.len(), 8, "the 8 templates were read");
+    assert_eq!(texts.len(), 9, "the 9 templates were read");
     texts.push((
         "nick/src/launcher/mod.rs".into(),
         repo_file("nick/src/launcher/mod.rs"),

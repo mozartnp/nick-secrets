@@ -530,7 +530,8 @@ fn blank(value: &str) -> bool {
 /// anything of the project: each flag one of the six, of the type and given once; then, in the
 /// order of the questions of the type (`StageType::fields`, the `type_answers` of bash), a
 /// required one or the ID not blank, a long text not empty and the ID by the rule of the nick
-/// (`tickets::jira_id_valid`). The first refusal, with the first line of the message of before.
+/// (`tickets::jira_id_valid`). At least one `AnyOf` answer must be nonblank. The first refusal
+/// keeps the first line of the old message.
 fn render_answers(request: &RenderRequest) -> Result<Vec<(&'static str, &str)>, String> {
     let kind = request.kind;
     let fields = kind.fields();
@@ -556,14 +557,24 @@ fn render_answers(request: &RenderRequest) -> Result<Vec<(&'static str, &str)>, 
             .find(|(flag, _)| *flag == field.flag)
             .map_or("", |(_, value)| value);
         let missing = match field.rule {
-            Rule::Required | Rule::JiraId => blank(value),
-            Rule::Text => value.is_empty(),
-            Rule::Optional | Rule::Plan => false,
+            Rule::Required | Rule::JiraId => blank(value).then(|| field.flag.to_owned()),
+            Rule::Text => value.is_empty().then(|| field.flag.to_owned()),
+            Rule::AnyOf => {
+                let flags: Vec<_> = fields
+                    .iter()
+                    .filter(|f| f.rule == Rule::AnyOf)
+                    .map(|f| f.flag)
+                    .collect();
+                (!given
+                    .iter()
+                    .any(|(flag, v)| flags.contains(flag) && !blank(v)))
+                .then(|| flags.join(" ou "))
+            }
+            Rule::Optional | Rule::Plan => None,
         };
-        if missing {
+        if let Some(flags) = missing {
             return Err(format!(
-                "Erro: falta a resposta {} do tipo '{}'.",
-                field.flag,
+                "Erro: falta a resposta {flags} do tipo '{}'.",
                 kind.key()
             ));
         }
@@ -578,11 +589,10 @@ fn render_answers(request: &RenderRequest) -> Result<Vec<(&'static str, &str)>, 
 /// `choose_type`): the types of Jira only with `JIRA_ENABLED="true"`, the one of Sentry only with
 /// `SENTRY_ENABLED="true"`.
 fn type_available(kind: StageType, values: &Values) -> bool {
-    StageType::menu(
+    kind.offered(
         values.is_true("JIRA_ENABLED"),
         values.is_true("SENTRY_ENABLED"),
     )
-    .contains(&kind)
 }
 
 /// The prompt of a form (the `--render` of the old script, NS-35): the answers checked first
@@ -1487,6 +1497,7 @@ mod tests {
                 ("--jira-link", "https://jira.example.com/browse/SC-1"),
                 ("--description", "extra do jira"),
             ],
+            StageType::PoEpicPlan => vec![("--jira-id", "EPIC-1"), ("--title", "tema")],
             StageType::PoSentry => vec![("--sentry-link", "https://sentry.example.com/issues/1")],
             StageType::TechLeader => vec![
                 ("--jira-id", "SC-1"),
@@ -1557,6 +1568,31 @@ mod tests {
                 "{kind:?}: nothing written in the project"
             );
         }
+    }
+
+    #[test]
+    fn epic_plan_needs_either_answer_and_has_no_default_plan() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let id = ("--jira-id", "EPIC-1");
+        let run = |args: &[(&'static str, &str)]| {
+            render(
+                &proj,
+                &request(&world, StageType::PoEpicPlan, args),
+                &world.host,
+            )
+        };
+        for answers in [vec![id], vec![id, ("--title", "  "), ("--plan-path", " ")]] {
+            assert_eq!(
+                run(&answers).unwrap_err(),
+                "Erro: falta a resposta --title ou --plan-path do tipo 'po_epic_plan'."
+            );
+        }
+        let prompt = run(&[id, ("--title", "tema")]).unwrap().prompt;
+        assert!(prompt.contains("Assunto: tema"));
+        assert!(!prompt.contains(".nick/docs/EPIC-1/plan.md"));
+        let prompt = run(&[id, ("--plan-path", "fonte.md")]).unwrap().prompt;
+        assert!(prompt.contains("Caminho de um plano existente: fonte.md"));
     }
 
     /// The rules of the answers, as `type_answers` of the old script: a required one (or the ID)
@@ -2143,7 +2179,11 @@ mod tests {
         let world = World::new().with_codex(Some("0.174.0"));
         let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
         let file = prompt_file(&world, b"P");
-        for kind in [StageType::PoDiscussion, StageType::Development] {
+        for kind in [
+            StageType::PoDiscussion,
+            StageType::PoEpicPlan,
+            StageType::Development,
+        ] {
             let command =
                 prepare(&proj, new_codex(kind, &file), SESSION, NAME, &world.host).unwrap();
             let argv = command.argv();
@@ -2534,7 +2574,11 @@ mod tests {
         let world = World::new();
         let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
         let file = prompt_file(&world, b"P");
-        for kind in [StageType::PoDiscussion, StageType::Development] {
+        for kind in [
+            StageType::PoDiscussion,
+            StageType::PoEpicPlan,
+            StageType::Development,
+        ] {
             let command = prepare(&proj, new(kind, &file), SESSION, NAME, &world.host).unwrap();
             assert_eq!(
                 command.argv(),

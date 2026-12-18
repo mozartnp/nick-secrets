@@ -15,8 +15,9 @@ pub fn open_menu(nick: &mut Nick) -> bool {
 }
 
 /// Every label of the menu of the types, the longest first (one is the start of another).
-pub const TYPE_LABELS: [&str; 8] = [
+pub const TYPE_LABELS: [&str; 9] = [
     "Tech Leader - Criar plano a partir do Jira",
+    "PO - Criar ou revisar plano do épico",
     "PO - Criar ticket a partir do Sentry",
     "PO - Conversar para definir ticket",
     "PO - Criar ticket a partir do Jira",

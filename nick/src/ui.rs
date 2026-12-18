@@ -4397,6 +4397,19 @@ mod tests {
     }
 
     #[test]
+    fn epic_plan_form_fits_in_80_by_24() {
+        let f = form(StageType::PoEpicPlan, &["EPIC-1", "", "fonte.md"], 2);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &f.app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for field in StageType::PoEpicPlan.fields() {
+            assert!(flat(buffer).contains(field.label), "{}", flat(buffer));
+        }
+        let (y, x) = find(buffer, "fonte.md").unwrap();
+        terminal.backend_mut().assert_cursor_position((x + 8, y));
+    }
+
+    #[test]
     fn the_form_shows_each_question_with_the_editor_field_empty_or_filled() {
         let f = form(StageType::TechLeader, &["NS-1", "Título x", ""], 1);
         let buffer = render(&f.app);
@@ -7487,6 +7500,7 @@ mod tests {
             index: 0,
         });
         let buffer = render(&f.app);
+        assert_has(&buffer, "PO - Criar ou revisar plano do épico");
         assert_has(&buffer, "Épico EPIC-1 — Plano longo");
         assert!(find(&buffer, "Desenvolvimento").is_none());
     }

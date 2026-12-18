@@ -60,6 +60,10 @@ fn agent_answers(kind: StageType) -> Answers {
             a.jira_link = bytes("https://jira.example.com/browse/SC-1");
             a.description = bytes("extra do jira");
         }
+        StageType::PoEpicPlan => {
+            a.jira_id = bytes("EPIC-1");
+            a.title = bytes("tema");
+        }
         StageType::PoSentry => a.sentry_link = bytes("https://sentry.example.com/issues/1"),
         StageType::TechLeader => {
             a.jira_id = bytes("SC-1");
@@ -100,6 +104,10 @@ fn stages_answers(kind: StageType, id: &str, link: &str) -> Answers {
         StageType::PoJira => {
             a.jira_link = bytes(link);
             a.description = bytes("extra do jira");
+        }
+        StageType::PoEpicPlan => {
+            a.jira_id = bytes(id);
+            a.title = bytes(STAGES_EDITOR);
         }
         StageType::PoSentry => {
             a.sentry_link = bytes("\u{a0}resposta de --sentry-link");
@@ -202,7 +210,7 @@ fn fixtures() -> Vec<Fixture> {
 #[test]
 fn each_captured_prompt_is_what_prompt_render_gives() {
     let all = fixtures();
-    assert_eq!(all.len(), 57, "41 of the matrix and 16 of stages.rs");
+    assert_eq!(all.len(), 59, "41 of the matrix and 18 of stages.rs");
     for fixture in &all {
         let captured = std::fs::read(fixture.path())
             .unwrap_or_else(|err| panic!("{}: {err}", fixture.path().display()));

@@ -1,7 +1,7 @@
-//! The types of the auto_scrum stages and their forms (NS-35), with no screen: the 8 types of the
-//! menu of the old command-line script of the auto_scrum (`choose_type`), each with its menu label,
-//! its `Stage` (the database keeps the stage, not the type) and the questions of its
-//! `ask_questions_<type>`, in the same order, with the same labels and rules. The script was
+//! The auto_scrum stages and forms (NS-35), including the epic plan (NS-66). Each type has a
+//! menu label, a `Stage` (the database keeps the stage, not the type) and a list of questions.
+//! For the types from the old script, the menu follows `choose_type` and the questions keep
+//! the order, labels and rules of `ask_questions_<type>`. The script was
 //! removed in the NS-75 (ABOUT.md): the labels live only here, and the tests hold them literally
 //! (the menu as it was captured before the removal). The form only collects the answers: the prompt
 //! is built by `launcher::render` (by prompt.rs; through bin/nick-agent and its bridge from the
@@ -24,6 +24,7 @@ pub enum StageType {
     PoDiscussion,
     PoJira,
     PoSentry,
+    PoEpicPlan,
     TechLeader,
     TechLeaderJira,
     Development,
@@ -50,6 +51,8 @@ pub enum Rule {
     Required,
     /// `read_optional` (`optional`): empty is not sent.
     Optional,
+    /// At least one field with this rule must be nonblank.
+    AnyOf,
     /// `read_via_editor` (`text`): only the real empty is refused; a text of only blanks is
     /// taken. The long descriptions of PO and Tech Leader.
     Text,
@@ -74,6 +77,9 @@ pub struct Field {
 
 /// The start of the label of the plan, before the default path (`ask_questions_development`).
 pub const PLAN_LABEL_START: &str = "Arquivo do plano (opcional, Enter para usar ";
+
+/// Shown on the first `AnyOf` field when the whole group is blank.
+pub const ANY_OF_MESSAGE: &str = "Informe o assunto ou o caminho de um plano existente.";
 
 const TITLE_PO: Field = Field {
     label: "Título do pedido",
@@ -144,11 +150,12 @@ const PLAN: Field = Field {
 
 impl StageType {
     /// Every type, in the order of the menu with Jira and Sentry on.
-    pub const ALL: [StageType; 8] = [
+    pub const ALL: [StageType; 9] = [
         StageType::Po,
         StageType::PoDiscussion,
         StageType::PoJira,
         StageType::PoSentry,
+        StageType::PoEpicPlan,
         StageType::TechLeader,
         StageType::TechLeaderJira,
         StageType::Development,
@@ -161,6 +168,7 @@ impl StageType {
             StageType::Po => "po",
             StageType::PoDiscussion => "po_discussion",
             StageType::PoJira => "po_jira",
+            StageType::PoEpicPlan => "po_epic_plan",
             StageType::PoSentry => "po_sentry",
             StageType::TechLeader => "tech_leader",
             StageType::TechLeaderJira => "tech_leader_jira",
@@ -175,6 +183,7 @@ impl StageType {
             StageType::Po => "PO - Criar ticket",
             StageType::PoDiscussion => "PO - Conversar para definir ticket",
             StageType::PoJira => "PO - Criar ticket a partir do Jira",
+            StageType::PoEpicPlan => "PO - Criar ou revisar plano do épico",
             StageType::PoSentry => "PO - Criar ticket a partir do Sentry",
             StageType::TechLeader => "Tech Leader - Criar plano",
             StageType::TechLeaderJira => "Tech Leader - Criar plano a partir do Jira",
@@ -186,34 +195,45 @@ impl StageType {
     /// The stage of the database (`agents.stage`) and of the agent name.
     pub fn stage(self) -> Stage {
         match self {
-            StageType::Po | StageType::PoDiscussion | StageType::PoJira | StageType::PoSentry => {
-                Stage::Po
-            }
+            StageType::Po
+            | StageType::PoDiscussion
+            | StageType::PoJira
+            | StageType::PoSentry
+            | StageType::PoEpicPlan => Stage::Po,
             StageType::TechLeader | StageType::TechLeaderJira => Stage::TechLeader,
             StageType::Development => Stage::Development,
             StageType::Review => Stage::Review,
         }
     }
 
-    /// The menu of `choose_type` with the flags of the project (the `jira=`/`sentry=` of the
-    /// check): po_jira and tech_leader_jira only with Jira, po_sentry only with Sentry.
-    pub fn menu(jira: bool, sentry: bool) -> Vec<StageType> {
-        StageType::ALL
+    /// Project flags gate po_jira and tech_leader_jira on Jira and po_sentry on Sentry.
+    /// The launcher also uses this check, without knowing who owns the agent.
+    pub fn offered(self, jira: bool, sentry: bool) -> bool {
+        match self {
+            Self::PoJira | Self::TechLeaderJira => jira,
+            Self::PoSentry => sentry,
+            _ => true,
+        }
+    }
+
+    /// Types reserved for an epic even when the project offers them.
+    fn epic_only(self) -> bool {
+        self == Self::PoEpicPlan
+    }
+
+    /// The ticket menu excludes epic-only types and keeps the order of the old script.
+    pub fn menu(jira: bool, sentry: bool) -> Vec<Self> {
+        Self::ALL
             .into_iter()
-            .filter(|kind| match kind {
-                StageType::PoJira | StageType::TechLeaderJira => jira,
-                StageType::PoSentry => sentry,
-                _ => true,
-            })
+            .filter(|kind| kind.offered(jira, sentry) && !kind.epic_only())
             .collect()
     }
 
-    /// The menu of an epic (NS-40): `menu` with only the types of `EPIC_STAGES` (PO and Tech
-    /// Leader). Only of the nick: the old script had no epic.
-    pub fn epic_menu(jira: bool, sentry: bool) -> Vec<StageType> {
-        StageType::menu(jira, sentry)
+    /// Epics offer only types in `EPIC_STAGES` (NS-40), including epic-only types.
+    pub fn epic_menu(jira: bool, sentry: bool) -> Vec<Self> {
+        Self::ALL
             .into_iter()
-            .filter(|kind| EPIC_STAGES.contains(&kind.stage()))
+            .filter(|kind| kind.offered(jira, sentry) && EPIC_STAGES.contains(&kind.stage()))
             .collect()
     }
 
@@ -223,6 +243,20 @@ impl StageType {
             StageType::Po => &[TITLE_PO, DESCRIPTION_PO],
             StageType::PoDiscussion => &[SUBJECT],
             StageType::PoJira => &[JIRA_LINK, EXTRA_DESCRIPTION],
+            StageType::PoEpicPlan => &[
+                JIRA_ID,
+                Field {
+                    label: "Assunto (opcional se informar um plano existente)",
+                    rule: Rule::AnyOf,
+                    ..SUBJECT
+                },
+                Field {
+                    label: "Caminho de um plano existente (opcional se informar o assunto)",
+                    flag: "--plan-path",
+                    rule: Rule::AnyOf,
+                    input: Input::Line,
+                },
+            ],
             StageType::PoSentry => &[SENTRY_LINK, EXTRA_DESCRIPTION],
             StageType::TechLeader => &[JIRA_ID, TITLE_TASK, DESCRIPTION_CONTEXT],
             StageType::TechLeaderJira => &[JIRA_LINK, EXTRA_CONTEXT],
@@ -276,12 +310,11 @@ pub struct Refusal {
 
 /// The answers of the request of `launcher::render` for the answers `values` of `kind` (one per
 /// field, in order), with the rules of `type_answers` (the old bin/nick-agent, NS-67): a line
-/// trimmed as `read`
-/// does, an editor text as it is; an empty required one (or Jira ID) refused, an empty optional
-/// one left out, where empty is what `read` would leave (an editor text of only spaces, tabs and
-/// line breaks too), but for `Rule::Text`, refused only when really empty; a Jira ID that
-/// `jira_id_valid` refuses refused with `INVALID_ID_MESSAGE`. The first refusal, in the order of
-/// the fields, is returned.
+/// trimmed as `read` does, an editor text as it is; an empty required one (or Jira ID) refused,
+/// an empty optional one left out. Empty means only whitespace as defined by `read` (spaces, tabs
+/// and line breaks), except for `Rule::Text`, which rejects only the empty string. Empty `AnyOf`
+/// fields are omitted unless all are empty, in which case the first one is refused. An invalid
+/// Jira ID gives `INVALID_ID_MESSAGE`. The first refusal in field order wins.
 pub fn render_args(
     kind: StageType,
     values: &[String],
@@ -305,13 +338,21 @@ pub fn render_args(
         };
         let empty = match field.rule {
             Rule::Text => value.is_empty(),
-            Rule::Required | Rule::Optional | Rule::JiraId | Rule::Plan => {
+            Rule::Required | Rule::AnyOf | Rule::Optional | Rule::JiraId | Rule::Plan => {
                 trim_read(value).is_empty()
             }
         };
         if empty {
             match field.rule {
-                Rule::Optional | Rule::Plan => continue,
+                Rule::AnyOf
+                    if !fields
+                        .iter()
+                        .zip(values)
+                        .any(|(f, v)| f.rule == Rule::AnyOf && !trim_read(v).is_empty()) =>
+                {
+                    return Err(refuse(ANY_OF_MESSAGE.into()));
+                }
+                Rule::AnyOf | Rule::Optional | Rule::Plan => continue,
                 Rule::Required | Rule::Text | Rule::JiraId => {
                     return Err(refuse(required_message(&field_label(field, jira_id))));
                 }
@@ -352,7 +393,13 @@ mod tests {
             StageType::menu(false, true),
             [Po, PoDiscussion, PoSentry, TechLeader, Development, Review]
         );
-        assert_eq!(StageType::menu(true, true), StageType::ALL);
+        assert_eq!(
+            StageType::menu(true, true),
+            StageType::ALL
+                .into_iter()
+                .filter(|k| *k != PoEpicPlan)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -368,6 +415,11 @@ mod tests {
             (
                 "po_sentry",
                 "PO - Criar ticket a partir do Sentry",
+                Stage::Po,
+            ),
+            (
+                "po_epic_plan",
+                "PO - Criar ou revisar plano do épico",
                 Stage::Po,
             ),
             (
@@ -433,6 +485,24 @@ mod tests {
                     "--description",
                     Optional,
                     Editor
+                )
+            ]
+        );
+        assert_eq!(
+            summary(StageType::PoEpicPlan),
+            [
+                ("ID do Jira (ex: SC-123)", "--jira-id", JiraId, Line),
+                (
+                    "Assunto (opcional se informar um plano existente)",
+                    "--title",
+                    AnyOf,
+                    Editor
+                ),
+                (
+                    "Caminho de um plano existente (opcional se informar o assunto)",
+                    "--plan-path",
+                    AnyOf,
+                    Line
                 )
             ]
         );
@@ -756,21 +826,29 @@ mod tests {
                 PoDiscussion,
                 PoJira,
                 PoSentry,
+                PoEpicPlan,
                 TechLeader,
                 TechLeaderJira
             ]
         );
         assert_eq!(
             StageType::epic_menu(true, false),
-            [Po, PoDiscussion, PoJira, TechLeader, TechLeaderJira]
+            [
+                Po,
+                PoDiscussion,
+                PoJira,
+                PoEpicPlan,
+                TechLeader,
+                TechLeaderJira
+            ]
         );
         assert_eq!(
             StageType::epic_menu(false, true),
-            [Po, PoDiscussion, PoSentry, TechLeader]
+            [Po, PoDiscussion, PoSentry, PoEpicPlan, TechLeader]
         );
         assert_eq!(
             StageType::epic_menu(false, false),
-            [Po, PoDiscussion, TechLeader]
+            [Po, PoDiscussion, PoEpicPlan, TechLeader]
         );
         for (jira, sentry) in [(true, true), (true, false), (false, true), (false, false)] {
             let ticket = StageType::menu(jira, sentry);
@@ -780,10 +858,41 @@ mod tests {
                 .filter(|kind| !matches!(kind, Development | Review))
                 .collect();
             assert_eq!(
-                epic, expected,
+                epic.into_iter()
+                    .filter(|k| *k != PoEpicPlan)
+                    .collect::<Vec<_>>(),
+                expected,
                 "{jira} {sentry}: the menu filtered, in its order"
             );
         }
+    }
+
+    #[test]
+    fn epic_plan_requires_a_subject_or_a_path() {
+        let kind = StageType::PoEpicPlan;
+        assert_eq!(kind.initial_values("EPIC-1", None), ["EPIC-1", "", ""]);
+        let args = |id: &str, title: &str, path: &str| {
+            render_args(kind, &[id.into(), title.into(), path.into()])
+        };
+        for (title, path) in [("tema", ""), ("", " plano "), ("tema", " plano ")] {
+            let mut expected = vec![("--jira-id", "EPIC-1".to_string())];
+            if !title.is_empty() {
+                expected.push(("--title", title.into()));
+            }
+            if !path.is_empty() {
+                expected.push(("--plan-path", "plano".into()));
+            }
+            assert_eq!(args("EPIC-1", title, path).unwrap(), expected);
+        }
+        for title in ["", "  "] {
+            let err = args("EPIC-1", title, " ").unwrap_err();
+            assert_eq!(err.field, 1);
+            assert_eq!(
+                err.message,
+                "Informe o assunto ou o caminho de um plano existente."
+            );
+        }
+        assert_eq!(args("../", "", "").unwrap_err().field, 0);
     }
 
     #[test]

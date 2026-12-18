@@ -1,4 +1,4 @@
-//! The differential of the stages (NS-35): for the 8 types, the answers built the way the App
+//! The differential of the stages (NS-35): for the 9 types, the answers built the way the App
 //! builds them (stages.rs, from raw values with spaces around them) and sent to the real
 //! `launcher::render` (NS-81; before, `launch::run_render` and bin/nick-agent) give the prompt
 //! captured from the bash oracle (the `render_prompt` of the
@@ -13,7 +13,7 @@
 //! differential of the launcher (tests/launcher.rs; before the NS-81, bin/tests/test_nick_agent.sh)
 //! does not see. The fake claude of
 //! bin/tests/fixtures/bin records the argv; nothing real is launched, and the logs go to a
-//! temporary dir (the `logs_dir` of the request). Since the NS-40 it covers the epic too: the 6 types of PO
+//! temporary dir (the `logs_dir` of the request). NS-40 added epic coverage: the 7 PO
 //! and Tech Leader with the ID of an epic, as the App fills it; since the NS-53, the two types with
 //! the Jira link filled by the App.
 
@@ -80,7 +80,7 @@ fn raw_values(kind: StageType) -> Vec<String> {
             },
             // No line field is optional since the NS-67 (the extras went to the editor): blank,
             // skipped by both, if one comes back.
-            (_, Rule::Optional) => "   ".to_string(),
+            (_, Rule::Optional | Rule::AnyOf) => "   ".to_string(),
             // A no-break space at the start: read keeps it (it is not in the IFS), and so does
             // the trim of the App; str::trim would take it.
             (_, Rule::Required | Rule::Text) => format!(" \u{a0}resposta de {} \t", field.flag),
@@ -273,7 +273,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         StageType::ALL.len(),
         "one log per type, in the dir of the test"
     );
-    // The epic (NS-40): for the 6 types of PO and Tech Leader, the answers the App builds from
+    // The epic (NS-40): for the 7 types of PO and Tech Leader, the answers the App builds from
     // `initial_values("EPIC-1")` (the ID of the epic in the field of the Jira ID, as the App fills
     // it) give the captured prompt with `EPIC-1` typed, byte for byte.
     for kind in StageType::epic_menu(true, true) {
@@ -373,7 +373,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
 /// The menu of an epic is only of the nick (NS-40): the menu of the stages with Jira and Sentry
 /// on has the 8 types (the literal list of the old menu, the `ALL_TYPES` of
 /// the old bin/tests/test_nick_agent.sh; until the NS-75 its `choose_type` ran for real here), while
-/// `epic_menu` has only the 6 of PO and Tech Leader.
+/// `epic_menu` has only the 7 of PO and Tech Leader.
 #[test]
 fn the_menu_of_an_epic_is_only_of_the_nick() {
     let script: Vec<String> = [
@@ -406,6 +406,7 @@ fn the_menu_of_an_epic_is_only_of_the_nick() {
             "po_discussion",
             "po_jira",
             "po_sentry",
+            "po_epic_plan",
             "tech_leader",
             "tech_leader_jira"
         ]

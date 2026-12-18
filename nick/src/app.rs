@@ -3162,10 +3162,7 @@ impl App {
                     // NS-57: the jail of the project, for the `l` of its stopped agents.
                     row.jail = Some(precheck.jail);
                 }
-                let types = match holder.owner {
-                    Owner::Ticket(_) => StageType::menu(precheck.jira, precheck.sentry),
-                    Owner::Epic(_) => StageType::epic_menu(precheck.jira, precheck.sentry),
-                };
+                let types = types_of(holder.owner, &precheck);
                 self.dialog = Some(Dialog::ChooseType {
                     project: project.to_path_buf(),
                     holder: holder.clone(),
@@ -3544,7 +3541,7 @@ impl App {
                 if !self.can_open_agent() {
                     return Action::None;
                 }
-                let types: Vec<StageType> = StageType::menu(precheck.jira, precheck.sentry)
+                let types: Vec<StageType> = types_of(holder.owner, &precheck)
                     .into_iter()
                     .filter(|kind| kind.stage().key() == agent.stage)
                     .collect();
@@ -4016,7 +4013,8 @@ impl App {
     /// empty file (or one with only line breaks) leaves it empty: on a required field with the
     /// message of `read_via_editor`, and the operator decides (Enter opens it again, Esc gives
     /// up: unlike the script, no loop); on an optional one (NS-67, D6) with no message, the focus
-    /// going on as with a text. An editor that does not open says why. A form with no line field
+    /// going on as with a text. `AnyOf` behaves like an optional field here; the group is
+    /// checked on submission. An editor that does not open says why. A form with no line field
     /// (the PO discussion, NS-67, D7) has no Enter to send it: a text saved goes on to the send
     /// (`submit_form`, the action of the Enter on a line field), which the loop carries out.
     pub fn edit_description(&mut self, runner: &mut dyn EditorRunner) -> Action {
@@ -4044,7 +4042,9 @@ impl App {
                 }
                 *focus = (*focus + 1) % fields.len();
             }
-            EditorOutcome::Text(_) | EditorOutcome::Empty if field.rule == Rule::Optional => {
+            EditorOutcome::Text(_) | EditorOutcome::Empty
+                if matches!(field.rule, Rule::Optional | Rule::AnyOf) =>
+            {
                 values[*focus].clear();
                 *focus = (*focus + 1) % fields.len();
                 self.status = None;
@@ -5187,6 +5187,14 @@ fn holder_key(holder: &Holder) -> HolderKey<'_> {
     match holder.owner {
         Owner::Ticket(_) => HolderKey::Ticket(&holder.key),
         Owner::Epic(_) => HolderKey::Epic(&holder.key),
+    }
+}
+
+/// Select the owner’s menu both for a new agent and after a lost conversation.
+fn types_of(owner: Owner, precheck: &Precheck) -> Vec<StageType> {
+    match owner {
+        Owner::Ticket(_) => StageType::menu(precheck.jira, precheck.sentry),
+        Owner::Epic(_) => StageType::epic_menu(precheck.jira, precheck.sentry),
     }
 }
 
@@ -7628,6 +7636,7 @@ pub(crate) mod tests {
                 warning: None,
             });
             f.g(&mut launcher);
+            assert!(!f.menu().0.contains(&StageType::PoEpicPlan));
             assert_eq!(f.menu().0, StageType::menu(jira, sentry), "{jira} {sentry}");
         }
         let (mut f, _) = with_agents();
@@ -7857,7 +7866,8 @@ pub(crate) mod tests {
             warning: None,
         };
         for kind in StageType::ALL {
-            let (mut f, p) = with_agents();
+            let epic = kind == StageType::PoEpicPlan;
+            let (mut f, p) = if epic { with_epic() } else { with_agents() };
             let mut launcher = FakeLauncher::new(false);
             launcher.check = Ok(flags.clone());
             f.g(&mut launcher);
@@ -7869,7 +7879,9 @@ pub(crate) mod tests {
                 .iter()
                 .filter_map(|field| match (field.rule, field.input) {
                     (crate::stages::Rule::Optional | crate::stages::Rule::Plan, _) => None,
-                    (crate::stages::Rule::JiraId, _) => Some((field.flag, "NS-1".to_string())),
+                    (crate::stages::Rule::JiraId, _) => {
+                        Some((field.flag, if epic { "EPIC-1" } else { "NS-1" }.to_string()))
+                    }
                     (_, Input::Editor) => Some((field.flag, "Descrição longa".to_string())),
                     (_, Input::Line) => Some((field.flag, "Resposta".to_string())),
                 })
@@ -12293,7 +12305,7 @@ pub(crate) mod tests {
     fn g_on_the_epic_offers_only_po_and_tech_leader_and_opens_an_epic_agent() {
         let (mut f, p) = with_epic();
         let epic = f.epic_of("EPIC-1");
-        for (jira, sentry, count) in [(false, false, 3), (true, true, 6)] {
+        for (jira, sentry, count) in [(false, false, 4), (true, true, 7)] {
             let mut launcher = FakeLauncher::new(true);
             if let Ok(check) = launcher.check.as_mut() {
                 check.jira = jira;
@@ -12700,6 +12712,46 @@ pub(crate) mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn lost_epic_po_offers_the_epic_plan() {
+        let (mut f, _) = with_epic();
+        let mut launcher = FakeLauncher::new(true);
+        f.open_kind(StageType::PoDiscussion, &mut launcher);
+        f.app.agent_ended(launcher.ids[0], 0);
+        launcher.conversation = Ok(false);
+        f.r(&mut launcher);
+        f.ch('n');
+        assert!(f.menu().0.contains(&StageType::PoEpicPlan));
+    }
+
+    #[test]
+    fn epic_plan_focus_and_pasted_path() {
+        let (mut f, _) = with_epic();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.pick(StageType::PoEpicPlan);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.form().2, 1);
+        assert_eq!(f.app.status.as_deref(), Some(stages::ANY_OF_MESSAGE));
+        assert_eq!(f.key(KeyCode::Enter), Action::EditDescription);
+        f.app
+            .edit_description(&mut FakeEditor::new(vec![EditorOutcome::Empty]));
+        assert_eq!(f.app.status, None);
+        assert_eq!(f.form().2, 2);
+        f.app.handle_paste("fonte.md");
+        assert_eq!(f.form().1[2], "fonte.md");
+        assert!(!f.plan_missing());
+        assert_eq!(f.key(KeyCode::Enter), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        assert_eq!(
+            launcher.renders[0].1.answers,
+            [
+                ("--jira-id", "EPIC-1".into()),
+                ("--plan-path", "fonte.md".into())
+            ]
+        );
     }
 
     #[test]

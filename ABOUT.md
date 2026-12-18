@@ -335,6 +335,10 @@ lembrar de editá-lo. O ticket 8 já mostrou isso acontecendo: uma frase do pass
 
 ## Convenção do arquivo de plano (Tech Leader → Dev/Review)
 
+> **Mudou no NS-66** (seção "Rust no projeto: plano geral do épico pelo PO (NS-66)"):
+> O PO pode gravar o plano geral em `.nick/docs/<ID do épico>/po_plan.md`.
+> O plano técnico continua em `plan.md`.
+
 Tudo o que é de um ticket fica em `.nick/docs/${JIRA_ID}/` no projeto alvo (`NICK_DOCS_DIR`,
 em `auto_scrum.sh`), com nome fixo:
 - `plan.md`: o plano do Tech Leader (`tech_leader.md` manda gravar em
@@ -4540,6 +4544,10 @@ em outro nick, o ID trocado e os dois estruturais. As sabotagens ficam em
 `claude` real (que não roda dentro da jail do nick) em `.nick/docs/NS-39/verificacao_manual.md`.
 
 ## Rust no projeto: épicos opcionais (NS-40)
+
+> **Mudou no NS-66** (seção "Rust no projeto: plano geral do épico pelo PO (NS-66)"):
+> O menu do épico deixou de ser um subconjunto do menu do ticket.
+> Só o épico oferece o plano geral do PO, inclusive ao reiniciar uma conversa perdida.
 
 > **Mudou no NS-64** (seção "Rust no projeto: ordem da árvore (NS-64)"): a ordem "épicos por
 > criação, depois tickets sem épico por criação; no épico, os agentes antes dos tickets" descrita
@@ -9695,3 +9703,22 @@ neste ticket. As seções históricas anteriores registram a estrutura de suas v
 - A escolha explícita persiste em todos os projetos. Quem esquecer que desativou um
   motor pode interpretar a ausência dele no passo Motor como falha de detecção.
   Em Configurações, dá para reativá-lo ou voltar ao automático com `a`.
+
+## Rust no projeto: plano geral do épico pelo PO (NS-66)
+
+- `po_epic_plan` permite criar ou revisar um plano de produto. `offered` aplica as
+  opções de Jira e Sentry, inclusive no launcher, que desconhece o dono. Na App,
+  `menu` exclui os tipos exclusivos de épico e `epic_menu` aceita as etapas PO e
+  Tech Leader. A escolha pelo dono vale também para a conversa perdida.
+- A etapa continua sendo `po`, inclusive na retomada, dispensando migração. As flags
+  e variáveis de ID, assunto e caminho já existiam. A regra `AnyOf` exige ao menos
+  um dos campos do grupo preenchido. Vale informar ambos. O caminho não tem padrão.
+  O nick não confere o arquivo porque a jail pode impedir o PO de ler o que o nick vê.
+- O PO valida a ideia e confirma a divisão com o analista. Ideia inválida não gera
+  arquivo. Se bastar um ticket, o texto fica na conversa. Com vários, o PO grava
+  `.nick/docs/<ID do épico>/po_plan.md`, pedindo confirmação antes de substituir.
+  O original da revisão é preservado salvo essa substituição autorizada.
+- O painel continua mostrando o `plan.md` técnico. O fluxo não abre o Tech Leader,
+  não cria épico nem tickets no painel ou no Jira e não sincroniza mudanças.
+  O plano pode ficar desatualizado depois de edições no Jira. Há mais um template
+  para manter, com os mesmos blocos de validação e formato dos demais fluxos do PO.

@@ -83,7 +83,7 @@ no plano."
         b.production_block_po = "\n- Existe impacto em produção?".into();
     }
 
-    // build_po_blocks: the parts of the four PO templates that must stay identical.
+    // build_po_blocks: the parts of the five PO templates that must stay identical.
     b.po_validation_block = [
         "Considere o pedido válido quando, ao mesmo tempo:
 - resolve um problema real de usuário ou de negócio;
@@ -561,6 +561,7 @@ pub fn template(kind: StageType) -> &'static [u8] {
         StageType::Po => template_file!("po"),
         StageType::PoDiscussion => template_file!("po_discussion"),
         StageType::PoJira => template_file!("po_jira"),
+        StageType::PoEpicPlan => template_file!("po_epic_plan"),
         StageType::PoSentry => template_file!("po_sentry"),
         StageType::TechLeader => template_file!("tech_leader"),
         StageType::TechLeaderJira => template_file!("tech_leader_jira"),
@@ -709,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn the_templates_dir_has_exactly_the_files_of_the_8_types() {
+    fn the_templates_dir_has_exactly_the_files_of_the_9_types() {
         let mut on_disk: Vec<String> = std::fs::read_dir(templates_dir())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1145,6 +1146,10 @@ ali, menos a configuração).
                 "DESCRIPTION PO_TICKET_FORMAT_BLOCK PO_VALIDATION_BLOCK SENTRY_LINK",
             ),
             (
+                StageType::PoEpicPlan,
+                "JIRA_ID PLAN_PATH PO_TICKET_FORMAT_BLOCK PO_VALIDATION_BLOCK TITLE",
+            ),
+            (
                 StageType::Development,
                 "JIRA_ID PLAN_PATH STACK_BLOCK_DEV TDD_BLOCK_DEV",
             ),
@@ -1172,9 +1177,21 @@ ali, menos a configuração).
             );
             assert!(!source.contains("Antes de planejar, procure no projeto o que já existe"));
         }
-        let po_sentry = text(template(StageType::PoSentry));
-        assert!(!po_sentry.contains("Considere o pedido válido quando"));
-        assert!(!po_sentry.contains("## Critérios de aceite"));
+        for kind in [StageType::PoSentry, StageType::PoEpicPlan] {
+            let source = text(template(kind));
+            assert!(
+                source.contains("${PO_VALIDATION_BLOCK}")
+                    && source.contains("${PO_TICKET_FORMAT_BLOCK}"),
+                "{}",
+                kind.key()
+            );
+            assert!(
+                !source.contains("Considere o pedido válido quando"),
+                "{}",
+                kind.key()
+            );
+            assert!(!source.contains("## Critérios de aceite"), "{}", kind.key());
+        }
         for kind in StageType::ALL {
             let source = text(template(kind));
             assert!(!source.contains("docs/plans"), "{}", kind.key());
@@ -1409,6 +1426,11 @@ ali, menos a configuração).
                 jira_link: v("https://jira.example.com/browse/SC-14"),
                 ..Answers::default()
             },
+            StageType::PoEpicPlan => Answers {
+                jira_id: v("EPIC-1"),
+                title: v("tema"),
+                ..Answers::default()
+            },
             StageType::PoSentry => Answers {
                 sentry_link: v(SENTRY_LINK),
                 ..Answers::default()
@@ -1438,12 +1460,43 @@ ali, menos a configuração).
     }
 
     #[test]
-    fn production_end_to_end_in_the_four_po_entry_points() {
+    fn epic_plan_prompt_preserves_the_source_and_defines_the_outputs() {
+        let kind = StageType::PoEpicPlan;
+        let bytes = render(kind, &answers_of(kind), &flags_of(""));
+        let prompt = text(&bytes)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!prompt.contains("${"));
+        for rule in [
+            "Não decida arquitetura",
+            "leia o arquivo inteiro",
+            "lacunas, contradições e riscos",
+            "não altere, mova nem apague esse arquivo",
+            "sugira copiá-lo para `.nick/troca/` e espere. Não presuma",
+            "Se a ideia for inválida, explique o motivo e, se fizer sentido, o que a tornaria válida. Não grave nenhum arquivo",
+            "confirme a divisão com o analista",
+            "o épico não se justifica e entregue apenas o texto do ticket, aqui na conversa. Não grave o plano geral",
+            "Grave o plano geral em `.nick/docs/EPIC-1/po_plan.md`",
+            "1. Objetivo 2. Escopo 3. Fora de escopo 4. Impactos negativos possíveis 5. Texto do épico: título e descrição, prontos para o Jira 6. Tickets, na ordem de execução",
+            "de quais tickets depende",
+            "Cada rascunho precisa ser entendido por quem não leu o plano",
+            "## Critérios de aceite",
+            "pergunte antes de sobrescrever, mesmo que ele seja o plano existente informado",
+            "Nunca crie nem altere `plan.md`",
+        ] {
+            assert!(prompt.contains(rule), "{rule}");
+        }
+    }
+
+    #[test]
+    fn production_end_to_end_in_the_five_po_entry_points() {
         for kind in [
             StageType::Po,
             StageType::PoDiscussion,
             StageType::PoJira,
             StageType::PoSentry,
+            StageType::PoEpicPlan,
         ] {
             for (variant, line) in [
                 ("true", "PRODUCTION_ENABLED=\"true\"\n"),

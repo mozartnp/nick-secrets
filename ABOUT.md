@@ -3401,6 +3401,9 @@ para o analista executar fora dela.
 
 ## Rust no projeto: etapas do auto_scrum na casca `nick` (NS-35)
 
+> **Mudou no NS-88** (seção "Rust no projeto: papel antes do tipo em "Abrir agente" (NS-88)"):
+> o menu agrupa os tipos por papel e pula a escolha de tipo quando há uma única opção.
+
 > **Mudou no NS-83** (seção "Migração para Rust: fim do bash em execução (NS-83)"): o `$EDITOR` é aberto pelo `sh`,
 > como no git (`sh -c '<EDITOR> "$@"' <EDITOR> <arquivo>`), e não mais pelo `bash` como **um**
 > programa. Um `EDITOR="code -w"` agora funciona (D1), e um caminho com espaço precisa de aspas
@@ -4285,6 +4288,9 @@ atalho com um ticket selecionado indo ao último agente e voltando (com a borda 
 estão em `.nick/docs/NS-38/telas/`.
 
 ## Rust no projeto: retomar e arquivar agentes (NS-39)
+
+> **Mudou no NS-88** (seção "Rust no projeto: papel antes do tipo em "Abrir agente" (NS-88)"):
+> na conversa perdida, `n` pula o papel e, com um único tipo, abre o passo Motor diretamente.
 
 > **Mudou no NS-81** (seção "Migração para Rust: o launcher (NS-81)"): o `--resume`, o
 > `--has-conversation` e o `--link-check` do `bin/nick-agent` viraram o `launcher::prepare` (com
@@ -9722,3 +9728,31 @@ neste ticket. As seções históricas anteriores registram a estrutura de suas v
   não cria épico nem tickets no painel ou no Jira e não sincroniza mudanças.
   O plano pode ficar desatualizado depois de edições no Jira. Há mais um template
   para manter, com os mesmos blocos de validação e formato dos demais fluxos do PO.
+
+## Rust no projeto: papel antes do tipo em "Abrir agente" (NS-88)
+
+O `g` abre `ChooseRole` com os papéis presentes em `types_of`, na ordem de
+`Stage::ALL`. As regras de Jira, Sentry e épico continuam em `menu`, `epic_menu`
+e `offered`. O ticket oferece PO, Tech Leader, Desenvolvimento e Review.
+O épico oferece PO e Tech Leader, com o plano do épico entre os tipos de PO.
+`role_label` escreve Desenvolvimento sem alterar o Dev da árvore e do nome do agente.
+
+`open_type_menu` pula o primeiro nível na conversa perdida, pois `n` já filtra
+pela etapa do agente. Com um único tipo, o papel abre diretamente o Motor.
+Com vários, `ChooseType` mostra o dono, o papel e os tipos na ordem original,
+com `short_label` sem o prefixo. Ambos os caminhos usam `open_engine_step`,
+preservando avisos, sugestões, pré-seleção e o rótulo completo nos passos seguintes.
+
+As setas ou `j` e `k` movem até os limites. A ajuda indica que Enter confirma o
+papel ou abre o tipo. Esc na escolha de tipo volta ao papel selecionado
+(`back: Some(i)`) e recompõe a lista com o mesmo `Precheck`, sem repetir o check.
+Sem nível anterior (`back: None`), no primeiro nível ou a partir do Motor,
+Esc cancela. Os dois menus têm o mesmo tratamento nos matches exaustivos
+de texto, reversibilidade e jail.
+
+Quem decorou posições precisa se readaptar. Há um Enter a mais para PO e
+para Tech Leader com Jira ligado. Com Jira desligado, Tech Leader abre o
+Motor diretamente, como Desenvolvimento e Review.
+
+O GIF do README ainda mostra o menu antigo. Fica pendente a recaptura pelo
+analista com o nick real, conforme o NS-84.

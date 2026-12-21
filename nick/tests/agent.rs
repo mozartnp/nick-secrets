@@ -17,7 +17,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use common::menu::{TYPE_LABELS, choose_engine, choose_type, open_menu, selected_type};
+use common::menu::{TYPE_LABELS, choose_engine, choose_type, open_menu, select_type};
 use common::{
     DOWN, ENTER, ESC, KITTY_OFF, KITTY_ON, Keyboard, LEFT, Nick, PANEL_COL, RIGHT, TAB, World,
     assert_in_order,
@@ -447,12 +447,7 @@ fn the_development_engine_step_shows_the_plan_and_applies_the_selected_engine() 
     let mut nick = spawn(&world, "", &[]);
     open_tickets(&mut nick, "proj");
     assert!(open_menu(&mut nick));
-    while selected_type(&nick) != Some("Desenvolvimento") {
-        let previous = selected_type(&nick);
-        nick.send(DOWN);
-        nick.wait_until("the selection to move", || selected_type(&nick) != previous);
-    }
-    nick.send(ENTER);
+    select_type(&mut nick, "Desenvolvimento");
     nick.keep_when(
         "NS-71 Motor sugerido",
         "Codex selected by the plan",
@@ -901,19 +896,55 @@ fn a_config_removed_after_the_list_opened_is_refused() {
 fn menu_labels(nick: &Nick) -> Vec<&'static str> {
     let screen = nick.screen();
     let mut found: Vec<(usize, &'static str)> = Vec::new();
-    for label in TYPE_LABELS {
+    for (full, role, short) in TYPE_LABELS {
+        let Some(label) = short else {
+            continue;
+        };
+        if !screen.contains(&format!("Papel: {role}")) {
+            continue;
+        }
         for (row, line) in screen.lines().enumerate() {
             // The label alone on its row (one label is the start of another).
             let rest = line
                 .find(label)
                 .map(|at| line[at + label.len()..].trim_start_matches(' '));
             if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(['│', '┃'])) {
-                found.push((row, label));
+                found.push((row, full));
             }
         }
     }
     found.sort();
     found.into_iter().map(|(_, label)| label).collect()
+}
+
+#[test]
+fn role_before_type_and_direct_development() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let mut nick = spawn(&world, "", &[]);
+    open_tickets(&mut nick, "proj");
+    nick.send("g");
+    nick.wait_for("Qual papel você quer acionar?");
+    nick.wait_for("> PO");
+    nick.keep_screen("NS-88: papéis");
+    nick.send(ENTER);
+    nick.wait_for("> Criar ticket");
+    nick.keep_screen("NS-88: tipos do PO");
+    nick.send(ESC);
+    nick.wait_for("> PO");
+    nick.send(ESC);
+    nick.wait_for("g abrir agente");
+    assert!(open_menu(&mut nick));
+    for role in ["> Tech Leader", "> Desenvolvimento"] {
+        nick.send(DOWN);
+        nick.wait_for(role);
+    }
+    nick.send(ENTER);
+    nick.wait_for("Qual motor vai rodar o agente?");
+    assert!(nick.screen().contains("Tipo: Desenvolvimento"));
+    nick.send(ESC);
+    nick.wait_for("g abrir agente");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
 }
 
 #[test]
@@ -951,8 +982,38 @@ fn the_menu_follows_jira_and_sentry_of_the_project() {
         let mut nick = spawn(&world, "", &[]);
         open_tickets(&mut nick, "proj");
         assert!(open_menu(&mut nick));
-        nick.wait_for("> PO - Criar ticket");
-        assert_eq!(menu_labels(&nick), expected, "{lines:?}");
+        nick.wait_for("> PO");
+        let roles = nick.screen();
+        let rows = ["PO", "Tech Leader", "Desenvolvimento", "Review"].map(|role| {
+            roles
+                .lines()
+                .position(|line| {
+                    line.split('┃')
+                        .nth(1)
+                        .is_some_and(|text| text.trim_start_matches([' ', '>']).trim_end() == role)
+                })
+                .unwrap()
+        });
+        assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        nick.send(ENTER);
+        nick.wait_for("> Criar ticket");
+        let mut actual = menu_labels(&nick);
+        nick.send(ESC);
+        nick.wait_for("> PO");
+        nick.send(DOWN);
+        nick.wait_for("> Tech Leader");
+        nick.send(ENTER);
+        if expected.contains(&"Tech Leader - Criar plano a partir do Jira") {
+            nick.wait_for("> Criar plano");
+            actual.extend(menu_labels(&nick));
+            nick.send(ESC);
+            nick.wait_for("> Tech Leader");
+        } else {
+            nick.wait_for("Tipo: Tech Leader - Criar plano");
+            actual.push("Tech Leader - Criar plano");
+        }
+        actual.extend(["Desenvolvimento", "Review"]);
+        assert_eq!(actual, expected, "{lines:?}");
         nick.send(ESC);
         nick.wait_for("g abrir agente");
         nick.send("q");
@@ -5597,6 +5658,7 @@ fn with_an_empty_path_the_tui_opens_and_no_agent_opens() {
         "Não dá para abrir agentes: nenhum motor foi encontrado no PATH. Instale o Claude ou o Codex e abra o nick de novo.",
     );
     nick.keep_screen("NS-52: PATH vazio, g recusado");
+    assert!(!nick.screen().contains("Qual papel você quer acionar?"));
     assert!(!nick.screen().contains("Qual tipo de conversa"));
     assert!(!nick.screen().contains("Agente não aberto"));
     assert_eq!(world.agents(), []);

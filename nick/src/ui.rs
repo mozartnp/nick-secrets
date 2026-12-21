@@ -498,7 +498,9 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::EditEpicId { .. } => "Enter confirmar · Esc cancelar",
         Dialog::ConfirmEditEpicId { .. } => "s trocar · qualquer outra tecla cancela",
         Dialog::MoveTicket { .. } => "↑/↓ escolher · Enter mover · Esc cancelar",
-        Dialog::ChooseType { .. } => "↑/↓ escolher · Enter abrir · Esc cancelar",
+        Dialog::ChooseRole { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
+        Dialog::ChooseType { back: Some(_), .. } => "↑/↓ escolher · Enter abrir · Esc voltar",
+        Dialog::ChooseType { back: None, .. } => "↑/↓ escolher · Enter abrir · Esc cancelar",
         Dialog::ChooseEngine { .. } | Dialog::ChooseSession { .. } => {
             "↑/↓ escolher · Enter confirmar · Esc cancelar"
         }
@@ -1956,7 +1958,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             ]));
             (" Configuração do nick ", lines, None)
         }
-        Dialog::ChooseType {
+        Dialog::ChooseRole {
             holder,
             types,
             index,
@@ -1965,10 +1967,27 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             let mut lines = vec![
                 Line::from(holder_line(holder)),
                 Line::from(""),
+                Line::from("Qual papel você quer acionar?"),
+            ];
+            for (i, role) in stages::roles(types).into_iter().enumerate() {
+                lines.push(choice_line(stages::role_label(role), i == *index));
+            }
+            (" Abrir agente ", lines, None)
+        }
+        Dialog::ChooseType {
+            holder,
+            types,
+            index,
+            ..
+        } => {
+            let mut lines = vec![
+                Line::from(holder_line(holder)),
+                Line::from(format!("Papel: {}", stages::role_label(types[0].stage()))),
+                Line::from(""),
                 Line::from("Qual tipo de conversa você quer iniciar?"),
             ];
             for (i, kind) in types.iter().enumerate() {
-                lines.push(choice_line(kind.label(), i == *index));
+                lines.push(choice_line(kind.short_label(), i == *index));
             }
             (" Abrir agente ", lines, None)
         }
@@ -3886,33 +3905,58 @@ mod tests {
     fn the_menu_lists_the_types_with_the_selection() {
         let mut f = fixture();
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
-        f.app.dialog = Some(Dialog::ChooseType {
-            project: PathBuf::from("/x/meu-proj"),
+        let types = StageType::menu(true, false);
+        f.app.dialog = Some(Dialog::ChooseRole {
+            project: "/x".into(),
             holder: (&t).into(),
             precheck: precheck(false),
-            types: StageType::menu(true, false),
-            index: 5,
+            types: types.clone(),
+            index: 1,
         });
         let buffer = render(&f.app);
         assert_has(&buffer, " Abrir agente ");
         assert_has(&buffer, "Ticket NS-1 — Corrigir o login");
-        assert_has(&buffer, "Qual tipo de conversa você quer iniciar?");
-        let rows: Vec<u16> = StageType::menu(true, false)
-            .iter()
-            .map(|kind| {
-                find(&buffer, kind.label())
-                    .unwrap_or_else(|| panic!("{}", kind.label()))
-                    .0
-            })
-            .collect();
-        assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}");
-        let (dev, x) = find(&buffer, "> Desenvolvimento").unwrap();
-        assert!(buffer[(x + 2, dev)].modifier.contains(Modifier::REVERSED));
-        assert!(find(&buffer, "Sentry").is_none(), "no Sentry type off");
+        assert_has(&buffer, "Qual papel você quer acionar?");
+        let rows = ["PO", "> Tech Leader", "Desenvolvimento", "Review"]
+            .map(|label| find(&buffer, label).unwrap().0);
+        assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        let (y, x) = find(&buffer, "> Tech Leader").unwrap();
+        assert!(buffer[(x + 2, y)].modifier.contains(Modifier::REVERSED));
         assert_eq!(
             last_line(&buffer).trim(),
-            "↑/↓ escolher · Enter abrir · Esc cancelar"
+            "↑/↓ escolher · Enter confirmar · Esc cancelar"
         );
+        assert_has(&render_at(&f.app, 40, 30, None), "Review");
+        for (back, verb) in [(Some(0), "voltar"), (None, "cancelar")] {
+            let choices = stages::types_of_role(&types, crate::agents::Stage::Po);
+            f.app.dialog = Some(Dialog::ChooseType {
+                project: "/x".into(),
+                holder: (&t).into(),
+                precheck: precheck(false),
+                types: choices.clone(),
+                index: 1,
+                back,
+            });
+            let buffer = render(&f.app);
+            assert_has(&buffer, "Papel: PO");
+            assert_has(&buffer, "Qual tipo de conversa você quer iniciar?");
+            let rows: Vec<_> = choices
+                .iter()
+                .map(|kind| find(&buffer, kind.short_label()).unwrap().0)
+                .collect();
+            assert!(rows.windows(2).all(|w| w[0] < w[1]));
+            for absent in ["PO - ", "Tech Leader - ", "Sentry"] {
+                assert!(find(&buffer, absent).is_none());
+            }
+            assert_eq!(
+                last_line(&buffer).trim(),
+                format!("↑/↓ escolher · Enter abrir · Esc {verb}")
+            );
+            assert_has(
+                &render_at(&f.app, 40, 30, None),
+                "Criar ticket a partir do Jira",
+            );
+        }
     }
 
     // ---- NS-70: the step Motor ----
@@ -7492,15 +7536,30 @@ mod tests {
             "↑/↓ escolher · Enter mover · Esc cancelar"
         );
         // "Abrir agente" of an epic names it.
-        f.app.dialog = Some(Dialog::ChooseType {
-            project: PathBuf::from("/proj"),
+        f.app.dialog = Some(Dialog::ChooseRole {
+            project: "/proj".into(),
             holder: (&epic).into(),
             precheck: precheck(true),
             types: StageType::epic_menu(false, false),
             index: 0,
         });
         let buffer = render(&f.app);
-        assert_has(&buffer, "PO - Criar ou revisar plano do épico");
+        assert_has(&buffer, "> PO");
+        assert_has(&buffer, "Tech Leader");
+        assert!(find(&buffer, "Desenvolvimento").is_none() && find(&buffer, "Review").is_none());
+        f.app.dialog = Some(Dialog::ChooseType {
+            back: Some(0),
+            project: PathBuf::from("/proj"),
+            holder: (&epic).into(),
+            precheck: precheck(true),
+            types: stages::types_of_role(
+                &StageType::epic_menu(false, false),
+                crate::agents::Stage::Po,
+            ),
+            index: 0,
+        });
+        let buffer = render(&f.app);
+        assert_has(&buffer, "Criar ou revisar plano do épico");
         assert_has(&buffer, "Épico EPIC-1 — Plano longo");
         assert!(find(&buffer, "Desenvolvimento").is_none());
     }

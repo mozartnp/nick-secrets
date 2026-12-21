@@ -52,8 +52,8 @@ Abra outro terminal e rode `nick --version`. A saída mostra a versão e o commi
 3. No projeto, pressione `a` (**novo ticket**). Preencha o título e, se tiver, o ID do Jira.
    Use `Tab` para trocar de campo e `Enter` para confirmar. Para usar um ticket existente,
    abra o projeto com `→` ou `Enter` e selecione o ticket com as setas.
-4. No ticket, pressione `g` (**abrir agente**). Escolha o tipo, por exemplo **PO - Criar
-   ticket** como no GIF, escolha o motor e selecione **Sessão nova**. Em cada
+4. No ticket, pressione `g` (**abrir agente**). Escolha o papel, por exemplo **PO**,
+   e depois o tipo, por exemplo **Criar ticket**. Escolha o motor e selecione **Sessão nova**. Em cada
    escolha, use `↑`/`↓` e `Enter`.
 5. No formulário de **PO - Criar ticket**, preencha o título e use `Tab` para ir à
    descrição. Pressione `Enter` para abrir o editor, escreva a descrição, salve e saia.

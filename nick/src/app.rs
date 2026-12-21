@@ -188,6 +188,8 @@ fn field_value(key: &config::Key, value: Option<&[u8]>) -> String {
 /// A dialog over the list. While one is open, `q` does not quit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
+    /// Consumption of the selected node, scrolled by wrapped lines.
+    Usage { scroll: usize },
     /// The text field of a new project's path.
     AddPath { input: String },
     /// The directory has no `.nick/nick.conf` (plan D6). Until the NS-82 it had the note of why
@@ -423,6 +425,7 @@ impl Dialog {
             | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
+            | Dialog::Usage { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
@@ -490,6 +493,7 @@ impl Dialog {
             | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
+            | Dialog::Usage { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
@@ -538,6 +542,7 @@ impl Dialog {
             | Dialog::LinkSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
             | Dialog::StageForm { .. }
+            | Dialog::Usage { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
@@ -580,6 +585,7 @@ impl Dialog {
             | Dialog::LinkSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
             | Dialog::StageForm { .. }
+            | Dialog::Usage { .. }
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
@@ -865,6 +871,12 @@ pub type ConfigReader = Box<dyn FnMut(&Path) -> Result<ProjectConfig, String>>;
 
 /// The state of the TUI.
 pub struct App {
+    usage_schedule: crate::usage::Schedule,
+    usage_failed: bool,
+    usage_warning_pending: bool,
+    usage_node: Option<NodeId>,
+    pub(crate) importing: bool,
+    pub usage: crate::usage::Report,
     db: Db,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
@@ -933,6 +945,12 @@ impl App {
     /// and `cwd` resolves a relative path typed by the operator.
     pub fn new(db: Db, home: Option<PathBuf>, cwd: Option<PathBuf>) -> App {
         let mut app = App {
+            usage_schedule: Default::default(),
+            usage_failed: false,
+            usage_warning_pending: false,
+            usage_node: None,
+            importing: false,
+            usage: Default::default(),
             db,
             home,
             cwd,
@@ -1009,13 +1027,88 @@ impl App {
         self.marquee.offset_for(node, overflow)
     }
 
+    fn sample_quota(&self, agent: &RunningAgent, ended: bool) -> bool {
+        let record = &agent.record.agent;
+        if record.engine() != crate::agents::Engine::Claude {
+            return true;
+        }
+        let Some(row) = self.project_row(agent.project_id) else {
+            return false;
+        };
+        let project = &row.project.path;
+        let session = record.effective_session();
+        if session.contains('/') {
+            return false;
+        }
+        let saved = self
+            .db
+            .record_claude_quota(&crate::docs::quota_path(project, session))
+            .is_ok();
+        if ended {
+            crate::docs::clear_quota(project, session)
+        }
+        saved
+    }
+    pub fn start_usage(&mut self, now: Instant) -> Option<crate::usage::Collection> {
+        if !self.usage_schedule.start(now, !self.agents.is_empty()) {
+            return None;
+        }
+        if self
+            .agents
+            .iter()
+            .any(|agent| !self.sample_quota(agent, false))
+        {
+            self.warn_usage();
+        }
+        match self.db.collection() {
+            Ok(job) => {
+                self.importing = job.initial();
+                Some(job)
+            }
+            Err(_) => {
+                self.finish_usage(false);
+                None
+            }
+        }
+    }
+    pub fn finish_usage(&mut self, ok: bool) {
+        self.importing = false;
+        self.usage_schedule.finish();
+        if !ok {
+            self.warn_usage()
+        }
+        self.refresh_usage();
+    }
+    fn warn_usage(&mut self) {
+        if !self.usage_failed {
+            self.append_status("Falha ao coletar consumo.");
+            self.usage_failed = true;
+        }
+    }
+    pub fn save_usage(&mut self, item: &crate::usage::Import) {
+        if self.db.save_usage(item).is_err() {
+            self.warn_usage()
+        }
+    }
+    fn refresh_usage(&mut self) {
+        self.usage_node = Some(self.selected);
+        self.usage = self
+            .db
+            .usage_report(self.selected, None)
+            .unwrap_or_default();
+    }
+
     /// When the cat or the marquee changes next, the nearest (None: never): where the idle
     /// loop wakes.
     pub fn next_wake(&self) -> Option<Instant> {
-        [self.mascot.next_wake(), self.marquee.next_wake()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.mascot.next_wake(),
+            self.marquee.next_wake(),
+            self.usage_schedule.wake,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Whether the terminal has truecolor (COLORTERM, read by the loop).
@@ -1361,6 +1454,14 @@ impl App {
             keys::shortcut_key(key)
         };
         let action = match self.dialog.take() {
+            Some(Dialog::Usage { scroll }) => {
+                if key.code != KeyCode::Esc {
+                    self.dialog = Some(Dialog::Usage {
+                        scroll: self.scroll_page(key, scroll),
+                    });
+                }
+                Action::None
+            }
             Some(Dialog::AddPath { input }) => self.key_add_path(key, input),
             Some(Dialog::NeedsConfig { dir, focus }) => self.key_needs_config(key, dir, focus),
             Some(Dialog::Config(form)) => self.key_config(key, *form),
@@ -1830,6 +1931,7 @@ impl App {
     /// nick is shown on the right; any other node leaves every agent hidden.
     pub(crate) fn select(&mut self, id: NodeId) {
         self.selected = id;
+        self.refresh_usage();
         match id {
             NodeId::Agent(agent) if self.agent(agent).is_some() => self.show(agent),
             _ => {
@@ -1933,8 +2035,15 @@ impl App {
         if selected != self.selected {
             self.select(selected);
         }
+        if self.usage_node != Some(self.selected) {
+            self.refresh_usage();
+        }
         self.read_ticket_detail();
         self.read_epic_detail();
+        // The caller has now set the final status, including any agent exit message.
+        if std::mem::take(&mut self.usage_warning_pending) {
+            self.warn_usage();
+        }
     }
 
     /// The detail of the selected epic (NS-40): the row from the database, its artifacts from the
@@ -2141,6 +2250,10 @@ impl App {
                 if key.kind == KeyEventKind::Press {
                     self.toggle_focus();
                 }
+            }
+            Command::Usage => {
+                self.refresh_usage();
+                self.dialog = Some(Dialog::Usage { scroll: 0 });
             }
             Command::Quit => return self.quit(),
             // The Ctrl+Z on the terminal (`keys::is_suspend_key`, NS-44), with a status.
@@ -4220,6 +4333,21 @@ impl App {
         }
     }
 
+    fn scroll_page(&self, key: KeyEvent, scroll: usize) -> usize {
+        let (rows, max) = self.prompt_window;
+        let page = rows.max(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => scroll + 1,
+            KeyCode::PageUp => scroll.saturating_sub(page),
+            KeyCode::PageDown => scroll + page,
+            KeyCode::Home => 0,
+            KeyCode::End => max,
+            _ => scroll,
+        }
+        .min(max)
+    }
+
     fn key_confirm_prompt(
         &mut self,
         key: KeyEvent,
@@ -4246,18 +4374,7 @@ impl App {
             ));
             return Action::None;
         }
-        let (rows, max) = self.prompt_window;
-        let page = rows.max(1);
-        scroll = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => scroll + 1,
-            KeyCode::PageUp => scroll.saturating_sub(page),
-            KeyCode::PageDown => scroll + page,
-            KeyCode::Home => 0,
-            KeyCode::End => max,
-            _ => scroll,
-        }
-        .min(max);
+        scroll = self.scroll_page(key, scroll);
         self.dialog = Some(Dialog::ConfirmPrompt {
             suggestion: of.suggestion,
             project: of.project,
@@ -4484,6 +4601,10 @@ impl App {
     fn take_agent(&mut self, id: i64) -> Option<RunningAgent> {
         let index = self.agents.iter().position(|agent| agent.id == id)?;
         let agent = self.agents.remove(index);
+        if !self.sample_quota(&agent, true) {
+            self.usage_warning_pending = true;
+        }
+        self.usage_schedule.request();
         if self.shown == Some(id) {
             self.shown = None;
             self.focus = Focus::List;
@@ -4582,6 +4703,7 @@ impl App {
         self.focus = Focus::List;
         let mut first = Ok(());
         for agent in std::mem::take(&mut self.agents) {
+            self.sample_quota(&agent, true);
             let ended = agents::end(&self.db, agent.record);
             if first.is_ok() {
                 first = ended;
@@ -5445,6 +5567,79 @@ pub(crate) mod tests {
         app: App,
     }
 
+    #[test]
+    fn review_new_ticket_drops_previous_usage() {
+        let (mut f, dir) = with_tickets("proj");
+        f.new_ticket("Um", "NS-1");
+        let c = f.app.db.connection();
+        c.execute("INSERT INTO usage_sessions(engine,session_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at) VALUES('codex','s','proj',?,'NS-1','po','name','ok',1,'t')",[dir.to_str().unwrap()]).unwrap();
+        c.execute("INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,subagent) VALUES(1,'codex','c','t',777,0)",[]).unwrap();
+        f.app.refresh_usage();
+        assert_eq!(f.app.usage.motors["codex"].total.input, Some(777));
+        f.new_ticket("Dois", "NS-2");
+        assert_eq!(f.selected_key().as_deref(), Some("NS-2"));
+        assert!(f.app.usage.motors.is_empty());
+    }
+
+    #[test]
+    fn review_quota_failure_survives_end_message() {
+        for operator in [true, false] {
+            let (mut f, _) = two_running();
+            let a = &f.app.agents[0];
+            let id = a.id;
+            let dir = &f.app.project_row(a.project_id).unwrap().project.path;
+            let path = docs::quota_path(dir, a.record.agent.effective_session());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                r#"{"rate_limits":{"five_hour":{"used_percentage":20,"resets_at":123}}}"#,
+            )
+            .unwrap();
+            f.app.db.connection().execute_batch("CREATE TRIGGER fail_quota BEFORE INSERT ON usage_quotas BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+            if operator {
+                f.app.agent_ended_by_operator(id)
+            } else {
+                f.app.agent_ended(id, 0)
+            }
+            let message = f.status().unwrap();
+            assert!(message.contains(if operator {
+                "foi encerrado"
+            } else {
+                "terminou"
+            }));
+            assert!(message.contains("Falha ao coletar consumo"), "{message}");
+            f.app.finish_usage(false);
+            assert_eq!(
+                f.status()
+                    .unwrap()
+                    .matches("Falha ao coletar consumo")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn usage_key_scroll_and_close() {
+        let mut f = fixture();
+        f.ch('u');
+        assert!(f.app.dialog.is_none());
+        for node in [
+            NodeId::Project(1),
+            NodeId::Epic(1),
+            NodeId::Ticket(1),
+            NodeId::Agent(1),
+        ] {
+            f.app.select(node);
+            f.ch('u');
+            assert!(matches!(f.app.dialog, Some(Dialog::Usage { scroll: 0 })));
+            f.app.set_prompt_window(4, 7);
+            f.key(KeyCode::PageDown);
+            assert!(matches!(f.app.dialog, Some(Dialog::Usage { scroll: 4 })));
+            f.key(KeyCode::Esc);
+            assert!(f.app.dialog.is_none());
+        }
+    }
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
@@ -13229,6 +13424,7 @@ pub(crate) mod tests {
                 live: true,
             },
             Dialog::ConfirmDeleteAgentAgain { agent, live: false },
+            Dialog::Usage { scroll: 0 },
             Dialog::ConfirmQuit,
             Dialog::CaptureShortcut { first: None },
             Dialog::ChooseTicketStage {
@@ -13289,12 +13485,12 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Each of the 34 variants appears once, including ChooseRole since NS-88.
+        // Each of the 35 variants appears once, including Usage since NS-90.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 34);
-        assert_eq!(dialogs.len(), 34);
+        assert_eq!(names.len(), 35);
+        assert_eq!(dialogs.len(), 35);
     }
 
     /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
@@ -13314,12 +13510,12 @@ pub(crate) mod tests {
                 "ConfirmDeleteAgentAgain"
             ]
         );
-        // Each of the 34 variants appears once, including ChooseRole since NS-88.
+        // Each of the 35 variants appears once, including Usage since NS-90.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 34);
-        assert_eq!(dialogs.len(), 34);
+        assert_eq!(names.len(), 35);
+        assert_eq!(dialogs.len(), 35);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -16085,6 +16281,7 @@ pub(crate) mod tests {
             Dialog::ConfirmArchive {
                 agent: stored.clone(),
             },
+            Dialog::Usage { scroll: 0 },
             Dialog::ConfirmQuit,
             Dialog::CaptureShortcut { first: None },
             Dialog::ChooseTicketStage {

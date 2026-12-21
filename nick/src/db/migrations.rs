@@ -408,6 +408,85 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
     CHECK (last_jail IS NULL OR last_jail IN (0, 1));  -- NS-85: the jail of the last run of a Codex agent
 ";
 
+/// NS-90. Future rebuilds of agents, tickets or epics must also recreate these triggers.
+pub const MIGRATION_15: &str = "\
+CREATE TABLE usage_agents (
+    id INTEGER PRIMARY KEY,
+    agent_id INTEGER REFERENCES agents(id) ON DELETE SET NULL,
+    ticket_id INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+    epic_id INTEGER REFERENCES epics(id) ON DELETE SET NULL,
+    session_id TEXT NOT NULL UNIQUE, resume_session_id TEXT,
+    engine TEXT NOT NULL, stage TEXT NOT NULL, project_name TEXT NOT NULL,
+    project_path TEXT NOT NULL, owner_type TEXT NOT NULL, owner_key TEXT NOT NULL,
+    name TEXT NOT NULL, opened_at TEXT NOT NULL
+);
+INSERT INTO usage_agents(agent_id,ticket_id,epic_id,session_id,resume_session_id,engine,stage,project_name,project_path,owner_type,owner_key,name,opened_at)
+SELECT a.id,a.ticket_id,a.epic_id,a.session_id,a.resume_session_id,a.engine,a.stage,
+       p.name,p.path,CASE WHEN a.ticket_id IS NULL THEN 'epic' ELSE 'ticket' END,
+       coalesce(t.key,e.key),a.name,a.opened_at
+FROM agents a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN epics e ON e.id=a.epic_id
+JOIN projects p ON p.id=coalesce(t.project_id,e.project_id);
+CREATE TRIGGER usage_open AFTER INSERT ON agents BEGIN
+    INSERT INTO usage_agents(agent_id,ticket_id,epic_id,session_id,resume_session_id,engine,stage,project_name,project_path,owner_type,owner_key,name,opened_at)
+    SELECT a.id,a.ticket_id,a.epic_id,a.session_id,a.resume_session_id,a.engine,a.stage,
+           p.name,p.path,CASE WHEN a.ticket_id IS NULL THEN 'epic' ELSE 'ticket' END,
+           coalesce(t.key,e.key),a.name,a.opened_at
+    FROM agents a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN epics e ON e.id=a.epic_id
+    JOIN projects p ON p.id=coalesce(t.project_id,e.project_id)
+    WHERE a.id=NEW.id
+    ON CONFLICT(session_id) DO UPDATE SET
+        agent_id=excluded.agent_id,
+        ticket_id=excluded.ticket_id,
+        epic_id=excluded.epic_id,
+        resume_session_id=excluded.resume_session_id,
+        engine=excluded.engine,
+        stage=excluded.stage,
+        project_name=excluded.project_name,
+        project_path=excluded.project_path,
+        owner_type=excluded.owner_type,
+        owner_key=excluded.owner_key,
+        name=excluded.name,
+        opened_at=excluded.opened_at;
+END;
+CREATE TRIGGER usage_resume AFTER UPDATE OF resume_session_id ON agents BEGIN
+    UPDATE usage_agents SET resume_session_id=NEW.resume_session_id WHERE agent_id=NEW.id;
+END;
+CREATE TRIGGER usage_ticket AFTER UPDATE OF key ON tickets BEGIN
+    UPDATE usage_agents SET owner_key=NEW.key WHERE ticket_id=NEW.id;
+    UPDATE usage_sessions SET owner_key=NEW.key
+    WHERE usage_agent_id IS NULL AND owner_key=OLD.key
+      AND project_path=(SELECT path FROM projects WHERE id=OLD.project_id);
+END;
+CREATE TRIGGER usage_epic AFTER UPDATE OF key ON epics BEGIN
+    UPDATE usage_agents SET owner_key=NEW.key WHERE epic_id=NEW.id;
+    UPDATE usage_sessions SET owner_key=NEW.key
+    WHERE usage_agent_id IS NULL AND owner_key=OLD.key
+      AND project_path=(SELECT path FROM projects WHERE id=OLD.project_id);
+END;
+CREATE TABLE usage_sessions (
+    id INTEGER PRIMARY KEY, engine TEXT NOT NULL, session_id TEXT NOT NULL,
+    usage_agent_id INTEGER REFERENCES usage_agents(id), project_name TEXT NOT NULL,
+    project_path TEXT NOT NULL, owner_key TEXT, stage TEXT,
+    attribution TEXT NOT NULL CHECK(attribution IN ('agent','name','none')),
+    status TEXT NOT NULL CHECK(status IN ('ok','partial','unreadable')),
+    next_session_id TEXT, file_size INTEGER, file_mtime INTEGER, reader_version INTEGER NOT NULL,
+    read_at TEXT NOT NULL, UNIQUE(engine,session_id)
+);
+CREATE TABLE usage_calls (
+    id INTEGER PRIMARY KEY, usage_session_id INTEGER NOT NULL REFERENCES usage_sessions(id),
+    engine TEXT NOT NULL, call_key TEXT NOT NULL, at TEXT NOT NULL, model TEXT,
+    input_new INTEGER, cache_write INTEGER, cache_read INTEGER, output INTEGER,
+    context INTEGER, subagent INTEGER NOT NULL, UNIQUE(engine,call_key)
+);
+CREATE INDEX usage_by_session ON usage_calls(usage_session_id);
+CREATE INDEX usage_by_time ON usage_calls(at);
+CREATE TABLE usage_quotas (
+    engine TEXT NOT NULL, window_minutes INTEGER NOT NULL, used_percent REAL NOT NULL,
+    resets_at INTEGER NOT NULL, sampled_at TEXT NOT NULL,
+    UNIQUE(engine,window_minutes,resets_at,used_percent)
+);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -424,4 +503,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_12,
     MIGRATION_13,
     MIGRATION_14,
+    MIGRATION_15,
 ];

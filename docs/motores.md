@@ -37,6 +37,15 @@ O Nick aplica suas [regras de permissão](../nick/src/claude/permissions.json) e
 sessões Claude que abre, dentro e fora da jail. As regras incluem ações bloqueadas e ações
 que exigem confirmação. A etapa de Desenvolvimento usa o modo `auto` do Claude Code.
 
+### Cota nas sessões do Nick
+
+O Nick configura a status line pelo argumento `--settings` nas sessões que abre ou retoma.
+Isso substitui a status line pessoal nessa sessão. As regras de permissão continuam iguais.
+O comando grava temporariamente o JSON da status line em `.nick/uso/<sessão>.json`.
+O Nick lê as cotas de cinco horas e sete dias, guarda apenas os percentuais e horários
+no banco local e remove o arquivo ao encerrar o agente. Se o Claude omitir os limites,
+a cota fica sem dados.
+
 ### MCPs do Jira e do Sentry
 
 Configure os servidores que seu projeto usa no `.mcp.json` e habilite a opção correspondente
@@ -81,3 +90,19 @@ Se o projeto tiver uma pasta `.codex/`, o Codex pergunta se você confia nela. A
 configuração e os hooks dela passam a valer. O nick não responde por você.
 
 Veja também o [guia do sandbox](ai-jail.md) e o [README](../README.md).
+
+## Consumo
+
+Na árvore, selecione um projeto, épico, ticket ou agente e pressione `u`. Use as setas,
+PgUp, PgDn, Home e End para rolar. Esc fecha a tela. O Nick importa o histórico local ao
+abrir, atualiza ao terminar um agente e a cada minuto enquanto houver um agente em execução.
+
+A seta para cima indica entrada nova, cache indica entrada reaproveitada e a seta para baixo
+indica saída. Claude e Codex contam tokens de formas diferentes: não compare os números entre eles.
+No Claude, a entrada nova inclui escrita de cache. No Codex, o Nick subtrai da entrada a parte
+lida do cache. “Sem dados” indica leitura indisponível. “Parcial” indica que faltou uma parte.
+
+No ticket, a última mudança para Concluído marca a aprovação. O total já inclui as correções
+de desenvolvimento depois do primeiro Review e os novos Reviews depois da primeira correção.
+Uma reabertura volta a mostrar o total em andamento. A cota mostra o último percentual de cada
+janela e a hora da observação. Depois da renovação da janela, a tela indica “sem dados recentes”.

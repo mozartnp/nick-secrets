@@ -1,0 +1,490 @@
+//! Consumption records. Keep conversation data out of the channel and database.
+use crate::{
+    agents::{Engine, Stage},
+    claude, codex,
+    db::Project,
+    launcher::{self, Host},
+};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// Whether all candidate records in a session could be read.
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ReadStatus {
+    #[default]
+    Ok,
+    Partial,
+    Unreadable,
+}
+
+/// Metrics and attribution extracted from one session, without conversation text.
+#[derive(Debug, Default)]
+pub struct Reading {
+    pub(crate) named: Option<(String, Stage, String)>,
+    pub(crate) next: Option<String>,
+    pub calls: BTreeMap<String, Call>,
+    pub quotas: Vec<QuotaSample>,
+    pub status: ReadStatus,
+    pub parent: Option<String>,
+    pub session: Option<String>,
+}
+
+/// A single model response. Missing token counts stay unknown.
+#[derive(Debug)]
+pub struct Call {
+    pub at: String,
+    pub model: Option<String>,
+    pub input_new: Option<i64>,
+    pub cache_write: Option<i64>,
+    pub cache_read: Option<i64>,
+    pub output: Option<i64>,
+    pub context: Option<i64>,
+    pub subagent: bool,
+}
+
+/// An observed percentage and reset time for one quota window.
+#[derive(Debug)]
+pub struct QuotaSample {
+    pub window_minutes: i64,
+    pub used_percent: f64,
+    pub resets_at: i64,
+    pub sampled_at: String,
+}
+
+pub(crate) fn number(v: &Value) -> Option<i64> {
+    v.as_i64().filter(|n| *n >= 0)
+}
+pub(crate) fn field(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.trim().is_empty())
+}
+pub(crate) fn timestamp(v: &Value) -> Option<&str> {
+    let s = field(&v["timestamp"])?;
+    let utc = s.strip_suffix('Z')?;
+    let (base, fraction) = utc.split_once('.').unwrap_or((utc, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(fraction) || base.len() != 19 || !base.is_ascii() {
+        return None;
+    }
+    let mut parts = base.split(['-', 'T', ':']);
+    for (width, min, max) in [
+        (4, 1, 9999),
+        (2, 1, 12),
+        (2, 1, 31),
+        (2, 0, 23),
+        (2, 0, 59),
+        (2, 0, 59),
+    ] {
+        let p = parts.next()?;
+        if p.len() != width || !digits(p) || !(min..=max).contains(&p.parse::<i32>().ok()?) {
+            return None;
+        }
+    }
+    (base.as_bytes()[10] == b'T').then_some(s)
+}
+
+impl Reading {
+    pub(crate) fn invalid(&mut self) {
+        self.status = ReadStatus::Partial
+    }
+    pub(crate) fn finish(mut self) -> Self {
+        if self.status == ReadStatus::Partial && self.calls.is_empty() {
+            self.status = ReadStatus::Unreadable
+        }
+        self
+    }
+    pub(crate) fn scan(
+        &mut self,
+        path: &Path,
+        tags: &[&str],
+        mut parse: impl FnMut(&mut Self, Value) -> Option<()>,
+    ) {
+        let Ok(file) = File::open(path) else {
+            return self.invalid();
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Err(_) => return self.invalid(),
+                _ => {}
+            }
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let bytes = line.trim_ascii();
+            if bytes.is_empty() {
+                continue;
+            }
+            if !bytes.starts_with(b"{") {
+                self.invalid();
+                continue;
+            }
+            if bytes.ends_with(b"}")
+                && let Ok(line) = std::str::from_utf8(bytes)
+                && line.contains("\"type\"")
+                && !tags.iter().any(|tag| line.contains(tag))
+            {
+                continue;
+            }
+            if serde_json::from_slice(bytes)
+                .ok()
+                .and_then(|v| parse(self, v))
+                .is_none()
+            {
+                self.invalid()
+            }
+        }
+    }
+}
+
+pub const READER_VERSION: i64 = 1;
+
+/// One session ready for the main thread to save atomically.
+#[derive(Debug)]
+pub struct Import {
+    pub engine: crate::agents::Engine,
+    pub session: String,
+    pub project: String,
+    pub path: String,
+    /// Stable snapshot id, independent of the live agent's rowid.
+    pub agent: Option<i64>,
+    pub named: Option<(String, crate::agents::Stage)>,
+    pub size: i64,
+    pub mtime: i64,
+    pub reading: Reading,
+}
+
+/// Aggregates for a single engine. Subagents do not contribute to peak context.
+#[derive(Default, Debug, Clone)]
+pub struct Totals {
+    pub input: Option<i64>,
+    pub cache: Option<i64>,
+    pub output: Option<i64>,
+    pub peak: Option<i64>,
+    pub calls: usize,
+    /// A successfully read session may have no calls.
+    pub has_reading: bool,
+    pub partial: bool,
+    pub models: BTreeSet<String>,
+}
+impl Totals {
+    pub(crate) fn add(&mut self, c: &Call, engine: &str, partial: bool) {
+        let input = if engine == "claude" {
+            c.input_new
+                .zip(c.cache_write)
+                .and_then(|(a, b)| a.checked_add(b))
+        } else {
+            c.input_new
+        };
+        self.has_reading = true;
+        self.calls += 1;
+        self.partial |= partial || input.is_none() || c.cache_read.is_none() || c.output.is_none();
+        for (dest, value) in [
+            (&mut self.input, input),
+            (&mut self.cache, c.cache_read),
+            (&mut self.output, c.output),
+        ] {
+            if let Some(n) = value {
+                *dest = Some(dest.unwrap_or_default().saturating_add(n))
+            }
+        }
+        if !c.subagent {
+            self.peak = self.peak.max(c.context)
+        }
+        if let Some(m) = &c.model {
+            self.models.insert(m.clone());
+        }
+    }
+}
+
+/// Breakdown of a selection for one engine.
+#[derive(Default, Debug)]
+pub struct MotorReport {
+    pub total: Totals,
+    pub after: Totals,
+    pub corrections: Totals,
+    pub reviews: Totals,
+    pub stages: BTreeMap<String, Totals>,
+    pub tickets: BTreeMap<String, Totals>,
+    pub agents: BTreeMap<String, Totals>,
+    pub sessions: BTreeMap<String, Totals>,
+    pub missing: usize,
+    pub first: String,
+    pub last: String,
+}
+
+/// Cached consumption for the selected node and the latest quota samples.
+#[derive(Default, Debug)]
+pub struct Report {
+    pub motors: BTreeMap<String, MotorReport>,
+    pub label: String,
+    pub quotas: Vec<(String, QuotaSample)>,
+}
+
+pub(crate) fn parse_name(name: &str) -> Option<(String, Stage, String)> {
+    let (rest, key) = name.rsplit_once(" · ")?;
+    let (project, label) = rest.rsplit_once(" · ")?;
+    let stage = Stage::ALL.into_iter().find(|s| s.label() == label)?;
+    if !crate::tickets::jira_id_valid(key) {
+        return None;
+    }
+    Some((project.into(), stage, key.into()))
+}
+
+/// Serializes background scans and coalesces requests received during a scan.
+#[derive(Debug)]
+pub struct Schedule {
+    running: bool,
+    pending: bool,
+    pub wake: Option<Instant>,
+}
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            running: false,
+            pending: true,
+            wake: None,
+        }
+    }
+}
+impl Schedule {
+    pub fn request(&mut self) {
+        self.pending = true
+    }
+    pub fn finish(&mut self) {
+        self.running = false
+    }
+    pub fn start(&mut self, now: Instant, live: bool) -> bool {
+        if live {
+            let next = self.wake.get_or_insert(now + Duration::from_secs(60));
+            if now >= *next {
+                self.pending = true;
+                *next = now + Duration::from_secs(60)
+            }
+        } else {
+            self.wake = None
+        }
+        if self.running || !self.pending {
+            return false;
+        }
+        self.running = true;
+        self.pending = false;
+        true
+    }
+}
+
+pub(crate) struct Snapshot {
+    pub id: i64,
+    pub path: String,
+    pub engine: String,
+    pub session: String,
+    pub resume: Option<String>,
+}
+
+/// Snapshot of projects, attribution and file metadata for a background scan.
+pub struct Collection {
+    /// Project, next session, previous session. The target file may not exist yet.
+    pub(crate) continuations: Vec<(String, String, String)>,
+    pub(crate) projects: Vec<Project>,
+    pub(crate) agents: Vec<Snapshot>,
+    pub(crate) known: BTreeMap<(String, String), (i64, i64, Option<i64>)>,
+}
+pub(crate) fn stamp(path: &Path) -> std::io::Result<(i64, i64)> {
+    let m = path.metadata()?;
+    let time = m
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok((m.len() as i64, time.as_nanos() as i64))
+}
+impl Collection {
+    pub fn initial(&self) -> bool {
+        !self.projects.is_empty() && self.known.is_empty()
+    }
+    /// Send changed sessions to the writer. Continue after a source failure and report it once.
+    pub fn run(&self, host: &Host, mut send: impl FnMut(Import)) -> bool {
+        let mut ok = true;
+        for p in &self.projects {
+            let path = p.path.to_string_lossy();
+            for engine in Engine::ALL {
+                let agents: Vec<_> = self
+                    .agents
+                    .iter()
+                    .filter(|a| a.path == path && a.engine == engine.key())
+                    .collect();
+                let mut owners = BTreeMap::new();
+                for a in &agents {
+                    owners.insert(a.session.clone(), a.id);
+                    if let Some(s) = &a.resume {
+                        owners.insert(s.clone(), a.id);
+                    }
+                }
+                let mut sources = Vec::new();
+                match engine {
+                    Engine::Claude => {
+                        let Ok(root) = launcher::claude_config_dir(host) else {
+                            ok = false;
+                            continue;
+                        };
+                        // An agent linked after import also owns the unchanged continuation.
+                        for a in &agents {
+                            let key = (a.engine.clone(), a.session.clone());
+                            if self
+                                .known
+                                .get(&key)
+                                .is_some_and(|prior| prior.2 != Some(a.id))
+                            {
+                                let latest = claude::conversation_latest(
+                                    &root,
+                                    p.path.as_os_str(),
+                                    a.session.as_ref(),
+                                );
+                                if let Ok(id) = latest.into_string() {
+                                    owners.insert(id, a.id);
+                                }
+                            }
+                        }
+                        let sample =
+                            claude::conversation_file(&root, p.path.as_os_str(), "".as_ref());
+                        let dir = sample.parent().unwrap();
+                        let files = match fs::read_dir(dir) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                ok &= e.kind() == std::io::ErrorKind::NotFound;
+                                continue;
+                            }
+                        };
+                        for f in files {
+                            let Ok(f) = f else {
+                                ok = false;
+                                continue;
+                            };
+                            let file = f.path();
+                            if file.extension().is_none_or(|e| e != "jsonl") {
+                                continue;
+                            }
+                            let Some(id) = file.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            sources.push((id.to_owned(), file, None));
+                        }
+                    }
+                    Engine::Codex => {
+                        let Ok(index) = launcher::codex_index(host) else {
+                            ok = false;
+                            continue;
+                        };
+                        let Ok(files) = codex::index::sources(&index, &p.path) else {
+                            ok = false;
+                            continue;
+                        };
+                        for f in files {
+                            if let Some(a) = agents
+                                .iter()
+                                .find(|a| f.title.starts_with(&codex::marker(&a.session)))
+                            {
+                                owners.insert(f.id.clone(), a.id);
+                            }
+                            sources.push((f.id, f.path, parse_name(&f.title)));
+                        }
+                    }
+                }
+                sources.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut links = BTreeMap::new();
+                if engine == Engine::Claude {
+                    for (project, next, previous) in &self.continuations {
+                        if project == &path {
+                            links.insert(next.clone(), previous.clone());
+                        }
+                    }
+                }
+                let mut changed = Vec::new();
+                for (session, file, name) in sources {
+                    let key = (engine.key().to_string(), session.clone());
+                    let prior = self.known.get(&key);
+                    if let Some((_, _, Some(id))) = prior {
+                        owners.entry(session.clone()).or_insert(*id);
+                    }
+                    let fingerprint = match engine {
+                        Engine::Claude => claude::usage::stamp(&file),
+                        Engine::Codex => stamp(&file),
+                    };
+                    let (size, mtime) = match fingerprint {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            ok &= e.kind() == std::io::ErrorKind::NotFound;
+                            continue;
+                        }
+                    };
+                    if prior == Some(&(size, mtime, linked_owner(&session, &owners, &links))) {
+                        continue;
+                    }
+                    let reading = match engine {
+                        Engine::Claude => {
+                            if claude::conversation_cwd(&file).as_deref()
+                                != Some(p.path.as_os_str())
+                            {
+                                continue;
+                            }
+                            claude::usage::read(&file)
+                        }
+                        Engine::Codex => codex::usage::read(&file),
+                    };
+                    if reading.status == ReadStatus::Unreadable {
+                        ok = false;
+                    }
+                    if let Some(next) = &reading.next {
+                        links.insert(next.clone(), session.clone());
+                    }
+                    if let Some(parent) = &reading.parent {
+                        links.insert(session.clone(), parent.clone());
+                    }
+                    let named = name
+                        .or_else(|| reading.named.clone())
+                        .filter(|(project, _, _)| project == &p.name)
+                        .map(|(_, stage, key)| (key, stage));
+                    changed.push(Import {
+                        engine,
+                        session,
+                        project: p.name.clone(),
+                        path: path.to_string(),
+                        agent: None,
+                        named,
+                        size,
+                        mtime,
+                        reading,
+                    });
+                }
+                for mut item in changed {
+                    item.agent = linked_owner(&item.session, &owners, &links);
+                    send(item)
+                }
+            }
+        }
+        ok
+    }
+}
+
+/// Stop after at most one visit per edge, even for a malformed cycle.
+fn linked_owner(
+    session: &str,
+    owners: &BTreeMap<String, i64>,
+    links: &BTreeMap<String, String>,
+) -> Option<i64> {
+    let mut id = session;
+    for _ in 0..=links.len() {
+        if let Some(owner) = owners.get(id) {
+            return Some(*owner);
+        }
+        id = links.get(id)?;
+    }
+    None
+}

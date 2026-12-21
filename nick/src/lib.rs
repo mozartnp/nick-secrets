@@ -37,4 +37,5 @@ pub mod terminal;
 pub mod tickets;
 pub mod tree;
 pub mod ui;
+pub mod usage;
 pub mod version;

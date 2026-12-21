@@ -5,6 +5,7 @@
 //! refused without being written.
 
 pub mod migrations;
+mod usage;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1193,7 +1194,7 @@ impl Db {
 
     /// Deletes the row of the agent `id` (NS-68), only in a state this nick knows: `stopped`,
     /// `archived` or `active` (an active one only reaches here with its lock taken by this nick:
-    /// its nick died). One statement: no other table refers to `agents`, so nothing else goes,
+    /// its nick died). One statement: the usage snapshot keeps its data with a NULL agent_id,
     /// and the stage of its ticket and the history are not touched. With no row deleted, the
     /// state read again says why (`Gone` for a missing row or an unknown state).
     pub fn delete_agent(&self, id: i64) -> rusqlite::Result<AgentChange> {
@@ -1461,7 +1462,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 14);
+        assert_eq!(user_version(db.connection()), 15);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1470,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_only_modules_projects_epics_tickets_agents_settings_and_stage_changes() {
+    fn the_schema_has_exactly_the_version_15_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1482,7 +1483,11 @@ mod tests {
                 "projects",
                 "settings",
                 "ticket_stage_changes",
-                "tickets"
+                "tickets",
+                "usage_agents",
+                "usage_calls",
+                "usage_quotas",
+                "usage_sessions",
             ]
         );
     }
@@ -1496,7 +1501,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 14);
+        assert_eq!(user_version(db.connection()), 15);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1534,7 +1539,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 15;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 16;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1543,7 +1548,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 15, mais nova que a deste nick (14). \
+                "Erro: o banco {} está na versão 16, mais nova que a deste nick (15). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1732,7 +1737,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            14,
+            15,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -1986,6 +1991,87 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
     }
 
     #[test]
+    fn migration_15_is_pinned() {
+        assert_eq!(MIGRATIONS[14], "\
+CREATE TABLE usage_agents (
+    id INTEGER PRIMARY KEY,
+    agent_id INTEGER REFERENCES agents(id) ON DELETE SET NULL,
+    ticket_id INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+    epic_id INTEGER REFERENCES epics(id) ON DELETE SET NULL,
+    session_id TEXT NOT NULL UNIQUE, resume_session_id TEXT,
+    engine TEXT NOT NULL, stage TEXT NOT NULL, project_name TEXT NOT NULL,
+    project_path TEXT NOT NULL, owner_type TEXT NOT NULL, owner_key TEXT NOT NULL,
+    name TEXT NOT NULL, opened_at TEXT NOT NULL
+);
+INSERT INTO usage_agents(agent_id,ticket_id,epic_id,session_id,resume_session_id,engine,stage,project_name,project_path,owner_type,owner_key,name,opened_at)
+SELECT a.id,a.ticket_id,a.epic_id,a.session_id,a.resume_session_id,a.engine,a.stage,
+       p.name,p.path,CASE WHEN a.ticket_id IS NULL THEN 'epic' ELSE 'ticket' END,
+       coalesce(t.key,e.key),a.name,a.opened_at
+FROM agents a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN epics e ON e.id=a.epic_id
+JOIN projects p ON p.id=coalesce(t.project_id,e.project_id);
+CREATE TRIGGER usage_open AFTER INSERT ON agents BEGIN
+    INSERT INTO usage_agents(agent_id,ticket_id,epic_id,session_id,resume_session_id,engine,stage,project_name,project_path,owner_type,owner_key,name,opened_at)
+    SELECT a.id,a.ticket_id,a.epic_id,a.session_id,a.resume_session_id,a.engine,a.stage,
+           p.name,p.path,CASE WHEN a.ticket_id IS NULL THEN 'epic' ELSE 'ticket' END,
+           coalesce(t.key,e.key),a.name,a.opened_at
+    FROM agents a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN epics e ON e.id=a.epic_id
+    JOIN projects p ON p.id=coalesce(t.project_id,e.project_id)
+    WHERE a.id=NEW.id
+    ON CONFLICT(session_id) DO UPDATE SET
+        agent_id=excluded.agent_id,
+        ticket_id=excluded.ticket_id,
+        epic_id=excluded.epic_id,
+        resume_session_id=excluded.resume_session_id,
+        engine=excluded.engine,
+        stage=excluded.stage,
+        project_name=excluded.project_name,
+        project_path=excluded.project_path,
+        owner_type=excluded.owner_type,
+        owner_key=excluded.owner_key,
+        name=excluded.name,
+        opened_at=excluded.opened_at;
+END;
+CREATE TRIGGER usage_resume AFTER UPDATE OF resume_session_id ON agents BEGIN
+    UPDATE usage_agents SET resume_session_id=NEW.resume_session_id WHERE agent_id=NEW.id;
+END;
+CREATE TRIGGER usage_ticket AFTER UPDATE OF key ON tickets BEGIN
+    UPDATE usage_agents SET owner_key=NEW.key WHERE ticket_id=NEW.id;
+    UPDATE usage_sessions SET owner_key=NEW.key
+    WHERE usage_agent_id IS NULL AND owner_key=OLD.key
+      AND project_path=(SELECT path FROM projects WHERE id=OLD.project_id);
+END;
+CREATE TRIGGER usage_epic AFTER UPDATE OF key ON epics BEGIN
+    UPDATE usage_agents SET owner_key=NEW.key WHERE epic_id=NEW.id;
+    UPDATE usage_sessions SET owner_key=NEW.key
+    WHERE usage_agent_id IS NULL AND owner_key=OLD.key
+      AND project_path=(SELECT path FROM projects WHERE id=OLD.project_id);
+END;
+CREATE TABLE usage_sessions (
+    id INTEGER PRIMARY KEY, engine TEXT NOT NULL, session_id TEXT NOT NULL,
+    usage_agent_id INTEGER REFERENCES usage_agents(id), project_name TEXT NOT NULL,
+    project_path TEXT NOT NULL, owner_key TEXT, stage TEXT,
+    attribution TEXT NOT NULL CHECK(attribution IN ('agent','name','none')),
+    status TEXT NOT NULL CHECK(status IN ('ok','partial','unreadable')),
+    next_session_id TEXT, file_size INTEGER, file_mtime INTEGER, reader_version INTEGER NOT NULL,
+    read_at TEXT NOT NULL, UNIQUE(engine,session_id)
+);
+CREATE TABLE usage_calls (
+    id INTEGER PRIMARY KEY, usage_session_id INTEGER NOT NULL REFERENCES usage_sessions(id),
+    engine TEXT NOT NULL, call_key TEXT NOT NULL, at TEXT NOT NULL, model TEXT,
+    input_new INTEGER, cache_write INTEGER, cache_read INTEGER, output INTEGER,
+    context INTEGER, subagent INTEGER NOT NULL, UNIQUE(engine,call_key)
+);
+CREATE INDEX usage_by_session ON usage_calls(usage_session_id);
+CREATE INDEX usage_by_time ON usage_calls(at);
+CREATE TABLE usage_quotas (
+    engine TEXT NOT NULL, window_minutes INTEGER NOT NULL, used_percent REAL NOT NULL,
+    resets_at INTEGER NOT NULL, sampled_at TEXT NOT NULL,
+    UNIQUE(engine,window_minutes,resets_at,used_percent)
+);
+");
+    }
+
+    #[test]
     fn migration_14_is_pinned() {
         assert_eq!(MIGRATIONS[13], MIGRATION_14);
         assert_eq!(MIGRATION_14, "\
@@ -2000,13 +2086,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 15;")
+            .execute_batch("PRAGMA user_version = 16;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 15, mais nova que a deste nick (14). \
+                "Erro: o banco {} está na versão 16, mais nova que a deste nick (15). \
                  Atualize o nick.",
                 path.display()
             )
@@ -6387,7 +6473,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 14);
+        assert_eq!(user_version(db.connection()), 15);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6412,7 +6498,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 14);
+        assert_eq!(user_version(conn), 15);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

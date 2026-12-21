@@ -9756,3 +9756,30 @@ Motor diretamente, como Desenvolvimento e Review.
 
 O GIF do README ainda mostra o menu antigo. Fica pendente a recaptura pelo
 analista com o nick real, conforme o NS-84.
+
+## Rust no projeto: consumo local por sessão e chamada (NS-90)
+
+A migração 15 mantém o retrato do agente mesmo depois de removê-lo. Os vínculos com os
+registros vivos viram NULL na exclusão. Uma migração que recriar agentes, tickets ou épicos
+também precisa recriar os triggers. Só a thread principal grava. A coleta em segundo plano
+é serial e agrupa pedidos pendentes. Tamanho, mtime e versão do leitor evitam reimportar
+arquivos inalterados. Uma releitura preserva chamadas antigas e os maiores valores conhecidos.
+
+O Claude repete o ID da mensagem inclusive entre arquivos. No Codex a chave combina a sessão
+e o acumulado. O primeiro `session_meta` identifica o subagente porque o arquivo também pode
+trazer metadados herdados. Subagentes contribuem para o consumo do agente, mas ficam fora
+do pico de contexto. A entrada nova inclui a escrita de cache no Claude. No Codex a escrita
+é informativa e a leitura de cache já vem na entrada. Os motores têm totais separados.
+
+ID e data são obrigatórios. Uma métrica ausente fica NULL e deixa parciais os cálculos
+que dependem dela. A escrita de cache do Codex é opcional. A aprovação usa a última
+transição para Concluído. Correções e novos Reviews seguem a cronologia do ticket mesmo
+quando os motores se alternam. A tecla `u` aparece como “uso” para a ajuda caber em 40 colunas.
+
+A coleta guarda o ID da próxima sessão do Claude. O arquivo de continuação pode aparecer
+depois da leitura da sessão anterior, inclusive sem a pasta de trabalho na primeira escrita.
+Os vínculos persistidos permitem remontar a cadeia sem reler os arquivos antigos.
+Quando uma sessão foi atribuída pelo nome, a troca de ID do ticket ou épico vale só no
+projeto correspondente. O nome original do arquivo pode ficar desatualizado e a releitura
+preserva o ID corrigido. Para cada percentual na mesma janela de cota, vale a observação
+mais recente. Uma sessão lida com sucesso e sem chamadas não torna o total parcial.

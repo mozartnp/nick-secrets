@@ -239,10 +239,19 @@ pub enum Dialog {
         choices: Vec<Option<Epic>>,
         index: usize,
     },
-    /// "Abrir agente": the type of the stage for the ticket or the epic (`holder`, NS-40) of the
-    /// project at `project`, among `types` (the menu of `choose_type` with the flags of the check;
-    /// of an epic, `StageType::epic_menu`), `index` selected.
+    /// All types available for the ticket or epic (`holder`). The selected role is at
+    /// `index` in `stages::roles(&types)`.
+    ChooseRole {
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        types: Vec<StageType>,
+        index: usize,
+    },
+    /// Types of one role for the ticket or epic (`holder`), with `types[index]` selected.
+    /// `back: Some(i)` restores role i on Esc. A lost conversation has no role menu (`None`).
     ChooseType {
+        back: Option<usize>,
         project: PathBuf,
         holder: Holder,
         precheck: Precheck,
@@ -409,6 +418,7 @@ impl Dialog {
             | Dialog::ConfirmHideEpic { .. }
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
+            | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
@@ -475,6 +485,7 @@ impl Dialog {
             | Dialog::ConfirmHideEpic { .. }
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
+            | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
@@ -520,6 +531,7 @@ impl Dialog {
             | Dialog::EditEpicId { .. }
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
+            | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
@@ -561,6 +573,7 @@ impl Dialog {
             | Dialog::EditEpicId { .. }
             | Dialog::ConfirmEditEpicId { .. }
             | Dialog::MoveTicket { .. }
+            | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
             | Dialog::ChooseSession { .. }
@@ -1382,13 +1395,21 @@ impl App {
                 choices,
                 index,
             }) => self.key_move_ticket(key, ticket, choices, index),
-            Some(Dialog::ChooseType {
+            Some(Dialog::ChooseRole {
                 project,
                 holder,
                 precheck,
                 types,
                 index,
-            }) => self.key_choose_type(key, project, holder, precheck, types, index),
+            }) => self.key_choose_role(key, project, holder, precheck, types, index),
+            Some(Dialog::ChooseType {
+                back,
+                project,
+                holder,
+                precheck,
+                types,
+                index,
+            }) => self.key_choose_type(key, project, holder, precheck, types, index, back),
             Some(Dialog::ChooseEngine {
                 engines,
                 suggestion,
@@ -3163,13 +3184,7 @@ impl App {
                     row.jail = Some(precheck.jail);
                 }
                 let types = types_of(holder.owner, &precheck);
-                self.dialog = Some(Dialog::ChooseType {
-                    project: project.to_path_buf(),
-                    holder: holder.clone(),
-                    types,
-                    precheck,
-                    index: 0,
-                });
+                self.open_type_menu(project.to_path_buf(), holder.clone(), precheck, types);
             }
             Err(message) => self.agent_failed(&message),
         }
@@ -3552,13 +3567,7 @@ impl App {
                     ));
                 } else {
                     self.status = None;
-                    self.dialog = Some(Dialog::ChooseType {
-                        project,
-                        holder,
-                        precheck,
-                        types,
-                        index: 0,
-                    });
+                    self.open_type_menu(project, holder, precheck, types);
                 }
             }
             _ => {
@@ -3606,7 +3615,118 @@ impl App {
         });
     }
 
-    fn key_choose_type(
+    fn open_engine_step(
+        &mut self,
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        kind: StageType,
+    ) -> Action {
+        // NS-70: the engine first (then the session, NS-62; `Sessão nova` is the form
+        // of before). Its warnings are read now: the ui reads no disk.
+        let codex_dir = project.join(".codex").is_dir();
+        // An error of the database stops here, on the bar (review of the NS-70,
+        // finding 6): read as "no agent", the warning would be lost without a word.
+        let sibling = match self.db.has_agent_of_stage(holder.owner, kind.stage().key()) {
+            Ok(sibling) => sibling,
+            Err(err) => {
+                self.status = Some(projects::db_error_message(&err));
+                return Action::None;
+            }
+        };
+        let suggestion = match kind {
+            StageType::Development => {
+                let assessment = if holder.provisional {
+                    Assessment::NoPlan
+                } else {
+                    docs::read_plan(&project, &holder.key)
+                        .map_or(Assessment::NoPlan, |plan| complexity::parse(&plan))
+                };
+                Some(complexity::suggest(assessment))
+            }
+            StageType::Review => {
+                match self
+                    .db
+                    .last_engine_of_stage(holder.owner, agents::Stage::Development.key())
+                {
+                    Ok(last) => Some(suggestion::for_review(
+                        last,
+                        self.engines.preferred(&self.deps),
+                    )),
+                    Err(err) => {
+                        self.status = Some(projects::db_error_message(&err));
+                        return Action::None;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let engines = self.engines.active(&self.deps);
+        let target = self
+            .engines
+            .target(suggestion.as_ref().map(|s| s.engine), &self.deps);
+        let selected = self.engines.preselect(target, &self.deps);
+        let index = engines
+            .iter()
+            .position(|&e| Some(e) == selected)
+            .unwrap_or(0);
+        self.dialog = Some(Dialog::ChooseEngine {
+            engines,
+            suggestion,
+            project,
+            holder,
+            precheck,
+            kind,
+            index,
+            codex_dir,
+            sibling,
+        });
+        Action::None
+    }
+
+    fn open_type_menu(
+        &mut self,
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        types: Vec<StageType>,
+    ) {
+        if stages::roles(&types).len() == 1 {
+            self.open_role(project, holder, precheck, types, None);
+        } else {
+            self.dialog = Some(Dialog::ChooseRole {
+                project,
+                holder,
+                precheck,
+                types,
+                index: 0,
+            });
+        }
+    }
+
+    fn open_role(
+        &mut self,
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        types: Vec<StageType>,
+        back: Option<usize>,
+    ) -> Action {
+        if let [kind] = types.as_slice() {
+            return self.open_engine_step(project, holder, precheck, *kind);
+        }
+        self.dialog = Some(Dialog::ChooseType {
+            project,
+            holder,
+            precheck,
+            types,
+            index: 0,
+            back,
+        });
+        Action::None
+    }
+
+    fn key_choose_role(
         &mut self,
         key: KeyEvent,
         project: PathBuf,
@@ -3615,71 +3735,64 @@ impl App {
         types: Vec<StageType>,
         mut index: usize,
     ) -> Action {
+        let roles = stages::roles(&types);
         match key.code {
             KeyCode::Esc => return Action::None,
             KeyCode::Enter => {
-                if let Some(kind) = types.get(index).copied() {
-                    // NS-70: the engine first (then the session, NS-62; `Sessão nova` is the form
-                    // of before). Its warnings are read now: the ui reads no disk.
-                    let codex_dir = project.join(".codex").is_dir();
-                    // An error of the database stops here, on the bar (review of the NS-70,
-                    // finding 6): read as "no agent", the warning would be lost without a word.
-                    let sibling = match self.db.has_agent_of_stage(holder.owner, kind.stage().key())
-                    {
-                        Ok(sibling) => sibling,
-                        Err(err) => {
-                            self.status = Some(projects::db_error_message(&err));
-                            return Action::None;
-                        }
-                    };
-                    let suggestion = match kind {
-                        StageType::Development => {
-                            let assessment = if holder.provisional {
-                                Assessment::NoPlan
-                            } else {
-                                docs::read_plan(&project, &holder.key)
-                                    .map_or(Assessment::NoPlan, |plan| complexity::parse(&plan))
-                            };
-                            Some(complexity::suggest(assessment))
-                        }
-                        StageType::Review => {
-                            match self.db.last_engine_of_stage(
-                                holder.owner,
-                                agents::Stage::Development.key(),
-                            ) {
-                                Ok(last) => Some(suggestion::for_review(
-                                    last,
-                                    self.engines.preferred(&self.deps),
-                                )),
-                                Err(err) => {
-                                    self.status = Some(projects::db_error_message(&err));
-                                    return Action::None;
-                                }
-                            }
-                        }
-                        _ => None,
-                    };
-                    let engines = self.engines.active(&self.deps);
-                    let target = self
-                        .engines
-                        .target(suggestion.as_ref().map(|s| s.engine), &self.deps);
-                    let selected = self.engines.preselect(target, &self.deps);
-                    let index = engines
-                        .iter()
-                        .position(|&e| Some(e) == selected)
-                        .unwrap_or(0);
-                    self.dialog = Some(Dialog::ChooseEngine {
-                        engines,
-                        suggestion,
+                if let Some(&role) = roles.get(index) {
+                    return self.open_role(
                         project,
                         holder,
                         precheck,
-                        kind,
+                        stages::types_of_role(&types, role),
+                        Some(index),
+                    );
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => index = index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                index = (index + 1).min(roles.len().saturating_sub(1))
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::ChooseRole {
+            project,
+            holder,
+            precheck,
+            types,
+            index,
+        });
+        Action::None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn key_choose_type(
+        &mut self,
+        key: KeyEvent,
+        project: PathBuf,
+        holder: Holder,
+        precheck: Precheck,
+        types: Vec<StageType>,
+        mut index: usize,
+        back: Option<usize>,
+    ) -> Action {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(index) = back {
+                    let types = types_of(holder.owner, &precheck);
+                    self.dialog = Some(Dialog::ChooseRole {
+                        project,
+                        holder,
+                        precheck,
+                        types,
                         index,
-                        codex_dir,
-                        sibling,
                     });
-                    return Action::None;
+                }
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                if let Some(kind) = types.get(index).copied() {
+                    return self.open_engine_step(project, holder, precheck, kind);
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => index = index.saturating_sub(1),
@@ -3689,6 +3802,7 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::ChooseType {
+            back,
             project,
             holder,
             precheck,
@@ -7097,11 +7211,7 @@ pub(crate) mod tests {
                 write_complexity_plan(&project, score);
             }
             f.g(&mut FakeLauncher::new(false));
-            let (types, _) = f.menu();
-            for _ in 0..types.iter().position(|&t| t == kind).unwrap() {
-                f.key(KeyCode::Down);
-            }
-            f.key(KeyCode::Enter);
+            f.choose_type_for_agent(kind);
             let Some(Dialog::ChooseEngine {
                 suggestion,
                 index: selected,
@@ -7418,7 +7528,8 @@ pub(crate) mod tests {
         /// The types of the menu and the selected one.
         fn menu(&self) -> (Vec<StageType>, usize) {
             match &self.app.dialog {
-                Some(Dialog::ChooseType { types, index, .. }) => (types.clone(), *index),
+                Some(Dialog::ChooseRole { types, index, .. })
+                | Some(Dialog::ChooseType { types, index, .. }) => (types.clone(), *index),
                 other => panic!("not in the menu: {other:?}"),
             }
         }
@@ -7485,6 +7596,16 @@ pub(crate) mod tests {
         }
 
         fn choose_type_for_agent(&mut self, kind: StageType) {
+            if matches!(self.app.dialog, Some(Dialog::ChooseRole { .. })) {
+                let roles = stages::roles(&self.menu().0);
+                for _ in 0..roles.iter().position(|&role| role == kind.stage()).unwrap() {
+                    self.key(KeyCode::Down);
+                }
+                assert_eq!(self.key(KeyCode::Enter), Action::None);
+            }
+            if !matches!(self.app.dialog, Some(Dialog::ChooseType { .. })) {
+                return;
+            }
             let (types, _) = self.menu();
             let at = types.iter().position(|t| *t == kind).expect("in the menu");
             for _ in 0..at {
@@ -7636,26 +7757,106 @@ pub(crate) mod tests {
                 warning: None,
             });
             f.g(&mut launcher);
+            assert!(matches!(f.app.dialog, Some(Dialog::ChooseRole { .. })));
+            assert_eq!(stages::roles(&f.menu().0), Stage::ALL);
             assert!(!f.menu().0.contains(&StageType::PoEpicPlan));
             assert_eq!(f.menu().0, StageType::menu(jira, sentry), "{jira} {sentry}");
         }
         let (mut f, _) = with_agents();
-        f.g(&mut FakeLauncher::new(false));
-        for (code, expected) in [
-            (KeyCode::Down, 1),
-            (KeyCode::Char('j'), 2),
-            (KeyCode::Down, 3),
-            (KeyCode::Down, 4),
-            (KeyCode::Down, 4),
-            (KeyCode::Up, 3),
-            (KeyCode::Char('k'), 2),
-            (KeyCode::Up, 1),
-            (KeyCode::Up, 0),
-            (KeyCode::Up, 0),
+        let mut launcher = FakeLauncher::new(false);
+        launcher.check = Ok(some_precheck());
+        f.g(&mut launcher);
+        let check_arrows = |f: &mut Fixture| {
+            for (code, expected) in [
+                (KeyCode::Down, 1),
+                (KeyCode::Char('j'), 2),
+                (KeyCode::Down, 3),
+                (KeyCode::Down, 3),
+                (KeyCode::Char('k'), 2),
+                (KeyCode::Up, 1),
+                (KeyCode::Up, 0),
+                (KeyCode::Up, 0),
+            ] {
+                f.key(code);
+                assert_eq!(f.menu().1, expected, "{code:?}");
+            }
+        };
+        check_arrows(&mut f);
+        f.key(KeyCode::Enter);
+        assert!(matches!(f.app.dialog, Some(Dialog::ChooseType { .. })));
+        assert_eq!(
+            f.menu().0,
+            stages::types_of_role(&StageType::menu(true, true), Stage::Po)
+        );
+        check_arrows(&mut f);
+    }
+
+    #[test]
+    fn single_type_roles_open_the_same_engine_step_directly() {
+        for kind in [
+            StageType::TechLeader,
+            StageType::Development,
+            StageType::Review,
         ] {
-            f.key(code);
-            assert_eq!(f.menu().1, expected, "{code:?}");
+            let (mut f, _) = with_agents();
+            f.g(&mut FakeLauncher::new(false));
+            for _ in 0..Stage::ALL
+                .iter()
+                .position(|&role| role == kind.stage())
+                .unwrap()
+            {
+                f.key(KeyCode::Down);
+            }
+            assert_eq!(f.key(KeyCode::Enter), Action::None);
+            let step = f.engine_step();
+            assert_eq!(step.0, kind);
+            let Some(Dialog::ChooseEngine {
+                project,
+                holder,
+                precheck,
+                suggestion,
+                ..
+            }) = f.app.dialog.take()
+            else {
+                unreachable!()
+            };
+            f.app.open_engine_step(project, holder, precheck, kind);
+            assert_eq!(f.engine_step(), step);
+            let Some(Dialog::ChooseEngine {
+                suggestion: expected,
+                ..
+            }) = f.app.dialog
+            else {
+                unreachable!()
+            };
+            assert_eq!(suggestion, expected);
         }
+    }
+
+    #[test]
+    fn escape_restores_the_selected_role_without_another_check() {
+        let (mut f, _) = with_agents();
+        let mut launcher = FakeLauncher::new(false);
+        launcher.check.as_mut().unwrap().jira = true;
+        f.g(&mut launcher);
+        let all = f.menu().0;
+        for (index, role) in [Stage::Po, Stage::TechLeader].into_iter().enumerate() {
+            if index == 1 {
+                f.key(KeyCode::Down);
+            }
+            f.key(KeyCode::Enter);
+            assert!(
+                matches!(f.app.dialog, Some(Dialog::ChooseType { back: Some(i), .. }) if i == index)
+            );
+            assert_eq!(f.menu(), (stages::types_of_role(&all, role), 0));
+            assert_eq!(f.key(KeyCode::Esc), Action::None);
+            assert!(matches!(f.app.dialog, Some(Dialog::ChooseRole { .. })));
+            assert_eq!(f.menu(), (all.clone(), index));
+        }
+        assert_eq!(launcher.checks.len(), 1);
+        assert_eq!(f.key(KeyCode::Esc), Action::None);
+        assert!(f.app.dialog.is_none());
+        assert!(f.app.agents().is_empty());
     }
 
     #[test]
@@ -8884,14 +9085,14 @@ pub(crate) mod tests {
         let (mut f, _) = running();
         f.shortcut();
         f.g(&mut FakeLauncher::new(false));
-        assert!(matches!(f.app.dialog, Some(Dialog::ChooseType { .. })));
+        assert!(matches!(f.app.dialog, Some(Dialog::ChooseRole { .. })));
         assert_eq!(f.shortcut(), Action::None);
         assert_eq!(
             f.app.focus,
             Focus::List,
             "a pending question stays in front"
         );
-        assert!(matches!(f.app.dialog, Some(Dialog::ChooseType { .. })));
+        assert!(matches!(f.app.dialog, Some(Dialog::ChooseRole { .. })));
     }
 
     #[test]
@@ -11583,11 +11784,21 @@ pub(crate) mod tests {
             });
             f.r(&mut launcher);
             f.ch('n');
+            if expected.len() == 1 {
+                assert_eq!(f.engine_step().0, expected[0]);
+                continue;
+            }
+            assert!(matches!(
+                f.app.dialog,
+                Some(Dialog::ChooseType { back: None, .. })
+            ));
             assert_eq!(
                 f.menu().0,
                 expected,
                 "stage {downs}, jira {jira}, sentry {sentry}"
             );
+            assert_eq!(f.key(KeyCode::Esc), Action::None);
+            assert!(f.app.dialog.is_none());
         }
     }
 
@@ -12314,6 +12525,8 @@ pub(crate) mod tests {
             f.app.select(NodeId::Epic(epic.id));
             f.g(&mut launcher);
             let (types, _) = f.menu();
+            assert!(matches!(f.app.dialog, Some(Dialog::ChooseRole { .. })));
+            assert_eq!(stages::roles(&types), [Stage::Po, Stage::TechLeader]);
             assert_eq!(types, StageType::epic_menu(jira, sentry));
             assert_eq!(types.len(), count);
             assert!(
@@ -12565,7 +12778,7 @@ pub(crate) mod tests {
                 other => panic!("no CheckAgent: {other:?}"),
             }
             assert_eq!(launcher.checks.len(), 1, "epic: {epic}");
-            assert!(matches!(f.app.dialog, Some(Dialog::ChooseType { .. })));
+            assert!(matches!(f.app.dialog, Some(Dialog::ChooseRole { .. })));
             f.choose_type_for_agent(StageType::TechLeader);
             for code in [KeyCode::Down, KeyCode::Up] {
                 f.key(code);
@@ -12914,7 +13127,15 @@ pub(crate) mod tests {
                 choices: vec![None, Some(epic)],
                 index: 0,
             },
+            Dialog::ChooseRole {
+                project: path.clone(),
+                holder: holder.clone(),
+                precheck: precheck.clone(),
+                types: StageType::menu(false, false),
+                index: 0,
+            },
             Dialog::ChooseType {
+                back: None,
                 project: path.clone(),
                 holder: holder.clone(),
                 precheck: precheck.clone(),
@@ -13068,13 +13289,12 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Every variant is in the list (the 33 of the enum, NS-70: the step Motor; 32 since the
-        // NS-82, the config form; 31 since the NS-68, 29 since the NS-62), each once.
+        // Each of the 34 variants appears once, including ChooseRole since NS-88.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 33);
-        assert_eq!(dialogs.len(), 33);
+        assert_eq!(names.len(), 34);
+        assert_eq!(dialogs.len(), 34);
     }
 
     /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
@@ -13094,13 +13314,12 @@ pub(crate) mod tests {
                 "ConfirmDeleteAgentAgain"
             ]
         );
-        // Every variant is in the list (the 33 of the enum, NS-70: the step Motor; 32 since the
-        // NS-82, the config form; 31 since the NS-68, 29 since the NS-62), each once.
+        // Each of the 34 variants appears once, including ChooseRole since NS-88.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 33);
-        assert_eq!(dialogs.len(), 33);
+        assert_eq!(names.len(), 34);
+        assert_eq!(dialogs.len(), 34);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -15003,7 +15222,7 @@ pub(crate) mod tests {
         let mut launcher = FakeLauncher::new(false);
         f.g(&mut launcher);
         f.key(KeyCode::Down);
-        let kind = f.menu().0[1];
+        let kind = StageType::TechLeader;
         assert_eq!(f.key(KeyCode::Enter), Action::None);
         // NS-70: the step Motor between them, Enter on Claude.
         assert_eq!(f.engine_step().0, kind);
@@ -15794,7 +16013,15 @@ pub(crate) mod tests {
                 choices: vec![None, Some(epic.clone())],
                 index: 0,
             },
+            Dialog::ChooseRole {
+                project: p.to_path_buf(),
+                holder: holder.clone(),
+                precheck: some_precheck(),
+                types: StageType::menu(true, true),
+                index: 0,
+            },
             Dialog::ChooseType {
+                back: None,
                 project: p.to_path_buf(),
                 holder: holder.clone(),
                 precheck: some_precheck(),
@@ -16355,15 +16582,7 @@ pub(crate) mod tests {
             .connection()
             .execute_batch("ALTER TABLE agents RENAME TO agents_gone")
             .unwrap();
-        let (types, _) = f.menu();
-        let at = types
-            .iter()
-            .position(|t| *t == StageType::TechLeader)
-            .unwrap();
-        for _ in 0..at {
-            f.key(KeyCode::Down);
-        }
-        f.key(KeyCode::Enter);
+        f.choose_type_for_agent(StageType::TechLeader);
         assert!(f.app.dialog.is_none(), "{:?}", f.app.dialog);
         assert!(
             f.status()

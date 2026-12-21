@@ -148,6 +148,31 @@ const PLAN: Field = Field {
     input: Input::Line,
 };
 
+/// Roles with at least one available type, in `Stage::ALL` order.
+pub fn roles(types: &[StageType]) -> Vec<Stage> {
+    Stage::ALL
+        .into_iter()
+        .filter(|&role| types.iter().any(|kind| kind.stage() == role))
+        .collect()
+}
+
+/// Available types of one role, preserving the menu order.
+pub fn types_of_role(types: &[StageType], role: Stage) -> Vec<StageType> {
+    types
+        .iter()
+        .copied()
+        .filter(|kind| kind.stage() == role)
+        .collect()
+}
+
+/// The menu spells out Desenvolvimento. `Stage::label()` keeps Dev for agent names and the tree.
+pub fn role_label(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Development => "Desenvolvimento",
+        other => other.label(),
+    }
+}
+
 impl StageType {
     /// Every type, in the order of the menu with Jira and Sentry on.
     pub const ALL: [StageType; 9] = [
@@ -190,6 +215,12 @@ impl StageType {
             StageType::Development => "Desenvolvimento",
             StageType::Review => "Review",
         }
+    }
+
+    /// The type under its role, without the prefix separated by ` - ` in `label()`.
+    pub fn short_label(self) -> &'static str {
+        let label = self.label();
+        label.split_once(" - ").map_or(label, |(_, short)| short)
     }
 
     /// The stage of the database (`agents.stage`) and of the agent name.
@@ -369,6 +400,68 @@ pub fn render_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roles_and_types_follow_availability() {
+        use StageType::*;
+        for jira in [false, true] {
+            for sentry in [false, true] {
+                let menu = StageType::menu(jira, sentry);
+                assert_eq!(roles(&menu), Stage::ALL);
+                assert_eq!(
+                    roles(&StageType::epic_menu(jira, sentry)),
+                    [Stage::Po, Stage::TechLeader]
+                );
+                for kind in [Development, Review] {
+                    assert_eq!(types_of_role(&menu, kind.stage()), [kind]);
+                }
+                assert_eq!(
+                    types_of_role(&menu, Stage::TechLeader),
+                    if jira {
+                        vec![TechLeader, TechLeaderJira]
+                    } else {
+                        vec![TechLeader]
+                    }
+                );
+            }
+        }
+        assert_eq!(roles(&[Development]), [Stage::Development]);
+        assert!(roles(&[]).is_empty());
+        assert_eq!(
+            types_of_role(&StageType::menu(true, true), Stage::Po),
+            [Po, PoDiscussion, PoJira, PoSentry]
+        );
+        assert_eq!(
+            types_of_role(&StageType::epic_menu(true, true), Stage::Po),
+            [Po, PoDiscussion, PoJira, PoSentry, PoEpicPlan]
+        );
+    }
+
+    #[test]
+    fn role_and_type_labels() {
+        assert_eq!(
+            Stage::ALL.map(role_label),
+            ["PO", "Tech Leader", "Desenvolvimento", "Review"]
+        );
+        let labels = StageType::ALL.map(StageType::short_label);
+        assert_eq!(
+            labels,
+            [
+                "Criar ticket",
+                "Conversar para definir ticket",
+                "Criar ticket a partir do Jira",
+                "Criar ticket a partir do Sentry",
+                "Criar ou revisar plano do épico",
+                "Criar plano",
+                "Criar plano a partir do Jira",
+                "Desenvolvimento",
+                "Review"
+            ]
+        );
+        for label in labels {
+            assert!(!label.starts_with("PO - ") && !label.starts_with("Tech Leader - "));
+        }
+    }
 
     #[test]
     fn the_menu_follows_the_flags_in_the_order_of_choose_type() {

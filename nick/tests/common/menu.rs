@@ -9,30 +9,64 @@ pub fn open_menu(nick: &mut Nick) -> bool {
     nick.send("g");
     nick.wait_until("the menu or the alert", || {
         let screen = nick.screen();
-        screen.contains("Qual tipo de conversa") || screen.contains("Agente não aberto")
+        screen.contains("Qual papel você quer acionar?") || screen.contains("Agente não aberto")
     });
-    nick.screen().contains("Qual tipo de conversa")
+    nick.screen().contains("Qual papel você quer acionar?")
 }
 
 /// Every label of the menu of the types, the longest first (one is the start of another).
-pub const TYPE_LABELS: [&str; 9] = [
-    "Tech Leader - Criar plano a partir do Jira",
-    "PO - Criar ou revisar plano do épico",
-    "PO - Criar ticket a partir do Sentry",
-    "PO - Conversar para definir ticket",
-    "PO - Criar ticket a partir do Jira",
-    "Tech Leader - Criar plano",
-    "PO - Criar ticket",
-    "Desenvolvimento",
-    "Review",
+pub const TYPE_LABELS: [(&str, &str, Option<&str>); 9] = [
+    (
+        "Tech Leader - Criar plano a partir do Jira",
+        "Tech Leader",
+        Some("Criar plano a partir do Jira"),
+    ),
+    (
+        "PO - Criar ou revisar plano do épico",
+        "PO",
+        Some("Criar ou revisar plano do épico"),
+    ),
+    (
+        "PO - Criar ticket a partir do Sentry",
+        "PO",
+        Some("Criar ticket a partir do Sentry"),
+    ),
+    (
+        "PO - Conversar para definir ticket",
+        "PO",
+        Some("Conversar para definir ticket"),
+    ),
+    (
+        "PO - Criar ticket a partir do Jira",
+        "PO",
+        Some("Criar ticket a partir do Jira"),
+    ),
+    (
+        "Tech Leader - Criar plano",
+        "Tech Leader",
+        Some("Criar plano"),
+    ),
+    ("PO - Criar ticket", "PO", Some("Criar ticket")),
+    ("Desenvolvimento", "Desenvolvimento", None),
+    ("Review", "Review", None),
 ];
 
-/// The type selected on the menu.
-pub fn selected_type(nick: &Nick) -> Option<&'static str> {
-    let screen = nick.screen();
-    TYPE_LABELS
-        .into_iter()
-        .find(|label| screen.contains(&format!("> {label}")))
+fn select_line(nick: &mut Nick, target: &str, labels: &[&str]) {
+    let selected = |screen: String| {
+        labels
+            .iter()
+            .copied()
+            .find(|label| screen.contains(&format!("> {label}")))
+    };
+    nick.wait_until("a selected line", || selected(nick.screen()).is_some());
+    while selected(nick.screen()) != Some(target) {
+        let before = selected(nick.screen());
+        nick.send(DOWN);
+        nick.wait_until("the selection to move", || {
+            selected(nick.screen()).is_some_and(|line| Some(line) != before)
+        });
+    }
+    nick.send(ENTER);
 }
 
 /// The line of the choice of the session (NS-62) that opens the field of a session to link.
@@ -50,15 +84,28 @@ pub fn choose_engine(nick: &mut Nick, label: &str) {
 
 /// Confirm the type without assuming which engine is selected next.
 pub fn select_type(nick: &mut Nick, label: &str) {
-    nick.wait_until("a type selected", || selected_type(nick).is_some());
-    while selected_type(nick) != Some(label) {
-        let before = selected_type(nick);
-        nick.send(DOWN);
-        nick.wait_until(&format!("the selection to leave {before:?}"), || {
-            selected_type(nick) != before
-        });
+    let &(_, role, short) = TYPE_LABELS
+        .iter()
+        .find(|(full, ..)| *full == label)
+        .expect("known agent type");
+    select_line(
+        nick,
+        role,
+        &["PO", "Tech Leader", "Desenvolvimento", "Review"],
+    );
+    nick.wait_until("types or engine", || {
+        let screen = nick.screen();
+        screen.contains("Qual tipo de conversa")
+            || screen.contains("Qual motor vai rodar o agente?")
+    });
+    if nick.screen().contains("Qual tipo de conversa") {
+        let labels: Vec<_> = TYPE_LABELS
+            .iter()
+            .filter(|(_, r, _)| *r == role)
+            .filter_map(|(_, _, short)| *short)
+            .collect();
+        select_line(nick, short.expect("type of the role"), &labels);
     }
-    nick.send(ENTER);
 }
 
 /// `choose_engine` and Enter on `Claude` (NS-70: one Enter more than before): the choice of the

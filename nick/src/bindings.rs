@@ -225,6 +225,7 @@ impl KeyMatch {
 /// by its state stay in the handler (NS-59, D5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    Usage,
     /// The reserved shortcut: the focus between the list and the terminal (NS-34).
     ToggleFocus,
     /// `q` and Ctrl+C: quit, asking first with agents running.
@@ -278,6 +279,7 @@ pub enum Command {
 impl Command {
     /// Every variant (a test proves the list is whole).
     pub const ALL: &[Command] = &[
+        Command::Usage,
         Command::ToggleFocus,
         Command::Quit,
         Command::DropSuspend,
@@ -688,6 +690,8 @@ pub const BINDINGS: &[Binding] = &[
             Command::CloseSettings,
         )],
     ),
+    shown(&BRANCH_PLACES, "u", "uso", letter!('u', Command::Usage)),
+    shown(&AGENT_PLACES, "u", "uso", letter!('u', Command::Usage)),
     // The filters of the tree (`v` as the view of before, which worked without agents too),
     // then `q`.
     Binding {
@@ -917,11 +921,12 @@ mod tests {
             Command::ToggleCodex => 39,
             Command::NextPreferredEngine => 40,
             Command::AutomaticEngines => 41,
+            Command::Usage => 42,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 42;
+    const COMMANDS: usize = 43;
 
     #[test]
     fn all_has_every_command_once() {
@@ -1108,6 +1113,12 @@ mod tests {
         ];
         for (place, letters) in nodes {
             for c in 'a'..='z' {
+                if c == 'u' && *place != Place::Module {
+                    for m in [NONE, CTRL, ALT, SHIFT] {
+                        assert_eq!(at(*place, key(ch(c), m)), Some(C::Usage));
+                    }
+                    continue;
+                }
                 let expected = letters
                     .iter()
                     .find(|(letter, _)| *letter == c)
@@ -1211,7 +1222,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "↑/↓", "Enter", "←", "x", "l", "Delete", "atalho", "f", "d", "v", "q"
+                "↑/↓", "Enter", "←", "x", "l", "Delete", "atalho", "u", "f", "d", "v", "q"
             ]
         );
     }

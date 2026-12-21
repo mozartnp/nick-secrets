@@ -51,6 +51,8 @@ const INPUT_POLL: Duration = Duration::from_millis(100);
 
 /// What reaches the main loop.
 enum LoopEvent {
+    Usage(Box<nick::usage::Import>),
+    UsageDone(bool),
     Input(Event),
     Agent(AgentEvent),
     /// SIGTERM or SIGHUP (closing the window).
@@ -284,6 +286,22 @@ impl Shell {
         let mut dirty = true;
         let mut last_draw = Instant::now() - FRAME;
         loop {
+            if let Some(job) = self.app.start_usage(Instant::now()) {
+                let tx = self.tx.clone();
+                let host = self.host.clone();
+                if thread::Builder::new()
+                    .name("usage".into())
+                    .spawn(move || {
+                        let ok = job.run(&host, |item| {
+                            let _ = tx.send(LoopEvent::Usage(Box::new(item)));
+                        });
+                        let _ = tx.send(LoopEvent::UsageDone(ok));
+                    })
+                    .is_err()
+                {
+                    self.app.finish_usage(false);
+                }
+            }
             // The cat Nick (NS-51) and the marquee of the selected node (NS-55) only redraw:
             // no PTY changes size, no mode of the outer terminal changes, so no
             // `after_change`. The marquee follows the selection here, before any draw: a key
@@ -324,6 +342,11 @@ impl Shell {
                 thread::park();
             }
             match event {
+                LoopEvent::Usage(item) => self.app.save_usage(&item),
+                LoopEvent::UsageDone(ok) => {
+                    self.app.finish_usage(ok);
+                    dirty = true;
+                }
                 // An event of a session already ended (NS-57, D8: maybe one with the id of an
                 // agent resumed since then) changes nothing.
                 LoopEvent::Agent(event)

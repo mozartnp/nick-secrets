@@ -1,7 +1,7 @@
 //! Read-only access to the local Codex thread index.
 
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -99,6 +99,28 @@ pub fn thread(index: &Path, id: &str) -> Result<Option<Thread>, String> {
             index.display()
         )
     })
+}
+
+pub(crate) struct Source {
+    pub id: String,
+    pub title: String,
+    pub path: PathBuf,
+}
+pub(crate) fn sources(index: &Path, cwd: &Path) -> rusqlite::Result<Vec<Source>> {
+    if matches!(index.try_exists(), Ok(false)) {
+        return Ok(Vec::new());
+    }
+    let db = connect(index)?;
+    let mut q = db.prepare("SELECT id,title,rollout_path FROM threads WHERE cwd=?")?;
+    let cwd = ToSqlOutput::Borrowed(ValueRef::Text(cwd.as_os_str().as_bytes()));
+    q.query_map([cwd], |r| {
+        Ok(Source {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            path: PathBuf::from(OsString::from_vec(r.get_ref(2)?.as_bytes()?.to_vec())),
+        })
+    })?
+    .collect()
 }
 
 #[cfg(test)]

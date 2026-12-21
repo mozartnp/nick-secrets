@@ -107,7 +107,7 @@ fn captured(scenario: &str, kind: StageType) -> Vec<u8> {
 /// captured from the old bash library, bin/tests/fixtures/argv/aviso_permissao.txt, NS-79: never
 /// the Rust checked against itself) and `<prompt>` (the log, without its final line breaks, as the
 /// `$(cat)` of the launcher).
-fn expected_argv(kind: StageType, log: &Path) -> String {
+fn expected_argv(kind: StageType, log: &Path, project: &Path) -> String {
     let file = if kind == StageType::Development {
         "bin/tests/fixtures/argv/claude_development.txt"
     } else {
@@ -116,6 +116,11 @@ fn expected_argv(kind: StageType, log: &Path) -> String {
     let skeleton = fs::read_to_string(repo(file)).unwrap();
     assert!(skeleton.contains("<prompt>"), "{file}: {skeleton:?}");
     let rules = fs::read_to_string(repo("nick/src/claude/permissions.json")).unwrap();
+    let mut settings: serde_json::Value = serde_json::from_str(&rules).unwrap();
+    let file = project.join(format!(".nick/uso/{SESSION_ID}.json"));
+    let path = file.display();
+    settings["statusLine"] = serde_json::json!({"type":"command","command":format!("cat > '{path}.tmp' && mv '{path}.tmp' '{path}'")});
+    let rules = settings.to_string();
     let notice = fs::read_to_string(repo("bin/tests/fixtures/argv/aviso_permissao.txt")).unwrap();
     assert!(notice.starts_with("Regras de permissão"), "{notice:?}");
     let prompt = fs::read_to_string(log).unwrap();
@@ -256,7 +261,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         );
         assert_eq!(
             without_session(&agent),
-            expected_argv(kind, &rendered.log),
+            expected_argv(kind, &rendered.log, &project),
             "{}: the argv of claude is the one of before, but for --session-id/--name",
             kind.key()
         );

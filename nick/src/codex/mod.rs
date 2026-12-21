@@ -15,6 +15,8 @@
 
 pub mod index;
 
+pub mod usage;
+
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};

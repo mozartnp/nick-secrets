@@ -13,6 +13,8 @@
 //! passes them inline, as `claude --settings "<content>"` (ABOUT.md, "Regras de deny/ask do Claude
 //! Code").
 
+pub mod usage;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -98,8 +100,21 @@ pub const NAME_FLAG: &str = "--name";
 /// `--session-id <id> --name <name> <prompt>` in a launch, `--resume <id> --name <name>` in a
 /// resume. The only place of the crate with the flags of claude (a structural test,
 /// tests/agent.rs).
-pub fn args(stage: Stage, notice: &OsStr, session: Session, name: &str) -> Vec<OsString> {
+pub fn args(
+    stage: Stage,
+    notice: &OsStr,
+    session: Session,
+    name: &str,
+    quota: Option<&Path>,
+) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec!["--settings".into(), settings_arg().into()];
+    if let Some(path) = quota.and_then(Path::to_str) {
+        let path = path.replace('\'', "'\"'\"'");
+        let mut settings: serde_json::Value =
+            serde_json::from_str(settings_arg()).expect("embedded settings");
+        settings["statusLine"] = serde_json::json!({"type":"command","command":format!("cat > '{path}.tmp' && mv '{path}.tmp' '{path}'")});
+        argv[1] = settings.to_string().into();
+    }
     if stage == Stage::Development {
         argv.extend(["--permission-mode".into(), "auto".into()]);
     }
@@ -402,7 +417,13 @@ mod tests {
                 prompt: "<prompt>".into(),
             };
             assert_eq!(
-                args(stage, OsStr::new("<aviso>"), session, "p · Dev · NS-1"),
+                args(
+                    stage,
+                    OsStr::new("<aviso>"),
+                    session,
+                    "p · Dev · NS-1",
+                    None
+                ),
                 expected,
                 "{stage:?}"
             );
@@ -416,7 +437,13 @@ mod tests {
         use crate::agents::Stage;
         use std::os::unix::ffi::OsStrExt;
         let notice = OsStr::from_bytes(b"linha 1\n\nlinha \xff 2");
-        let argv = args(Stage::Review, notice, Session::Resume { id: "s-1" }, "n");
+        let argv = args(
+            Stage::Review,
+            notice,
+            Session::Resume { id: "s-1" },
+            "n",
+            None,
+        );
         let expected: Vec<std::ffi::OsString> = vec![
             "--settings".into(),
             settings_arg().into(),
@@ -429,7 +456,13 @@ mod tests {
         ];
         assert_eq!(argv, expected);
         assert_eq!(
-            args(Stage::Po, OsStr::new(""), Session::Resume { id: "s" }, "n")[3],
+            args(
+                Stage::Po,
+                OsStr::new(""),
+                Session::Resume { id: "s" },
+                "n",
+                None
+            )[3],
             "",
             "an empty notice is still one argument"
         );

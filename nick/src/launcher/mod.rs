@@ -328,7 +328,7 @@ pub fn project_config(project: &Path) -> Result<ProjectConfig, String> {
 /// The folder of claude: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` (an empty value counts as missing;
 /// an empty HOME gives `/.claude`, as in bash). Without both, the old script stopped on its
 /// `set -u`; here, an error.
-fn claude_config_dir(host: &Host) -> Result<OsString, String> {
+pub(crate) fn claude_config_dir(host: &Host) -> Result<OsString, String> {
     if let Some(dir) = host
         .claude_config_dir
         .as_ref()
@@ -350,7 +350,7 @@ fn claude_config_dir(host: &Host) -> Result<OsString, String> {
     }
 }
 
-fn codex_index(host: &Host) -> Result<PathBuf, String> {
+pub(crate) fn codex_index(host: &Host) -> Result<PathBuf, String> {
     let home = host.home.as_deref();
     let fallback = || codex::home_dir(None, home);
     let primary = codex::home_dir(host.codex_home.as_deref(), home)
@@ -876,7 +876,13 @@ pub fn prepare(
         notice.extend_from_slice(b"\n\n");
         notice.extend_from_slice(&id_notice);
     }
-    let claude_args = claude::args(stage, OsStr::from_bytes(&notice), session, name);
+    let claude_args = claude::args(
+        stage,
+        OsStr::from_bytes(&notice),
+        session,
+        name,
+        Some(&docs::quota_path(&dir, session_id)),
+    );
     let command = if jail_on {
         let mut args = jail::options(
             values.get("JAIL_CLIPBOARD"),
@@ -2026,7 +2032,13 @@ mod tests {
 
     /// The argv the old script ran, from the literal skeletons of bin/tests/fixtures/argv/: with
     /// the jail on, `ai-jail <options of the case "tudo ligado"> -- claude ...`; off, `claude ...`.
-    fn expected_argv(jail: bool, development: bool, notice: &str, tail: &[&str]) -> Vec<OsString> {
+    fn expected_argv(
+        proj: &Path,
+        jail: bool,
+        development: bool,
+        notice: &str,
+        tail: &[&str],
+    ) -> Vec<OsString> {
         let mut argv: Vec<OsString> = Vec::new();
         if jail {
             argv.push("ai-jail".into());
@@ -2048,10 +2060,16 @@ mod tests {
         };
         for line in fixture(skeleton).lines() {
             match line {
-                "<regras>" => argv.push(
-                    cat(&fs::read_to_string(repo("nick/src/claude/permissions.json")).unwrap())
-                        .into(),
-                ),
+                "<regras>" => {
+                    let mut settings: serde_json::Value = serde_json::from_str(
+                        &fs::read_to_string(repo("nick/src/claude/permissions.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let path = proj.join(".nick/uso").join(format!("{SESSION}.json"));
+                    let path = path.display();
+                    settings["statusLine"] = serde_json::json!({"type":"command","command":format!("cat > '{path}.tmp' && mv '{path}.tmp' '{path}'")});
+                    argv.push(settings.to_string().into());
+                }
                 "<aviso>" => argv.push(notice.into()),
                 "<prompt>" => argv.extend(tail.iter().map(OsString::from)),
                 _ => argv.push(line.into()),
@@ -2303,6 +2321,7 @@ mod tests {
         assert_eq!(
             command.argv(),
             expected_argv(
+                &proj,
                 true,
                 false,
                 &expected_notice(true, None),
@@ -2559,6 +2578,7 @@ mod tests {
             assert_eq!(
                 command.argv(),
                 expected_argv(
+                    &proj,
                     false,
                     kind == StageType::Development,
                     &expected_notice(false, None),
@@ -2583,6 +2603,7 @@ mod tests {
             assert_eq!(
                 command.argv(),
                 expected_argv(
+                    &proj,
                     true,
                     kind == StageType::Development,
                     &expected_notice(true, None),
@@ -2738,6 +2759,7 @@ mod tests {
             assert_eq!(
                 command.argv(),
                 expected_argv(
+                    &proj,
                     true,
                     stage == Stage::Development,
                     &expected_notice(true, None),
@@ -2757,7 +2779,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.argv(),
-            expected_argv(true, false, &expected_notice(true, None), &tail)
+            expected_argv(&proj, true, false, &expected_notice(true, None), &tail)
         );
     }
 
@@ -2784,7 +2806,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.argv(),
-            expected_argv(false, false, &expected_notice(false, Some(ticket)), &tail)
+            expected_argv(
+                &proj,
+                false,
+                false,
+                &expected_notice(false, Some(ticket)),
+                &tail
+            )
         );
         let epic = "O ID deste épico mudou de E-1 para E-2 depois que esta conversa começou. A pasta do épico agora é .nick/docs/E-2/ (antes era .nick/docs/E-1/): use o caminho novo para o plano e os artefatos.";
         let command = prepare(
@@ -2797,7 +2825,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.argv(),
-            expected_argv(false, false, &expected_notice(false, Some(epic)), &tail)
+            expected_argv(
+                &proj,
+                false,
+                false,
+                &expected_notice(false, Some(epic)),
+                &tail
+            )
         );
     }
 
@@ -2818,7 +2852,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.argv(),
-            expected_argv(false, true, &expected_notice(false, None), &tail)
+            expected_argv(&proj, false, true, &expected_notice(false, None), &tail)
         );
         let world = world.without_ai_jail();
         let err = prepare(

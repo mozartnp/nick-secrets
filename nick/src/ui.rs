@@ -346,6 +346,9 @@ fn split(area: Rect, status_rows: usize, help_rows: usize) -> Areas {
 
 /// The status message word wrapped at `width` (one empty row without a message).
 fn status_lines(app: &App, width: u16) -> Vec<String> {
+    if app.importing && app.status.is_none() {
+        return vec!["Importando consumo…".into()];
+    }
     app.status.as_deref().map_or_else(
         || vec![String::new()],
         |message| wrap_words(&printable(message), width.max(1)),
@@ -387,12 +390,31 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
             focused(app) == Focused::Terminal,
             terminal,
         );
+        // Reuse the bottom border. A new sample must never resize the PTY.
+        if let Some(m) = app.usage.motors.values().next()
+            && m.total.calls > 0
+            && areas.panel.height > 1
+            && areas.panel.width > 4
+        {
+            let caption = format!(
+                " {} · contexto {} ",
+                compact_usage(&m.total),
+                metric(m.total.peak)
+            );
+            let footer = Rect::new(
+                areas.panel.x + 2,
+                areas.panel.bottom() - 1,
+                areas.panel.width - 4,
+                1,
+            );
+            frame.render_widget(Line::from(caption), footer);
+        }
     } else {
         draw_node_panel(frame, app, areas.panel);
     }
     let status_lines = status_lines(app, frame.area().width);
     let help_lines = help_lines(app, frame.area().width);
-    if app.status.is_some() {
+    if app.status.is_some() || app.importing {
         let lines: Vec<Line> = status_lines.into_iter().map(Line::from).collect();
         frame.render_widget(Paragraph::new(lines), status);
     }
@@ -422,6 +444,33 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
             },
             *scroll,
         ),
+        Some(dialog @ Dialog::Usage { scroll }) => {
+            let area = prompt_area(frame.area(), areas).inner(ratatui::layout::Margin::new(1, 1));
+            let scope = match app.selected() {
+                NodeId::Project(_) => "Projeto",
+                NodeId::Epic(_) => "Épico",
+                NodeId::Ticket(_) => "Ticket",
+                NodeId::Agent(_) => "Agente",
+                NodeId::Module(_) => "",
+            };
+            let block = dialog_block(dialog).title(format!(" Consumo · {scope} "));
+            let body = block.inner(area);
+            let lines = usage_lines(app, body.width);
+            let start = (*scroll).min(lines.len().saturating_sub(body.height as usize));
+            frame.render_widget(Clear, area);
+            frame.render_widget(block, area);
+            frame.render_widget(
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .skip(start)
+                        .take(body.height as usize)
+                        .map(Line::from)
+                        .collect::<Vec<_>>(),
+                ),
+                body,
+            );
+        }
         Some(dialog) => draw_dialog(frame, app, dialog, areas.body),
         None => {}
     }
@@ -510,6 +559,7 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
             "Tab/↑/↓ trocar de campo · Enter confirmar (no campo do editor: abrir o editor) · \
              Esc cancelar"
         }
+        Dialog::Usage { .. } => "↑/↓/PgUp/PgDn/Home/End rolar · Esc fechar",
         Dialog::ConfirmPrompt { .. } => PROMPT_KEYS,
         Dialog::AgentError { .. } => "Enter/Esc fechar",
         Dialog::ConfirmEndAgent { .. } => "s encerrar · qualquer outra tecla cancela",
@@ -1281,7 +1331,7 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
         NodeId::Ticket(_) => match app.ticket_detail.as_ref() {
             Some(detail) => {
                 let epic = detail.ticket.epic_id.and_then(|id| app.epic(id));
-                draw_ticket_detail(frame, detail, epic, block, area);
+                draw_ticket_detail(frame, detail, epic, block, area, &app.usage);
             }
             None => frame.render_widget(block, area),
         },
@@ -1330,6 +1380,13 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 Some(_) => {}
             }
             lines.push(Line::from(""));
+            if let Some(m) = app.usage.motors.get(&agent.engine) {
+                lines.push(Line::from(compact_usage(&m.total)));
+                lines.push(Line::from(format!(
+                    "Maior contexto · {}",
+                    metric(m.total.peak)
+                )));
+            }
             lines.push(Line::from(agent_panel_hint(AgentState::from_key(
                 &agent.state,
             ))));
@@ -1420,6 +1477,7 @@ fn draw_ticket_detail(
     epic: Option<&Epic>,
     block: Block<'static>,
     area: Rect,
+    usage: &crate::usage::Report,
 ) {
     let ticket = &detail.ticket;
     let block = block.title(format!(" Ticket {} ", printable(&ticket.key)));
@@ -1466,6 +1524,13 @@ fn draw_ticket_detail(
         )),
         Line::from(""),
     ]);
+    for (key, m) in &usage.motors {
+        top.push(Line::from(format!(
+            "{} · {}",
+            motor_label(key),
+            compact_usage(&m.total)
+        )));
+    }
     let top_rows = u16::try_from(top.len())
         .unwrap_or(u16::MAX)
         .min(inner.height);
@@ -2176,7 +2241,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             (" Abrir agente ", lines, cursor)
         }
         // Drawn by `draw_prompt`, over the whole screen.
-        Dialog::ConfirmPrompt { .. } => return,
+        Dialog::ConfirmPrompt { .. } | Dialog::Usage { .. } => return,
         Dialog::AgentError { message } => (
             " Agente não aberto ",
             message.lines().map(|l| Line::from(printable(l))).collect(),
@@ -2778,6 +2843,16 @@ struct Preview<'a> {
 /// prompt shown at a time (a page) and the largest scroll (its end), for the loop to give the App
 /// (`App::set_prompt_window`) before each key; None without the preview.
 pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
+    if matches!(app.dialog, Some(Dialog::Usage { .. })) {
+        let outer = prompt_area(area, layout(app, area)).inner(ratatui::layout::Margin::new(1, 1));
+        let rows = outer.height.saturating_sub(2) as usize;
+        return Some((
+            rows,
+            usage_lines(app, outer.width.saturating_sub(2))
+                .len()
+                .saturating_sub(rows),
+        ));
+    }
     let (precheck, rendered, engine) = app.prompt_preview()?;
     let layout = prompt_layout(
         prompt_area(area, layout(app, area)),
@@ -2787,6 +2862,165 @@ pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
     );
     let rows = usize::from(layout.body.height);
     Some((rows, layout.prompt.len().saturating_sub(rows)))
+}
+
+fn metric(n: Option<i64>) -> String {
+    n.map_or_else(|| "sem dados".into(), |v| v.to_string())
+}
+fn motor_label(key: &str) -> &'static str {
+    crate::agents::Engine::from_key(key).map_or("?", |e| e.label())
+}
+fn compact_usage(t: &crate::usage::Totals) -> String {
+    if t.calls == 0 {
+        return if t.has_reading && !t.partial {
+            "nenhuma chamada"
+        } else {
+            "sem dados"
+        }
+        .into();
+    }
+    format!(
+        "↑{}  cache {}  ↓{}{}",
+        metric(t.input),
+        metric(t.cache),
+        metric(t.output),
+        if t.partial { " (parcial)" } else { "" }
+    )
+}
+fn usage_lines(app: &App, width: u16) -> Vec<String> {
+    let report = &app.usage;
+    let mut lines = vec![
+        "Claude e Codex contam tokens de formas diferentes: não compare os números entre eles."
+            .to_owned(),
+        "↑ entrada nova · cache reaproveitado · ↓ saída".into(),
+    ];
+    if report.motors.is_empty() {
+        lines.push("sem dados".into());
+    }
+    let detail = |name: &str, t: &crate::usage::Totals| {
+        if t.calls == 0 {
+            return format!("{} · {}", printable(name), compact_usage(t));
+        }
+        format!(
+            "{} · {} · {}",
+            printable(name),
+            compact_usage(t),
+            crate::paths::count_of(t.calls, "chamada", "chamadas")
+        )
+    };
+    for (key, m) in &report.motors {
+        lines.push(String::new());
+        lines.push(
+            format!("{} · Total {}", motor_label(key), report.label)
+                .trim_end()
+                .to_owned(),
+        );
+        lines.push(compact_usage(&m.total));
+        if m.missing > 0 {
+            lines.push(format!(
+                "sem dados de {}",
+                crate::paths::count_of(m.missing, "agente", "agentes")
+            ));
+        }
+        if m.total.calls == 0 && m.after.calls == 0 {
+            if matches!(app.selected(), NodeId::Agent(_)) {
+                for (session, t) in &m.sessions {
+                    lines.push(detail(session, t));
+                }
+            }
+            continue;
+        }
+        if matches!(app.selected(), NodeId::Ticket(_)) {
+            lines.push("dos quais".into());
+            for (name, t) in [("Correções", &m.corrections), ("Novos Reviews", &m.reviews)] {
+                if t.calls == 0 {
+                    lines.push(format!("{name} · nenhuma chamada"))
+                } else {
+                    lines.push(detail(name, t))
+                }
+            }
+            if m.after.calls > 0 {
+                lines.push(detail(
+                    if report.label == "até a rejeição" {
+                        "após a rejeição"
+                    } else {
+                        "após a aprovação"
+                    },
+                    &m.after,
+                ))
+            }
+        }
+        if matches!(app.selected(), NodeId::Project(_)) {
+            lines.push(format!(
+                "{} · {} a {}",
+                crate::paths::count_of(m.sessions.len(), "sessão", "sessões"),
+                short_date(&m.first),
+                short_date(&m.last)
+            ));
+        }
+        if matches!(app.selected(), NodeId::Project(_) | NodeId::Epic(_)) {
+            for (ticket, t) in &m.tickets {
+                lines.push(detail(ticket, t))
+            }
+        }
+        if !matches!(app.selected(), NodeId::Agent(_)) {
+            for (stage, t) in &m.stages {
+                if stage.is_empty() {
+                    continue;
+                }
+                lines.push(detail(&crate::tickets::stage_label(stage), t))
+            }
+        }
+        if matches!(app.selected(), NodeId::Ticket(_) | NodeId::Epic(_)) {
+            for (agent, t) in &m.agents {
+                lines.push(detail(agent, t))
+            }
+        }
+        if matches!(app.selected(), NodeId::Agent(_)) {
+            for (session, t) in &m.sessions {
+                lines.push(detail(session, t));
+                lines.push(format!("Maior contexto · {}", metric(t.peak)));
+                lines.push(format!(
+                    "Modelos · {}",
+                    if t.models.is_empty() {
+                        "sem dados".into()
+                    } else {
+                        printable(&t.models.iter().cloned().collect::<Vec<_>>().join(", "))
+                    }
+                ));
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.push("Cota".into());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    for engine in crate::agents::Engine::ALL {
+        let mut found = false;
+        for (_, q) in report.quotas.iter().filter(|(key, _)| key == engine.key()) {
+            found = true;
+            let window = match q.window_minutes {
+                300 => "5 h".into(),
+                10080 => "7 dias".into(),
+                n => format!("{n} min"),
+            };
+            let value = if q.resets_at <= now {
+                "sem dados recentes".into()
+            } else {
+                format!("{}% · {}", q.used_percent, short_date(&q.sampled_at))
+            };
+            lines.push(format!("{} · {window} · {value}", engine.label()))
+        }
+        if !found {
+            lines.push(format!("{} · sem dados", engine.label()))
+        }
+    }
+    lines
+        .into_iter()
+        .flat_map(|line| wrap_words(&line, width))
+        .collect()
 }
 
 /// The preview of the prompt (NS-35), over the screen above the help line (cleared whole, so
@@ -2844,6 +3078,126 @@ mod tests {
         app: App,
     }
 
+    #[test]
+    fn usage_help_fits_previous_height() {
+        let f = fixture();
+        for width in [40, 80] {
+            let count = Some("9, 9 com saída nova".to_string());
+            let rows = |before: bool| {
+                HELP_STATES
+                    .iter()
+                    .map(|&state| {
+                        let mut line = help_text_for(&f.app, state, false, None, count.clone());
+                        if before {
+                            line = line.replace("u uso · ", "");
+                        }
+                        wrap_words(&line, width).len()
+                    })
+                    .max()
+                    .unwrap()
+            };
+            assert_eq!(rows(false), rows(true), "{width} columns");
+        }
+    }
+
+    #[test]
+    fn usage_during_import_and_in_the_live_panel() {
+        let (mut f, _) = with_running(&["proj"]);
+        f.app.status = None;
+        f.app.importing = true;
+        let before = layout(&f.app, Rect::new(0, 0, 160, 30)).panel;
+        let m = f.app.usage.motors.entry("claude".into()).or_default();
+        m.total.calls = 1;
+        m.total.input = Some(123);
+        m.total.output = Some(45);
+        m.total.cache = Some(67);
+        m.total.peak = Some(190);
+        let b = render_sized(&f.app, 160, 30);
+        assert_has(&b, "Importando consumo");
+        assert_has(&b, "↑123");
+        assert_has(&b, "contexto 190");
+        assert_eq!(layout(&f.app, Rect::new(0, 0, 160, 30)).panel, before);
+    }
+
+    #[test]
+    fn review_empty_session_has_a_distinct_label() {
+        let f = fixture();
+        let db = Db::open(&f._tmp.path().join("nick.db")).unwrap();
+        db.insert_project("auto_scrum", "p", "/p").unwrap();
+        db.connection().execute_batch("INSERT INTO usage_sessions(engine,session_id,project_name,project_path,attribution,status,reader_version,read_at)
+        VALUES('claude','empty','p','/p','none','ok',1,'t'),
+        ('codex','broken','p','/p','none','unreadable',1,'t')").unwrap();
+        let report = db.usage_report(NodeId::Project(1), None).unwrap();
+        assert_eq!(
+            compact_usage(&report.motors["claude"].total),
+            "nenhuma chamada"
+        );
+        assert_eq!(compact_usage(&report.motors["codex"].total), "sem dados");
+    }
+
+    #[test]
+    fn usage_at_both_widths() {
+        let mut f = fixture();
+        for node in [
+            NodeId::Project(1),
+            NodeId::Epic(1),
+            NodeId::Ticket(1),
+            NodeId::Agent(1),
+        ] {
+            f.app.select(node);
+            f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+            assert_has(&render_sized(&f.app, 80, 24), "sem dados");
+            let m = f.app.usage.motors.entry("claude".into()).or_default();
+            m.total.calls = 1;
+            m.total.input = Some(12);
+            m.total.partial = true;
+            m.total.cache = Some(1450);
+            m.total.peak = Some(1462);
+            m.total.models.insert("modelo A".into());
+            m.first = "2026-12-21T08:00:00Z".into();
+            m.last = m.first.clone();
+            m.sessions.insert("sessão 1".into(), m.total.clone());
+            m.tickets.insert("NS-90".into(), m.total.clone());
+            m.agents
+                .insert("#1 nick · Dev · NS-90".into(), m.total.clone());
+            m.stages.insert("development".into(), m.total.clone());
+            if matches!(node, NodeId::Ticket(_)) {
+                f.app.usage.label = "em andamento".into();
+            }
+            f.app.usage.quotas.push((
+                "codex".into(),
+                crate::usage::QuotaSample {
+                    window_minutes: 10080,
+                    used_percent: 32.,
+                    sampled_at: "2026-12-21T08:10:00Z".into(),
+                    resets_at: i64::MAX,
+                },
+            ));
+            f.app.usage.quotas.push((
+                "claude".into(),
+                crate::usage::QuotaSample {
+                    window_minutes: 300,
+                    used_percent: 4.,
+                    sampled_at: "2026-01-01T00:00:00Z".into(),
+                    resets_at: 1,
+                },
+            ));
+            for width in [40, 80] {
+                let b = render_sized(&f.app, width, 40);
+                for value in [
+                    "Consumo",
+                    "Claude e Codex",
+                    "(parcial)",
+                    "sem dados recentes",
+                    "12",
+                ] {
+                    assert_has(&b, value)
+                }
+                assert!(!text(&b).contains("4%"));
+                assert_has(&b, "32%");
+            }
+        }
+    }
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
@@ -5744,7 +6098,7 @@ mod tests {
             for dialog in one_of_each_dialog() {
                 let name = variant(&dialog);
                 let color = color_of(&dialog);
-                let prompt = matches!(dialog, Dialog::ConfirmPrompt { .. });
+                let prompt = matches!(dialog, Dialog::ConfirmPrompt { .. } | Dialog::Usage { .. });
                 f.app.dialog = Some(dialog);
                 let buffer = render_at(&f.app, 100, 30, None);
                 // One focus border on the screen: the dialog's.
@@ -6161,7 +6515,7 @@ mod tests {
         );
         assert_eq!(
             help_text(&f.app),
-            "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir · f mostrar ocultos · \
+            "↑/↓ mover · r retomar · o arquivar · Delete apagar · ← subir · u uso · f mostrar ocultos · \
              d esconder concluídos · v agentes \
              ativos · q sair"
         );
@@ -6174,7 +6528,7 @@ mod tests {
         );
         assert_eq!(
             help_text(&f.app),
-            "↑/↓ mover · ← subir · f mostrar ocultos · d esconder concluídos · \
+            "↑/↓ mover · ← subir · u uso · f mostrar ocultos · d esconder concluídos · \
              v agentes ativos · q sair"
         );
     }
@@ -6202,7 +6556,7 @@ mod tests {
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · e editar título · \
              o ocultar/restaurar · g abrir agente · m etapa · i ID · p épico · \
-             f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // A history, oldest first, with the date as AAAA-MM-DD HH:MM UTC (raw when odd).
         let detail = f.app.ticket_detail.as_mut().unwrap();
@@ -6326,7 +6680,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
-             Delete apagar · Ctrl+\\ alternar · f mostrar ocultos · d esconder concluídos · \
+             Delete apagar · Ctrl+\\ alternar · u uso · f mostrar ocultos · d esconder concluídos · \
              v agentes ativos (1) · q sair"
         );
         f.app.tree.show_hidden = true;
@@ -6341,7 +6695,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
+             r remover · c configuração · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
         );
         f.app.screen = Screen::Settings;
         assert_eq!(
@@ -6632,7 +6986,7 @@ mod tests {
             ),
             (Place::ElsewhereAgent, "↑/↓ mover · ← subir".to_string()),
         ] {
-            assert_eq!(keys(place), expected, "{place:?}");
+            assert_eq!(keys(place), format!("{expected} · u uso"), "{place:?}");
         }
     }
 
@@ -6647,19 +7001,19 @@ mod tests {
         assert_eq!(
             keys(&f),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l liberar jail · \
-             Delete apagar · Ctrl+\\ alternar"
+             Delete apagar · Ctrl+\\ alternar · u uso"
         );
         f.app.agents[0].jail = false;
         assert_eq!(
             keys(&f),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · l prender na jail · \
-             Delete apagar · Ctrl+\\ alternar"
+             Delete apagar · Ctrl+\\ alternar · u uso"
         );
         f.app.agents[0].project_jail = false;
         assert_eq!(
             keys(&f),
             "↑/↓ mover · Enter ir ao terminal · ← subir · x encerrar · Delete apagar · \
-             Ctrl+\\ alternar",
+             Ctrl+\\ alternar · u uso",
             "the help of before"
         );
         // A stopped agent of the same project.
@@ -6696,7 +7050,7 @@ mod tests {
             ),
         ] {
             f.app.rows[0].jail = jail;
-            assert_eq!(keys(&f), expected, "{jail:?}");
+            assert_eq!(keys(&f), format!("{expected} · u uso"), "{jail:?}");
             assert_eq!(
                 f.app.jail_toggle(ended.id).is_some(),
                 expected.contains("l liberar"),
@@ -6901,7 +7255,7 @@ mod tests {
         assert!(!text(&buffer).contains("r retomar"), "{}", text(&buffer));
         assert_eq!(
             help_text(&f.app),
-            "↑/↓ mover · o desarquivar · Delete apagar · ← subir · f esconder ocultos · \
+            "↑/↓ mover · o desarquivar · Delete apagar · ← subir · u uso · f esconder ocultos · \
              d esconder concluídos · v agentes ativos · q sair"
         );
     }
@@ -7193,7 +7547,7 @@ mod tests {
         assert!(!text(&buffer).contains("r retomar"), "{}", text(&buffer));
         assert_eq!(
             help_text(&f.app),
-            "↑/↓ mover · ← subir · f mostrar ocultos · d esconder concluídos · \
+            "↑/↓ mover · ← subir · u uso · f mostrar ocultos · d esconder concluídos · \
              v agentes ativos · q sair"
         );
     }
@@ -7382,7 +7736,7 @@ mod tests {
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · e editar título · \
              o ocultar/restaurar · c concluir/reabrir · g abrir agente · i editar ID · \
-             f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // The plan from the disk, and the hidden tickets counted.
         std::fs::create_dir_all(dir.join(".nick/docs/EPIC-1")).unwrap();
@@ -7440,7 +7794,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             r remover · c configuração · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // NS-57: 89 (the 3 places of the `l`); 65 before.
         assert_eq!(HELP_STATES.len(), 89);
@@ -8250,7 +8604,7 @@ mod tests {
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · e editar título · \
              o ocultar/restaurar · c concluir/reabrir · g abrir agente · i editar ID · \
-             f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         f.app.tree.hide_done = true;
         assert!(

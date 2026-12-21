@@ -175,6 +175,8 @@ const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
 /// bash).
 pub fn prepare_nick_dir(project: &Path) -> Result<(), String> {
     let nick = project.join(NICK_DIR_NAME);
+    // A quota failure must not prevent opening an agent.
+    let _ = std::fs::create_dir_all(nick.join("uso"));
     let exchange = std::fs::create_dir_all(nick.join(EXCHANGE_DIR_NAME));
     let docs = std::fs::create_dir_all(nick.join(DOCS_DIR_NAME));
     if exchange.is_ok() && docs.is_ok() {
@@ -188,6 +190,24 @@ pub fn prepare_nick_dir(project: &Path) -> Result<(), String> {
          {EXCHANGE_DIR_NAME}/ e {DOCS_DIR_NAME}/) em {}.",
         project.display()
     ))
+}
+
+/// Temporary status line file for a Claude session in this project.
+pub fn quota_path(project: &Path, session: &str) -> PathBuf {
+    project
+        .join(NICK_DIR_NAME)
+        .join("uso")
+        .join(format!("{session}.json"))
+}
+/// Remove the final sample and any interrupted write after the agent exits.
+pub fn clear_quota(project: &Path, session: &str) {
+    if session.contains('/') {
+        return;
+    }
+    let path = quota_path(project, session);
+    for file in [path.with_extension("json.tmp"), path] {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// The note of a creation that found a nick.conf there (NS-82, D3): nothing was written.
@@ -595,7 +615,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, [".gitignore", "docs", "troca"]);
+        assert_eq!(names, [".gitignore", "docs", "troca", "uso"]);
     }
 
     /// An existing tree stays as it is: the .gitignore, edited or not, and what is in troca/ and
@@ -605,6 +625,7 @@ mod tests {
         let (_tmp, root) = project();
         with_docs(&root, "NS-1");
         fs::create_dir_all(root.join(".nick/troca")).unwrap();
+        fs::create_dir_all(root.join(".nick/uso")).unwrap();
         fs::write(root.join(".nick/troca/print.png"), "x").unwrap();
         fs::write(root.join(".nick/.gitignore"), "editado\n").unwrap();
         let before = snapshot(&root);
@@ -844,7 +865,7 @@ mod config_tests {
         assert_eq!(names(&root), [".nick"]);
         assert_eq!(
             names(&root.join(".nick")),
-            [".gitignore", "docs", "nick.conf", "troca"]
+            [".gitignore", "docs", "nick.conf", "troca", "uso"]
         );
         assert!(names(&root.join(".nick/troca")).is_empty());
         assert!(names(&root.join(".nick/docs")).is_empty());

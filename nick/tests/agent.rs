@@ -4751,7 +4751,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 
@@ -6612,17 +6612,13 @@ fn templates() -> Vec<(String, String)> {
 
 #[test]
 fn only_src_claude_holds_what_is_specific_to_claude() {
+    let mut module = String::new();
     let mut checked = 0;
     for (name, source) in sources() {
         let code = production(&source);
         if name.contains("/src/claude/") {
-            // Positive control: src/claude/ holds every piece, so the guard bites.
-            for piece in CLAUDE_ONLY {
-                if piece == "\"cwd\":\"" {
-                    continue;
-                }
-                assert!(code.contains(piece), "control: {name} has {piece:?}");
-            }
+            module.push_str(&code);
+            module.push('\n');
             continue;
         }
         checked += 1;
@@ -6631,6 +6627,12 @@ fn only_src_claude_holds_what_is_specific_to_claude() {
             Vec::<&str>::new(),
             "{name}: only src/claude/ holds the rules, the notice and the records of claude"
         );
+    }
+    // Positive control across the whole module, including its submodules.
+    for piece in CLAUDE_ONLY {
+        if piece != "\"cwd\":\"" {
+            assert!(module.contains(piece), "control: src/claude/ has {piece:?}");
+        }
     }
     assert!(checked > 20, "the sources of src/ were read ({checked})");
 }
@@ -6694,4 +6696,47 @@ fn no_rule_out_of_the_rules_file() {
     assert!(has_rule("x = \"Read(~/.ssh/**)\""));
     assert!(has_rule("Bash(sudo *)"));
     assert!(!has_rule("let r = BufRead(x); MyBash(y);"));
+}
+
+#[test]
+fn usage_imports_on_exit_while_navigation_stays_responsive() {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let config = world.home().join("claude config");
+    let (history, _) = keep_conversation_in(&world, &proj, &config, "old");
+    let cwd = serde_json::json!({"type":"user","cwd":proj});
+    fs::write(
+        history,
+        format!("{cwd}\n{}", "{\"type\":\"user\"}\n".repeat(150000)),
+    )
+    .unwrap();
+    let (mut nick, _) = spawn_with_claude_dir(&world, "echo");
+    open_tickets(&mut nick, "proj");
+    open_agent(&mut nick, 2);
+    nick.wait_for("READY");
+    let session = &world.agents()[0].0;
+    let (file, _) = keep_conversation_in(&world, &proj, &config, session);
+    let record = serde_json::json!({"type":"assistant","timestamp":"2026-12-21T12:00:00Z","message":{"id":"a","usage":{"output_tokens":3}}});
+    fs::write(file, format!("{cwd}\n{record}\n")).unwrap();
+    let quota = nick::docs::quota_path(&proj, session);
+    fs::write(
+        &quota,
+        r#"{"rate_limits":{"seven_day":{"used_percentage":20,"resets_at":1800000000}}}"#,
+    )
+    .unwrap();
+    nick.send("x");
+    nick.wait_for("O agente proj · Dev · NS-1 terminou.");
+    let db = rusqlite::Connection::open(world.db_path()).unwrap();
+    nick.wait_until("usage saved",||db.query_row("SELECT count(*) FROM usage_sessions WHERE usage_agent_id IS NOT NULL AND attribution='agent'",[],|r|r.get::<_,i64>(0)).unwrap()==1);
+    assert!(!quota.exists());
+    assert_eq!(
+        db.query_row(
+            "SELECT window_minutes FROM usage_quotas WHERE engine='claude'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        10080
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
 }

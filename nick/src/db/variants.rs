@@ -1,7 +1,7 @@
 //! NS-91: the versions of the variants used or drawn (`variants`) and the choice of each agent.
 
 use super::Db;
-use crate::variants::{Applied, Choice, fingerprint};
+use crate::variants::{Applied, Choice, Variant, fingerprint};
 use rusqlite::{Connection, Result, params};
 use std::collections::HashMap;
 
@@ -19,6 +19,25 @@ pub(super) fn record(
         Choice::Default => return Ok((None, None, Some("accepted"))),
         Choice::Accepted(v) | Choice::Refused(v) => v,
     };
+    let project_path: String = conn.query_row(
+        "SELECT path FROM projects \
+         WHERE id = coalesce((SELECT project_id FROM tickets WHERE id = ?1), \
+                             (SELECT project_id FROM epics WHERE id = ?2))",
+        params![ticket, epic],
+        |r| r.get(0),
+    )?;
+    let id = upsert(conn, &project_path, v)?;
+    Ok(if choice.selected().is_some() {
+        (Some(id), Some(id), Some("accepted"))
+    } else {
+        (None, Some(id), Some("refused"))
+    })
+}
+
+/// The upsert of the version of the variant `v` of the project `project_path` (by project, name
+/// and fingerprint; the stages updated on the same version), giving its id: the one of `record`
+/// (NS-91) and of the controlled repetition (NS-105), which runs a variant with no ticket.
+pub(crate) fn upsert(conn: &Connection, project_path: &str, v: &Variant) -> Result<i64> {
     let stages = v
         .stages
         .iter()
@@ -37,19 +56,15 @@ pub(super) fn record(
             .collect(),
     )
     .to_string();
-    let id: i64 = conn.query_row(
+    conn.query_row(
         "INSERT INTO variants \
          (project_path, name, engine, model, effort, fingerprint, stages, templates, first_used_at) \
-         SELECT path, ?3, ?4, nullif(?5, ''), nullif(?6, ''), ?7, ?8, ?9, \
-                strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
-         FROM projects \
-         WHERE id = coalesce((SELECT project_id FROM tickets WHERE id = ?1), \
-                             (SELECT project_id FROM epics WHERE id = ?2)) \
+         VALUES (?1, ?2, ?3, nullif(?4, ''), nullif(?5, ''), ?6, ?7, ?8, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) \
          ON CONFLICT (project_path, name, fingerprint) DO UPDATE SET stages = excluded.stages \
          RETURNING id",
         params![
-            ticket,
-            epic,
+            project_path,
             v.name,
             v.engine.key(),
             v.model,
@@ -59,12 +74,7 @@ pub(super) fn record(
             templates
         ],
         |r| r.get(0),
-    )?;
-    Ok(if choice.selected().is_some() {
-        (Some(id), Some(id), Some("accepted"))
-    } else {
-        (None, Some(id), Some("refused"))
-    })
+    )
 }
 
 /// The `Variante:` label of an agent with a draw: the name of the variant that ran, `padrão

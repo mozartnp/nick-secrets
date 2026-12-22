@@ -183,25 +183,9 @@ fn utc_now() -> String {
     utc_text(secs)
 }
 
-/// `secs` since the epoch as `YYYY-MM-DDTHH:MM:SSZ` (the civil date of the days, by the algorithm
-/// of Howard Hinnant, `civil_from_days`).
+/// `secs` since the epoch as `YYYY-MM-DDTHH:MM:SSZ` (`usage::utc_text`).
 fn utc_text(secs: u64) -> String {
-    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3_600,
-        rest / 60 % 60,
-        rest % 60
-    )
+    crate::usage::utc_text(i64::try_from(secs).unwrap_or(i64::MAX))
 }
 
 /// Why a capture stopped.
@@ -272,7 +256,7 @@ const GIT_CONFIG: [&str; 4] = [
 
 /// The variables of the environment of the nick that would point git elsewhere (another
 /// repository, index or set of pathspecs): never inherited.
-const GIT_ENV_REMOVED: [&str; 9] = [
+pub(crate) const GIT_ENV_REMOVED: [&str; 9] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
@@ -315,9 +299,6 @@ impl<'a> Runner<'a> {
     /// process group of its own; past the limit of the command (or of the capture) the whole
     /// group gets SIGKILL, and the failure is `TIME_LIMIT_MESSAGE`.
     fn run(&mut self, dir: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Run, Failure> {
-        use std::io::{Read, Write};
-        use std::os::unix::process::CommandExt;
-        use std::process::Stdio;
         let now = std::time::Instant::now();
         let deadline = self.deadline.min(now + self.git.command_limit);
         let mut command = std::process::Command::new(&self.git.program);
@@ -338,64 +319,18 @@ impl<'a> Runner<'a> {
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);
         }
-        command
-            .process_group(0)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|err| Failure::Message(format!("git não pôde ser executado: {err}")))?;
-        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&input);
-            });
-        }
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut bytes);
-                }
-                bytes
-            })
-        };
-        let stdout = drain(
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        );
-        let stderr = drain(
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        );
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return Ok(Run {
-                        code: status.code(),
-                        stdout: stdout.join().unwrap_or_default(),
-                        stderr: stderr.join().unwrap_or_default(),
-                    });
-                }
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                _ => {
-                    let group = nix::unistd::Pid::from_raw(child.id() as i32);
-                    let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
-                    let _ = child.wait();
-                    // The readers end when the last holder of the pipes dies; never waited for.
-                    return Err(Failure::Message(TIME_LIMIT_MESSAGE.into()));
-                }
-            }
+        // NS-105: the group, the threads that drain the pipes and the SIGKILL past the limit are
+        // the executor of exec.rs, taken out of here without changing it.
+        match crate::exec::run_captured(command, input, deadline) {
+            Ok(out) => Ok(Run {
+                code: out.code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            }),
+            Err(crate::exec::Error::Spawn(err)) => Err(Failure::Message(format!(
+                "git não pôde ser executado: {err}"
+            ))),
+            Err(crate::exec::Error::TimedOut) => Err(Failure::Message(TIME_LIMIT_MESSAGE.into())),
         }
     }
 

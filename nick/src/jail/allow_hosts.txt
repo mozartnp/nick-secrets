@@ -27,6 +27,7 @@ docs.aws.amazon.com
 cloud.google.com
 developers.google.com
 drive.google.com
+drive.usercontent.google.com
 
 # Python
 docs.python.org

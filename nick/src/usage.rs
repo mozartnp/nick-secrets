@@ -70,6 +70,30 @@ pub struct QuotaSample {
     pub sampled_at: String,
 }
 
+/// `secs` since the epoch as `YYYY-MM-DDTHH:MM:SSZ`, the format of the dates of the database
+/// (the civil date of the days by the algorithm of Howard Hinnant, `civil_from_days`, with the
+/// Euclidean division, so an instant before 1970 is right too). Shared by the capture of the
+/// NS-104 (`snapshot`) and the controlled repetition (NS-105).
+pub(crate) fn utc_text(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
 pub(crate) fn number(v: &Value) -> Option<i64> {
     v.as_i64().filter(|n| *n >= 0)
 }

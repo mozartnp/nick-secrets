@@ -1,0 +1,13 @@
+-p
+--output-format
+json
+--settings
+<regras>
+--permission-mode
+auto
+--strict-mcp-config
+--append-system-prompt
+<aviso>
+--session-id
+<sessao>
+<prompt>

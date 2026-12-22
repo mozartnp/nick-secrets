@@ -2,7 +2,8 @@
 #
 # test_legacy_refs: guarda de referências mortas (NS-75). O auto_scrum.sh e o modo
 # --requisitos-jail dele saíram do repositório; nenhum documento ou código que continua valendo
-# pode citá-los. A varredura cobre README.md, FAQ.md, docs/ai-jail.md, docs/motores.md, Makefile, bin/, install/ e nick/src/,
+# pode citá-los. A varredura cobre README.md, FAQ.md, docs/ai-jail.md, docs/motores.md, docs/repeticao.md
+# (NS-105), Makefile, bin/, install/ e nick/src/,
 # com as subpastas de teste (bin/tests/, install/tests/; até o NS-83 também a lib/). Ficam de fora o
 # ABOUT.md (histórico), a .nick/ (configuração e docs dos tickets) e o nick/target/ (build). Esta
 # suíte mora em tests/ da raiz, a única pasta de suíte fora da varredura, então pode citar as
@@ -45,7 +46,7 @@ source "$ROOT_DIR/tests/assert.sh"
 # As strings proibidas.
 LEGACY_REFS=(auto_scrum.sh --requisitos-jail INSTALL.md)
 # O escopo, relativo à raiz: arquivos e pastas (as pastas com tudo o que há dentro).
-DOC_SCOPE=(README.md FAQ.md docs/ai-jail.md docs/motores.md Makefile)
+DOC_SCOPE=(README.md FAQ.md docs/ai-jail.md docs/motores.md docs/repeticao.md Makefile)
 LEGACY_SCOPE=("${DOC_SCOPE[@]}" bin install nick/src)
 
 # As strings proibidas só nos documentos (NS-78, NS-79 com a lib/claude, NS-80 com a lib/jail,
@@ -171,6 +172,7 @@ printf '%s\n' 'test: auto_scrum.sh' > "$copy/Makefile"
 printf '%s\n' 'auto_scrum.sh' > "$copy/README.md"
 printf '%s\n' 'Veja INSTALL.md.' > "$copy/FAQ.md"
 printf '%s\n' 'Veja INSTALL.md.' > "$copy/docs/motores.md"
+printf '%s\n' 'Rode o auto_scrum.sh.' > "$copy/docs/repeticao.md"
 # Fora do escopo: nenhum destes pode aparecer (a lib/ saiu do escopo no NS-83, com a pasta).
 printf '%s\n' '# rode o auto_scrum.sh' > "$copy/lib/config/keys.sh"
 printf '%s\n' 'auto_scrum.sh --requisitos-jail' 'Historicamente: INSTALL.md.' > "$copy/ABOUT.md"
@@ -182,11 +184,11 @@ printf '%s\n' 'auto_scrum.sh' > "$copy/tests/test_legacy_refs.sh"
 planted="$(legacy_refs_scan "$copy")"
 for planted_line in "bin/tests/test_x.sh:2:veja auto_scrum.sh --requisitos-jail" \
   "nick/src/a.rs:1:// o auto_scrum.sh fazia isso" "docs/ai-jail.md:1:Rode --requisitos-jail." "install/tests/test_y.sh:1:auto_scrum.sh" \
-  "FAQ.md:1:Veja INSTALL.md." "docs/motores.md:1:Veja INSTALL.md." \
+  "FAQ.md:1:Veja INSTALL.md." "docs/motores.md:1:Veja INSTALL.md." "docs/repeticao.md:1:Rode o auto_scrum.sh." \
   "Makefile:1:test: auto_scrum.sh" "README.md:1:auto_scrum.sh"; do
   assert_contains "$planted" "$planted_line" "controle: a guarda acusa $planted_line"
 done
-assert_eq "8" "$(grep -c . <<< "$planted" || true)" "controle: oito citações, uma por arquivo plantado no escopo"
+assert_eq "9" "$(grep -c . <<< "$planted" || true)" "controle: nove citações, uma por arquivo plantado no escopo"
 for outside in ABOUT.md .nick/ nick/target/ tests/ lib/; do
   assert_eq "" "$(grep -F -- "$outside" <<< "$planted" | grep -vE '^(bin|install)/tests/' || true)" "controle: $outside fica fora da varredura"
 done
@@ -204,15 +206,16 @@ mkdir -p "$doc_copy/nick/src" "$doc_copy/bin/tests" "$doc_copy/docs"
 printf '%s\n' 'Requer o envsubst.' 'o nick chama o nick __bridge' > "$doc_copy/FAQ.md"
 printf '%s\n' 'envsubst' > "$doc_copy/docs/ai-jail.md"
 printf '%s\n' '__bridge' > "$doc_copy/docs/motores.md"
+printf '%s\n' 'crie com o bin/nick-init' > "$doc_copy/docs/repeticao.md"
 printf '%s\n' 'x' 'monta pelo auto_scrum/prompt.sh' 'as regras ficam em lib/claude/permissions.json' 'a lista padrão fica em lib/jail/allow_hosts.txt' 'o launcher é o bin/nick-agent' 'crie a configuração com o bin/nick-init' 'o registro fica na lib/config' > "$doc_copy/README.md"
 printf '%s\n' 'test: bash auto_scrum/prompt.sh' > "$doc_copy/Makefile"
 printf '%s\n' '// repete o envsubst' > "$doc_copy/nick/src/prompt.rs"
 printf '%s\n' 'echo auto_scrum/prompt.sh' 'source lib/claude/claude.sh' 'source lib/jail/jail.sh' 'bin/nick-agent __bridge' 'bin/nick-init' > "$doc_copy/bin/tests/test_x.sh"
 doc_planted="$(doc_refs_scan "$doc_copy")"
-for planted_line in "docs/ai-jail.md:1:envsubst" "docs/motores.md:1:__bridge" "FAQ.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "README.md:5:o launcher é o bin/nick-agent" "README.md:6:crie a configuração com o bin/nick-init" "README.md:7:o registro fica na lib/config" "FAQ.md:2:o nick chama o nick __bridge" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
+for planted_line in "docs/ai-jail.md:1:envsubst" "docs/motores.md:1:__bridge" "docs/repeticao.md:1:crie com o bin/nick-init" "FAQ.md:1:Requer o envsubst." "README.md:2:monta pelo auto_scrum/prompt.sh" "README.md:3:as regras ficam em lib/claude/permissions.json" "README.md:4:a lista padrão fica em lib/jail/allow_hosts.txt" "README.md:5:o launcher é o bin/nick-agent" "README.md:6:crie a configuração com o bin/nick-init" "README.md:7:o registro fica na lib/config" "FAQ.md:2:o nick chama o nick __bridge" "Makefile:1:test: bash auto_scrum/prompt.sh"; do
   assert_contains "$doc_planted" "$planted_line" "controle: a guarda dos documentos acusa $planted_line"
 done
-assert_eq "11" "$(grep -c . <<< "$doc_planted" || true)" "controle: onze citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
+assert_eq "12" "$(grep -c . <<< "$doc_planted" || true)" "controle: doze citações; o nick/src/ e o bin/tests/ ficam fora desta guarda"
 
 echo
 echo "== NS-83: o código de produção não cita as peças removidas nem roda bash =="

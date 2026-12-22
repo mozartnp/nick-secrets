@@ -120,13 +120,7 @@ pub fn args(
         argv.extend(["--permission-mode".into(), "auto".into()]);
     }
     argv.extend(["--append-system-prompt".into(), notice.to_os_string()]);
-    if let Some(v) = variant {
-        for (flag, value) in [("--model", &v.model), ("--effort", &v.effort)] {
-            if !value.is_empty() {
-                argv.extend([flag.into(), value.into()]);
-            }
-        }
-    }
+    append_variant(&mut argv, variant);
     let (id, prompt) = match session {
         Session::New { id, prompt } => (id, Some(prompt)),
         Session::Resume { id } => (id, None),
@@ -138,6 +132,50 @@ pub fn args(
         name.into(),
     ]);
     argv.extend(prompt);
+    argv
+}
+
+/// The model and the effort of a variant (NS-91), each only when set.
+fn append_variant(argv: &mut Vec<OsString>, variant: Option<&crate::variants::Applied>) {
+    if let Some(v) = variant {
+        for (flag, value) in [("--model", &v.model), ("--effort", &v.effort)] {
+            if !value.is_empty() {
+                argv.extend([flag.into(), value.into()]);
+            }
+        }
+    }
+}
+
+/// The arguments of claude for a run without interaction of the controlled repetition (NS-105),
+/// the sibling of `args`: `-p --output-format json` (the answer and the session in one JSON),
+/// `--settings <rules>` (no status line: it does not run in `-p`), `--permission-mode auto` in
+/// every stage (no operator to approve the write of the plan or of the review, in a repository
+/// thrown away; spike F0: it writes the file), `--strict-mcp-config` without `--mcp-config` (no
+/// MCP of the project nor of the user, as `Mcp::default()` of codex: these types use neither Jira
+/// nor Sentry, and a `.mcp.json` versioned in the project would reach the temporary repository;
+/// decision of the analyst on 2026-12-22), the single `--append-system-prompt <notice>`, the
+/// variant, `--session-id <id>` and the prompt. No `--name` and no `--no-session-persistence`:
+/// the file of the session is what the NS-90 reads.
+pub fn headless_args(
+    notice: &OsStr,
+    session_id: &str,
+    prompt: OsString,
+    variant: Option<&crate::variants::Applied>,
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "json".into(),
+        "--settings".into(),
+        settings_arg().into(),
+        "--permission-mode".into(),
+        "auto".into(),
+        "--strict-mcp-config".into(),
+        "--append-system-prompt".into(),
+        notice.to_os_string(),
+    ];
+    append_variant(&mut argv, variant);
+    argv.extend([session_flag(false).into(), session_id.into(), prompt]);
     argv
 }
 
@@ -437,6 +475,62 @@ mod tests {
                 "{stage:?}"
             );
         }
+    }
+
+    /// NS-105: the argv of a run without interaction (`-p`), the skeleton `claude_headless.txt`:
+    /// the JSON output, the rules (no status line), the auto mode in every stage, the single
+    /// notice, the model and the effort of a variant right after it, the session and the prompt
+    /// last. Never `--name` nor `--no-session-persistence` (the NS-90 reads the session).
+    #[test]
+    fn the_headless_args_of_claude_are_the_skeleton() {
+        let expected = |variant: &[&str]| -> Vec<std::ffi::OsString> {
+            let mut out = Vec::new();
+            for line in skeleton("claude_headless.txt") {
+                match line.to_str().unwrap() {
+                    "<sessao>" => out.push("s-1".into()),
+                    "--session-id" => {
+                        out.extend(variant.iter().map(Into::into));
+                        out.push(line);
+                    }
+                    _ => out.push(line),
+                }
+            }
+            out
+        };
+        assert_eq!(
+            headless_args(OsStr::new("<aviso>"), "s-1", "<prompt>".into(), None),
+            expected(&[])
+        );
+        let both = crate::variants::Applied {
+            model: "sonnet".into(),
+            effort: "medium".into(),
+        };
+        assert_eq!(
+            headless_args(OsStr::new("<aviso>"), "s-1", "<prompt>".into(), Some(&both)),
+            expected(&["--model", "sonnet", "--effort", "medium"])
+        );
+        let model = crate::variants::Applied {
+            model: "sonnet".into(),
+            effort: String::new(),
+        };
+        assert_eq!(
+            headless_args(
+                OsStr::new("<aviso>"),
+                "s-1",
+                "<prompt>".into(),
+                Some(&model)
+            ),
+            expected(&["--model", "sonnet"])
+        );
+        let argv = headless_args(OsStr::new("a"), "s-1", "p".into(), None);
+        for absent in ["--name", "--no-session-persistence", "--resume"] {
+            assert!(!argv.iter().any(|a| a == absent), "{absent}");
+        }
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.to_string_lossy().contains("statusLine"))
+        );
     }
 
     /// A resume: the session goes with --resume, after it the name, and no prompt; the notice is

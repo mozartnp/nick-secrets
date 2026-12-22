@@ -560,6 +560,27 @@ macro_rules! template_file {
     };
 }
 
+/// The block of a run without interaction of the controlled repetition (NS-105), after the
+/// rendered prompt and a blank line, followed by the answers of the case (`respostas.md`) or
+/// "(nenhuma)": no operator will answer. Here, the one place of the prompt assembly (NS-78).
+pub const NO_QUESTIONS_BLOCK: &str = "## Execução sem interação (repetição controlada do nick)\n\n\
+Esta conversa roda sem operador: ninguém vai responder perguntas. Não pergunte nada. Quando o\n\
+prompt mandar perguntar, use as respostas abaixo; se faltar uma resposta, decida pelo mais\n\
+razoável, siga em frente e liste as suposições no fim da saída, numa seção \"Suposições\".\n\n\
+### Respostas às perguntas prováveis\n\n";
+
+/// The prompt of a run of the repetition: the rendered one without its final line breaks, a blank
+/// line, `NO_QUESTIONS_BLOCK` and the answers (trimmed at the end, one final line break), or
+/// "(nenhuma)" when there are none or they are blank.
+pub fn without_questions(rendered: &str, answers: Option<&str>) -> String {
+    let answers = answers.map(str::trim_end).filter(|a| !a.trim().is_empty());
+    format!(
+        "{}\n\n{NO_QUESTIONS_BLOCK}{}\n",
+        rendered.trim_end_matches('\n'),
+        answers.unwrap_or("(nenhuma)")
+    )
+}
+
 /// The template of `kind`, embedded in the binary (decision D3 of the epic): the file
 /// auto_scrum/templates/<key>.md of the checkout it was built from, where the user edits it.
 pub fn template(kind: StageType) -> &'static [u8] {

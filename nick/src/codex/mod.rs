@@ -126,6 +126,17 @@ pub fn args(
     variant: Option<&crate::variants::Applied>,
 ) -> Vec<OsString> {
     let mut argv = mode_args(stage, jail_on);
+    instructions_args(&mut argv, instructions);
+    append_project_args(&mut argv, mcp);
+    append_variant(&mut argv, variant);
+    let mut first = format!("{}\n", marker(session_id)).into_bytes();
+    first.extend_from_slice(prompt);
+    argv.extend(["--".into(), OsString::from_vec(first)]);
+    argv
+}
+
+/// `-c developer_instructions=<instructions>`, as a basic string of TOML.
+fn instructions_args(argv: &mut Vec<OsString>, instructions: &[u8]) {
     argv.extend([
         "-c".into(),
         format!(
@@ -134,11 +145,45 @@ pub fn args(
         )
         .into(),
     ]);
+}
+
+/// The arguments of `codex exec` for a run without interaction of the controlled repetition
+/// (NS-105), the sibling of `args`, in this order: `exec --json` (the events, `thread.started`
+/// with the id of the session among them), the sandbox (`danger-full-access` in the jail, whose
+/// bwrap does not start inside ai-jail; `workspace-write` out of it, so the agent writes its plan
+/// or review in the repository thrown away), `-c approval_policy="never"` (no operator to approve;
+/// an ask of the rules becomes a refusal), `--disable apps`, the instructions, the options of the
+/// project and its MCPs (`mcp`), the variant and `--` with the prompt, without the marker of
+/// `args` (codex gives the id). No `--output-last-message`: the last message is the
+/// `agent_message` of the `--json`, so codex writes no file out of its cwd (with the jail, a file
+/// out of it is not mounted; review of the NS-105, item 3). No `--no-daemon` (`codex exec`
+/// has no such flag, spike F0) and no `--ephemeral`: the rollout is what the NS-90 reads.
+pub fn exec_args(
+    jail_on: bool,
+    instructions: &[u8],
+    prompt: &[u8],
+    variant: Option<&crate::variants::Applied>,
+    mcp: Mcp,
+) -> Vec<OsString> {
+    let sandbox = if jail_on {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+    let mut argv: Vec<OsString> = vec![
+        "exec".into(),
+        "--json".into(),
+        "--sandbox".into(),
+        sandbox.into(),
+        "-c".into(),
+        "approval_policy=\"never\"".into(),
+        "--disable".into(),
+        "apps".into(),
+    ];
+    instructions_args(&mut argv, instructions);
     append_project_args(&mut argv, mcp);
     append_variant(&mut argv, variant);
-    let mut first = format!("{}\n", marker(session_id)).into_bytes();
-    first.extend_from_slice(prompt);
-    argv.extend(["--".into(), OsString::from_vec(first)]);
+    argv.extend(["--".into(), OsString::from_vec(prompt.to_vec())]);
     argv
 }
 
@@ -698,6 +743,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// NS-105: the argv of a run without interaction (`codex exec`), the skeletons
+    /// `codex_exec.txt` and `codex_exec_jail.txt`: the JSON events, the sandbox (full access in
+    /// the jail, `workspace-write` out of it: the agent writes its plan), `approval_policy="never"`
+    /// (no operator to approve), the apps off, the notice, the options of the project without MCP,
+    /// the variant and the prompt last after `--` (no file of the last message), without the
+    /// marker (the id of the session comes from `thread.started`). No `--no-daemon` (`exec` has no
+    /// such flag, spike F0) nor `--ephemeral` (the NS-90 reads the rollout).
+    #[test]
+    fn the_exec_args_of_codex_are_the_skeletons() {
+        let notice = "aviso \"um\"\n\nda jail";
+        for jail_on in [false, true] {
+            let name = if jail_on {
+                "codex_exec_jail.txt"
+            } else {
+                "codex_exec.txt"
+            };
+            let expected = |variant: &[&str]| -> Vec<OsString> {
+                let mut argv = Vec::new();
+                for line in fixture(name).lines() {
+                    let line = line.replace("<aviso>", &toml_basic_string(notice));
+                    match line.as_str() {
+                        "<prompt>" => argv.push(OsString::from("-P1\nP2")),
+                        "--" => {
+                            argv.extend(variant.iter().map(OsString::from));
+                            argv.push(line.into());
+                        }
+                        _ => argv.push(line.into()),
+                    }
+                }
+                argv
+            };
+            assert_eq!(
+                exec_args(jail_on, notice.as_bytes(), b"-P1\nP2", None, Mcp::default()),
+                expected(&[]),
+                "{jail_on}"
+            );
+            let v = crate::variants::Applied {
+                model: "gpt-x".into(),
+                effort: "high".into(),
+            };
+            assert_eq!(
+                exec_args(
+                    jail_on,
+                    notice.as_bytes(),
+                    b"-P1\nP2",
+                    Some(&v),
+                    Mcp::default()
+                ),
+                expected(&[
+                    "-c",
+                    "model=\"gpt-x\"",
+                    "-c",
+                    "model_reasoning_effort=\"high\""
+                ]),
+                "{jail_on}"
+            );
+            let argv = exec_args(jail_on, b"a", b"p", None, Mcp::default());
+            assert_eq!(argv.iter().filter(|a| *a == "--").count(), 1);
+            assert_eq!(
+                argv.iter()
+                    .filter(|a| a.to_string_lossy().contains("approval_policy"))
+                    .count(),
+                1
+            );
+            for absent in [
+                "--no-daemon",
+                "--ephemeral",
+                "resume",
+                "--output-last-message",
+            ] {
+                assert!(!argv.iter().any(|a| a == absent), "{absent}");
+            }
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a.to_string_lossy().contains("[nick-agent"))
+            );
+        }
+        let mcp = exec_args(
+            false,
+            b"a",
+            b"p",
+            None,
+            Mcp {
+                jira: true,
+                sentry: true,
+            },
+        );
+        assert_eq!(
+            mcp.iter()
+                .filter(|a| a.to_string_lossy().starts_with("mcp_servers."))
+                .count(),
+            2,
+            "the MCPs of the project, when the caller gives them"
+        );
     }
 
     /// Each MCP of the project, alone, and none: in the order Jira, Sentry, before the `--`.

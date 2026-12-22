@@ -123,6 +123,7 @@ pub fn args(
     session_id: &str,
     prompt: &[u8],
     mcp: Mcp,
+    variant: Option<&crate::variants::Applied>,
 ) -> Vec<OsString> {
     let mut argv = mode_args(stage, jail_on);
     argv.extend([
@@ -134,6 +135,7 @@ pub fn args(
         .into(),
     ]);
     append_project_args(&mut argv, mcp);
+    append_variant(&mut argv, variant);
     let mut first = format!("{}\n", marker(session_id)).into_bytes();
     first.extend_from_slice(prompt);
     argv.extend(["--".into(), OsString::from_vec(first)]);
@@ -185,10 +187,12 @@ pub fn resume_args(
     session: &str,
     message: Option<&[u8]>,
     mcp: Mcp,
+    variant: Option<&crate::variants::Applied>,
 ) -> Vec<OsString> {
     let mut argv = vec!["resume".into()];
     argv.extend(mode_args(stage, jail_on));
     append_project_args(&mut argv, mcp);
+    append_variant(&mut argv, variant);
     argv.extend(["--".into(), session.into()]);
     if let Some(message) = message {
         argv.push(OsString::from_vec(message.to_vec()));
@@ -680,7 +684,15 @@ mod tests {
                     sentry: jail_on,
                 };
                 assert_eq!(
-                    args(stage, jail_on, notice.as_bytes(), SESSION, b"-P1\nP2", mcp),
+                    args(
+                        stage,
+                        jail_on,
+                        notice.as_bytes(),
+                        SESSION,
+                        b"-P1\nP2",
+                        mcp,
+                        None
+                    ),
                     skeleton(name, notice, "-P1\nP2"),
                     "{stage:?} {jail_on}"
                 );
@@ -692,7 +704,7 @@ mod tests {
     #[test]
     fn each_mcp_server_goes_only_when_the_project_uses_it() {
         let servers = |mcp: Mcp| -> Vec<String> {
-            args(Stage::Po, false, b"a", SESSION, b"p", mcp)
+            args(Stage::Po, false, b"a", SESSION, b"p", mcp, None)
                 .into_iter()
                 .map(|arg| arg.into_string().unwrap())
                 .filter(|arg| arg.starts_with("mcp_servers."))
@@ -730,7 +742,7 @@ mod tests {
     fn no_argv_says_never_and_the_prompt_comes_last_after_the_separator() {
         for stage in Stage::ALL {
             for jail_on in [false, true] {
-                let argv = args(stage, jail_on, b"a", SESSION, b"-p", Mcp::default());
+                let argv = args(stage, jail_on, b"a", SESSION, b"-p", Mcp::default(), None);
                 assert!(
                     !argv
                         .iter()
@@ -755,7 +767,7 @@ mod tests {
     fn every_argv_asks_on_request_right_after_the_mode() {
         for stage in Stage::ALL {
             for jail_on in [false, true] {
-                let argv = args(stage, jail_on, b"a", SESSION, b"p", Mcp::default());
+                let argv = args(stage, jail_on, b"a", SESSION, b"p", Mcp::default(), None);
                 assert_eq!(
                     &argv[3..5],
                     ["-c", "approval_policy=\"on-request\""],
@@ -783,6 +795,7 @@ mod tests {
             SESSION,
             b"p\xff",
             Mcp::default(),
+            None,
         );
         let mut prompt = format!("{}\n", marker(SESSION)).into_bytes();
         prompt.extend_from_slice(b"p\xff");
@@ -829,7 +842,7 @@ mod resume_tests {
                 jira: jail,
                 sentry: jail,
             };
-            let argv = resume_args(stage, jail, "session", Some(b"-message"), mcp);
+            let argv = resume_args(stage, jail, "session", Some(b"-message"), mcp, None);
             let expected: Vec<OsString> = fixture
                 .lines()
                 .map(|line| {
@@ -843,7 +856,7 @@ mod resume_tests {
                 .collect();
             assert_eq!(argv, expected);
             assert_eq!(
-                resume_args(stage, jail, "session", None, mcp),
+                resume_args(stage, jail, "session", None, mcp, None),
                 &expected[..expected.len() - 1]
             );
             assert_eq!(argv.iter().filter(|arg| *arg == "--").count(), 1);
@@ -865,6 +878,7 @@ mod resume_tests {
             session,
             Some(message),
             Mcp::default(),
+            None,
         );
         assert_eq!(
             argv.first().map(OsString::as_os_str),
@@ -913,6 +927,19 @@ mod message_tests {
                     resume_message(last, now, b"jail\n", id_notice.map(str::as_bytes)),
                     expected
                 );
+            }
+        }
+    }
+}
+
+fn append_variant(argv: &mut Vec<OsString>, variant: Option<&crate::variants::Applied>) {
+    if let Some(v) = variant {
+        for (key, value) in [("model", &v.model), ("model_reasoning_effort", &v.effort)] {
+            if !value.is_empty() {
+                argv.extend([
+                    "-c".into(),
+                    format!("{key}={}", toml_basic_string(value)).into(),
+                ]);
             }
         }
     }

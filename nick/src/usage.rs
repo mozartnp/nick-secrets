@@ -253,6 +253,7 @@ pub struct MotorReport {
 /// Cached consumption for the selected node and the latest quota samples.
 #[derive(Default, Debug)]
 pub struct Report {
+    pub variants: crate::variants::VariantReport,
     pub baseline: BTreeMap<(String, String), crate::quality::Baseline>,
     pub invalid_limits: bool,
     pub reopened: i64,

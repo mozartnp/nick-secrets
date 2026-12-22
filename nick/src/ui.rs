@@ -297,12 +297,20 @@ fn layout_for(app: &App, area: Rect, agent: Option<&RunningAgent>) -> Areas {
     );
     let mut areas = split(area, status_rows, help_rows);
     if let Some(agent) = agent.filter(|_| !areas.panel.is_empty()) {
-        areas.terminal = terminal_in_panel(areas.panel, &agent.name);
+        areas.terminal = terminal_in_panel(areas.panel, &header_name(app, agent));
         areas.header = header_in_panel(areas.panel, areas.terminal);
     } else {
         areas.terminal = areas.panel;
     }
     areas
+}
+
+/// The name of the agent on its panel, with `· Variante: <label>` when it had a draw (NS-91).
+fn header_name(app: &App, agent: &RunningAgent) -> String {
+    match app.variant_labels.get(&agent.id) {
+        Some(label) => format!("{} · Variante: {label}", agent.name),
+        None => agent.name.clone(),
+    }
 }
 
 /// The header of the panel: inside its border, from the top down to `terminal`.
@@ -384,7 +392,7 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
         draw_agent(
             frame,
             areas.panel,
-            &agent.name,
+            &header_name(app, agent),
             app.agent_title(agent),
             agent.jail,
             focused(app) == Focused::Terminal,
@@ -550,7 +558,7 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::ChooseRole { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
         Dialog::ChooseType { back: Some(_), .. } => "↑/↓ escolher · Enter abrir · Esc voltar",
         Dialog::ChooseType { back: None, .. } => "↑/↓ escolher · Enter abrir · Esc cancelar",
-        Dialog::ChooseEngine { .. } | Dialog::ChooseSession { .. } => {
+        Dialog::VariantDraw { .. } | Dialog::ChooseEngine { .. } | Dialog::ChooseSession { .. } => {
             "↑/↓ escolher · Enter confirmar · Esc cancelar"
         }
         Dialog::LinkSession { .. } => "Enter vincular · Esc cancelar",
@@ -1360,6 +1368,9 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 // only when the resume follows another session.
                 Line::from(format!("Sessão: {}", printable(agent.effective_session()))),
             ];
+            if let Some(label) = app.variant_labels.get(&id) {
+                lines.insert(3, Line::from(format!("Variante: {}", printable(label))));
+            }
             if agent.resume_session_id.is_some() {
                 lines.push(Line::from(format!(
                     "Sessão na abertura: {}",
@@ -2132,6 +2143,55 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 for row in wrap_words(&warning, inner_width.max(1)) {
                     lines.push(Line::styled(row, Style::new().fg(Color::Yellow)));
                 }
+            }
+            (" Abrir agente ", lines, None)
+        }
+        Dialog::VariantDraw {
+            form,
+            candidates,
+            drawn,
+            index,
+        } => {
+            let Dialog::StageForm { kind, engine, .. } = form.as_ref() else {
+                return;
+            };
+            let mut lines = vec![Line::from(format!(
+                "Teste de variantes: {} · {}",
+                crate::stages::role_label(kind.stage()),
+                engine.label()
+            ))];
+            if *drawn == 0 {
+                lines.push(Line::from("Sorteado: padrão"));
+            } else {
+                let v = &candidates[*drawn - 1];
+                let mut parts = vec![];
+                if !v.model.is_empty() {
+                    parts.push(format!("modelo {}", v.model));
+                }
+                if !v.effort.is_empty() {
+                    parts.push(format!("esforço {}", v.effort));
+                }
+                if v.templates.contains_key(kind) {
+                    parts.push("prompt próprio".into());
+                }
+                lines.push(Line::from(format!("Sorteada: {}", v.name)));
+                if !parts.is_empty() {
+                    lines.push(Line::from(parts.join(", ")));
+                }
+            }
+            lines.push(Line::from(format!(
+                "Participam: padrão, {}",
+                candidates
+                    .iter()
+                    .map(|v| v.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+            if *drawn == 0 {
+                lines.push(choice_line("Continuar", true));
+            } else {
+                lines.push(choice_line("Usar a sorteada", *index == 0));
+                lines.push(choice_line("Recusar e usar o padrão", *index == 1));
             }
             (" Abrir agente ", lines, None)
         }
@@ -3116,6 +3176,99 @@ fn quality_lines(app: &App, lines: &mut Vec<String>) {
         }
     }
 }
+
+/// NS-91: the `Variante:` lines of a ticket or an agent and, on the project, the section
+/// `Variantes` of each stage and engine with a draw: each group against the default, the ratios
+/// with their interval, the small sample, the refusals and the verdict.
+fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String>, width: u16) {
+    use crate::variants::{Interval, Summary, VARIANT_MIN_TICKETS, Verdict, biased};
+    let label =
+        |stage: &str| crate::agents::Stage::from_key(stage).map_or("?", crate::stages::role_label);
+    for ((stage, engine), name) in &report.labels {
+        lines.push(format!(
+            "Variante: {} · {} · {}",
+            printable(name),
+            label(stage),
+            motor_label(engine)
+        ));
+    }
+    let number = |n: Option<f64>| {
+        n.map_or_else(
+            || "sem dados".into(),
+            |v| {
+                format!("{v:.2}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .replace('.', ",")
+            },
+        )
+    };
+    let summary = |lines: &mut Vec<String>, name: &str, s: &Summary| {
+        lines.push(format!("{} · {} tickets", printable(name), s.n));
+        lines.push(format!(
+            "ticket {} · etapa {}",
+            number(s.ticket),
+            number(s.stage)
+        ));
+        lines.push(format!(
+            "rodadas {} · alta {} · média {} · baixa {}",
+            number(s.rounds),
+            number(s.severity.map(|v| v[0])),
+            number(s.severity.map(|v| v[1])),
+            number(s.severity.map(|v| v[2]))
+        ));
+        lines.push(format!(
+            "intervenções {} · reaberturas {}",
+            number(s.interventions),
+            number(s.reopened)
+        ));
+    };
+    let ratio = |i: Option<Interval>| {
+        i.map_or_else(
+            || "sem dados".into(),
+            |i| format!("{:.2}× (90%: {:.2}–{:.2})", i.point, i.low, i.high).replace('.', ","),
+        )
+    };
+    for ((stage, engine), section) in &report.sections {
+        lines.push(format!(
+            "Variantes · {} · {}",
+            label(stage),
+            motor_label(engine)
+        ));
+        summary(lines, "padrão", &section.baseline);
+        for group in &section.groups {
+            summary(lines, &group.name, &group.summary);
+            lines.push(format!("ticket {}", ratio(group.ticket)));
+            lines.push(format!("etapa {}", ratio(group.stage)));
+            if section.baseline.n.min(group.summary.n) < VARIANT_MIN_TICKETS {
+                lines.push(format!(
+                    "amostra pequena: {} de {VARIANT_MIN_TICKETS} no padrão, \
+                     {} de {VARIANT_MIN_TICKETS} na variante",
+                    section.baseline.n, group.summary.n
+                ));
+            }
+            lines.push(format!(
+                "recusas: {} de {} sorteios",
+                group.refused, group.draws
+            ));
+            if biased(group.refused, group.draws) {
+                lines.push("muitas recusas: o resultado pode estar enviesado".into());
+            }
+            let (v, reason) = group.decision;
+            let action = match v {
+                Verdict::Adopt => "adotar",
+                Verdict::Reject => "rejeitar",
+                Verdict::More => "testar mais",
+            };
+            let prefix = if width < 50 {
+                "Veredito"
+            } else {
+                "Veredito sugerido"
+            };
+            lines.push(format!("{prefix}: {action}. {reason}"));
+        }
+    }
+}
 fn usage_lines(app: &App, width: u16) -> Vec<String> {
     let report = &app.usage;
     let mut lines = vec![
@@ -3222,6 +3375,7 @@ fn usage_lines(app: &App, width: u16) -> Vec<String> {
     }
     lines.push(String::new());
     quality_lines(app, &mut lines);
+    variant_lines(&app.usage.variants, &mut lines, width);
     lines.push("Cota".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5187,6 +5341,7 @@ mod tests {
         let mut f = fixture();
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
         f.app.dialog = Some(Dialog::StageForm {
+            variant: Default::default(),
             suggestion: None,
             project: PathBuf::from("/x/meu-proj"),
             holder: (&t).into(),
@@ -5262,6 +5417,7 @@ mod tests {
         let mut f = fixture();
         let t = ticket(1, "NS-1", "Corrigir o login", false, false);
         f.app.dialog = Some(Dialog::ConfirmPrompt {
+            variant: Default::default(),
             suggestion: None,
             project: PathBuf::from("/x/meu-proj"),
             holder: (&t).into(),
@@ -5524,6 +5680,7 @@ mod tests {
                 &dir,
                 &(&t).into(),
                 crate::app::Opening::Prompt {
+                    variant: &Default::default(),
                     suggestion: None,
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
@@ -5987,6 +6144,7 @@ mod tests {
                 &dir,
                 &(&t).into(),
                 crate::app::Opening::Prompt {
+                    variant: &Default::default(),
                     suggestion: None,
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
@@ -7279,6 +7437,7 @@ mod tests {
                 &dir,
                 &(&t).into(),
                 crate::app::Opening::Prompt {
+                    variant: &Default::default(),
                     suggestion: None,
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
@@ -8376,6 +8535,7 @@ mod tests {
             &root.join("proj"),
             &Holder::from(&epic),
             crate::app::Opening::Prompt {
+                variant: &Default::default(),
                 suggestion: None,
                 kind: StageType::TechLeader,
                 engine: crate::agents::Engine::Claude,
@@ -9916,6 +10076,123 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+    #[test]
+    fn variants_draw_at_both_widths() {
+        let mut f = fixture();
+        let conf = b"ENGINE=\"claude\"\nSTAGES=\"development\"\nMODEL=\"abc\"\nEFFORT=\"low\"\nALTERNATE=\"true\"\n";
+        let v = crate::variants::parse("fast", conf, Default::default()).unwrap();
+        for drawn in [0, 1] {
+            f.app.dialog = Some(Dialog::VariantDraw {
+                form: Box::new(Dialog::StageForm {
+                    variant: Default::default(),
+                    suggestion: None,
+                    project: "/p".into(),
+                    holder: (&ticket(1, "NS-1", "t", false, false)).into(),
+                    precheck: precheck(false),
+                    kind: StageType::Development,
+                    engine: crate::agents::Engine::Claude,
+                    values: vec![],
+                    focus: 0,
+                    plan_missing: false,
+                }),
+                candidates: vec![v.clone()],
+                drawn,
+                index: 0,
+            });
+            for width in [40, 80] {
+                let screen = text(&render_sized(&f.app, width, 24));
+                println!("sorteio {width}\n{screen}");
+                assert!(screen.contains("Teste de variantes"));
+                assert!(screen.contains(if drawn == 0 { "Continuar" } else { "Recusar" }));
+            }
+        }
+    }
+    #[test]
+    fn variants_reports_at_both_widths() {
+        use crate::variants::{Comparison, Interval, Section, Summary, Verdict};
+        for width in [40, 80] {
+            let mut f = fixture();
+            f.app.select(NodeId::Project(1));
+            f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+            assert!(!text(&render_sized(&f.app, width, 50)).contains("Variantes"));
+            let summary = Summary {
+                n: 5,
+                ticket: Some(24000000.),
+                stage: Some(14000000.),
+                rounds: Some(2.),
+                severity: Some([0.3, 0.2, 0.]),
+                interventions: Some(1.),
+                reopened: Some(0.),
+            };
+            let ratio = Interval {
+                point: 0.77,
+                low: 0.58,
+                high: 1.04,
+            };
+            let key = ("development".to_string(), "claude".to_string());
+            f.app.usage.variants.sections.insert(
+                key.clone(),
+                Section {
+                    baseline: Summary {
+                        n: 3,
+                        ..summary.clone()
+                    },
+                    groups: vec![Comparison {
+                        name: "fast · abcdef12".into(),
+                        summary,
+                        ticket: Some(ratio),
+                        stage: None,
+                        draws: 7,
+                        refused: 2,
+                        decision: (Verdict::More, "Amostra pequena."),
+                    }],
+                },
+            );
+            let b = render_sized(&f.app, width, 52);
+            println!("Projeto {width}\n{}", text(&b));
+            for word in [
+                "Variantes",
+                "fast",
+                "amostra pequena",
+                "sem dados",
+                "Veredito",
+                "testar mais",
+                "muitas recusas",
+                "0,77",
+                "90%",
+                "alta",
+                "reaberturas",
+                "intervenções",
+            ] {
+                assert_has(&b, word);
+            }
+            for node in [NodeId::Ticket(1), NodeId::Agent(1)] {
+                f.app.select(node);
+                f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+                f.app
+                    .usage
+                    .variants
+                    .labels
+                    .insert(key.clone(), "misto".into());
+                let b = render_sized(&f.app, width, 25);
+                println!("{node:?} {width}\n{}", text(&b));
+                assert_has(&b, "Variante: misto");
+            }
+            let (mut f, _) = with_running(&["proj"]);
+            let id = f.app.shown_agent().unwrap().id;
+            f.app.variant_labels.insert(id, "fast".into());
+            let b = render_sized(&f.app, width, 30);
+            println!("Cabeçalho {width}\n{}", text(&b));
+            assert_has(&b, "Variante:");
+            let (mut f, _) = with_tree();
+            let id = f.app.owner_agents.values().flatten().next().unwrap().id;
+            f.app.select(NodeId::Agent(id));
+            f.app.variant_labels.insert(id, "fast".into());
+            let b = render_sized(&f.app, width, 30);
+            println!("Painel {width}\n{}", text(&b));
+            assert_has(&b, "Variante:");
         }
     }
 }

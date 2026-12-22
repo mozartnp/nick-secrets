@@ -132,3 +132,37 @@ inteiro a partir de 3. O consumo soma entrada nova, cache reaproveitado e saída
 O alerta compara o valor com a mediana de outros tickets concluídos da mesma etapa,
 projeto e motor. O retrabalho usa as rodadas do motor de Review e exige pelo menos
 duas. Dados parciais, mediana zero ou histórico insuficiente impedem o alerta.
+
+## Testar uma variante
+
+No projeto, crie `.nick/variants/teste/variant.conf`. Use as cinco chaves abaixo
+e escreva comentários em linhas próprias, como no `nick.conf`.
+
+```text
+ENGINE="claude"
+STAGES="po,development"
+MODEL=""
+EFFORT="low"
+ALTERNATE="true"
+```
+
+Use `claude` ou `codex` e separe as etapas por vírgulas, sem espaços.
+As etapas disponíveis são `po`, `tech_leader`, `development` e `review`.
+Deixe modelo ou esforço vazio para manter o padrão do motor. Para substituir
+o prompt de um tipo, copie o template correspondente para a mesma pasta,
+por exemplo `development.md`, e edite a cópia. Confira a prévia antes de abrir.
+A pasta fica fora do Git. Para pausar os sorteios dessa variante, use
+`ALTERNATE="false"`.
+
+Ao escolher **Sessão nova**, o Nick sorteia entre o padrão e as variantes
+ativas para a etapa e o motor. Você pode recusar a variante e seguir com o padrão.
+O vínculo de uma conversa existente pula o sorteio. Ao abrir, retomar ou trocar
+a jail, Claude recebe `--model` e `--effort`. Codex recebe `-c model="…"` e
+`-c model_reasoning_effort="…"`. Só os parâmetros preenchidos são enviados.
+O motor verifica se o modelo aceita o esforço escolhido.
+
+Pressione `u` no projeto para comparar cada versão com o padrão sorteado. O
+consumo total inclui as demais etapas, mesmo quando usam outro motor. Uma razão
+de 0,80 indica que a mediana da variante foi 20% menor. Confira o intervalo de
+90%, a qualidade e o número de recusas antes de decidir. O veredito é uma
+sugestão. O Nick mantém o padrão até você decidir mudá-lo.

@@ -246,12 +246,13 @@ pub fn open(
     name: &str,
     opened_key: &str,
     suggestion: Option<&crate::suggestion::Suggestion>,
+    choice: &crate::variants::Choice,
 ) -> Result<OpenAgent, String> {
     if matches!(owner, Owner::Epic(_)) && !EPIC_STAGES.contains(&stage) {
         return Err(EPIC_STAGE_MESSAGE.into());
     }
     open_with(agents_dir, session_id, &mut || {
-        db.insert_agent(
+        db.insert_with_choice(
             owner,
             stage.key(),
             engine.key(),
@@ -259,6 +260,7 @@ pub fn open(
             name,
             opened_key,
             suggestion,
+            choice,
         )
     })
 }
@@ -836,6 +838,7 @@ mod tests {
                 "proj · PO · NS-1",
                 "NS-1",
                 None,
+                &crate::variants::Choice::Outside,
             )
             .unwrap();
             assert_eq!(open.agent.engine, engine.key());
@@ -895,6 +898,7 @@ mod tests {
             "proj · Review · NS-1",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         assert_eq!(open.agent.stage, "review");
@@ -917,6 +921,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         let mode = std::fs::metadata(&f.dir).unwrap().permissions().mode() & 0o777;
@@ -948,6 +953,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap_err();
         assert!(err.starts_with("Erro no banco do nick: "), "{err}");
@@ -971,6 +977,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap_err();
         assert!(!err.is_empty());
@@ -1182,6 +1189,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         let lock = lock_path(&f.dir, "s-1");
@@ -1206,6 +1214,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         f.db.connection().execute("DELETE FROM agents", []).unwrap();
@@ -1270,6 +1279,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         f.db.insert_agent(
@@ -1762,6 +1772,7 @@ mod tests {
                 &name,
                 "EPIC-1",
                 None,
+                &crate::variants::Choice::Outside,
             )
             .unwrap();
             assert_eq!(open.agent.owner, Owner::Epic(epic.id));
@@ -1784,6 +1795,7 @@ mod tests {
                 "n",
                 "EPIC-1",
                 None,
+                &crate::variants::Choice::Outside,
             )
             .unwrap_err();
             assert_eq!(err, EPIC_STAGE_MESSAGE);
@@ -1802,6 +1814,7 @@ mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         );
         assert!(dev.is_ok());
     }

@@ -269,8 +269,17 @@ fn both_engines_receive_the_review_history() {
         },
         "name",
         None,
+        None,
     );
-    let codex = codex::args(Stage::Review, false, b"", "id", &bytes, Default::default());
+    let codex = codex::args(
+        Stage::Review,
+        false,
+        b"",
+        "id",
+        &bytes,
+        Default::default(),
+        None,
+    );
     for args in [claude, codex] {
         let prompt = args.last().unwrap().to_str().unwrap();
         assert!(prompt.contains("<!-- nick-review\nrodada: 1\ngravada_em: "));

@@ -9831,3 +9831,48 @@ no registro:
 
 Ficou de fora, para decidir à parte: não marcar como "desatualizado", na árvore e no painel, o
 projeto a que só faltam chaves cuja ausência equivale ao padrão.
+
+## Variantes por agente (NS-91)
+
+Cada pasta ignorada pelo git em `.nick/variants/<nome>/` contém um `variant.conf` com
+ENGINE, STAGES, MODEL, EFFORT e ALTERNATE obrigatórios. O leitor é o do `nick.conf`,
+com comentários em linhas próprias. Os arquivos opcionais `<tipo>.md` substituem o
+template do tipo correspondente. Nome e fingerprint FNV-1a de motor, modelo, esforço
+e templates identificam a versão. Comprimentos em bytes (u64 little-endian) delimitam
+os campos. Alterar a participação no sorteio ou as etapas preserva a identidade; as etapas
+gravadas na tabela `variants` são atualizadas a cada uso. Uma variante inválida fica fora do
+sorteio e o aviso dela aparece na barra uma vez por sessão do nick (por projeto e texto), com
+texto próprio: o leitor do `nick.conf` diz que a chave ausente vale o padrão, o que não vale
+para variante.
+
+Claude aceita low, medium, high, xhigh e max (claude --help 2.1.353, conforme o plano).
+Codex aceita low, medium, high, xhigh, max, ultra e minimal. A referência de configuração
+do Codex (https://learn.chatgpt.com/docs/config-file/config-reference, para onde
+https://developers.openai.com/codex/config-reference/ redireciona; conferida em 2026-12-22)
+cita para `model_reasoning_effort` "such as `low`, `medium`, `high`, `xhigh`, `max`, or
+`ultra`" e avisa que "Available levels depend on the model and client". Ela não cita
+`minimal`, que fica aceito por estar na lista do plano. Como a lista é de exemplos e
+depende do modelo, o nick só valida o formato, e um nível que o modelo não aceita é
+recusado pelo próprio Codex, no terminal do agente. Esforço e modelo vazios usam os
+padrões do motor.
+
+O sorteio fica depois da escolha de sessão nova para evitar pedir uma decisão que
+seria descartada no vínculo.
+
+A escolha é uniforme entre o padrão e as definições ativas da etapa e do motor,
+ordenadas por nome. A recusa executa o padrão e mantém o sorteio para a contagem
+de recusas. O vínculo fica fora do teste. Como nos demais diálogos (NS-59), as
+teclas ficam em `app.rs` e a ajuda em `ui.rs`. A migração 17 guarda a definição
+quando sorteada e copia a decisão para `usage_agents`. Retomar ou trocar a jail
+usa os parâmetros gravados mesmo sem a pasta.
+
+A comparação é por etapa e motor. Um ticket com escolhas diferentes na mesma
+etapa e motor é misto. Recusas, mistos e agentes fora do teste não compõem a
+amostra dessa etapa. O total e as rodadas abrangem o ticket inteiro, inclusive
+quando o Review usa outro motor. Só contam tickets concluídos com consumo completo.
+Com menos de oito tickets por grupo, a sugestão é testar mais. Depois, piora nas
+rodadas ou nos problemas de gravidade alta, ou intervalo inteiro a partir de 1,
+levam a rejeitar. A sugestão de adotar exige intervalo do ticket inteiro abaixo
+de 1 e qualidade conhecida sem piora. Nos demais casos, testar mais. O intervalo
+de 90% usa 2.000 reamostragens com semente fixa. Mais de 20% de recusas aciona
+um aviso de possível viés. A sugestão não altera a configuração.

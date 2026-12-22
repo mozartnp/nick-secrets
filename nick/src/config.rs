@@ -222,7 +222,7 @@ pub struct Loaded {
 /// pt_BR.UTF-8 have the same ones), with its fallback: a line that is not valid multibyte text
 /// is matched byte by byte, where only ASCII spaces and controls count.
 pub fn load(path: &[u8], bytes: &[u8]) -> Loaded {
-    scan(path, bytes).0
+    scan_keys(NICK_KEYS, path, bytes).0
 }
 
 /// The lines of one key in a config file (`locate`): the index (from 0, in the lines split at
@@ -246,19 +246,19 @@ pub struct Layout {
 /// The `Layout` of the bytes of a config file, by the same code that `load` matches a line with a
 /// key (`scan`), so both always agree.
 pub fn locate(bytes: &[u8]) -> Layout {
-    scan(b"", bytes).1
+    scan_keys(NICK_KEYS, b"", bytes).1
 }
 
 /// The reading of `load` (see it), which also gives where each key is (`locate`).
-fn scan(path: &[u8], bytes: &[u8]) -> (Loaded, Layout) {
-    let mut values: Vec<Option<Vec<u8>>> = vec![None; NICK_KEYS.len()];
-    let mut lines = vec![KeyLines::default(); NICK_KEYS.len()];
+pub(crate) fn scan_keys(keys: &[Key], path: &[u8], bytes: &[u8]) -> (Loaded, Layout) {
+    let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+    let mut lines = vec![KeyLines::default(); keys.len()];
     let mut warnings = Vec::new();
     for (index, raw) in read_lines(bytes).iter().enumerate() {
         let location = [path, b":", (index + 1).to_string().as_bytes()].concat();
         let text = Text::new(raw);
         let line = text.trim(raw);
-        'keys: for (i, key) in NICK_KEYS.iter().enumerate() {
+        'keys: for (i, key) in keys.iter().enumerate() {
             let name = key.name.as_bytes();
             if let Some(rest) = line.strip_prefix(name).and_then(|r| r.strip_prefix(b"=")) {
                 if let Some(value) = quoted(rest) {
@@ -278,7 +278,7 @@ fn scan(path: &[u8], bytes: &[u8]) -> (Loaded, Layout) {
             }
         }
     }
-    let missing: Vec<&Key> = NICK_KEYS
+    let missing: Vec<&Key> = keys
         .iter()
         .zip(&lines)
         .filter(|(_, lines)| lines.valid.is_none() && lines.malformed.is_none())
@@ -292,7 +292,7 @@ fn scan(path: &[u8], bytes: &[u8]) -> (Loaded, Layout) {
         lines,
     };
     let loaded = Loaded {
-        values: NICK_KEYS
+        values: keys
             .iter()
             .zip(values)
             .filter_map(|(key, value)| Some((key.name, value?)))

@@ -276,6 +276,16 @@ pub enum Dialog {
         codex_dir: bool,
         sibling: bool,
     },
+    /// NS-91: after `Sessão nova`, the draw among the default and the `candidates` (the variants
+    /// in test for the stage and the engine, by name). `drawn` 0 is the default, `n` the
+    /// candidate `n - 1`; `index` 0 uses the drawn one, 1 refuses it. Enter opens `form` with the
+    /// choice, Esc closes without recording anything.
+    VariantDraw {
+        form: Box<Dialog>,
+        candidates: Vec<crate::variants::Variant>,
+        drawn: usize,
+        index: usize,
+    },
     /// NS-62: after the type `kind` (NS-70: and the `engine`), the session of the agent: `Sessão
     /// nova` (index 0, the default: the form, as before) or `Vincular sessão existente` (index 1:
     /// the ID field for a session opened out of the nick).
@@ -316,6 +326,7 @@ pub enum Dialog {
     /// The form of `kind`: one value per field (stages.rs), `focus` the field being answered.
     /// NS-70: `engine`, the one of the step Motor, carried to the opening.
     StageForm {
+        variant: crate::variants::Choice,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -332,6 +343,7 @@ pub enum Dialog {
     /// The prompt bash built, before the launch: the `(s/N)` confirmation, with the prompt
     /// scrolled `scroll` lines down.
     ConfirmPrompt {
+        variant: crate::variants::Choice,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -423,6 +435,7 @@ impl Dialog {
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
+            | Dialog::VariantDraw { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
             | Dialog::Usage { .. }
@@ -491,6 +504,7 @@ impl Dialog {
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
+            | Dialog::VariantDraw { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
             | Dialog::Usage { .. }
@@ -538,6 +552,7 @@ impl Dialog {
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
+            | Dialog::VariantDraw { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::LinkSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
@@ -581,6 +596,7 @@ impl Dialog {
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
             | Dialog::ChooseEngine { .. }
+            | Dialog::VariantDraw { .. }
             | Dialog::ChooseSession { .. }
             | Dialog::LinkSession { .. }
             | Dialog::ConfirmLinkInUse { .. }
@@ -631,6 +647,7 @@ struct ChooseEngineStep {
 /// What the form and the preview of a new agent carry from the steps before (NS-70: the engine
 /// joined them), for their key handlers.
 struct FormOf {
+    variant: crate::variants::Choice,
     suggestion: Option<Suggestion>,
     project: PathBuf,
     holder: Holder,
@@ -646,6 +663,7 @@ pub enum Opening<'a> {
     /// The flow of the NS-35: the type and the prompt confirmed on the preview, in a new session.
     /// NS-70: of the `engine` of the step Motor.
     Prompt {
+        variant: &'a crate::variants::Choice,
         suggestion: Option<&'a Suggestion>,
         kind: StageType,
         engine: Engine,
@@ -690,6 +708,7 @@ pub enum Action {
     /// path in the database) and the prompt of `log` (confirmed on the preview); the loop calls
     /// `open_agent`.
     OpenAgent {
+        variant: crate::variants::Choice,
         suggestion: Option<Suggestion>,
         project: PathBuf,
         holder: Holder,
@@ -874,10 +893,13 @@ pub struct App {
     usage_schedule: crate::usage::Schedule,
     usage_failed: bool,
     limits_warned: bool,
+    /// NS-91: the warnings of invalid variants already shown, so each one shows once.
+    variants_warned: HashSet<String>,
     usage_warning_pending: bool,
     usage_node: Option<NodeId>,
     pub(crate) importing: bool,
     pub usage: crate::usage::Report,
+    draw: Option<Box<dyn FnMut(usize) -> usize>>,
     db: Db,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
@@ -924,6 +946,8 @@ pub struct App {
     pub(crate) epics: HashMap<i64, Vec<Epic>>,
     /// The detail of the selected epic (NS-40).
     pub(crate) epic_detail: Option<EpicDetail>,
+    /// NS-91: the `Variante:` label of each agent with a draw, by agent id.
+    pub(crate) variant_labels: HashMap<i64, String>,
     /// The agents (of every stage and state) of the tickets and epics of the open projects and of
     /// the projects with a live agent, by owner.
     pub(crate) owner_agents: HashMap<Owner, Vec<Agent>>,
@@ -946,9 +970,11 @@ impl App {
     /// and `cwd` resolves a relative path typed by the operator.
     pub fn new(db: Db, home: Option<PathBuf>, cwd: Option<PathBuf>) -> App {
         let mut app = App {
+            draw: None,
             usage_schedule: Default::default(),
             usage_failed: false,
             limits_warned: false,
+            variants_warned: HashSet::new(),
             usage_warning_pending: false,
             usage_node: None,
             importing: false,
@@ -978,6 +1004,7 @@ impl App {
             tickets: HashMap::new(),
             epics: HashMap::new(),
             epic_detail: None,
+            variant_labels: HashMap::new(),
             owner_agents: HashMap::new(),
             visible: Vec::new(),
             last_shown: None,
@@ -1550,6 +1577,43 @@ impl App {
                     sibling,
                 },
             ),
+            Some(Dialog::VariantDraw {
+                mut form,
+                candidates,
+                drawn,
+                mut index,
+            }) => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.status = None;
+                        return Action::None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => index = 0,
+                    KeyCode::Down | KeyCode::Char('j') if drawn > 0 => index = 1,
+                    KeyCode::Enter => {
+                        use crate::variants::Choice;
+                        if let Dialog::StageForm { variant, .. } = form.as_mut() {
+                            *variant = if drawn == 0 {
+                                Choice::Default
+                            } else if index == 0 {
+                                Choice::Accepted(candidates[drawn - 1].clone())
+                            } else {
+                                Choice::Refused(candidates[drawn - 1].clone())
+                            };
+                        }
+                        self.dialog = Some(*form);
+                        return Action::None;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::VariantDraw {
+                    form,
+                    candidates,
+                    drawn,
+                    index,
+                });
+                Action::None
+            }
             Some(Dialog::ChooseSession {
                 suggestion,
                 project,
@@ -1600,6 +1664,7 @@ impl App {
                 Action::None
             }
             Some(Dialog::StageForm {
+                variant,
                 suggestion,
                 project,
                 holder,
@@ -1612,6 +1677,7 @@ impl App {
             }) => self.key_stage_form(
                 key,
                 FormOf {
+                    variant,
                     suggestion,
                     project,
                     holder,
@@ -1623,6 +1689,7 @@ impl App {
                 focus,
             ),
             Some(Dialog::ConfirmPrompt {
+                variant,
                 suggestion,
                 project,
                 holder,
@@ -1634,6 +1701,7 @@ impl App {
             }) => self.key_confirm_prompt(
                 key,
                 FormOf {
+                    variant,
                     suggestion,
                     project,
                     holder,
@@ -1968,6 +2036,10 @@ impl App {
     /// The selection stays on its node, or goes to the next sibling, the previous one or the
     /// parent when its node is gone (decision 9).
     pub(crate) fn refresh_tree(&mut self) {
+        match self.db.variant_labels() {
+            Ok(labels) => self.variant_labels = labels,
+            Err(e) => self.status = Some(projects::db_error_message(&e)),
+        }
         self.refresh();
         let live_projects: HashSet<i64> = self.agents.iter().map(|a| a.project_id).collect();
         // One with a live agent stays open: the agent stays reachable (decision 7).
@@ -3595,8 +3667,16 @@ impl App {
                 return;
             }
         };
+        let applied = match self.db.agent_choice(record.agent.id) {
+            Ok((a, _)) => a,
+            Err(e) => {
+                self.status = Some(projects::db_error_message(&e));
+                return;
+            }
+        };
         let opened = agents::opened_key(&record.agent);
         let launch = Launch::Resume {
+            variant: applied.as_ref(),
             stage,
             engine: record.agent.engine(),
             opened_key: opened.as_deref(),
@@ -3970,7 +4050,24 @@ impl App {
                     holder.provisional,
                 );
                 let values = kind.initial_values(&holder.key, link.as_deref());
-                self.dialog = Some(Dialog::StageForm {
+                let (definitions, warnings) = crate::variants::load_all(&project);
+                let fresh: Vec<_> = warnings
+                    .into_iter()
+                    .filter(|w| {
+                        self.variants_warned
+                            .insert(format!("{}\0{w}", project.display()))
+                    })
+                    .collect();
+                if !fresh.is_empty() {
+                    self.status = Some(fresh.join(" · "));
+                }
+                let candidates: Vec<_> =
+                    crate::variants::candidates(&definitions, kind.stage(), engine)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                let form = Dialog::StageForm {
+                    variant: Default::default(),
                     suggestion,
                     plan_missing: plan_missing(&project, kind, &values),
                     values,
@@ -3980,6 +4077,28 @@ impl App {
                     kind,
                     engine,
                     focus: 0,
+                };
+                self.dialog = Some(if candidates.is_empty() {
+                    form
+                } else {
+                    let n = candidates.len() + 1;
+                    let drawn = if let Some(draw) = &mut self.draw {
+                        draw(n)
+                    } else {
+                        match self.db.random_below(n) {
+                            Ok(i) => i,
+                            Err(e) => {
+                                self.status = Some(projects::db_error_message(&e));
+                                return Action::None;
+                            }
+                        }
+                    };
+                    Dialog::VariantDraw {
+                        form: Box::new(form),
+                        candidates,
+                        drawn,
+                        index: 0,
+                    }
                 });
                 return Action::None;
             }
@@ -4237,6 +4356,7 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::StageForm {
+            variant: of.variant,
             suggestion: of.suggestion,
             plan_missing: plan_missing(&of.project, kind, &values),
             project: of.project,
@@ -4307,6 +4427,7 @@ impl App {
     /// becomes the alert, with `Nada foi aberto.` on top; a success opens the preview.
     pub fn render_prompt(&mut self, launcher: &mut dyn AgentLauncher) {
         let Some(Dialog::StageForm {
+            variant,
             suggestion,
             project,
             holder,
@@ -4327,6 +4448,9 @@ impl App {
             }
         };
         let request = RenderRequest {
+            template: variant
+                .selected()
+                .and_then(|v| v.templates.get(&kind).cloned()),
             kind,
             answers,
             logs_dir: self.prompt_logs_of(&holder),
@@ -4334,6 +4458,7 @@ impl App {
         match launcher.render(&project, &request) {
             Ok(rendered) => {
                 self.dialog = Some(Dialog::ConfirmPrompt {
+                    variant,
                     suggestion,
                     project,
                     holder,
@@ -4372,6 +4497,7 @@ impl App {
     ) -> Action {
         if is_yes(key) {
             return Action::OpenAgent {
+                variant: of.variant,
                 suggestion: of.suggestion,
                 project: of.project,
                 holder: of.holder,
@@ -4391,6 +4517,7 @@ impl App {
         }
         scroll = self.scroll_page(key, scroll);
         self.dialog = Some(Dialog::ConfirmPrompt {
+            variant: of.variant,
             suggestion: of.suggestion,
             project: of.project,
             holder: of.holder,
@@ -4461,7 +4588,10 @@ impl App {
         };
         let opened = match opening {
             Opening::Prompt {
-                engine, suggestion, ..
+                engine,
+                suggestion,
+                variant,
+                ..
             } => agents::open(
                 &self.db,
                 agents_dir,
@@ -4472,6 +4602,7 @@ impl App {
                 &name,
                 &holder.key,
                 suggestion,
+                variant,
             ),
             Opening::Linked {
                 engine,
@@ -4502,15 +4633,21 @@ impl App {
         // The session the PTY runs: the new one, or the effective one of the linked row (the last
         // of its chain, NS-50).
         let session_id = record.agent.effective_session().to_string();
+        let applied = match opening {
+            Opening::Prompt { variant, .. } => variant.applied(),
+            _ => None,
+        };
         let launch = match opening {
             Opening::Prompt {
                 kind, engine, log, ..
             } => Launch::New {
+                variant: applied.as_ref(),
                 kind,
                 engine,
                 prompt_file: log,
             },
             Opening::Linked { engine, .. } => Launch::Resume {
+                variant: None,
                 stage,
                 engine,
                 opened_key: Some(&holder.key),
@@ -7156,6 +7293,7 @@ pub(crate) mod tests {
     /// agent ids of the spawns (NS-34), and `kinds` the type and the prompt file of each spawn
     /// (NS-35), apart so `spawns` keeps the shape of the NS-33.
     struct FakeLauncher {
+        variants: Vec<Option<crate::variants::Applied>>,
         /// The projects checked.
         checks: Vec<PathBuf>,
         renders: Vec<(PathBuf, RenderRequest)>,
@@ -7206,6 +7344,7 @@ pub(crate) mod tests {
     impl FakeLauncher {
         fn new(jail: bool) -> FakeLauncher {
             FakeLauncher {
+                variants: vec![],
                 checks: Vec::new(),
                 renders: Vec::new(),
                 spawns: Vec::new(),
@@ -7297,8 +7436,10 @@ pub(crate) mod tests {
             launch: Launch,
         ) -> Result<(), SpawnError> {
             self.ids.push(agent_id);
+            self.variants.push(launch.variant().cloned());
             match launch {
                 Launch::New {
+                    variant: _,
                     kind,
                     engine,
                     prompt_file,
@@ -7307,6 +7448,7 @@ pub(crate) mod tests {
                     self.kinds.push((kind, prompt_file.to_path_buf()));
                 }
                 Launch::Resume {
+                    variant: _,
                     stage,
                     engine,
                     opened_key,
@@ -7920,6 +8062,7 @@ pub(crate) mod tests {
             assert_eq!(self.fill_and_enter(), Action::RenderPrompt);
             self.app.render_prompt(launcher);
             let Action::OpenAgent {
+                variant,
                 suggestion,
                 project,
                 holder: ticket,
@@ -7936,6 +8079,7 @@ pub(crate) mod tests {
                 &project,
                 &ticket,
                 Opening::Prompt {
+                    variant: &variant,
                     suggestion: suggestion.as_ref(),
                     kind,
                     engine,
@@ -8326,6 +8470,7 @@ pub(crate) mod tests {
                 [(
                     p.clone(),
                     RenderRequest {
+                        template: None,
                         kind,
                         answers: expected,
                         logs_dir: Some(f.root.join(format!("state/logs/proj-{}", f.pid("proj")))),
@@ -8415,6 +8560,7 @@ pub(crate) mod tests {
         f.app.render_prompt(&mut launcher);
         let action = f.mods(KeyCode::Char('S'), KeyModifiers::SHIFT);
         let Action::OpenAgent {
+            variant,
             suggestion,
             project,
             holder: ticket,
@@ -8434,6 +8580,7 @@ pub(crate) mod tests {
             &project,
             &ticket,
             Opening::Prompt {
+                variant: &variant,
                 suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
@@ -8466,6 +8613,7 @@ pub(crate) mod tests {
             ("--jira-id", "NS-7".to_string())
         );
         let Action::OpenAgent {
+            variant,
             suggestion,
             project,
             holder: ticket,
@@ -8481,6 +8629,7 @@ pub(crate) mod tests {
             &project,
             &ticket,
             Opening::Prompt {
+                variant: &variant,
                 suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
@@ -11943,6 +12092,7 @@ pub(crate) mod tests {
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         let Action::OpenAgent {
+            variant,
             suggestion,
             project,
             holder: ticket,
@@ -11959,6 +12109,7 @@ pub(crate) mod tests {
             &project,
             &ticket,
             Opening::Prompt {
+                variant: &variant,
                 suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
@@ -12624,6 +12775,7 @@ pub(crate) mod tests {
             "n",
             "EPIC-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         f.app.select(NodeId::Epic(epic.id));
@@ -12719,6 +12871,7 @@ pub(crate) mod tests {
             "n",
             "NS-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         let _b = agents::open(
@@ -12731,6 +12884,7 @@ pub(crate) mod tests {
             "n",
             "EPIC-1",
             None,
+            &crate::variants::Choice::Outside,
         )
         .unwrap();
         f.app.refresh_tree();
@@ -12787,6 +12941,7 @@ pub(crate) mod tests {
             ("--jira-id", "EPIC-1".to_string())
         );
         let Action::OpenAgent {
+            variant,
             suggestion,
             project,
             holder,
@@ -12804,6 +12959,7 @@ pub(crate) mod tests {
             &project,
             &holder,
             Opening::Prompt {
+                variant: &variant,
                 suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
@@ -13417,6 +13573,7 @@ pub(crate) mod tests {
                 age: 30,
             },
             Dialog::StageForm {
+                variant: Default::default(),
                 suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
@@ -13428,6 +13585,7 @@ pub(crate) mod tests {
                 plan_missing: false,
             },
             Dialog::ConfirmPrompt {
+                variant: Default::default(),
                 suggestion: None,
                 project: path.clone(),
                 holder: holder.clone(),
@@ -14972,6 +15130,7 @@ pub(crate) mod tests {
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         let Action::OpenAgent {
+            variant,
             suggestion,
             project,
             holder,
@@ -14989,6 +15148,7 @@ pub(crate) mod tests {
             &project,
             &holder,
             Opening::Prompt {
+                variant: &variant,
                 suggestion: suggestion.as_ref(),
                 kind,
                 engine: crate::agents::Engine::Claude,
@@ -15509,6 +15669,7 @@ pub(crate) mod tests {
             assert_eq!(
                 f.app.dialog,
                 Some(Dialog::StageForm {
+                    variant: Default::default(),
                     suggestion: match kind {
                         StageType::Development => Some(complexity::suggest(Assessment::NoPlan)),
                         StageType::Review => Some(Suggestion {
@@ -16187,6 +16348,7 @@ pub(crate) mod tests {
                 input: t.clone(),
             },
             Dialog::StageForm {
+                variant: Default::default(),
                 suggestion: None,
                 project: p.to_path_buf(),
                 holder: (&ticket).into(),
@@ -16209,6 +16371,7 @@ pub(crate) mod tests {
         let stored = f.app.db.get_agent(agent).unwrap().unwrap();
         let holder: Holder = (&ticket).into();
         let form = |kind: StageType, values: Vec<&str>, focus: usize| Dialog::StageForm {
+            variant: Default::default(),
             suggestion: None,
             project: p.to_path_buf(),
             holder: holder.clone(),
@@ -16290,6 +16453,7 @@ pub(crate) mod tests {
             form(StageType::TechLeader, vec!["NS-1", "Título", ""], 2),
             form(StageType::TechLeaderJira, vec!["https://j/1", ""], 1),
             Dialog::ConfirmPrompt {
+                variant: Default::default(),
                 suggestion: None,
                 project: p.to_path_buf(),
                 holder: holder.clone(),
@@ -17701,5 +17865,130 @@ pub(crate) mod tests {
         }
         lines.push(String::new());
         fs::write(path, lines.join("\n")).unwrap();
+    }
+    #[test]
+    fn variants_after_new_session() {
+        for mode in [
+            "outside", "accept", "default", "refuse", "link", "cancel", "invalid",
+        ] {
+            let (mut f, p) = with_agents();
+            let mut launcher = FakeLauncher::new(true);
+            let dir = p.join(".nick/variants/fast");
+            if mode != "outside" {
+                std::fs::create_dir_all(&dir).unwrap();
+                let conf = if mode == "invalid" {
+                    ""
+                } else {
+                    "ENGINE=\"claude\"\nSTAGES=\"po\"\nMODEL=\"abc\"\nEFFORT=\"low\"\nALTERNATE=\"true\"\n"
+                };
+                std::fs::write(dir.join("variant.conf"), conf).unwrap();
+                std::fs::write(
+                    dir.join(format!("{}.md", StageType::PoDiscussion.key())),
+                    "special",
+                )
+                .unwrap();
+            }
+            f.app.draw = Some(Box::new(move |n| {
+                assert_eq!(n, 2);
+                assert!(!matches!(mode, "outside" | "link" | "invalid"));
+                usize::from(mode != "default")
+            }));
+            f.g(&mut launcher);
+            f.open_engine_step(StageType::PoDiscussion);
+            f.key(KeyCode::Enter);
+            if mode == "link" {
+                f.key(KeyCode::Down);
+                f.key(KeyCode::Enter);
+                assert!(matches!(f.app.dialog, Some(Dialog::LinkSession { .. })));
+                continue;
+            }
+            f.key(KeyCode::Enter);
+            if mode == "invalid" {
+                assert!(f.status().is_some());
+                // The same warning does not show again on the next opening.
+                f.app.dialog = None;
+                f.app.status = None;
+                f.g(&mut launcher);
+                f.open_engine_step(StageType::PoDiscussion);
+                f.key(KeyCode::Enter);
+                f.key(KeyCode::Enter);
+                assert!(f.status().is_none(), "{:?}", f.status());
+                assert!(matches!(f.app.dialog, Some(Dialog::StageForm { .. })));
+            }
+            if !matches!(mode, "outside" | "invalid") {
+                assert!(matches!(f.app.dialog, Some(Dialog::VariantDraw { .. })));
+                if mode == "cancel" {
+                    f.key(KeyCode::Esc);
+                    assert!(f.app.dialog.is_none());
+                    assert!(launcher.spawns.is_empty());
+                    continue;
+                }
+                if mode == "refuse" {
+                    f.ch('j');
+                }
+                f.key(KeyCode::Enter);
+            }
+            assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+            f.app.render_prompt(&mut launcher);
+            assert_eq!(
+                launcher.renders[0].1.template.as_deref(),
+                (mode == "accept").then_some(b"special".as_slice())
+            );
+            let Action::OpenAgent {
+                variant,
+                suggestion,
+                project,
+                holder,
+                kind,
+                engine,
+                log,
+                precheck,
+            } = f.ch('s')
+            else {
+                panic!()
+            };
+            f.app.open_agent(
+                &project,
+                &holder,
+                Opening::Prompt {
+                    variant: &variant,
+                    suggestion: suggestion.as_ref(),
+                    kind,
+                    engine,
+                    log: &log,
+                },
+                precheck,
+                &mut launcher,
+            );
+            let id = launcher.ids[0];
+            let (applied, label) = f.app.db.agent_choice(id).unwrap();
+            assert_eq!(launcher.variants[0], applied);
+            assert_eq!(applied.is_some(), mode == "accept");
+            assert_eq!(
+                label.as_deref(),
+                match mode {
+                    "accept" => Some("fast"),
+                    "default" => Some("padrão (sorteado)"),
+                    "refuse" => Some("padrão (recusou fast)"),
+                    _ => None,
+                }
+            );
+            if mode == "accept" {
+                std::fs::rename(&dir, p.join("removed")).unwrap();
+                for release in [true, false] {
+                    let Action::CheckResume {
+                        project,
+                        agent,
+                        jail,
+                    } = f.app.agent_stopped_for_jail(id, release)
+                    else {
+                        panic!()
+                    };
+                    f.app.check_resume(&project, &agent, jail, &mut launcher);
+                    assert_eq!(launcher.variants.last().unwrap(), &applied);
+                }
+                assert_eq!(launcher.variants.len(), 3);
+            }
+        }
     }
 }

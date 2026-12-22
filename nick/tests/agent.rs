@@ -2229,10 +2229,18 @@ fn agent_command_violations(file: &str, code: &str) -> (usize, usize, Vec<String
     }
     let mut sh = 0;
     let runs = compact.replace("CommandBuilder::new(", "");
+    let mut headless = 0;
     for (at, _) in runs.match_indices("Command::new(") {
         let arg = &runs[at + "Command::new(".len()..];
         if arg.starts_with("\"sh\"") && SHELL_RUNS.contains(&file) {
             sh += 1;
+        } else if file == "launcher/mod.rs" && arg.starts_with("command.program)") {
+            // NS-105 (decision of the analyst): `headless_command`, the sibling of `pty_command`
+            // for a run without interaction of the repetition, of the prepared argv too; one.
+            headless += 1;
+            if headless > 1 {
+                violations.push("a second Command::new of the prepared argv".to_string());
+            }
         } else {
             violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
         }
@@ -2354,6 +2362,108 @@ fn the_git_rule_of_the_snapshot_sees_what_it_forbids() {
     // A test module is not production code.
     assert_eq!(
         snapshot_git_violations(&format!(
+            "{good}\n#[cfg(test)]\nmod tests {{ fn t() {{ Command::new(\"git\").arg(\"push\"); }} }}"
+        )),
+        Vec::<String>::new()
+    );
+}
+
+/// The commands of git that talk to another repository or clean the objects (NS-105, plan 3.3,
+/// as D11 of the NS-104), never named in src/repetition/git.rs; its single `"fetch"` reads the
+/// project from `file://`.
+const REPETITION_FORBIDDEN_GIT: [&str; 8] = [
+    "\"push\"",
+    "\"pull\"",
+    "\"clone\"",
+    "\"send-pack\"",
+    "\"gc\"",
+    "\"remote\"",
+    "--upload-pack",
+    "\"worktree\"",
+];
+
+/// The violations of the git rule in src/repetition/git.rs (NS-105, plan 3.3), in its production
+/// code: exactly one `Command::new`, of the program of its `Git` (never a program named in the
+/// code); none of `REPETITION_FORBIDDEN_GIT`; at most one `"fetch"`, and only with a `file://`
+/// URL (and no other scheme); no PTY, no `exec`, and no flag of claude or of codex.
+fn repetition_git_violations(source: &str) -> Vec<String> {
+    let code = production(source);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut violations = Vec::new();
+    let runs: Vec<&str> = compact
+        .match_indices("Command::new(")
+        .filter(|(at, _)| !compact[..*at].ends_with("CommandBuilder::"))
+        .map(|(at, _)| &compact[at + "Command::new(".len()..])
+        .collect();
+    if runs.len() != 1 {
+        violations.push(format!("{} Command::new (1 expected)", runs.len()));
+    }
+    for arg in &runs {
+        if !arg.starts_with("&git.program)") {
+            violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
+        }
+    }
+    for forbidden in REPETITION_FORBIDDEN_GIT {
+        if compact.contains(forbidden) {
+            violations.push(forbidden.to_string());
+        }
+    }
+    let fetches = compact.matches("\"fetch\"").count();
+    if fetches > 1 {
+        violations.push(format!("{fetches} fetch (at most 1)"));
+    }
+    if fetches == 1 && !compact.contains("\"file://{}\"") {
+        violations.push("a fetch not from file://".into());
+    }
+    for scheme in ["http://", "https://", "ssh://", "git://", "git@"] {
+        if compact.contains(scheme) {
+            violations.push(scheme.to_string());
+        }
+    }
+    for forbidden in ["CommandBuilder::new", ".exec("] {
+        if compact.contains(forbidden) {
+            violations.push(forbidden.to_string());
+        }
+    }
+    violations.extend(
+        claude_flag_violations(&code)
+            .into_iter()
+            .map(str::to_string),
+    );
+    violations.extend(codex_flag_violations(&code).into_iter().map(str::to_string));
+    violations
+}
+
+/// The positive controls of the git rule of src/repetition/git.rs (NS-105, plan 3.3).
+#[test]
+fn the_git_rule_of_the_repetition_sees_what_it_forbids() {
+    let good = "let mut command = std::process::Command::new(&git.program);\n\
+                let url = format!(\"file://{}\", top.display());\n\
+                run(git, &repo, &[\"fetch\", \"-q\", \"--depth=1\", &url]);";
+    assert_eq!(repetition_git_violations(good), Vec::<String>::new());
+    for bad in [
+        "Command::new(\"git\");",
+        "Command::new(&git.program); Command::new(&git.program);",
+        "",
+        "Command::new(&git.program).args([\"fetch\", \"origin\"]);",
+        "Command::new(&git.program).args([\"fetch\", \"x\"]); format!(\"file://{}\", p); [\"fetch\"];",
+        "Command::new(&git.program); format!(\"file://{}\", p); \"https://x\"; [\"fetch\"];",
+        "Command::new(&git.program); format!(\"file://{}\", p); \"fetch\"; \"--upload-pack=x\"",
+        "Command::new(&git.program).arg(\"push\");",
+        "Command::new(&git.program).arg(\"pull\");",
+        "Command::new(&git.program).arg(\"clone\");",
+        "Command::new(&git.program).arg(\"gc\");",
+        "Command::new(&git.program).args([\"remote\", \"add\"]);",
+        "Command::new(&git.program).args([\"worktree\", \"add\"]);",
+        "Command::new(&git.program).exec();",
+        "Command::new(&git.program); CommandBuilder::new(x);",
+        "Command::new(&git.program).arg(\"--session-id\");",
+        "Command::new(&git.program).arg(\"--sandbox\");",
+    ] {
+        assert!(!repetition_git_violations(bad).is_empty(), "{bad}");
+    }
+    assert_eq!(
+        repetition_git_violations(&format!(
             "{good}\n#[cfg(test)]\nmod tests {{ fn t() {{ Command::new(\"git\").arg(\"push\"); }} }}"
         )),
         Vec::<String>::new()
@@ -2514,6 +2624,14 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
                 0,
                 snapshot_git_violations(&without_test_modules(&source)),
             )
+        } else if file == "repetition/git.rs" {
+            // NS-105: the temporary repository of the repetition runs git itself; its own rule,
+            // narrower.
+            (
+                0,
+                0,
+                repetition_git_violations(&without_test_modules(&source)),
+            )
         } else {
             agent_command_violations(file, &code)
         };
@@ -2551,6 +2669,32 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
 /// forbids it.
 #[test]
 fn the_rules_of_the_launcher_see_what_they_forbid() {
+    // NS-105: launcher/mod.rs runs the prepared argv without a PTY once (`headless_command`);
+    // a second one, one of another program or one out of src/launcher/ is a violation.
+    let headless = "let b = CommandBuilder::new(command.program); \
+                    let c = std::process::Command::new(command.program);";
+    assert_eq!(
+        agent_command_violations("launcher/mod.rs", headless).2,
+        Vec::<String>::new()
+    );
+    assert!(
+        !agent_command_violations(
+            "launcher/mod.rs",
+            &format!("{headless} std::process::Command::new(command.program);")
+        )
+        .2
+        .is_empty()
+    );
+    assert!(
+        !agent_command_violations("launcher/mod.rs", "std::process::Command::new(\"claude\");")
+            .2
+            .is_empty()
+    );
+    assert!(
+        !agent_command_violations("repetition/mod.rs", "std::process::Command::new(command.program);")
+            .2
+            .is_empty()
+    );
     let launcher = "let mut builder = CommandBuilder::new(command.program);";
     assert_eq!(
         agent_command_violations("launcher/mod.rs", launcher),
@@ -3495,12 +3639,26 @@ const PROJECT_WRITES: [&str; 8] = [
 /// NS-104: the capture of the reviewed code (snapshot.rs) writes in the `.git` of a project only
 /// through git, and only objects and the refs under `refs/nick/`; its temporary index is a
 /// `tempfile::TempDir` in the temporary dir, out of the project. No exception.
-const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 5] = [
+/// NS-105 (decision of the analyst, 2026-12-22: narrow exceptions): the controlled repetition
+/// never writes in a project. repetition/git.rs prepares the shallow temporary repository of a run
+/// in `<state dir of the nick>/repeticao/tmp/` (removes the `.nick/docs` and the other folders
+/// of the nick of the state, a link in their place, and writes the `nick.conf` and the plan);
+/// repetition/mod.rs writes the output of a run in `<state dir>/repeticao/run-<id>/` (its
+/// folder, the prompt, the output, the diff, and the stdout and the stderr of the agent). The project is only read (`fetch` from
+/// `file://`).
+const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 12] = [
     ("agents.rs", "OpenOptions"),
     ("agents.rs", "remove_file"),
     ("launcher/prompt_log.rs", "create_dir"),
     ("launcher/prompt_log.rs", "fs::write"),
     ("codex/mod.rs", "create_dir"),
+    ("repetition/git.rs", "create_dir"),
+    ("repetition/git.rs", "remove_dir"),
+    ("repetition/git.rs", "remove_file"),
+    ("repetition/git.rs", "fs::write"),
+    ("repetition/mod.rs", "create_dir"),
+    ("repetition/mod.rs", "fs::write"),
+    ("repetition/mod.rs", "File::create"),
 ];
 
 fn project_write_violations(name: &str, code: &str) -> Vec<String> {
@@ -3559,6 +3717,37 @@ fn no_source_but_docs_rs_writes_in_a_project() {
         project_write_violations("src/codex/mod.rs", "std::fs::write(&path, RULES);"),
         ["fs::write in codex/mod.rs"]
     );
+    // NS-105: repetition/git.rs prepares the temporary repository and repetition/mod.rs writes
+    // the output of a run; any other kind of write there is still caught, and so is any write in
+    // the other files of src/repetition/.
+    assert_eq!(
+        project_write_violations(
+            "src/repetition/git.rs",
+            "std::fs::remove_dir_all(&p); std::fs::remove_file(&p); std::fs::create_dir_all(&p); \
+             std::fs::write(&p, b);"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        project_write_violations(
+            "src/repetition/mod.rs",
+            "std::fs::create_dir_all(&p); std::fs::write(&p, b); std::fs::File::create(&p);"
+        ),
+        Vec::<String>::new()
+    );
+    for (file, bad) in [
+        ("src/repetition/git.rs", "std::fs::rename(a, b)"),
+        ("src/repetition/git.rs", "OpenOptions::new()"),
+        ("src/repetition/mod.rs", "std::fs::remove_dir_all(&p)"),
+        ("src/repetition/mod.rs", "std::fs::rename(a, b)"),
+        ("src/repetition/case.rs", "std::fs::write(&p, b)"),
+        ("src/repetition/quota.rs", "std::fs::create_dir_all(&p)"),
+    ] {
+        assert!(
+            !project_write_violations(file, bad).is_empty(),
+            "{file}: {bad}"
+        );
+    }
     // NS-81: launcher/prompt_log.rs writes the log only; any other write there is still caught,
     // and the launcher itself (mod.rs, which gets the project) writes nothing, the log included.
     assert_eq!(
@@ -4846,7 +5035,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 

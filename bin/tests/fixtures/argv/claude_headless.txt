@@ -1,0 +1,12 @@
+-p
+--output-format
+json
+--settings
+<regras>
+--permission-mode
+auto
+--append-system-prompt
+<aviso>
+--session-id
+<sessao>
+<prompt>

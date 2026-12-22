@@ -7,7 +7,7 @@ use crate::{
 use rusqlite::{Connection, Result, params};
 
 /// The same percentage can be observed repeatedly, including on replay of an older log.
-fn save_quota(conn: &Connection, engine: &str, q: &QuotaSample) -> Result<()> {
+pub(super) fn save_quota(conn: &Connection, engine: &str, q: &QuotaSample) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO usage_quotas(engine,window_minutes,used_percent,resets_at,sampled_at)
          VALUES(?,?,?,?,?)

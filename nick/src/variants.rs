@@ -198,18 +198,26 @@ pub fn candidates(vs: &[Variant], stage: Stage, engine: Engine) -> Vec<&Variant>
 /// The identity of a version of a variant: FNV-1a of 64 bits of the engine, the model, the effort
 /// and the templates, each field prefixed by its length. Not security, only identity.
 pub fn fingerprint(v: &Variant) -> String {
+    let mut parts = vec![
+        v.engine.key().as_bytes(),
+        v.model.as_bytes(),
+        v.effort.as_bytes(),
+    ];
+    for (kind, bytes) in &v.templates {
+        parts.extend([kind.key().as_bytes(), bytes.as_slice()]);
+    }
+    fnv1a(parts)
+}
+
+/// FNV-1a of 64 bits of `parts`, each prefixed by its length in bytes (u64 little-endian), so the
+/// limits between the parts count: the hash of the `fingerprint` of a variant (NS-91), of a case
+/// of repetition and of a prompt (NS-105). Hex of 16 digits. Not security, only identity.
+pub(crate) fn fnv1a<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     let mut hash = 0xcbf29ce484222325u64;
-    let mut add = |bytes: &[u8]| {
+    for bytes in parts {
         for b in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
             hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
         }
-    };
-    add(v.engine.key().as_bytes());
-    add(v.model.as_bytes());
-    add(v.effort.as_bytes());
-    for (kind, bytes) in &v.templates {
-        add(kind.key().as_bytes());
-        add(bytes)
     }
     format!("{hash:016x}")
 }

@@ -547,6 +547,36 @@ CREATE TRIGGER usage_open AFTER INSERT ON agents BEGIN
 END;
 ";
 
+/// Migration 18 (NS-105): the rounds and the runs of the controlled repetition. Not consumption
+/// of the project nor of a ticket (no row of `usage_sessions`), and with no link to the agents nor
+/// the projects: removing them keeps the rounds.
+pub const MIGRATION_18: &str = "CREATE TABLE repetition_rounds (
+    id INTEGER PRIMARY KEY,
+    project_path TEXT NOT NULL, case_name TEXT NOT NULL, case_fingerprint TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('po','tech_leader','review')),
+    engine TEXT NOT NULL CHECK (engine IN ('claude','codex')),
+    state_sha TEXT NOT NULL, base_sha TEXT NOT NULL,
+    estimate_pp REAL,               -- NULL: sem estimativa
+    run_limit INTEGER,              -- NULL: sem limite do operador
+    started_at TEXT NOT NULL, finished_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running','done','stopped','failed'))
+);
+CREATE TABLE repetition_runs (
+    id INTEGER PRIMARY KEY,
+    round_id INTEGER NOT NULL REFERENCES repetition_rounds(id),
+    variant_id INTEGER REFERENCES variants(id),   -- NULL: padrão
+    repetition INTEGER NOT NULL,                  -- 1..REPETITIONS
+    session_id TEXT, prompt_fingerprint TEXT NOT NULL, output_dir TEXT NOT NULL,
+    started_at TEXT NOT NULL, finished_at TEXT,
+    result TEXT CHECK (result IS NULL OR result IN ('ok','failed','timeout','stopped')),
+    reason TEXT,
+    input INTEGER, cache INTEGER, output INTEGER, peak INTEGER, calls INTEGER,
+    tokens INTEGER, partial INTEGER NOT NULL DEFAULT 0,
+    quota_before REAL, quota_after REAL, quota_resets_at INTEGER, quota_used REAL
+);
+CREATE INDEX repetition_runs_by_round ON repetition_runs(round_id);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -566,4 +596,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_15,
     MIGRATION_16,
     MIGRATION_17,
+    MIGRATION_18,
 ];

@@ -850,20 +850,7 @@ pub fn prepare(
             failure(&stderr)
         });
     }
-    let mut notice = claude::permission_notice()
-        .trim_end_matches('\n')
-        .as_bytes()
-        .to_vec();
-    if jail_on {
-        let jail_notice = jail::agent_notice(
-            Engine::Claude,
-            &checked.hosts,
-            values.get("JAIL_FORWARD_PORTS"),
-            &host.jail,
-        );
-        notice.extend_from_slice(b"\n\n");
-        notice.extend_from_slice(&jail::command_substitution(jail_notice));
-    }
+    let mut notice = claude_notice(&checked, host, jail_on);
     let stage = match launch {
         Launch::New { kind, .. } => kind.stage(),
         Launch::Resume { stage, .. } => stage,
@@ -887,28 +874,71 @@ pub fn prepare(
         Some(&docs::quota_path(&dir, session_id)),
         launch.variant(),
     );
-    let command = if jail_on {
-        let mut args = jail::options(
-            values.get("JAIL_CLIPBOARD"),
+    Ok(agent_command(
+        &checked,
+        host,
+        jail_on.then(Vec::new),
+        "claude",
+        claude_args,
+        dir,
+    ))
+}
+
+/// The notice of a Claude agent (`--append-system-prompt`): the instruction of the NS-41 and,
+/// with the jail on, after a blank line, the notice of the jail.
+fn claude_notice(checked: &Checked, host: &Host, jail_on: bool) -> Vec<u8> {
+    let mut notice = claude::permission_notice()
+        .trim_end_matches('\n')
+        .as_bytes()
+        .to_vec();
+    if jail_on {
+        let jail_notice = jail::agent_notice(
+            Engine::Claude,
             &checked.hosts,
-            values.get("JAIL_FORWARD_PORTS"),
+            checked.values.get("JAIL_FORWARD_PORTS"),
             &host.jail,
         );
-        args.extend(["--".into(), "claude".into()]);
-        args.extend(claude_args);
-        AgentCommand {
-            program: "ai-jail".into(),
+        notice.extend_from_slice(b"\n\n");
+        notice.extend_from_slice(&jail::command_substitution(jail_notice));
+    }
+    notice
+}
+
+/// The command of `program` with `args` in `dir`: behind `ai-jail <jail::options> <jail> --`
+/// when `jail` is given (the options of codex for a Codex agent, none for claude), alone
+/// otherwise.
+fn agent_command(
+    checked: &Checked,
+    host: &Host,
+    jail: Option<Vec<OsString>>,
+    program: &str,
+    args: Vec<OsString>,
+    dir: PathBuf,
+) -> AgentCommand {
+    match jail {
+        Some(options) => {
+            let values = &checked.values;
+            let mut all = jail::options(
+                values.get("JAIL_CLIPBOARD"),
+                &checked.hosts,
+                values.get("JAIL_FORWARD_PORTS"),
+                &host.jail,
+            );
+            all.extend(options);
+            all.extend(["--".into(), program.into()]);
+            all.extend(args);
+            AgentCommand {
+                program: "ai-jail".into(),
+                args: all,
+                dir,
+            }
+        }
+        None => AgentCommand {
+            program: program.into(),
             args,
             dir,
-        }
-    } else {
-        AgentCommand {
-            program: "claude".into(),
-            args: claude_args,
-            dir,
-        }
-    };
-    Ok(command)
+        },
+    }
 }
 
 fn resume_id_notice(launch: Launch) -> Option<Vec<u8>> {
@@ -966,49 +996,16 @@ fn prepare_codex(
     checked: &Checked,
     host: &Host,
 ) -> Result<AgentCommand, String> {
-    crate::codex::check_program(host.probe.path.as_deref(), &|command| {
-        run_with_time_limit(command, CODEX_VERSION_TIMEOUT)
-    })?;
+    let jail_options = codex_rules(host, codex.jail_on)?;
     let values = &checked.values;
-    let jail_options = if codex.jail_on {
-        let Some(rules_dir) = host.codex_rules_dir.as_deref() else {
-            return Err(
-                "Erro: não sei onde fica a pasta das regras do codex do nick (nem o \
-                        XDG_STATE_HOME nem o HOME estão definidos): o agente Codex não abre na \
-                        jail sem elas."
-                    .to_string(),
-            );
-        };
-        let options = jail::codex_options(rules_dir, &host.jail)?;
-        crate::codex::write_rules(&rules_dir.join(crate::codex::RULES_FILE_NAME))?;
-        Some(options)
-    } else {
-        let target = crate::codex::rules_target(host.codex_home.as_deref(), host.home.as_deref())?;
-        crate::codex::write_rules(&target)?;
-        None
-    };
-    let jail_notice = if codex.jail_on {
-        jail::agent_notice(
-            Engine::Codex,
-            &checked.hosts,
-            values.get("JAIL_FORWARD_PORTS"),
-            &host.jail,
-        )
-    } else {
-        Vec::new()
-    };
+    let jail_notice = codex_jail_notice(checked, host, codex.jail_on);
     let mcp = crate::codex::Mcp {
         jira: values.is_true("JIRA_ENABLED"),
         sentry: values.is_true("SENTRY_ENABLED"),
     };
     let codex_args = match &codex.session {
         CodexSession::New(prompt) => {
-            let permission = crate::codex::permission_notice();
-            let mut notice = permission.trim_end_matches('\n').as_bytes().to_vec();
-            if codex.jail_on {
-                notice.extend_from_slice(b"\n\n");
-                notice.extend_from_slice(&jail::command_substitution(jail_notice));
-            }
+            let notice = codex_new_notice(jail_notice, codex.jail_on);
             crate::codex::args(
                 codex.stage,
                 codex.jail_on,
@@ -1039,29 +1036,160 @@ fn prepare_codex(
             )
         }
     };
-    Ok(match jail_options {
-        Some(options) => {
-            let mut args = jail::options(
-                values.get("JAIL_CLIPBOARD"),
-                &checked.hosts,
-                values.get("JAIL_FORWARD_PORTS"),
-                &host.jail,
+    Ok(agent_command(
+        checked,
+        host,
+        jail_options,
+        crate::codex::PROGRAM,
+        codex_args,
+        dir,
+    ))
+}
+
+/// The checks and the rules of a Codex agent, each refusal before anything is written: codex in
+/// the PATH at `codex::VERSION_MIN` or later; with the jail, the options of codex
+/// (`jail::codex_options`), then the rules written into the folder of the nick; without it, the
+/// rules written into `codex::rules_target`. Gives the options of codex for the jail.
+fn codex_rules(host: &Host, jail_on: bool) -> Result<Option<Vec<OsString>>, String> {
+    crate::codex::check_program(host.probe.path.as_deref(), &|command| {
+        run_with_time_limit(command, CODEX_VERSION_TIMEOUT)
+    })?;
+    if jail_on {
+        let Some(rules_dir) = host.codex_rules_dir.as_deref() else {
+            return Err(
+                "Erro: não sei onde fica a pasta das regras do codex do nick (nem o \
+                        XDG_STATE_HOME nem o HOME estão definidos): o agente Codex não abre na \
+                        jail sem elas."
+                    .to_string(),
             );
-            args.extend(options);
-            args.extend(["--".into(), crate::codex::PROGRAM.into()]);
-            args.extend(codex_args);
-            AgentCommand {
-                program: "ai-jail".into(),
+        };
+        let options = jail::codex_options(rules_dir, &host.jail)?;
+        crate::codex::write_rules(&rules_dir.join(crate::codex::RULES_FILE_NAME))?;
+        Ok(Some(options))
+    } else {
+        let target = crate::codex::rules_target(host.codex_home.as_deref(), host.home.as_deref())?;
+        crate::codex::write_rules(&target)?;
+        Ok(None)
+    }
+}
+
+/// The notice of the jail of codex, empty without the jail.
+fn codex_jail_notice(checked: &Checked, host: &Host, jail_on: bool) -> Vec<u8> {
+    if jail_on {
+        jail::agent_notice(
+            Engine::Codex,
+            &checked.hosts,
+            checked.values.get("JAIL_FORWARD_PORTS"),
+            &host.jail,
+        )
+    } else {
+        Vec::new()
+    }
+}
+
+/// The instructions of a new Codex session: the instruction of the NS-41 of codex and, with the
+/// jail, after a blank line, the notice of the jail.
+fn codex_new_notice(jail_notice: Vec<u8>, jail_on: bool) -> Vec<u8> {
+    let permission = crate::codex::permission_notice();
+    let mut notice = permission.trim_end_matches('\n').as_bytes().to_vec();
+    if jail_on {
+        notice.extend_from_slice(b"\n\n");
+        notice.extend_from_slice(&jail::command_substitution(jail_notice));
+    }
+    notice
+}
+
+/// The command of a run without interaction of the controlled repetition (NS-105), the sibling of
+/// `prepare` for `dir`, the temporary repository of the run: the prompt not empty, then the
+/// config and the jail of `dir` (`load_and_check`, with its `JAIL_ENABLED`), the `.nick/` tree
+/// (`docs::prepare_nick_dir`) and, as in a launch, the notice of the NS-41 and of the jail:
+/// - Claude: `claude::headless_args` (the `session_id` chosen by the nick);
+/// - Codex: the checks and the rules of a launch (`codex_rules`), then `codex::exec_args`, with
+///   the last message into `output_file` and no MCP (the types of the repetition use neither Jira
+///   nor Sentry).
+///
+/// With the jail, behind `ai-jail` as in a launch. Nothing is run.
+pub fn prepare_headless(
+    dir: &Path,
+    engine: Engine,
+    prompt: &[u8],
+    variant: Option<&crate::variants::Applied>,
+    session_id: &str,
+    output_file: &Path,
+    host: &Host,
+) -> Result<AgentCommand, String> {
+    if prompt.is_empty() {
+        return Err("Erro: o prompt da execução sem interação está vazio.".to_string());
+    }
+    let dir = physical(dir)?;
+    let mut stderr = Vec::new();
+    let checked = load_and_check(&dir, host, &mut stderr)?;
+    let jail_on = checked.values.is_true("JAIL_ENABLED");
+    docs::prepare_nick_dir(&dir).map_err(|message| {
+        stderr.extend_from_slice(message.as_bytes());
+        failure(&stderr)
+    })?;
+    match engine {
+        Engine::Claude => {
+            let notice = claude_notice(&checked, host, jail_on);
+            let args = claude::headless_args(
+                OsStr::from_bytes(&notice),
+                session_id,
+                OsString::from_vec(prompt.to_vec()),
+                variant,
+            );
+            Ok(agent_command(
+                &checked,
+                host,
+                jail_on.then(Vec::new),
+                "claude",
                 args,
                 dir,
-            }
+            ))
         }
-        None => AgentCommand {
-            program: crate::codex::PROGRAM.into(),
-            args: codex_args,
-            dir,
-        },
-    })
+        Engine::Codex => {
+            let jail = codex_rules(host, jail_on).map_err(|message| {
+                stderr.extend_from_slice(message.as_bytes());
+                failure(&stderr)
+            })?;
+            let notice = codex_new_notice(codex_jail_notice(&checked, host, jail_on), jail_on);
+            let args = crate::codex::exec_args(
+                jail_on,
+                &notice,
+                prompt,
+                variant,
+                crate::codex::Mcp::default(),
+                output_file,
+            );
+            Ok(agent_command(
+                &checked,
+                host,
+                jail,
+                crate::codex::PROGRAM,
+                args,
+                dir,
+            ))
+        }
+    }
+}
+
+/// The command of a run without interaction of the controlled repetition (NS-105, decision of
+/// the analyst on 2026-12-22: the sibling of `pty_command`, so the command of an agent is still
+/// built only here): the argv of `command`, the cwd and the PWD at its dir (the temporary
+/// repository), the environment of the nick without TERM and COLORTERM (there is no terminal),
+/// and the PATH of `host` (where ai-jail and the engine were checked; the one of the nick in
+/// production). The caller gives the stdio, the process group and the time limit.
+pub fn headless_command(command: AgentCommand, host: &Host) -> std::process::Command {
+    let mut built = std::process::Command::new(command.program);
+    built.args(command.args);
+    built.current_dir(&command.dir);
+    built.env("PWD", &command.dir);
+    built.env_remove("TERM");
+    built.env_remove("COLORTERM");
+    if let Some(path) = &host.probe.path {
+        built.env("PATH", path);
+    }
+    built
 }
 
 /// The only command of the PTY of an agent (agent_session.rs): the argv of `command` (the program
@@ -2099,6 +2227,145 @@ mod tests {
             engine: Engine::Claude,
             prompt_file: file,
         }
+    }
+
+    // ---- NS-105: the command of a run without interaction ----
+
+    /// The argv before the program of a launch in the jail of the case "tudo ligado":
+    /// `ai-jail <options> [<options of codex>] --`.
+    fn jail_prefix(argv: Vec<OsString>) -> Vec<OsString> {
+        let end = argv.iter().position(|a| a == "--").unwrap();
+        argv[..=end].to_vec()
+    }
+
+    /// Claude: the notice of the launch (the NS-41 and, with the jail, the jail), the skeleton of
+    /// `claude::headless_args`, behind ai-jail with the jail; the cwd in the project given.
+    #[test]
+    fn a_headless_claude_run_is_its_skeleton_with_the_notice_of_a_launch() {
+        let world = World::new();
+        let out = world.root.join("saida.md");
+        for jail in [false, true] {
+            let proj = world.project(
+                if jail { "com-jail" } else { "sem-jail" },
+                Some(&full_conf(if jail { "true" } else { "false" }, ALL_ON)),
+            );
+            let command = prepare_headless(
+                &proj,
+                Engine::Claude,
+                b"P",
+                None,
+                SESSION,
+                &out,
+                &world.host,
+            )
+            .unwrap();
+            let mut expected = if jail {
+                jail_prefix(expected_argv(&proj, true, false, "", &[]))
+            } else {
+                Vec::new()
+            };
+            expected.push("claude".into());
+            expected.extend(claude::headless_args(
+                OsStr::new(&expected_notice(jail, None)),
+                SESSION,
+                "P".into(),
+                None,
+            ));
+            assert_eq!(command.argv(), expected, "{jail}");
+            assert_eq!(command.dir, fs::canonicalize(&proj).unwrap());
+        }
+    }
+
+    /// Codex: `codex exec` with the notice of a launch, the rules written as in a launch (the
+    /// folder of the nick with the jail, `$CODEX_HOME` without it) and no MCP, even with Jira and
+    /// Sentry on (the types of the repetition use neither).
+    #[test]
+    fn a_headless_codex_run_is_exec_with_the_rules_and_no_mcp() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let out = world.root.join("ultima.md");
+        for jail in [false, true] {
+            let proj = world.project(
+                if jail { "com-jail" } else { "sem-jail" },
+                Some(&full_conf(if jail { "true" } else { "false" }, ALL_ON)),
+            );
+            let command =
+                prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &out, &world.host)
+                    .unwrap();
+            let mut expected = if jail {
+                jail_prefix(expected_codex_argv(&world, true, false, "P"))
+            } else {
+                Vec::new()
+            };
+            expected.push("codex".into());
+            expected.extend(crate::codex::exec_args(
+                jail,
+                expected_codex_notice(jail).as_bytes(),
+                b"P",
+                None,
+                crate::codex::Mcp::default(),
+                &out,
+            ));
+            assert_eq!(command.argv(), expected, "{jail}");
+            assert!(
+                !command
+                    .argv()
+                    .iter()
+                    .any(|a| a.to_string_lossy().contains("mcp_servers.")),
+                "{jail}"
+            );
+        }
+        for rules in [
+            world.root.join("codex-home/rules/nick.rules"),
+            world.root.join("state/codex/rules/nick.rules"),
+        ] {
+            assert_eq!(fs::read_to_string(&rules).unwrap(), crate::codex::RULES);
+        }
+    }
+
+    /// The variant goes to the argv of both engines; an old codex, a missing config and an empty
+    /// prompt are refused before anything is written.
+    #[test]
+    fn a_headless_run_takes_the_variant_and_refuses_what_a_launch_refuses() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let out = world.root.join("saida.md");
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let v = crate::variants::Applied {
+            model: "m1".into(),
+            effort: "high".into(),
+        };
+        for engine in Engine::ALL {
+            let argv = prepare_headless(&proj, engine, b"P", Some(&v), SESSION, &out, &world.host)
+                .unwrap()
+                .argv();
+            assert!(
+                argv.iter().any(|a| a.to_string_lossy().contains("m1")),
+                "{engine:?}: {argv:?}"
+            );
+            assert_eq!(
+                prepare_headless(&proj, engine, b"", None, SESSION, &out, &world.host).unwrap_err(),
+                "Erro: o prompt da execução sem interação está vazio."
+            );
+        }
+        let none = world.project("sem-config", None);
+        assert!(
+            prepare_headless(
+                &none,
+                Engine::Claude,
+                b"P",
+                None,
+                SESSION,
+                &out,
+                &world.host
+            )
+            .unwrap_err()
+            .contains("não há configuração do projeto")
+        );
+        let old = World::new().with_codex(Some("0.173.9"));
+        let proj = old.project("p", Some(&full_conf("false", "")));
+        let err = prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &out, &old.host)
+            .unwrap_err();
+        assert!(err.contains(crate::codex::VERSION_MIN), "{err}");
+        assert!(!old.root.join("codex-home").exists(), "no rules written");
     }
 
     // ---- NS-70: the launch of a Codex agent ----

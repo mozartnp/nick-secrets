@@ -895,6 +895,9 @@ pub struct App {
     limits_warned: bool,
     /// NS-91: the warnings of invalid variants already shown, so each one shows once.
     variants_warned: HashSet<String>,
+    /// NS-104: the failed captures (project, ticket, round) already on the bar, so each one
+    /// shows once in a run of the nick (the collection runs every 60 s).
+    snapshot_warned: HashSet<(PathBuf, String, usize)>,
     usage_warning_pending: bool,
     usage_node: Option<NodeId>,
     pub(crate) importing: bool,
@@ -975,6 +978,7 @@ impl App {
             usage_failed: false,
             limits_warned: false,
             variants_warned: HashSet::new(),
+            snapshot_warned: HashSet::new(),
             usage_warning_pending: false,
             usage_node: None,
             importing: false,
@@ -1123,6 +1127,118 @@ impl App {
             self.warn_usage()
         }
     }
+    /// NS-104, plan 3.9: what the capture of the code of the rejected `round` of `key` in
+    /// `project` gave, appended to the bar (the collection, trigger (a)).
+    pub fn report_snapshot(
+        &mut self,
+        project: &Path,
+        key: &str,
+        round: usize,
+        outcome: &crate::snapshot::Outcome,
+    ) {
+        if let Some(message) = self.snapshot_message(project, key, round, outcome) {
+            self.append_status(&message);
+        }
+    }
+
+    /// The text of the bar for what a capture gave (plan 3.9), shared by both triggers. `NotGit`
+    /// and `Failed` have one once per project, ticket and round in a run of the nick (it marks
+    /// them as shown); `AlreadySaved` has none. It never touches the bar itself.
+    fn snapshot_message(
+        &mut self,
+        project: &Path,
+        key: &str,
+        round: usize,
+        outcome: &crate::snapshot::Outcome,
+    ) -> Option<String> {
+        use crate::snapshot::Outcome;
+        /// The names of the files left out that the bar shows.
+        const SKIPPED_SHOWN: usize = 3;
+        let message = match outcome {
+            Outcome::AlreadySaved => return None,
+            Outcome::Saved {
+                reference,
+                skipped,
+                mirrors,
+            } => {
+                let mut message =
+                    format!("Código revisado de {key} (rodada {round}) guardado em {reference}.");
+                if !skipped.is_empty() {
+                    message.push_str(&format!(
+                        " Ficaram de fora por parecerem segredo: {}",
+                        skipped[..skipped.len().min(SKIPPED_SHOWN)].join(", ")
+                    ));
+                    if skipped.len() > SKIPPED_SHOWN {
+                        message.push_str(&format!(" e mais {}", skipped.len() - SKIPPED_SHOWN));
+                    }
+                    message.push('.');
+                }
+                for mirror in mirrors {
+                    message.push_str(&format!(
+                        " Atenção: o remoto {mirror} é espelho, e um push para ele leva as refs \
+                         do nick."
+                    ));
+                }
+                message
+            }
+            Outcome::NotGit | Outcome::Failed(_) => {
+                if !self
+                    .snapshot_warned
+                    .insert((project.to_path_buf(), key.to_string(), round))
+                {
+                    return None;
+                }
+                match outcome {
+                    Outcome::Failed(error) => format!(
+                        "Não foi possível guardar o código revisado de {key} (rodada {round}): {}.",
+                        error.trim_end_matches('.')
+                    ),
+                    _ => format!(
+                        "{} não é um repositório git: o código revisado de {key} não foi guardado.",
+                        project.display()
+                    ),
+                }
+            }
+        };
+        Some(message)
+    }
+
+    /// The message of the capture (`snapshot_before_development`) put before whatever the
+    /// opening left on the bar (NS-104, plan 3.8).
+    fn put_first(&mut self, snapshot: Option<String>) {
+        if let Some(message) = snapshot {
+            self.status = Some(match self.status.take() {
+                Some(status) => format!("{message} {status}"),
+                None => message,
+            });
+        }
+    }
+
+    /// NS-104, trigger (b), D8: before a Development of a ticket starts, the code of its last
+    /// round when rejected and not saved yet (`snapshot::capture_last`), unless a Development
+    /// opened after the round (D7; a failing database skips it too). Synchronous, so the ref
+    /// exists before the PTY starts. The message for the bar (`snapshot_message`), which the
+    /// opening puts first (`put_first`).
+    fn snapshot_before_development(&mut self, project: &Path, holder: &Holder) -> Option<String> {
+        let Ok(Some((docs::ReviewSummary::Rounds(rounds), _))) =
+            docs::review_summary(project, &holder.key)
+        else {
+            return None;
+        };
+        if rounds.last().is_none_or(|round| round.approved) {
+            return None;
+        }
+        let path = self
+            .project_of_holder(holder)?
+            .path
+            .to_string_lossy()
+            .into_owned();
+        let last = self.db.last_development(&path, &holder.key).ok()?;
+        let (round, outcome) =
+            crate::snapshot::capture_last(project, &holder.key, &rounds, last.as_deref())?;
+        self.snapshot_message(project, &holder.key, round, &outcome)
+    }
+
     pub fn save_usage(&mut self, item: &crate::usage::Import) {
         if self.db.save_usage(item).is_err() {
             self.warn_usage()
@@ -4567,6 +4683,15 @@ impl App {
             Opening::Prompt { kind, .. } => kind.stage(),
             Opening::Linked { stage, .. } => stage,
         };
+        // NS-104, D8 (b): the code of a rejected round, saved before the PTY starts; its message
+        // goes before every other of the opening, at each way out (`put_first`). It never keeps
+        // the agent from opening (D10).
+        let snapshot = match holder.owner {
+            Owner::Ticket(_) if stage == agents::Stage::Development => {
+                self.snapshot_before_development(project, holder)
+            }
+            _ => None,
+        };
         let project_name = self
             .project_of_holder(holder)
             .map_or("", |p| p.name.as_str());
@@ -4577,14 +4702,14 @@ impl App {
                 Ok(id) => id,
                 Err(err) => {
                     self.status = Some(projects::db_error_message(&err));
-                    return;
+                    return self.put_first(snapshot);
                 }
             },
             Opening::Linked { session, .. } => session.to_string(),
         };
         let Some(agents_dir) = self.agents_dir.as_deref() else {
             self.status = Some(NO_LOCKS_DIR_MESSAGE.into());
-            return;
+            return self.put_first(snapshot);
         };
         let opened = match opening {
             Opening::Prompt {
@@ -4626,7 +4751,7 @@ impl App {
             Ok(record) => record,
             Err(message) => {
                 self.status = Some(message);
-                return;
+                return self.put_first(snapshot);
             }
         };
         let id = record.agent.id;
@@ -4658,7 +4783,7 @@ impl App {
         };
         if let Err(err) = launcher.spawn(project, id, &session_id, &name, launch) {
             self.spawn_failed(record, err);
-            return;
+            return self.put_first(snapshot);
         }
         // A new agent of a later stage moves its ticket to it (NS-45, plan D4), before the
         // `start_running`, which reads the tree again and clears the bar. A failing advance ends
@@ -4701,6 +4826,7 @@ impl App {
         if let Err(err) = jail_write {
             self.append_status(&projects::db_error_message(&err));
         }
+        self.put_first(snapshot);
     }
 
     /// An agent whose PTY started (opened, or resumed: NS-39) joins the running ones, with the
@@ -7326,6 +7452,10 @@ pub(crate) mod tests {
         /// The answer of `link_check` (NS-62).
         link: Result<LinkCheck, String>,
         spawn: Result<(), SpawnError>,
+        /// NS-104: the round (key, number) whose saved ref is looked for at each spawn, and what
+        /// `snapshot::saved` said then.
+        probe: Option<(String, usize)>,
+        probed: Vec<Option<bool>>,
     }
 
     /// The log of the fake render.
@@ -7373,6 +7503,8 @@ pub(crate) mod tests {
                 link_engines: Vec::new(),
                 link: Ok(LinkCheck::Missing),
                 spawn: Ok(()),
+                probe: None,
+                probed: Vec::new(),
             }
         }
     }
@@ -7436,6 +7568,10 @@ pub(crate) mod tests {
             launch: Launch,
         ) -> Result<(), SpawnError> {
             self.ids.push(agent_id);
+            if let Some((key, round)) = &self.probe {
+                self.probed
+                    .push(crate::snapshot::saved(project, key, *round));
+            }
             self.variants.push(launch.variant().cloned());
             match launch {
                 Launch::New {
@@ -8760,6 +8896,206 @@ pub(crate) mod tests {
                 )
             );
         }
+    }
+
+    // ---- the code saved when the Review rejects (NS-104) ----
+
+    /// `p` as a repository with one commit.
+    fn git_project(p: &Path) {
+        use crate::docs::test_support::git;
+        git(p, &["init", "-q"]);
+        fs::write(p.join("a.rs"), "// a\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-qm", "a"]);
+    }
+
+    /// The `review.md` of `key` in `p` with rounds (gravada_em, approved).
+    fn write_review_rounds(p: &Path, key: &str, rounds: &[(&str, bool)]) {
+        let mut text = String::from("<!-- nick-review\n");
+        for (i, (at, approved)) in rounds.iter().enumerate() {
+            text.push_str(&format!(
+                "rodada: {}\ngravada_em: {at}\nresultado: {}\nalta: 1\nmédia: 0\nbaixa: 0\n",
+                i + 1,
+                if *approved { "aprovado" } else { "reprovado" }
+            ));
+        }
+        text.push_str("-->\n- (alta) Falta validar\n");
+        let path = p.join(docs::review_path(key));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    const SAVED_NS1: &str =
+        "Código revisado de NS-1 (rodada 1) guardado em refs/nick/review/NS-1/1.";
+
+    /// F5: a Development of a ticket whose last round is rejected saves the code before its PTY
+    /// starts, and the bar says so before the advance of the stage.
+    #[test]
+    fn a_development_saves_the_rejected_code_before_it_starts() {
+        let (mut f, p) = with_agents();
+        git_project(&p);
+        write_review_rounds(&p, "NS-1", &[("2026-12-20T10:00:00Z", false)]);
+        let mut launcher = FakeLauncher::new(false);
+        launcher.probe = Some(("NS-1".into(), 1));
+        f.open_agent(2, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 1);
+        assert_eq!(launcher.probed, [Some(true)]);
+        let status = f.status().unwrap();
+        assert!(status.starts_with(SAVED_NS1), "{status}");
+        assert!(
+            status.len() > SAVED_NS1.len(),
+            "the advance follows: {status}"
+        );
+    }
+
+    /// F5: the other stages never save; an approved last round neither.
+    #[test]
+    fn only_a_development_of_a_rejected_round_saves() {
+        for downs in [0, 1, 3] {
+            let (mut f, p) = with_agents();
+            git_project(&p);
+            write_review_rounds(&p, "NS-1", &[("2026-12-20T10:00:00Z", false)]);
+            let mut launcher = FakeLauncher::new(false);
+            launcher.probe = Some(("NS-1".into(), 1));
+            f.open_agent(downs, &mut launcher);
+            assert_eq!(launcher.probed, [Some(false)], "stage {downs}");
+            assert!(!f.status().unwrap_or_default().contains("Código revisado"));
+        }
+        let (mut f, p) = with_agents();
+        git_project(&p);
+        write_review_rounds(
+            &p,
+            "NS-1",
+            &[
+                ("2026-12-20T10:00:00Z", false),
+                ("2026-12-20T11:00:00Z", true),
+            ],
+        );
+        let mut launcher = FakeLauncher::new(false);
+        launcher.probe = Some(("NS-1".into(), 2));
+        f.open_agent(2, &mut launcher);
+        assert_eq!(launcher.probed, [Some(false)]);
+        assert_eq!(crate::snapshot::saved(&p, "NS-1", 1), Some(false));
+    }
+
+    /// F5: a Development opened after the round may have changed the code: no capture.
+    #[test]
+    fn a_development_after_the_round_does_not_save() {
+        let (mut f, p) = with_agents();
+        git_project(&p);
+        write_review_rounds(&p, "NS-1", &[("2026-12-20T10:00:00Z", false)]);
+        let mut launcher = FakeLauncher::new(false);
+        f.open_agent(2, &mut launcher);
+        f.app.agent_ended(launcher.ids[0], 0);
+        // A second round, written before the Development that just opened (now).
+        write_review_rounds(
+            &p,
+            "NS-1",
+            &[
+                ("2026-12-20T10:00:00Z", false),
+                ("2026-12-20T11:00:00Z", false),
+            ],
+        );
+        f.select(f.tnode("NS-1"));
+        launcher.probe = Some(("NS-1".into(), 2));
+        f.open_agent(2, &mut launcher);
+        assert_eq!(launcher.probed, [Some(false)]);
+        assert!(!f.status().unwrap_or_default().contains("Código revisado"));
+    }
+
+    /// F5: out of git the agent opens anyway, and the warning shows once in the run of the nick.
+    #[test]
+    fn a_failed_capture_opens_the_agent_and_warns_once() {
+        let (mut f, p) = with_agents();
+        write_review_rounds(&p, "NS-1", &[("2026-12-20T10:00:00Z", false)]);
+        let warning = format!(
+            "{} não é um repositório git: o código revisado de NS-1 não foi guardado.",
+            p.display()
+        );
+        let mut launcher = FakeLauncher::new(false);
+        f.open_agent(2, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 1);
+        let status = f.status().unwrap();
+        assert!(status.starts_with(&warning), "{status}");
+        f.app.agent_ended(launcher.ids[0], 0);
+        f.select(f.tnode("NS-1"));
+        f.open_agent(2, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 2);
+        assert!(!f.status().unwrap_or_default().contains(&warning));
+    }
+
+    /// F6: the texts of the bar (plan 3.9).
+    #[test]
+    fn the_messages_of_the_capture() {
+        use crate::snapshot::Outcome;
+        let mut f = fixture();
+        let p = Path::new("/projetos/a");
+        let saved = |skipped: &[&str], mirrors: &[&str]| Outcome::Saved {
+            reference: "refs/nick/review/NS-1/2".into(),
+            skipped: skipped.iter().map(|s| s.to_string()).collect(),
+            mirrors: mirrors.iter().map(|s| s.to_string()).collect(),
+        };
+        let head = "Código revisado de NS-1 (rodada 2) guardado em refs/nick/review/NS-1/2.";
+        let out = " Ficaram de fora por parecerem segredo:";
+        for (skipped, tail) in [
+            (&[][..], String::new()),
+            (&[".env"][..], format!("{out} .env.")),
+            (&["a", "b", "c"][..], format!("{out} a, b, c.")),
+            (
+                &["a", "b", "c", "d", "e"][..],
+                format!("{out} a, b, c e mais 2."),
+            ),
+        ] {
+            f.app.status = None;
+            f.app.report_snapshot(p, "NS-1", 2, &saved(skipped, &[]));
+            assert_eq!(f.app.status.clone(), Some(format!("{head}{tail}")));
+        }
+        f.app.status = None;
+        f.app
+            .report_snapshot(p, "NS-1", 2, &saved(&[], &["origin", "backup"]));
+        assert_eq!(
+            f.app.status.clone(),
+            Some(format!(
+                "{head} Atenção: o remoto origin é espelho, e um push para ele leva as refs do \
+                 nick. Atenção: o remoto backup é espelho, e um push para ele leva as refs do nick."
+            ))
+        );
+        f.app.status = None;
+        f.app.report_snapshot(p, "NS-1", 2, &Outcome::AlreadySaved);
+        assert_eq!(f.app.status.clone(), None);
+        let not_git = "/projetos/a não é um repositório git: o código revisado de NS-1 não foi \
+                       guardado.";
+        f.app.status = Some("Antes.".into());
+        f.app.report_snapshot(p, "NS-1", 2, &Outcome::NotGit);
+        assert_eq!(f.app.status.clone(), Some(format!("Antes. {not_git}")));
+        // Once per project, ticket and round.
+        f.app.status = None;
+        f.app.report_snapshot(p, "NS-1", 2, &Outcome::NotGit);
+        assert_eq!(f.app.status.clone(), None);
+        f.app.report_snapshot(p, "NS-1", 3, &Outcome::NotGit);
+        assert!(f.app.status.clone().is_some());
+        let failed = Outcome::Failed("prazo esgotado".into());
+        f.app.status = None;
+        f.app
+            .report_snapshot(Path::new("/projetos/b"), "NS-1", 2, &failed);
+        assert_eq!(
+            f.app.status.clone(),
+            Some(
+                "Não foi possível guardar o código revisado de NS-1 (rodada 2): prazo esgotado."
+                    .into()
+            )
+        );
+        f.app.status = None;
+        f.app
+            .report_snapshot(Path::new("/projetos/b"), "NS-1", 2, &failed);
+        assert_eq!(f.app.status.clone(), None);
+        // A message of git that ends in a period gets no second one.
+        f.app
+            .report_snapshot(p, "NS-9", 1, &Outcome::Failed("não deu.".into()));
+        assert_eq!(
+            f.app.status.clone(),
+            Some("Não foi possível guardar o código revisado de NS-9 (rodada 1): não deu.".into())
+        );
     }
 
     #[test]

@@ -9876,3 +9876,183 @@ levam a rejeitar. A sugestão de adotar exige intervalo do ticket inteiro abaixo
 de 1 e qualidade conhecida sem piora. Nos demais casos, testar mais. O intervalo
 de 90% usa 2.000 reamostragens com semente fixa. Mais de 20% de recusas aciona
 um aviso de possível viés. A sugestão não altera a configuração.
+
+## Código revisado guardado quando o Review reprova (NS-104)
+
+História do épico NS-89 ("Otimizar o consumo de tokens sem perder qualidade"), saída da divisão
+do NS-91. O plano está em `.nick/docs/NS-104/plan.md`. Quando a **última** rodada do bloco
+`nick-review` do `review.md` (NS-103) está **reprovada**, o nick guarda o código daquele momento
+num commit fora das branches, na ref `refs/nick/review/<ID>/<rodada>` do repositório git do
+projeto. O NS-105 vai usar esse estado para criar casos de repetição controlada.
+
+### O que o commit guardado traz
+
+- o código como estava na árvore: os rastreados com as mudanças locais (não a versão staged) e os
+  não rastreados que o `.gitignore` não ignora; os apagados ficam fora;
+- o `review.md` da rodada, em `.nick/docs/<ID>/review.md` (relativo ao toplevel do repositório),
+  mesmo que o `.nick/.gitignore` o ignore. Vão os bytes que o nick já leu, por `hash-object` e
+  `update-index --cacheinfo` (nada de `add -f`, e nenhuma corrida com uma regravação do Review);
+- `.nick/docs/<ID>/defeitos-rodada-<N>.md`, gerado em memória (`docs::defects_document`): um
+  `- [ ] (<gravidade>) <texto>` por linha do review com `(alta)`, `(média)`/`(media)` ou `(baixa)`
+  (`docs::review_defects`), e a contagem declarada no bloco contra a achada;
+- a mensagem do commit: `ticket`, `rodada`, `gravada_em`, `capturado_em` (UTC), `origem` (branch ou
+  `HEAD destacado`, e o sha do `HEAD` ou `sem commit`) e `fora_por_parecer_segredo` (só os nomes);
+- o `HEAD` como pai (sem pai num repositório sem commit). Autor e committer fixos,
+  `nick <nick@localhost>`.
+
+### As decisões (D1 a D13)
+
+- **D1, a lista de defeitos:** um checklist dentro do commit guardado. Marcar os confirmados fica
+  para o NS-105. Sem migração.
+- **D2, rastreado com cara de segredo e modificado:** entra na versão do `HEAD`, que já está no
+  histórico. A mudança local fica de fora, com aviso.
+- **D3, "já guardado":** a própria ref. A criação usa `update-ref <ref> <commit> ""` (valor antigo
+  vazio), então duas capturas ao mesmo tempo não se sobrescrevem: a segunda vira `AlreadySaved`.
+- **D4, quais rodadas:** só a última do `review.md`, e só reprovada. As anteriores não têm mais o
+  código daquele momento.
+- **D5, não rastreado com cara de segredo:** não entra. O nome aparece no aviso e na mensagem do
+  commit, o conteúdo não.
+- **D6, cara de segredo:** lista fixa no código (`snapshot::secret_like`), sem chave no
+  `nick.conf`, comparada em minúsculas (lista abaixo).
+- **D7, quando não guardar mais:** se um agente de Desenvolvimento do ticket foi aberto depois do
+  `gravada_em` da rodada, o código já pode ter mudado, e a captura é pulada. A comparação é de
+  instantes (`snapshot::opened_after`, por cima do `usage::utc_timestamp`), nunca de texto: um
+  `opened_at` sem fração e um `gravada_em` com fração ordenariam errado como texto. Um horário
+  inválido conta como "depois" (melhor não guardar que guardar o estado errado). O horário vem de
+  `usage_agents`, que sobrevive à exclusão do agente (NS-90), ordenado por `julianday`.
+- **D8, os gatilhos:** (a) a coleta em segundo plano que lê o `review.md` (`run_with_reviews`, na
+  thread `usage`, com o resultado no `LoopEvent::Snapshot`); (b) `App::open_agent`, antes de abrir
+  um Desenvolvimento de ticket (prompt ou vínculo), de forma síncrona, antes do `agents::open` e do
+  `spawn`: a ref existe antes do PTY começar. Os dois passam por `snapshot::capture_last`.
+- **D9:** a captura depende do `review.md`, não do `save_review` ter atribuído a rodada a uma
+  sessão.
+- **D10, falhas:** projeto sem git, git ausente, erro ou prazo estourado nunca impedem a coleta nem
+  a abertura do agente. O aviso aparece uma vez por projeto, ticket e rodada em cada execução do
+  nick (`App::snapshot_warned`, em memória: a coleta roda a cada 60 s).
+- **D11, nada sai da máquina:** o nick nunca roda `push`, `fetch`, `pull`, `clone`, `gc` nem
+  `remote` (regra estrutural `snapshot_git_violations` em `tests/agent.rs`). As refs ficam em
+  `refs/nick/`, fora de `refs/heads` e `refs/tags`: `git push`, `git push --all`,
+  `git push --tags` e `git clone` não as levam (teste com remoto bare). **Risco do `--mirror`:**
+  `git push --mirror`, um remoto com `remote.<nome>.mirror=true` ou um refspec explícito `refs/*`
+  levam as refs do nick. O nick avisa só no caso do remoto espelho configurado.
+- **D12, a configuração do git:** vale a do usuário (`core.excludesFile` decide o ignorado, como no
+  `git status`). Por cima: `core.hooksPath=/dev/null`, `gc.auto=0`, `maintenance.auto=false`,
+  `core.fsmonitor=false`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, stdin nulo (ou a entrada
+  do comando), `LC_ALL=C` (o "not a git repository" que vira `NotGit` é reconhecido pelo texto) e
+  `commit-tree --no-gpg-sign` (um `commit.gpgSign` do usuário abriria o pinentry). As variáveis que
+  apontariam o git para outro lugar (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+  `GIT_*_PATHSPECS` e afins) não são herdadas.
+- **D13, o autor:** fixo, `nick <nick@localhost>`, por variáveis de ambiente: funciona sem
+  `user.name` e não se passa pelo operador.
+
+### A captura (`nick/src/snapshot.rs`)
+
+Toda chamada roda com `-C <toplevel>` e `GIT_INDEX_FILE=<tmp>/index`, num `tempfile::TempDir` no
+diretório temporário do sistema, fora do projeto. Os passos: `rev-parse --show-toplevel` (falha
+"not a git repository" → `NotGit`), a ref já existe (→ `AlreadySaved`), o índice temporário a
+partir do `HEAD` (abaixo), `update-index -q --refresh`, `diff-files -z --name-only --no-renames` e
+`ls-files -z --others --exclude-standard`, a classificação em Rust, `--literal-pathspecs add -A
+--pathspec-from-file=- --pathspec-file-nul` dos permitidos, o `review.md` e os defeitos por
+`hash-object -w --stdin` e `update-index --cacheinfo`, `write-tree`, `commit-tree`, `update-ref` e
+`config -z --get-regexp ^remote\..*\.mirror$`. Nada é escrito no projeto pelo Rust: o git grava só
+objetos e a ref nova no `.git/`. Os objetos soltos de uma captura que falhou no meio são inofensivos
+e o `gc` do usuário os limpa. O projeto numa subpasta do repositório: a captura cobre o repositório
+inteiro a partir do toplevel.
+
+**O índice temporário começa de uma cópia do índice do projeto** (revisão do NS-104, problema 5):
+o `index` do `rev-parse --absolute-git-dir` é copiado (lido, nunca escrito) para o arquivo
+temporário, e `read-tree -m HEAD` o transforma na árvore do `HEAD`, mantendo o stat das entradas
+iguais a ela. Assim o refresh relê só os arquivos que mudaram. Um índice que nasce de
+`read-tree HEAD` não tem stat, e o refresh leria todos os rastreados, o que num repositório grande
+estouraria os 5 s. Se a cópia ou o `-m` falharem (sem índice, conflito de merge, índice dividido),
+vale o `read-tree HEAD` de antes, que substitui o que a cópia deixou. Um arquivo mudado no mesmo
+segundo em que o índice é gravado é relido mesmo assim ("racy git": o git compara segundos), o que
+está certo. O teste `an_unchanged_tracked_file_is_not_read_again` prova isso com um rastreado
+ilegível (`chmod 000`) e sem mudança, e `an_index_with_a_conflict_is_not_a_failure` prova o
+caminho antigo.
+
+**O executor com prazo** é próprio do `snapshot.rs`: 5 s por comando e 15 s na captura toda; cada
+comando num grupo de processos próprio (`process_group(0)`), e no prazo o grupo recebe SIGKILL
+(`Failed("prazo esgotado")`). Ele segue o padrão do `launcher::run_with_time_limit`, mas não o
+chama: aquele lê o stdout só depois da saída ("uma linha ou duas"), e o `ls-files` de um projeto
+grande passa do tamanho do pipe e travaria até o prazo. Aqui o stdout e o stderr são drenados em
+threads, e o stdin é escrito numa thread. O `run_with_time_limit` não mudou.
+
+**Leitura do `review.md` inteiro:** `docs::read_review` lê só 4 KiB (o bloco). A captura usa
+`docs::read_review_file`, que divide com o `read_plan` o helper `read_capped` e o limite de 1 MiB
+(`MAX_PLAN_BYTES`). O `read_plan` não mudou de comportamento (os testes dele passam iguais).
+
+### A lista de "cara de segredo" (D6)
+
+As regras de nome valem só para o **nome do arquivo** (o último componente), em minúsculas
+(decisão do analista em 2026-12-22: `config/secrets/app.yml` entra); a regra de pasta vale para
+qualquer pasta do caminho:
+
+- nome `.env`, ou começando com `.env.`, menos `.env.example`, `.env.sample` e `.env.template`;
+- extensões `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.crt`, `.cer`, `.der`, `.kdbx`,
+  `.tfvars`, `.tfstate`, `.ovpn`, `.asc`, `.gpg`;
+- nomes começando com `id_rsa`, `id_dsa`, `id_ecdsa` ou `id_ed25519`;
+- extensões `.ppk` (PuTTY), `.p8` (chave da Apple) e `.kubeconfig`;
+- nomes `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.htpasswd`, `.dockercfg`, `.envrc`
+  (direnv), `.pgpass` e `kubeconfig`;
+- nomes começando com `credentials` ou contendo `secret`, e `service-account*.json`;
+- qualquer arquivo dentro de uma pasta `.ssh`, `.aws`, `.gnupg` ou `.docker`.
+
+Os nomes de `.envrc` em diante (`.ppk`, `.p8`, `.kubeconfig`, `kubeconfig`, `.pgpass`,
+`service-account*.json`) entraram na revisão do NS-104 (problema 4, decisão do analista em
+2026-12-22): o `.envrc` do direnv costuma ter `export TOKEN=…` e quase nunca está no `.gitignore`.
+
+A lista é larga de propósito: um falso positivo custa só um aviso, um falso negativo vaza.
+
+**O texto de cada defeito** é a linha sem o marcador de lista (`-`, `*`, `1.`) e **sem o primeiro
+marcador de gravidade** (decisão do analista em 2026-12-22: o item já começa com a gravidade
+normalizada, e repeti-la ficaria `- [ ] (alta) (alta) …`), limitado a 300 caracteres.
+
+### Mensagens na barra
+
+- `Código revisado de <ID> (rodada <N>) guardado em refs/nick/review/<ID>/<N>.`, com
+  `Ficaram de fora por parecerem segredo: a, b, c e mais <k>.` (até 3 nomes) e, para cada remoto
+  espelho, `Atenção: o remoto <nome> é espelho, e um push para ele leva as refs do nick.`;
+- `<caminho do projeto> não é um repositório git: o código revisado de <ID> não foi guardado.`;
+- `Não foi possível guardar o código revisado de <ID> (rodada <N>): <erro>.`
+
+No gatilho (b) a mensagem vem antes de qualquer outra da abertura (avanço de etapa, vínculo ou
+erro). O texto sai de `App::snapshot_message`, que não mexe na barra e é usada pelos dois gatilhos
+(o `report_snapshot` da coleta só a junta à barra). No `open_agent`, cada saída (os `return` e o
+fim) passa a mensagem por `put_first`, que a põe na frente do que a abertura deixou. O corpo da
+função não foi reindentado nem movido (revisão do NS-104, problema 1: menos conflito com quem
+mexe no `open_agent`), e o `advance_on_agent_opening` continua dentro dela, como a regra de etapas
+pede.
+
+**Os helpers de git dos testes** (revisão do NS-104, problema 3): nos testes de unidade,
+`docs::test_support::git`, com config isolada, `main` como primeira branch e autor fixo (usado
+pelos testes de `docs.rs` e do `app.rs`); nos de integração, `tests/common/git.rs` (usado por
+`tests/snapshot.rs`, e por `tests/usage_collect.rs` só com `#[path]`, sem o resto do `common/`).
+
+### Listar, inspecionar e apagar as refs (com o git)
+
+O nick não lista nem apaga as refs neste ticket:
+
+```sh
+git for-each-ref refs/nick/review            # listar
+git show refs/nick/review/<ID>/<N>           # inspecionar (mensagem e diff contra o HEAD de então)
+git show refs/nick/review/<ID>/<N>:.nick/docs/<ID>/defeitos-rodada-<N>.md
+git update-ref -d refs/nick/review/<ID>/<N>  # apagar uma
+git for-each-ref --format='delete %(refname)' refs/nick | git update-ref --stdin  # apagar todas
+```
+
+Depois de apagar, o `git gc` do usuário remove os objetos.
+
+### Impactos negativos (aceitos)
+
+- A abertura de um Desenvolvimento de correção pode demorar alguns segundos a mais quando a
+  captura roda nela (até 15 s no pior caso; a TUI fica parada nesse tempo).
+- Arquivos legítimos com nome parecido com segredo (ex.: `secret_like.rs`) ficam fora do estado
+  guardado, com aviso.
+- `git push --mirror`, um remoto espelho ou um refspec explícito `refs/*` levam as refs do nick. O
+  nick avisa só no caso do remoto espelho configurado.
+- A troca de ID de um ticket (`Editar ID`) não renomeia as refs já guardadas.
+- As refs acumulam até alguém apagá-las com o git. Não rastreados muito grandes engordam o `.git`
+  até o `update-ref -d` e o `gc`.
+- A captura tardia pela coleta pode guardar código já corrigido à mão fora do nick antes da coleta
+  (não é detectável). A mensagem tem `gravada_em` e `capturado_em`, e o NS-105 decide.

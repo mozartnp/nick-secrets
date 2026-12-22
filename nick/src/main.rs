@@ -52,6 +52,8 @@ const INPUT_POLL: Duration = Duration::from_millis(100);
 /// What reaches the main loop.
 enum LoopEvent {
     Review(nick::usage::ReviewImport),
+    /// NS-104: the code of a rejected round saved (or not) by the collection.
+    Snapshot(nick::usage::SnapshotReport),
     Usage(Box<nick::usage::Import>),
     UsageDone(bool),
     Input(Event),
@@ -301,6 +303,9 @@ impl Shell {
                             |review| {
                                 let _ = tx.send(LoopEvent::Review(review));
                             },
+                            |report| {
+                                let _ = tx.send(LoopEvent::Snapshot(report));
+                            },
                         );
                         let _ = tx.send(LoopEvent::UsageDone(ok));
                     })
@@ -350,6 +355,15 @@ impl Shell {
             }
             match event {
                 LoopEvent::Review(item) => self.app.save_review(item),
+                LoopEvent::Snapshot(report) => {
+                    self.app.report_snapshot(
+                        std::path::Path::new(&report.path),
+                        &report.key,
+                        report.round,
+                        &report.outcome,
+                    );
+                    dirty = true;
+                }
                 LoopEvent::Usage(item) => self.app.save_usage(&item),
                 LoopEvent::UsageDone(ok) => {
                     self.app.finish_usage(ok);

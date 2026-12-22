@@ -2275,6 +2275,91 @@ fn codex_launch_violations(source: &str) -> Vec<String> {
     violations
 }
 
+/// The commands of git that talk to another repository or clean the objects (NS-104, D11): the
+/// saved code never leaves the machine, so src/snapshot.rs never names them as a literal.
+const SNAPSHOT_FORBIDDEN_GIT: [&str; 7] = [
+    "\"push\"",
+    "\"fetch\"",
+    "\"pull\"",
+    "\"clone\"",
+    "\"send-pack\"",
+    "\"gc\"",
+    "\"remote\"",
+];
+
+/// The violations of the git rule in src/snapshot.rs (NS-104, plan 3.10), in its production code:
+/// the capture runs git itself, so exactly one `Command::new`, of the program of its `Git` (whose
+/// default is `"git"`: never a program named in the code); no command of git that talks to
+/// another repository nor the `gc` (`SNAPSHOT_FORBIDDEN_GIT`); no PTY, no `exec`, and no flag of
+/// claude or of codex.
+fn snapshot_git_violations(source: &str) -> Vec<String> {
+    let code = production(source);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut violations = Vec::new();
+    let runs: Vec<&str> = compact
+        .match_indices("Command::new(")
+        .filter(|(at, _)| !compact[..*at].ends_with("CommandBuilder::"))
+        .map(|(at, _)| &compact[at + "Command::new(".len()..])
+        .collect();
+    if runs.len() != 1 {
+        violations.push(format!("{} Command::new (1 expected)", runs.len()));
+    }
+    for arg in &runs {
+        if !arg.starts_with("&self.git.program)") {
+            violations.push(format!("Command::new of {}", &arg[..arg.len().min(12)]));
+        }
+    }
+    for forbidden in SNAPSHOT_FORBIDDEN_GIT {
+        if compact.contains(forbidden) {
+            violations.push(forbidden.to_string());
+        }
+    }
+    for forbidden in ["CommandBuilder::new", ".exec("] {
+        if compact.contains(forbidden) {
+            violations.push(forbidden.to_string());
+        }
+    }
+    violations.extend(
+        claude_flag_violations(&code)
+            .into_iter()
+            .map(str::to_string),
+    );
+    violations.extend(codex_flag_violations(&code).into_iter().map(str::to_string));
+    violations
+}
+
+/// The positive controls of the git rule of src/snapshot.rs (NS-104, plan 3.10).
+#[test]
+fn the_git_rule_of_the_snapshot_sees_what_it_forbids() {
+    let good = "let mut command = std::process::Command::new(&self.git.program);\n\
+                command.args([\"config\", \"-z\", \"--get-regexp\", r\"^remote\\..*\\.mirror$\"]);";
+    assert_eq!(snapshot_git_violations(good), Vec::<String>::new());
+    for bad in [
+        "Command::new(\"git\").arg(\"push\");",
+        "Command::new(&self.git.program); Command::new(&self.git.program);",
+        "",
+        "Command::new(&self.git.program).args([\"fetch\", \"origin\"]);",
+        "Command::new(&self.git.program).arg(\"pull\");",
+        "Command::new(&self.git.program).arg(\"clone\");",
+        "Command::new(&self.git.program).arg(\"send-pack\");",
+        "Command::new(&self.git.program).arg(\"gc\");",
+        "Command::new(&self.git.program).args([\"remote\", \"add\"]);",
+        "Command::new(&self.git.program).exec();",
+        "Command::new(&self.git.program); CommandBuilder::new(x);",
+        "Command::new(&self.git.program).arg(\"--resume\");",
+        "Command::new(&self.git.program).arg(\"--sandbox\");",
+    ] {
+        assert!(!snapshot_git_violations(bad).is_empty(), "{bad}");
+    }
+    // A test module is not production code.
+    assert_eq!(
+        snapshot_git_violations(&format!(
+            "{good}\n#[cfg(test)]\nmod tests {{ fn t() {{ Command::new(\"git\").arg(\"push\"); }} }}"
+        )),
+        Vec::<String>::new()
+    );
+}
+
 /// The flags of claude (NS-81, plan 3.9): as literals, only in src/claude/ (`claude::args`).
 const CLAUDE_FLAGS: [&str; 6] = [
     "--settings",
@@ -2421,6 +2506,13 @@ fn only_the_launcher_runs_the_command_of_an_agent() {
                 0,
                 0,
                 codex_launch_violations(&without_test_modules(&source)),
+            )
+        } else if file == "snapshot.rs" {
+            // NS-104: the capture of the reviewed code runs git itself; its own rule, narrower.
+            (
+                0,
+                0,
+                snapshot_git_violations(&without_test_modules(&source)),
             )
         } else {
             agent_command_violations(file, &code)
@@ -3400,6 +3492,9 @@ const PROJECT_WRITES: [&str; 8] = [
 /// NS-70: the folder of the rules of codex (`codex::write_rules`: `mkdir -p` of the dir of the
 /// rules, then a temporary file renamed over them), in `$CODEX_HOME/rules` or in the state dir of
 /// the nick, never in a project.
+/// NS-104: the capture of the reviewed code (snapshot.rs) writes in the `.git` of a project only
+/// through git, and only objects and the refs under `refs/nick/`; its temporary index is a
+/// `tempfile::TempDir` in the temporary dir, out of the project. No exception.
 const PROJECT_WRITE_EXCEPTIONS: [(&str, &str); 5] = [
     ("agents.rs", "OpenOptions"),
     ("agents.rs", "remove_file"),

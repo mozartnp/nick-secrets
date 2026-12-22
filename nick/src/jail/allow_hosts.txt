@@ -26,6 +26,7 @@ docs.aws.amazon.com
 # Google (Cloud e APIs/SDKs)
 cloud.google.com
 developers.google.com
+drive.google.com
 
 # Python
 docs.python.org

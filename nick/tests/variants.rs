@@ -98,21 +98,24 @@ fn migration_and_choices() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("db");
-    let db = Db::open_with(&path, &MIGRATIONS[..16]).unwrap();
-    let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
-    let owner = Owner::Ticket(
-        db.insert_ticket(project.id, "NS-1", false, "test", None)
-            .unwrap()
-            .id,
-    );
-    db.connection()
-        .execute(
-            "INSERT INTO agents(ticket_id,stage,engine,session_id,name,opened_at,state)
-             VALUES (1,'po','claude','old','name','now','active')",
-            [],
-        )
-        .unwrap();
-    drop(db);
+    // A database at version 16 with an agent, closed before the migration to 17.
+    let owner = {
+        let db = Db::open_with(&path, &MIGRATIONS[..16]).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let owner = Owner::Ticket(
+            db.insert_ticket(project.id, "NS-1", false, "test", None)
+                .unwrap()
+                .id,
+        );
+        db.connection()
+            .execute(
+                "INSERT INTO agents(ticket_id,stage,engine,session_id,name,opened_at,state)
+                 VALUES (1,'po','claude','old','name','now','active')",
+                [],
+            )
+            .unwrap();
+        owner
+    };
     let db = Db::open(&path).unwrap();
     let conn = db.connection();
     let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();

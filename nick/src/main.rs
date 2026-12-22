@@ -51,6 +51,7 @@ const INPUT_POLL: Duration = Duration::from_millis(100);
 
 /// What reaches the main loop.
 enum LoopEvent {
+    Review(nick::usage::ReviewImport),
     Usage(Box<nick::usage::Import>),
     UsageDone(bool),
     Input(Event),
@@ -292,9 +293,15 @@ impl Shell {
                 if thread::Builder::new()
                     .name("usage".into())
                     .spawn(move || {
-                        let ok = job.run(&host, |item| {
-                            let _ = tx.send(LoopEvent::Usage(Box::new(item)));
-                        });
+                        let ok = job.run_with_reviews(
+                            &host,
+                            |item| {
+                                let _ = tx.send(LoopEvent::Usage(Box::new(item)));
+                            },
+                            |review| {
+                                let _ = tx.send(LoopEvent::Review(review));
+                            },
+                        );
                         let _ = tx.send(LoopEvent::UsageDone(ok));
                     })
                     .is_err()
@@ -342,6 +349,7 @@ impl Shell {
                 thread::park();
             }
             match event {
+                LoopEvent::Review(item) => self.app.save_review(item),
                 LoopEvent::Usage(item) => self.app.save_usage(&item),
                 LoopEvent::UsageDone(ok) => {
                     self.app.finish_usage(ok);

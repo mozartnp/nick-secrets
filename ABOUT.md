@@ -1185,10 +1185,13 @@ aviso de ausentes.
 
 **Nota por chave, só no registro** (o 3º argumento de `config_register_key`, lido por
 `config_key_note`). É o único lugar com texto específico de chave, usado pelos dois avisos.
-Hoje duas chaves têm nota: `PRODUCTION_ENABLED`, porque é a única flag cujo padrão desligado
-remove algo que o prompt já tinha (ver seção "Análise de impacto em produção no PO"), e
+Hoje quatro chaves têm nota: `PRODUCTION_ENABLED`, porque é a única flag cujo padrão desligado
+remove algo que o prompt já tinha (ver seção "Análise de impacto em produção no PO"),
 `TDD_ENABLED`, porque é a única ligada por padrão e "a opção está desligada." diria o contrário
-do comportamento (ver seção "Metodologia TDD por projeto"). Nas outras, o aviso de valor
+do comportamento (ver seção "Metodologia TDD por projeto"), e, desde o NS-103, `ALERT_FACTOR` e
+`ALERT_MIN_TICKETS`, porque nelas vazio não desliga nada: vale um número (2 e 8), e a linha
+sugerida `ALERT_FACTOR=""` sozinha não diz qual. A nota começa com "vazio usa o padrão N:", e um
+teste de `quality.rs` confere que N é o padrão que os limites de fato usam. Nas outras, o aviso de valor
 termina com "a opção está desligada.". O nome era `config_key_off_note`; virou
 `config_key_note` porque a nota de `TDD_ENABLED` não fala de opção desligada.
 
@@ -9783,3 +9786,48 @@ Quando uma sessão foi atribuída pelo nome, a troca de ID do ticket ou épico v
 projeto correspondente. O nome original do arquivo pode ficar desatualizado e a releitura
 preserva o ID corrigido. Para cada percentual na mesma janela de cota, vale a observação
 mais recente. Uma sessão lida com sucesso e sem chamadas não torna o total parcial.
+
+## Qualidade e alertas locais (NS-103)
+
+O Review mantém no topo do `review.md` um comentário HTML `nick-review` acumulado.
+Cada revisão efetiva acrescenta, em ordem, `rodada` (desde 1), `gravada_em` (UTC),
+`resultado` (aprovado ou reprovado), `alta`, `média` e `baixa`. Perguntas e ajustes
+do relatório preservam o contador. O leitor limita o bloco aos primeiros 4 KiB.
+O mtime precisa cair numa sessão de Review do ticket. O horário de cada entrada permite
+recuperar várias revisões entre coletas sem atribuir todas ao último motor. A janela vai
+da primeira chamada até cinco minutos depois da última. Havendo sobreposição, o nick
+não atribui a entrada ambígua. A chave é sessão e último turno humano até a gravação.
+Regravar no mesmo turno atualiza a rodada. Se o bloco desaparecer após uma rodada
+registrada ou a hora da última entrada cair fora das sessões, o mtime identifica a
+rodada sem dados, desde que esteja numa única sessão ativa. Em relatórios antigos
+sem marcador nem rodada registrada, os turnos humanos
+estimam as revisões, inclusive possíveis perguntas. Gravidades desconhecidas ficam nulas.
+
+Intervenções são mensagens após o primeiro prompt do agente e interrupções.
+A migração 16 guarda horários, categorias e números localmente. O texto das conversas
+e dos problemas não entra nas tabelas. Apagar um ticket apaga suas reaberturas.
+
+O alerta exige valor estritamente acima de `ALERT_FACTOR` (padrão 2, maior que 1)
+vezes a mediana de pelo menos `ALERT_MIN_TICKETS` (padrão 8, mínimo 3) outros tickets
+concluídos do projeto, por etapa e motor. Para retrabalho valem o motor de Review
+e pelo menos duas rodadas. Mediana zero e dados parciais ou ausentes não alertam.
+
+### Ajuda da configuração para as chaves novas (NS-103)
+
+Quem atualizava o nick via "Configuração desatualizada" e abria o formulário com `c` encontrava
+os campos novos vazios, em vermelho, sem dizer o que vazio fazia. Três ajustes, sem campo novo
+no registro:
+
+- **A nota da chave de texto é a dica do campo vazio.** No formulário, um campo de texto vazio
+  cuja chave tem nota mostra a nota, apagada (DIM), na linha do valor; ao digitar, ela some. Só
+  as chaves de alerta têm nota entre as de texto (as outras notas são de liga/desliga, que
+  mostram a escolha `true`/`false`). Cabe numa linha: se não couber, termina em "…".
+- **O modo Atualizar é um aviso, não um erro.** A frase do topo virou "Chaves novas: …. O que
+  aparece nelas é o padrão (vazio usa o padrão da chave); é só salvar para acrescentá-las no fim
+  do arquivo." e ela e os rótulos das chaves novas ficaram amarelos (a cor de aviso da TUI), não
+  vermelhos: o que o formulário mostra nelas já é o valor que valem.
+- **O aviso de chave ausente explica as duas chaves** pela própria nota (`# ALERT_FACTOR: vazio
+  usa o padrão 2: …`), o mecanismo já existente. O texto das outras chaves não mudou.
+
+Ficou de fora, para decidir à parte: não marcar como "desatualizado", na árvore e no painel, o
+projeto a que só faltam chaves cuja ausência equivale ao padrão.

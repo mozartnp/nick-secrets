@@ -1,12 +1,37 @@
 use crate::usage::{Call, QuotaSample, Reading, field, number, timestamp};
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct TurnIds {
+    started: BTreeSet<String>,
+    aborted: BTreeSet<String>,
+}
+
 pub fn read(path: &Path) -> Reading {
+    read_session(path, &BTreeMap::new(), &mut BTreeMap::new())
+}
+
+pub(crate) fn read_session(
+    path: &Path,
+    files: &BTreeMap<String, PathBuf>,
+    cache: &mut BTreeMap<PathBuf, TurnIds>,
+) -> Reading {
     let mut r = Reading::default();
     let mut model = None;
     let mut first = true;
+    let mut ids = TurnIds::default();
     r.scan(
         path,
-        &["\"session_meta\"", "\"turn_context\"", "\"token_count\""],
+        &[
+            "task_started",
+            "turn_aborted",
+            "\"session_meta\"",
+            "\"turn_context\"",
+            "\"token_count\"",
+        ],
         |r, v| {
             let p = &v["payload"];
             match field(&v["type"])? {
@@ -14,7 +39,47 @@ pub fn read(path: &Path) -> Reading {
                     // A fork can contain the parent's metadata immediately after its own.
                     first = false;
                     r.session = Some(field(&p["id"])?.into());
-                    r.parent = field(&p["parent_thread_id"]).map(String::from)
+                    r.parent = field(&p["parent_thread_id"]).map(String::from);
+                    // Forks can replay older events even when the parent did not change.
+                    if let Some(parent) = r.parent.as_ref().and_then(|id| files.get(id)) {
+                        ids = cache
+                            .entry(parent.clone())
+                            .or_insert_with(|| {
+                                let mut ids = TurnIds::default();
+                                r.scan(parent, &["task_started", "turn_aborted"], |_, v| {
+                                    if v["type"] == "event_msg" {
+                                        let p = &v["payload"];
+                                        if p["type"] == "task_started"
+                                            && let Some(id) =
+                                                field(&p["turn_attribution"]["turn_id"])
+                                        {
+                                            ids.started.insert(id.to_owned());
+                                        }
+                                        if p["type"] == "turn_aborted"
+                                            && let Some(id) = field(&p["turn_id"])
+                                        {
+                                            ids.aborted.insert(id.to_owned());
+                                        }
+                                    }
+                                    Some(())
+                                });
+                                ids
+                            })
+                            .clone();
+                    }
+                }
+                "event_msg" if p["type"] == "task_started" => {
+                    let a = &p["turn_attribution"];
+                    if field(&a["turn_trigger"])? == "user"
+                        && ids.started.insert(field(&a["turn_id"])?.to_owned())
+                    {
+                        r.turn(timestamp(&v)?, false);
+                    }
+                }
+                "event_msg" if p["type"] == "turn_aborted" && p["reason"] == "interrupted" => {
+                    if field(&p["turn_id"]).is_none_or(|id| ids.aborted.insert(id.to_owned())) {
+                        r.turn(timestamp(&v)?, true)
+                    }
                 }
                 "turn_context" => model = field(&p["model"]).map(String::from),
                 "event_msg" if p["type"] == "token_count" => {
@@ -74,5 +139,8 @@ pub fn read(path: &Path) -> Reading {
             Some(())
         },
     );
+    if !files.is_empty() {
+        cache.insert(path.to_owned(), ids);
+    }
     r.finish()
 }

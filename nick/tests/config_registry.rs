@@ -72,7 +72,7 @@ fn the_skeleton_is_read_with_no_warning() {
     // The skeleton has the defaults the bash tests asserted.
     assert!(skeleton.contains("\nTDD_ENABLED=\"true\"\n"));
     assert!(skeleton.contains("\nJAIL_ENABLED=\"false\"\n"));
-    assert!(skeleton.ends_with("JAIL_ALLOW_HOSTS=\"\"\n"));
+    assert!(skeleton.ends_with("ALERT_MIN_TICKETS=\"\"\n"));
 }
 
 /// Every toggle key of the skeleton (`"true"`/`"false"`) is checked by the reader, and no text
@@ -185,6 +185,28 @@ fn the_keys_of_the_jail_and_the_jira_url_in_the_reader() {
                 "Aviso: /x/nick.conf não tem todas as chaves da configuração — cada chave \
                  ausente funciona como o valor sugerido abaixo. Adicione ao arquivo:\n  \
                  {key}=\"{default}\"\n"
+            ),
+            "{key}"
+        );
+    }
+    // The alert keys (NS-103): the note before the line says what empty means.
+    for (key, note) in [
+        (
+            "ALERT_FACTOR",
+            "vazio usa o padrão 2: alerta quando o ticket passa de 2× a mediana do histórico.",
+        ),
+        (
+            "ALERT_MIN_TICKETS",
+            "vazio usa o padrão 8: só alerta com pelo menos 8 tickets concluídos no histórico.",
+        ),
+    ] {
+        let (_, warnings) = read(&without(key));
+        assert_eq!(
+            warnings,
+            format!(
+                "Aviso: /x/nick.conf não tem todas as chaves da configuração — cada chave \
+                 ausente funciona como o valor sugerido abaixo. Adicione ao arquivo:\n  \
+                 # {key}: {note}\n  {key}=\"\"\n"
             ),
             "{key}"
         );

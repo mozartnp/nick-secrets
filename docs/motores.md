@@ -106,3 +106,29 @@ No ticket, a última mudança para Concluído marca a aprovação. O total já i
 de desenvolvimento depois do primeiro Review e os novos Reviews depois da primeira correção.
 Uma reabertura volta a mostrar o total em andamento. A cota mostra o último percentual de cada
 janela e a hora da observação. Depois da renovação da janela, a tela indica “sem dados recentes”.
+
+## Qualidade e retrabalho
+
+Pressione `u` no ticket para consultar rodadas, gravidades, intervenções por etapa,
+reaberturas e alertas. No projeto, a mesma tecla mostra a linha de base por motor e
+etapa. Uma mensagem após o prompt inicial ou uma interrupção conta como intervenção.
+
+- **Claude** identifica mensagens pelo registro `user` com origem `human` e conteúdo
+  textual ou em blocos, inclusive texto com imagem. O prefixo `[Request interrupted` identifica interrupções. Resultados de
+  ferramentas, compactação, notificações e subagentes ficam de fora. Uma continuação
+  mantém a contagem do agente.
+- **Codex** usa os eventos `task_started` disparados por `user`, com deduplicação por
+  `turn_id`, e `turn_aborted` com motivo `interrupted`. Instruções injetadas em
+  `response_item` e execuções automáticas ficam de fora.
+
+O nick lê os primeiros 4 KiB do arquivo de Review. Cada revisão efetiva acrescenta uma
+entrada ao comentário `nick-review`. Revisões antigas podem ser estimadas pelos turnos
+do operador, o que pode incluir perguntas. Uma gravidade desconhecida aparece como
+“sem dados”. As métricas ficam na máquina, sem texto da conversa ou dos problemas.
+
+Em `.nick/nick.conf`, `ALERT_FACTOR="2"` e `ALERT_MIN_TICKETS="8"` equivalem aos
+padrões. O fator aceita ponto ou vírgula e precisa ser maior que 1. O mínimo é um
+inteiro a partir de 3. O consumo soma entrada nova, cache reaproveitado e saída.
+O alerta compara o valor com a mediana de outros tickets concluídos da mesma etapa,
+projeto e motor. O retrabalho usa as rodadas do motor de Review e exige pelo menos
+duas. Dados parciais, mediana zero ou histórico insuficiente impedem o alerta.

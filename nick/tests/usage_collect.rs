@@ -134,3 +134,266 @@ fn check_continuation(late: bool) {
         .unwrap();
     assert_eq!(count, 2);
 }
+
+#[test]
+fn review_changes_without_new_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut host = Host::from_process();
+    host.home = Some(root.into());
+    host.claude_config_dir = Some(root.into());
+    host.codex_home = None;
+    let db = Db::open(&root.join("db")).unwrap();
+    db.insert_project("auto_scrum", "p", root.to_str().unwrap())
+        .unwrap();
+    let file = claude::conversation_file(root.as_os_str(), root.as_os_str(), "s".as_ref());
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let at = "2026-12-21T14:55:18.184Z";
+    let next = "2026-12-21T14:55:19.184Z";
+    let user = |time: &str| serde_json::json!({"type":"user","cwd":root,"timestamp":time,"origin":{"kind":"human"},"message":{"content":"private"}});
+    let assistant = serde_json::json!({"type":"assistant","timestamp":at,"message":{"id":"a","usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}});
+    fs::write(
+        file,
+        format!(
+            "{}\n{}\n{assistant}\n{}\n",
+            user(at),
+            serde_json::json!({"type":"agent-name","agentName":"p · Review · NS-1"}),
+            user(next)
+        ),
+    )
+    .unwrap();
+    let path = root.join(nick::docs::review_path("NS-1"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let review = |time: &str| {
+        format!(
+            "<!-- nick-review\nrodada: 1\ngravada_em: {time}\nresultado: aprovado\nalta: 0\nmédia: 0\nbaixa: 0\n-->\n"
+        )
+    };
+    let run = || {
+        let mut n = 0;
+        let ok = db.collection().unwrap().run_with_reviews(
+            &host,
+            |i| db.save_usage(&i).unwrap(),
+            |i| {
+                db.save_review(&i.path, &i.key, &i.summary, i.mtime)
+                    .unwrap();
+                n += 1;
+            },
+        );
+        let count: i64 = db
+            .connection()
+            .query_row("SELECT count(*) FROM review_rounds", [], |r| r.get(0))
+            .unwrap();
+        (ok, n, count)
+    };
+    fs::write(&path, "Relatório antigo sem bloco").unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1797864919))
+        .unwrap();
+    assert_eq!(run(), (true, 0, 0));
+    for (i, t) in [at, at, next].iter().enumerate() {
+        if i == 1 {
+            db.connection()
+                .execute("UPDATE review_rounds SET recorded_at='original'", [])
+                .unwrap();
+        }
+        if i == 2 {
+            for body in ["Sem bloco".to_string(), review("2025-01-01T00:00:00Z")] {
+                db.connection()
+                    .execute("DELETE FROM review_rounds WHERE turn_at=?", [next])
+                    .unwrap();
+                fs::write(&path, body).unwrap();
+                fs::File::open(&path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(1797864919300))
+                    .unwrap();
+                assert_eq!(run(), (true, 1, 2));
+                assert_eq!(
+                    db.connection()
+                        .query_row(
+                            "SELECT status FROM review_rounds WHERE turn_at=?",
+                            [next],
+                            |r| r.get::<_, String>(0)
+                        )
+                        .unwrap(),
+                    "unreadable"
+                );
+            }
+        }
+        fs::write(&path, review(t)).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + Duration::from_millis(1797864918300 + [0, 200, 1200][i]),
+            )
+            .unwrap();
+        assert_eq!(run(), (true, 1, if i == 2 { 2 } else { 1 }));
+        assert_eq!(run().1, 0);
+        if i == 1 {
+            assert_eq!(
+                db.connection()
+                    .query_row("SELECT recorded_at FROM review_rounds", [], |r| r
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "original"
+            );
+        }
+    }
+    fs::write(&path, review(at).replace("aprovado", "reprovado")).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1797865919))
+        .unwrap();
+    run();
+    let rejected: i64 = db
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM review_rounds WHERE result='rejected'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rejected, 0);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(run(), (false, 0, 2));
+}
+
+#[test]
+fn inherited_codex_turns_are_not_new_operator_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = Host {
+        home: Some(root.into()),
+        codex_home: Some(root.into()),
+        claude_config_dir: Some(root.into()),
+        ..Host::from_process()
+    };
+    let db = Db::open(&root.join("db")).unwrap();
+    db.insert_project("auto_scrum", "p", "/p").unwrap();
+    let index = rusqlite::Connection::open(root.join(nick::codex::index::INDEX_FILE)).unwrap();
+    index
+        .execute_batch("CREATE TABLE threads(id TEXT,title TEXT,rollout_path TEXT,cwd TEXT)")
+        .unwrap();
+    let row = |id: &str, t: &str| serde_json::json!({"type":"event_msg","timestamp":t,"payload":{"type":"task_started","turn_attribution":{"turn_trigger":"user","turn_id":id}}});
+    let first = row("a", "2026-12-21T10:10:10Z");
+    let message = row("b", "2026-12-21T10:10:11Z");
+    let run = || {
+        assert!(
+            db.collection()
+                .unwrap()
+                .run(&host, |item| db.save_usage(&item).unwrap())
+        )
+    };
+    for (id, parent) in [("root", None), ("child", Some("root"))] {
+        let path = root.join(id);
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"parent_thread_id":parent}});
+        fs::write(&path, format!("{meta}\n{first}\n{message}\n")).unwrap();
+        index
+            .execute(
+                "INSERT INTO threads VALUES(?,'p · Review · NS-1',?,'/p')",
+                [id, path.to_str().unwrap()],
+            )
+            .unwrap();
+        run();
+    }
+    let n: i64 = db
+        .connection()
+        .query_row("SELECT count(*) FROM usage_turns", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn continuation_has_no_second_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = Host {
+        home: Some(root.into()),
+        codex_home: None,
+        claude_config_dir: Some(root.into()),
+        ..Host::from_process()
+    };
+    let db = Db::open(&root.join("db")).unwrap();
+    db.insert_project("auto_scrum", "p", "/p").unwrap();
+    let a = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let b = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let file = |id: &str| claude::conversation_file(root.as_os_str(), "/p".as_ref(), id.as_ref());
+    fs::create_dir_all(file(a).parent().unwrap()).unwrap();
+    let user = serde_json::json!({"type":"user","timestamp":"2026-12-21T10:10:10Z","origin":{"kind":"human"},"message":{"content":"secret"},"cwd":"/p"});
+    fs::write(
+        file(a),
+        format!(
+            "{user}\n{}\n",
+            serde_json::json!({"type":"continued-in","sessionId":a,"continuedInSessionId":b})
+        ),
+    )
+    .unwrap();
+    fs::write(file(b), format!("{user}\n")).unwrap();
+    let mut kinds = Vec::new();
+    assert!(
+        db.collection()
+            .unwrap()
+            .run(&host, |i| kinds.push(i.reading.turns[0].kind))
+    );
+    use nick::usage::TurnKind::*;
+    assert_eq!(kinds, [Prompt, Message]);
+}
+
+#[test]
+fn reader_upgrade_keeps_every_call_and_adds_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = Host {
+        home: Some(root.into()),
+        codex_home: None,
+        claude_config_dir: Some(root.into()),
+        ..Host::from_process()
+    };
+    let db = Db::open(&root.join("db")).unwrap();
+    db.insert_project("auto_scrum", "p", "/p").unwrap();
+    let file = claude::conversation_file(root.as_os_str(), "/p".as_ref(), "s".as_ref());
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let user = serde_json::json!({"type":"user","cwd":"/p","timestamp":"2026-12-21T14:55:17Z","origin":{"kind":"human"},"message":{"content":"private"}});
+    let call = |id: &str| serde_json::json!({"type":"assistant","timestamp":"2026-12-21T14:55:18Z","message":{"id":id,"model":"m","usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":7,"output_tokens":3}}});
+    fs::write(&file, format!("{user}\n{}\n{}\n", call("a"), call("b"))).unwrap();
+    let run = || {
+        let mut changes = 0;
+        assert!(db.collection().unwrap().run(&host, |item| {
+            db.save_usage(&item).unwrap();
+            changes += 1;
+        }));
+        changes
+    };
+    let c = db.connection();
+    let calls = || {
+        c.prepare("SELECT * FROM usage_calls ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                (0..r.as_ref().column_count())
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(run(), 1);
+    c.execute_batch("DELETE FROM usage_turns; UPDATE usage_sessions SET reader_version=1;")
+        .unwrap();
+    let before = calls();
+    assert_eq!(before.len(), 2);
+    assert_eq!(run(), 1);
+    assert_eq!(calls(), before);
+    assert_eq!(run(), 0);
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM usage_turns WHERE kind='prompt'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}

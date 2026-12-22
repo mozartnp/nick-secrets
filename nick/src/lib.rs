@@ -31,6 +31,7 @@ pub mod modules;
 pub mod paths;
 pub mod projects;
 pub mod prompt;
+pub mod quality;
 pub mod stages;
 pub mod suggestion;
 pub mod terminal;

@@ -5,6 +5,7 @@
 //! refused without being written.
 
 pub mod migrations;
+mod quality;
 mod usage;
 
 use std::fmt;
@@ -438,6 +439,8 @@ fn project_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 
 /// An open, migrated database.
 pub struct Db {
+    quality_cache: std::cell::RefCell<quality::Cache>,
+    legacy_reviews: crate::usage::LegacyReviews,
     conn: Connection,
 }
 
@@ -472,7 +475,11 @@ impl Db {
         }
         let pending = &migrations[current as usize..];
         if pending.is_empty() {
-            return Ok(Db { conn });
+            return Ok(Db {
+                conn,
+                quality_cache: Default::default(),
+                legacy_reviews: Default::default(),
+            });
         }
         // The migrations run with the foreign keys off (NS-45, plan D2; the 12 steps of "Making
         // Other Kinds Of Table Schema Changes" of SQLite): rebuilding a parent table drops it, and
@@ -485,7 +492,11 @@ impl Db {
         let on = conn.pragma_update(None, "foreign_keys", true);
         migrated?;
         on.map_err(open_error)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            quality_cache: Default::default(),
+            legacy_reviews: Default::default(),
+        })
     }
 
     /// Runs the `pending` migrations, from the version `current` on, each with its version in one
@@ -1462,7 +1473,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 15);
+        assert_eq!(user_version(db.connection()), 16);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1471,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_exactly_the_version_15_tables() {
+    fn the_schema_has_exactly_the_version_16_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1481,6 +1492,7 @@ mod tests {
                 "epics",
                 "modules",
                 "projects",
+                "review_rounds",
                 "settings",
                 "ticket_stage_changes",
                 "tickets",
@@ -1488,6 +1500,7 @@ mod tests {
                 "usage_calls",
                 "usage_quotas",
                 "usage_sessions",
+                "usage_turns",
             ]
         );
     }
@@ -1501,7 +1514,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 15);
+        assert_eq!(user_version(db.connection()), 16);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1539,7 +1552,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 16;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 17;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1548,7 +1561,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 16, mais nova que a deste nick (15). \
+                "Erro: o banco {} está na versão 17, mais nova que a deste nick (16). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1737,7 +1750,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            15,
+            16,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -1991,6 +2004,27 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
     }
 
     #[test]
+    fn migration_16_is_pinned() {
+        assert_eq!(
+            MIGRATIONS[15],
+            "CREATE TABLE usage_turns (
+    usage_session_id INTEGER NOT NULL REFERENCES usage_sessions(id),
+    at TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('prompt','message','interrupt')),
+    UNIQUE(usage_session_id,at,kind)
+);
+CREATE TABLE review_rounds (
+    usage_session_id INTEGER NOT NULL REFERENCES usage_sessions(id),
+    turn_at TEXT NOT NULL, result TEXT CHECK(result IN ('approved','rejected')),
+    high INTEGER, medium INTEGER, low INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('ok','unreadable')),
+    file_mtime INTEGER NOT NULL, recorded_at TEXT NOT NULL,
+    UNIQUE(usage_session_id,turn_at)
+);
+"
+        );
+    }
+
+    #[test]
     fn migration_15_is_pinned() {
         assert_eq!(MIGRATIONS[14], "\
 CREATE TABLE usage_agents (
@@ -2086,13 +2120,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 16;")
+            .execute_batch("PRAGMA user_version = 17;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 16, mais nova que a deste nick (15). \
+                "Erro: o banco {} está na versão 17, mais nova que a deste nick (16). \
                  Atualize o nick.",
                 path.display()
             )
@@ -6473,7 +6507,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 15);
+        assert_eq!(user_version(db.connection()), 16);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6498,7 +6532,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 15);
+        assert_eq!(user_version(conn), 16);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

@@ -27,6 +27,29 @@ Salve os prints de validação deste ticket (e outros artefatos que comprovem o 
 Grave esse resultado (aprovado, ou a lista de problemas com sugestão de correção) em
 .nick/docs/SC-2/review.md, sobrescrevendo se já existir.
 
+Antes de sobrescrever o relatório, leia e preserve o histórico do comentário abaixo.
+Mantenha-o no topo, sem texto antes dele. A cada revisão efetivamente realizada,
+inclusive a que aprova, acrescente uma rodada numerada em sequência dentro do mesmo
+comentário, separada por uma linha em branco. Comece em 1 se não houver histórico.
+Perguntas, esclarecimentos e ajustes no relatório não criam rodadas.
+Use a hora UTC de gravação obtida com `date -u +%Y-%m-%dT%H:%M:%S.%3NZ`.
+Substitua os valores do exemplo pelos reais. Use aprovado ou reprovado e contagens
+inteiras não negativas, uma por nível, na ordem indicada.
+
+<!-- nick-review
+rodada: 1
+gravada_em: 2026-12-21T14:55:18.184Z
+resultado: aprovado
+alta: 0
+média: 0
+baixa: 0
+-->
+
+Marque cada problema com (alta), (média) ou (baixa).
+Alta indica quebra de comportamento, segurança ou critério de aceite.
+Média indica defeito real que não impede o uso.
+Baixa indica questão de estilo, manutenção ou oportunidade de melhoria.
+
 ## Troca de arquivos com o usuário
 
 Use a pasta `.nick/troca/`, na raiz do projeto, para trocar arquivos com o usuário:

@@ -3,8 +3,39 @@ use std::{fs, path::Path};
 fn scan(r: &mut Reading, path: &Path, subagent: bool) {
     r.scan(
         path,
-        &["\"assistant\"", "\"agent-name\"", "\"continued-in\""],
+        &[
+            "\"user\"",
+            "\"assistant\"",
+            "\"agent-name\"",
+            "\"continued-in\"",
+        ],
         |r, v| {
+            if !subagent && v["type"] == "user" {
+                let content = &v["message"]["content"];
+                let text = match content {
+                    serde_json::Value::String(text) => {
+                        Some(std::borrow::Cow::Borrowed(text.as_str()))
+                    }
+                    serde_json::Value::Array(blocks)
+                        if blocks.iter().any(|b| b["type"] != "tool_result") =>
+                    {
+                        Some(std::borrow::Cow::Owned(
+                            blocks
+                                .iter()
+                                .filter(|b| b["type"] == "text")
+                                .filter_map(|b| b["text"].as_str())
+                                .collect::<String>(),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    let interrupt = text.starts_with("[Request interrupted");
+                    if interrupt || v["origin"]["kind"] == "human" {
+                        r.turn(timestamp(&v)?, interrupt);
+                    }
+                }
+            }
             if !subagent && v["type"] == "agent-name" {
                 r.named = field(&v["agentName"]).and_then(crate::usage::parse_name);
             }

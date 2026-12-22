@@ -30,8 +30,11 @@ pub struct Key {
 /// nick/tests/config_registry.rs guarded both). A new key goes in here only, with its name,
 /// default, note, comment and label; the skeleton, the form and the warnings come from it. A
 /// toggle key ends in _ENABLED (`is_toggle`) and defaults to "false" ("true" only TDD_ENABLED); a
-/// text key defaults to "". Only two keys have a note, each because the generic text would mislead:
-/// PRODUCTION_ENABLED (its off default removes a PO question) and TDD_ENABLED (on by default).
+/// text key defaults to "". Only four keys have a note, each because the generic text would
+/// mislead: PRODUCTION_ENABLED (its off default removes a PO question), TDD_ENABLED (on by
+/// default) and, since the NS-103, ALERT_FACTOR and ALERT_MIN_TICKETS (empty is a number, not
+/// "off": the note says which). The note of a text key is also the hint of its empty field in the
+/// form (ui.rs).
 pub const NICK_KEYS: &[Key] = &[
     Key {
         name: "STACK_DESCRIPTION",
@@ -160,6 +163,20 @@ install); esta chave não. Este arquivo é commitado com o projeto, então o tim
 inteiro herda a lista. Vazio: nenhum host além desses. Outro formato (com https://, porta
 ou caminho) faz o nick recusar o agente com erro. Veja a seção "Sandbox (ai-jail)" do README."#,
         label: "Hosts liberados na jail",
+    },
+    Key {
+        name: "ALERT_FACTOR",
+        default: "",
+        note: "vazio usa o padrão 2: alerta quando o ticket passa de 2× a mediana do histórico.",
+        label: "Fator de alerta",
+        comment: "ALERT_FACTOR: Multiplicador da mediana, maior que 1. Use ponto ou vírgula. Vazio usa 2.",
+    },
+    Key {
+        name: "ALERT_MIN_TICKETS",
+        default: "",
+        note: "vazio usa o padrão 8: só alerta com pelo menos 8 tickets concluídos no histórico.",
+        label: "Histórico mínimo",
+        comment: "ALERT_MIN_TICKETS: Número mínimo de tickets concluídos para alertar, pelo menos 3. Vazio usa 8.",
     },
 ];
 
@@ -699,7 +716,7 @@ mod tests {
     /// The keys, in the order of the skeleton and of the missing-key warning (the order of the
     /// old lib/config/keys.sh and of its bridge output, until the NS-82).
     #[test]
-    fn the_registry_has_the_eleven_keys_in_the_order_of_keys_sh() {
+    fn the_registry_has_the_thirteen_keys_in_the_order_of_keys_sh() {
         let names: Vec<&str> = NICK_KEYS.iter().map(|key| key.name).collect();
         assert_eq!(
             names,
@@ -715,6 +732,8 @@ mod tests {
                 "JAIL_CLIPBOARD",
                 "JAIL_FORWARD_PORTS",
                 "JAIL_ALLOW_HOSTS",
+                "ALERT_FACTOR",
+                "ALERT_MIN_TICKETS",
             ]
         );
     }
@@ -759,9 +778,9 @@ mod tests {
         }
     }
 
-    /// The two notes, literally; the other keys have none.
+    /// The four notes, literally; the other keys have none.
     #[test]
-    fn only_production_and_tdd_have_a_note() {
+    fn only_production_tdd_and_the_alert_keys_have_a_note() {
         for key in NICK_KEYS {
             let expected = match key.name {
                 "PRODUCTION_ENABLED" => {
@@ -772,6 +791,14 @@ mod tests {
                     "a metodologia TDD continua ligada nos prompts de Tech Leader, \
                      Desenvolvimento e Review. Use \"false\" só em projeto sem testes \
                      automatizados."
+                }
+                "ALERT_FACTOR" => {
+                    "vazio usa o padrão 2: alerta quando o ticket passa de 2× a mediana do \
+                     histórico."
+                }
+                "ALERT_MIN_TICKETS" => {
+                    "vazio usa o padrão 8: só alerta com pelo menos 8 tickets concluídos no \
+                     histórico."
                 }
                 _ => "",
             };
@@ -820,6 +847,8 @@ mod tests {
                 ),
                 ("JAIL_FORWARD_PORTS", "Portas liberadas na jail"),
                 ("JAIL_ALLOW_HOSTS", "Hosts liberados na jail"),
+                ("ALERT_FACTOR", "Fator de alerta"),
+                ("ALERT_MIN_TICKETS", "Histórico mínimo"),
             ]
         );
         for key in NICK_KEYS {
@@ -867,6 +896,10 @@ mod reader_tests {
         do PO. Use \"true\" para ligá-la ou \"false\" para mantê-la desligada.";
     const TDD_NOTE: &str = "a metodologia TDD continua ligada nos prompts de Tech Leader, \
         Desenvolvimento e Review. Use \"false\" só em projeto sem testes automatizados.";
+    const FACTOR_NOTE: &str =
+        "vazio usa o padrão 2: alerta quando o ticket passa de 2× a mediana do histórico.";
+    const MINIMUM_NOTE: &str =
+        "vazio usa o padrão 8: só alerta com pelo menos 8 tickets concluídos no histórico.";
 
     /// A line KEY="" for each key but `except`: a complete fixture, with no missing key.
     fn blank_except(except: &[&str]) -> Vec<String> {
@@ -961,6 +994,10 @@ mod reader_tests {
             "JAIL_CLIPBOARD=\"\"".into(),
             "JAIL_FORWARD_PORTS=\"\"".into(),
             "JAIL_ALLOW_HOSTS=\"\"".into(),
+            format!("# ALERT_FACTOR: {FACTOR_NOTE}"),
+            "ALERT_FACTOR=\"\"".into(),
+            format!("# ALERT_MIN_TICKETS: {MINIMUM_NOTE}"),
+            "ALERT_MIN_TICKETS=\"\"".into(),
         ]
     }
 
@@ -994,7 +1031,7 @@ mod reader_tests {
         );
         let (values, warnings) = run(&text(&lines));
         assert_eq!(warnings, "");
-        assert_eq!(values.len(), 11, "every key, once");
+        assert_eq!(values.len(), 13, "every key, once");
         let names: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
         let registry: Vec<&str> = NICK_KEYS.iter().map(|k| k.name).collect();
         assert_eq!(names, registry, "in the order of the registry");
@@ -1017,7 +1054,7 @@ mod reader_tests {
     fn command_lines_are_ignored_in_silence() {
         let (values, warnings) = run(&with(&[], &["echo executou", "touch /x/marker"]));
         assert_eq!(warnings, "");
-        assert_eq!(values.len(), 11);
+        assert_eq!(values.len(), 13);
     }
 
     #[test]
@@ -1038,7 +1075,7 @@ mod reader_tests {
         let file = with(&["STACK_DESCRIPTION"], &["STACK_DESCRIPTION=\"a\"b\""]);
         let (values, warnings) = run(&file);
         assert!(!values.iter().any(|(k, _)| k == "STACK_DESCRIPTION"));
-        assert_eq!(warnings, malformed(11, "STACK_DESCRIPTION"));
+        assert_eq!(warnings, malformed(13, "STACK_DESCRIPTION"));
         let file = with(
             &["SENTRY_ENABLED"],
             &["SENTRY_ENABLED=\"true\" # comentário"],
@@ -1075,7 +1112,7 @@ mod reader_tests {
         let (values, warnings) = run(&file);
         assert_eq!(warnings, "");
         assert!(values.iter().all(|(_, v)| v.is_empty()), "{values:?}");
-        assert_eq!(values.len(), 11);
+        assert_eq!(values.len(), 13);
     }
 
     #[test]
@@ -1104,7 +1141,7 @@ mod reader_tests {
             "export SENTRY_ENABLED \"true\"",
         ] {
             let (values, warnings) = run(&with(&["SENTRY_ENABLED"], &[line]));
-            assert_eq!(warnings, malformed(11, "SENTRY_ENABLED"), "{line}");
+            assert_eq!(warnings, malformed(13, "SENTRY_ENABLED"), "{line}");
             assert!(!values.iter().any(|(k, _)| k == "SENTRY_ENABLED"), "{line}");
         }
     }
@@ -1158,6 +1195,10 @@ mod reader_tests {
             "JAIL_CLIPBOARD=\"\"",
             "JAIL_FORWARD_PORTS=\"\"",
             "JAIL_ALLOW_HOSTS=\"\"",
+            &format!("# ALERT_FACTOR: {FACTOR_NOTE}"),
+            "ALERT_FACTOR=\"\"",
+            &format!("# ALERT_MIN_TICKETS: {MINIMUM_NOTE}"),
+            "ALERT_MIN_TICKETS=\"\"",
         ]));
         assert_eq!(warnings, expected);
     }
@@ -1180,7 +1221,7 @@ mod reader_tests {
             for value in ["TRUE", "True", "sim"] {
                 let line = format!("{key}=\"{value}\"");
                 let (values, warnings) = run(&with(&[key], &[&line]));
-                assert_eq!(warnings, invalid(11, key, value, end), "{line}");
+                assert_eq!(warnings, invalid(13, key, value, end), "{line}");
                 assert!(!warnings.contains("Existe impacto em produção?"));
                 assert!(!warnings.contains("--init"));
                 assert!(values.contains(&(key.to_string(), value.as_bytes().to_vec())));
@@ -1213,7 +1254,7 @@ mod reader_tests {
     #[test]
     fn a_line_out_of_the_format_gets_no_value_warning() {
         let (_, warnings) = run(&with(&["JIRA_ENABLED"], &["JIRA_ENABLED=TRUE"]));
-        assert_eq!(warnings, malformed(11, "JIRA_ENABLED"));
+        assert_eq!(warnings, malformed(13, "JIRA_ENABLED"));
     }
 
     #[test]
@@ -1224,8 +1265,8 @@ mod reader_tests {
         );
         assert_eq!(
             run(&file).1,
-            invalid(12, "SENTRY_ENABLED", "TRUE", OFF)
-                + &invalid(13, "PERMISSION_ENABLED", "sim", OFF)
+            invalid(14, "SENTRY_ENABLED", "TRUE", OFF)
+                + &invalid(15, "PERMISSION_ENABLED", "sim", OFF)
         );
     }
 
@@ -1238,7 +1279,7 @@ mod reader_tests {
             &["TDD_ENABLED=\"false\" && touch /x/tdd"],
         ));
         assert!(!values.iter().any(|(k, _)| k == "TDD_ENABLED"));
-        assert_eq!(warnings, malformed(11, "TDD_ENABLED"));
+        assert_eq!(warnings, malformed(13, "TDD_ENABLED"));
         let (values, warnings) = run(&with(&["TDD_ENABLED"], &["# TDD_ENABLED=\"false\""]));
         assert!(!values.iter().any(|(k, _)| k == "TDD_ENABLED"));
         let tdd = tdd_note_line();
@@ -1255,7 +1296,7 @@ mod reader_tests {
         let raw = "a\u{1b}[31mb";
         let line = format!("SENTRY_ENABLED=\"{raw}\"");
         let (values, warnings) = run(&with(&["SENTRY_ENABLED"], &[&line]));
-        assert_eq!(warnings, invalid(11, "SENTRY_ENABLED", "a?[31mb", OFF));
+        assert_eq!(warnings, invalid(13, "SENTRY_ENABLED", "a?[31mb", OFF));
         assert!(!warnings.contains('\u{1b}'));
         assert!(values.contains(&("SENTRY_ENABLED".into(), raw.as_bytes().to_vec())));
     }
@@ -1263,7 +1304,7 @@ mod reader_tests {
     #[test]
     fn an_accented_value_is_intact_in_the_warning() {
         let (_, warnings) = run(&with(&["JIRA_ENABLED"], &["JIRA_ENABLED=\"não\""]));
-        assert_eq!(warnings, invalid(11, "JIRA_ENABLED", "não", OFF));
+        assert_eq!(warnings, invalid(13, "JIRA_ENABLED", "não", OFF));
     }
 
     // ---- the missing-key warning ----
@@ -1449,10 +1490,10 @@ mod reader_tests {
             &["SENTRY_ENABLED"],
             &["SENTRY_ENABLED=\"a\u{9b}b\u{85}c\u{2028}\""],
         );
-        assert_eq!(run(&file).1, invalid(11, "SENTRY_ENABLED", "a?b?c?", OFF));
+        assert_eq!(run(&file).1, invalid(13, "SENTRY_ENABLED", "a?b?c?", OFF));
         // U+3000 right after the name: a near form.
         let file = with(&["SENTRY_ENABLED"], &["SENTRY_ENABLED\u{3000}=\"true\""]);
-        assert_eq!(run(&file).1, malformed(11, "SENTRY_ENABLED"));
+        assert_eq!(run(&file).1, malformed(13, "SENTRY_ENABLED"));
     }
 
     /// A line that is not valid multibyte text makes bash match it byte by byte: then only the
@@ -1470,7 +1511,7 @@ mod reader_tests {
             "the valid line is trimmed; the invalid one is not, so it is no key line"
         );
         let expected = [
-            format!("Aviso: {FILE}:12: valor \"").into_bytes(),
+            format!("Aviso: {FILE}:14: valor \"").into_bytes(),
             b"\xc2\x9b?\xff".to_vec(),
             format!(
                 "\" inválido para SENTRY_ENABLED (valores aceitos: \"true\", \"false\" ou \"\") \

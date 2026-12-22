@@ -23,9 +23,22 @@ pub enum ReadStatus {
     Unreadable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    Prompt,
+    Message,
+    Interrupt,
+}
+#[derive(Debug)]
+pub struct Turn {
+    pub at: String,
+    pub kind: TurnKind,
+}
+
 /// Metrics and attribution extracted from one session, without conversation text.
 #[derive(Debug, Default)]
 pub struct Reading {
+    pub turns: Vec<Turn>,
     pub(crate) named: Option<(String, Stage, String)>,
     pub(crate) next: Option<String>,
     pub calls: BTreeMap<String, Call>,
@@ -64,7 +77,9 @@ pub(crate) fn field(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.trim().is_empty())
 }
 pub(crate) fn timestamp(v: &Value) -> Option<&str> {
-    let s = field(&v["timestamp"])?;
+    utc_timestamp(field(&v["timestamp"])?)
+}
+pub(crate) fn utc_timestamp(s: &str) -> Option<&str> {
     let utc = s.strip_suffix('Z')?;
     let (base, fraction) = utc.split_once('.').unwrap_or((utc, "0"));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -89,6 +104,19 @@ pub(crate) fn timestamp(v: &Value) -> Option<&str> {
 }
 
 impl Reading {
+    pub(crate) fn turn(&mut self, at: &str, interrupt: bool) {
+        let kind = if interrupt {
+            TurnKind::Interrupt
+        } else if self.turns.iter().all(|t| t.kind == TurnKind::Interrupt) {
+            TurnKind::Prompt
+        } else {
+            TurnKind::Message
+        };
+        self.turns.push(Turn {
+            at: at.into(),
+            kind,
+        });
+    }
     pub(crate) fn invalid(&mut self) {
         self.status = ReadStatus::Partial
     }
@@ -145,7 +173,7 @@ impl Reading {
     }
 }
 
-pub const READER_VERSION: i64 = 1;
+pub const READER_VERSION: i64 = 2;
 
 /// One session ready for the main thread to save atomically.
 #[derive(Debug)]
@@ -208,6 +236,7 @@ impl Totals {
 /// Breakdown of a selection for one engine.
 #[derive(Default, Debug)]
 pub struct MotorReport {
+    pub quality: crate::quality::Quality,
     pub total: Totals,
     pub after: Totals,
     pub corrections: Totals,
@@ -224,6 +253,9 @@ pub struct MotorReport {
 /// Cached consumption for the selected node and the latest quota samples.
 #[derive(Default, Debug)]
 pub struct Report {
+    pub baseline: BTreeMap<(String, String), crate::quality::Baseline>,
+    pub invalid_limits: bool,
+    pub reopened: i64,
     pub motors: BTreeMap<String, MotorReport>,
     pub label: String,
     pub quotas: Vec<(String, QuotaSample)>,
@@ -289,8 +321,20 @@ pub(crate) struct Snapshot {
     pub resume: Option<String>,
 }
 
+pub struct ReviewImport {
+    pub path: String,
+    pub key: String,
+    pub summary: crate::docs::ReviewSummary,
+    pub mtime: i64,
+}
+
+pub(crate) type LegacyReviews = std::sync::Arc<std::sync::Mutex<BTreeMap<std::path::PathBuf, i64>>>;
+
 /// Snapshot of projects, attribution and file metadata for a background scan.
 pub struct Collection {
+    pub(crate) legacy_reviews: LegacyReviews,
+    pub(crate) reviews: BTreeMap<(String, String), Option<i64>>,
+    pub(crate) reviewers: BTreeMap<i64, String>,
     /// Project, next session, previous session. The target file may not exist yet.
     pub(crate) continuations: Vec<(String, String, String)>,
     pub(crate) projects: Vec<Project>,
@@ -306,6 +350,65 @@ pub(crate) fn stamp(path: &Path) -> std::io::Result<(i64, i64)> {
     Ok((m.len() as i64, time.as_nanos() as i64))
 }
 impl Collection {
+    pub fn run_with_reviews(
+        &self,
+        host: &Host,
+        mut send: impl FnMut(Import),
+        mut review: impl FnMut(ReviewImport),
+    ) -> bool {
+        let mut reviews = self.reviews.clone();
+        let mut ok = self.run(host, |item| {
+            let key = item
+                .agent
+                .and_then(|id| self.reviewers.get(&id))
+                .or(match &item.named {
+                    Some((key, Stage::Review)) => Some(key),
+                    _ => None,
+                });
+            if let Some(key) = key {
+                reviews.entry((item.path.clone(), key.clone())).or_default();
+            }
+            send(item);
+        });
+        // Deliver reviews after both engines, so every candidate session is visible.
+        for ((path, key), last) in reviews {
+            let project = Path::new(&path);
+            if !crate::tickets::jira_id_valid(&key) {
+                continue;
+            }
+            let file = project.join(crate::docs::review_path(&key));
+            let stamp = match stamp(&file) {
+                Ok((_, time)) if Some(time) == last => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    ok = false;
+                    continue;
+                }
+                Ok((_, time)) => time,
+            };
+            let mode = if last.is_some() {
+                crate::docs::ReviewMode::All
+            } else {
+                if self.legacy_reviews.lock().unwrap().get(&file) == Some(&stamp) {
+                    continue;
+                }
+                crate::docs::ReviewMode::RequireMarker
+            };
+            match crate::docs::read_review(project, &key, mode) {
+                Ok(Some((summary, mtime))) => review(ReviewImport {
+                    path,
+                    key,
+                    summary,
+                    mtime,
+                }),
+                Ok(None) => {
+                    self.legacy_reviews.lock().unwrap().insert(file, stamp);
+                }
+                Err(_) => ok = false,
+            }
+        }
+        ok
+    }
     pub fn initial(&self) -> bool {
         !self.projects.is_empty() && self.known.is_empty()
     }
@@ -328,6 +431,8 @@ impl Collection {
                     }
                 }
                 let mut sources = Vec::new();
+                let mut turn_ids = BTreeMap::new();
+                let mut files_by_id = BTreeMap::new();
                 match engine {
                     Engine::Claude => {
                         let Ok(root) = launcher::claude_config_dir(host) else {
@@ -393,6 +498,7 @@ impl Collection {
                             {
                                 owners.insert(f.id.clone(), a.id);
                             }
+                            files_by_id.insert(f.id.clone(), f.path.clone());
                             sources.push((f.id, f.path, parse_name(&f.title)));
                         }
                     }
@@ -436,7 +542,9 @@ impl Collection {
                             }
                             claude::usage::read(&file)
                         }
-                        Engine::Codex => codex::usage::read(&file),
+                        Engine::Codex => {
+                            codex::usage::read_session(&file, &files_by_id, &mut turn_ids)
+                        }
                     };
                     if reading.status == ReadStatus::Unreadable {
                         ok = false;
@@ -465,6 +573,13 @@ impl Collection {
                 }
                 for mut item in changed {
                     item.agent = linked_owner(&item.session, &owners, &links);
+                    if links.contains_key(&item.session) {
+                        for t in &mut item.reading.turns {
+                            if t.kind == TurnKind::Prompt {
+                                t.kind = TurnKind::Message;
+                            }
+                        }
+                    }
                     send(item)
                 }
             }

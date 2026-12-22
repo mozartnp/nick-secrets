@@ -294,3 +294,72 @@ fn review_named_session_follows_renames_in_its_project_even_after_reread() {
         );
     }
 }
+
+#[test]
+fn quality_per_engine() {
+    use nick::tree::NodeId::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    let c = db.connection();
+    c.execute_batch("INSERT INTO projects(module_id,name,path,created_at) VALUES(1,'p','/p','t');
+WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<10)
+INSERT INTO tickets(project_id,key,is_provisional,title,created_at,stage)
+SELECT 1,'T'||i,0,'t','t','done' FROM nums;
+UPDATE tickets SET stage='review' WHERE id=1;
+INSERT INTO ticket_stage_changes(ticket_id,from_stage,to_stage,source,changed_at) VALUES(1,'rejected','review','operator','t');
+INSERT INTO usage_sessions(engine,session_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at)
+SELECT CASE WHEN id=10 THEN 'codex' ELSE 'claude' END,key,'p','/p',key,'review','name','ok',2,'t' FROM tickets;
+INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,cache_read,output,subagent)
+SELECT id,engine,session_id,'2026-01-01',CASE WHEN id=1 THEN 21 ELSE 10 END,0,0,0,0 FROM usage_sessions;
+INSERT INTO usage_turns SELECT id,'a','prompt' FROM usage_sessions;
+INSERT INTO usage_turns VALUES(1,'b','message'),(1,'c','interrupt'),(1,'d','message');").unwrap();
+    let report = db.usage_report(Ticket(1), None).unwrap();
+    let q = &report.motors["claude"].quality;
+    assert_eq!(q.rounds.len(), 3);
+    assert!(q.rounds.iter().all(|r| r.estimated));
+    assert_eq!(q.stages["review"].interventions, Some(3));
+    assert_eq!(report.reopened, 1);
+    assert_eq!(q.alerts.iter().filter(|a| a.active).count(), 2);
+    c.execute_batch("UPDATE tickets SET stage='rejected' WHERE id=9")
+        .unwrap();
+    let report = db.usage_report(Ticket(1), None).unwrap();
+    assert!(
+        report.motors["claude"]
+            .quality
+            .alerts
+            .iter()
+            .all(|a| !a.active && a.reason.contains("7 de 8"))
+    );
+}
+
+#[test]
+fn project_baseline_excludes_empty_sessions_and_late_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    db.connection().execute_batch("INSERT INTO projects(module_id,name,path,created_at) VALUES(1,'p','/p','t');
+    INSERT INTO tickets(project_id,key,is_provisional,title,created_at,stage) VALUES(1,'T',0,'t','t','done');
+    INSERT INTO ticket_stage_changes(ticket_id,from_stage,to_stage,source,changed_at) VALUES(1,'review','done','operator','2026-01-02');
+    INSERT INTO usage_sessions(engine,session_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at)
+    VALUES('claude','s','p','/p','T','review','name','ok',2,'t'),('claude','empty','p','/p','T','review','name','ok',2,'t');
+    INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,cache_read,output,subagent)
+    VALUES(1,'claude','a','2026-01-01',1,2,3,4,0),(1,'claude','b','2026-01-03',4,5,6,7,0);
+    INSERT INTO usage_turns VALUES(1,'2026-01-01','prompt'),(1,'2026-01-03','message');").unwrap();
+    let r = db
+        .usage_report(nick::tree::NodeId::Project(1), None)
+        .unwrap();
+    let base = &r.baseline[&("claude".into(), "review".into())];
+    assert_eq!(base.sessions, 1);
+    assert_eq!(base.tokens, [10]);
+    assert_eq!(base.rounds, [1]);
+    db.connection()
+        .execute_batch("UPDATE usage_calls SET at='2026-01-01',cache_read=NULL WHERE call_key='b'")
+        .unwrap();
+    let r = db
+        .usage_report(nick::tree::NodeId::Project(1), None)
+        .unwrap();
+    assert!(
+        r.baseline[&("claude".into(), "review".into())]
+            .tokens
+            .is_empty()
+    );
+}

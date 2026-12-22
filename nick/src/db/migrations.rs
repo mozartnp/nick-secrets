@@ -487,6 +487,21 @@ CREATE TABLE usage_quotas (
 );
 ";
 
+pub const MIGRATION_16: &str = "CREATE TABLE usage_turns (
+    usage_session_id INTEGER NOT NULL REFERENCES usage_sessions(id),
+    at TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('prompt','message','interrupt')),
+    UNIQUE(usage_session_id,at,kind)
+);
+CREATE TABLE review_rounds (
+    usage_session_id INTEGER NOT NULL REFERENCES usage_sessions(id),
+    turn_at TEXT NOT NULL, result TEXT CHECK(result IN ('approved','rejected')),
+    high INTEGER, medium INTEGER, low INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('ok','unreadable')),
+    file_mtime INTEGER NOT NULL, recorded_at TEXT NOT NULL,
+    UNIQUE(usage_session_id,turn_at)
+);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -504,4 +519,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_13,
     MIGRATION_14,
     MIGRATION_15,
+    MIGRATION_16,
 ];

@@ -43,6 +43,103 @@ pub fn plan_path(key: &str) -> String {
     format!("{}{PLAN_FILE_NAME}", dir_text(key))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewSummary {
+    Unreadable,
+    Rounds(Vec<ReviewRound>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReviewRound {
+    pub at: String,
+    pub approved: bool,
+    pub severity: [i64; 3],
+}
+
+fn parse_review(bytes: &[u8]) -> Option<Vec<ReviewRound>> {
+    let end = bytes.windows(3).position(|w| w == b"-->")?;
+    let mut lines = std::str::from_utf8(&bytes[..end])
+        .ok()?
+        .trim()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if lines.next()? != "<!-- nick-review" {
+        return None;
+    }
+    let mut rows = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.strip_prefix("rodada: ")?.parse::<usize>().ok()? != rows.len() + 1 {
+            return None;
+        }
+        let at = lines.next()?.strip_prefix("gravada_em: ")?;
+        crate::usage::utc_timestamp(at)?;
+        let approved = match lines.next()? {
+            "resultado: aprovado" => true,
+            "resultado: reprovado" => false,
+            _ => return None,
+        };
+        let mut severity = [0; 3];
+        for (n, key) in severity.iter_mut().zip(["alta", "média", "baixa"]) {
+            let (name, value) = lines.next()?.split_once(": ")?;
+            if !(name == key || key == "média" && name == "media")
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            *n = value.parse().ok()?;
+        }
+        rows.push(ReviewRound {
+            at: at.into(),
+            approved,
+            severity,
+        });
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+pub fn review_summary(project: &Path, key: &str) -> io::Result<Option<(ReviewSummary, i64)>> {
+    read_review(project, key, ReviewMode::All)
+}
+
+pub(crate) enum ReviewMode {
+    All,
+    RequireMarker,
+}
+pub(crate) fn read_review(
+    project: &Path,
+    key: &str,
+    mode: ReviewMode,
+) -> io::Result<Option<(ReviewSummary, i64)>> {
+    if !crate::tickets::jira_id_valid(key) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let path = project.join(review_path(key));
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mtime = file
+        .metadata()?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64;
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes)?;
+    // Legacy reports have no round marker. Their mtime cannot tell how many
+    // reviews took place. Leave those sessions eligible for turn estimates.
+    if matches!(mode, ReviewMode::RequireMarker)
+        && !bytes.trim_ascii_start().starts_with(b"<!-- nick-review")
+    {
+        return Ok(None);
+    }
+    Ok(Some((
+        parse_review(&bytes).map_or(ReviewSummary::Unreadable, ReviewSummary::Rounds),
+        mtime,
+    )))
+}
+
 /// Keeps an unusually large plan from monopolizing the panel during engine selection.
 const MAX_PLAN_BYTES: usize = 1024 * 1024;
 

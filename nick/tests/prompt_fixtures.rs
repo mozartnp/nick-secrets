@@ -251,3 +251,29 @@ fn write_prompt_fixtures() {
         .unwrap();
     }
 }
+
+#[test]
+fn both_engines_receive_the_review_history() {
+    use nick::{agents::Stage, claude, codex};
+    let f = fixtures()
+        .into_iter()
+        .find(|f| f.kind == StageType::Review)
+        .unwrap();
+    let bytes = prompt::render(f.kind, &f.answers, &f.flags);
+    let claude = claude::args(
+        Stage::Review,
+        "".as_ref(),
+        claude::Session::New {
+            id: "id",
+            prompt: String::from_utf8(bytes.clone()).unwrap().into(),
+        },
+        "name",
+        None,
+    );
+    let codex = codex::args(Stage::Review, false, b"", "id", &bytes, Default::default());
+    for args in [claude, codex] {
+        let prompt = args.last().unwrap().to_str().unwrap();
+        assert!(prompt.contains("<!-- nick-review\nrodada: 1\ngravada_em: "));
+        assert!(prompt.contains("resultado: aprovado\nalta: 0\nmédia: 0\nbaixa: 0\n-->"));
+    }
+}

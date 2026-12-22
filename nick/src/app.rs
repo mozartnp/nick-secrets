@@ -122,7 +122,7 @@ pub struct ConfigForm {
     pub values: Vec<String>,
     /// The values the form opened with: a field is changed when it differs.
     pub initial: Vec<String>,
-    /// The keys missing from the file (`ConfigMode::Update`), shown in red.
+    /// The keys missing from the file (`ConfigMode::Update`), shown in yellow (NS-103).
     pub missing: Vec<&'static str>,
     /// The bytes of the file when the form opened (Edit and Update): Salvar refuses a file that
     /// changed meanwhile.
@@ -873,6 +873,7 @@ pub type ConfigReader = Box<dyn FnMut(&Path) -> Result<ProjectConfig, String>>;
 pub struct App {
     usage_schedule: crate::usage::Schedule,
     usage_failed: bool,
+    limits_warned: bool,
     usage_warning_pending: bool,
     usage_node: Option<NodeId>,
     pub(crate) importing: bool,
@@ -947,6 +948,7 @@ impl App {
         let mut app = App {
             usage_schedule: Default::default(),
             usage_failed: false,
+            limits_warned: false,
             usage_warning_pending: false,
             usage_node: None,
             importing: false,
@@ -1085,6 +1087,15 @@ impl App {
             self.usage_failed = true;
         }
     }
+    pub fn save_review(&mut self, item: crate::usage::ReviewImport) {
+        if self
+            .db
+            .save_review(&item.path, &item.key, &item.summary, item.mtime)
+            .is_err()
+        {
+            self.warn_usage()
+        }
+    }
     pub fn save_usage(&mut self, item: &crate::usage::Import) {
         if self.db.save_usage(item).is_err() {
             self.warn_usage()
@@ -1096,6 +1107,10 @@ impl App {
             .db
             .usage_report(self.selected, None)
             .unwrap_or_default();
+        if self.usage.invalid_limits && !self.limits_warned {
+            self.limits_warned = true;
+            self.append_status("ALERT_FACTOR ou ALERT_MIN_TICKETS inválido. Usando o padrão para o valor inválido.");
+        }
     }
 
     /// When the cat or the marquee changes next, the nearest (None: never): where the idle
@@ -5619,6 +5634,30 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn invalid_limits_warn_once() {
+        let mut f = fixture();
+        let p = f.root.join("cwd");
+        fs::create_dir_all(p.join(".nick")).unwrap();
+        fs::write(p.join(config::CWD_FILE_NAME), "ALERT_FACTOR=\"0\"").unwrap();
+        f.app
+            .db
+            .insert_project("auto_scrum", "p", p.to_str().unwrap())
+            .unwrap();
+        f.app.db.connection().execute_batch("INSERT INTO tickets(project_id,key,is_provisional,title,created_at) VALUES(1,'T',0,'t','t')").unwrap();
+        f.app.select(NodeId::Ticket(1));
+        f.app.refresh_usage();
+        assert!(
+            f.app
+                .status
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ALERT_FACTOR")
+        );
+        f.app.status = None;
+        f.app.refresh_usage();
+        assert!(f.app.status.is_none());
+    }
     #[test]
     fn usage_key_scroll_and_close() {
         let mut f = fixture();

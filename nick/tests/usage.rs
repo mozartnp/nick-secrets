@@ -195,3 +195,220 @@ fn status_line_keeps_rules_and_captures_only_quota() {
     docs::clear_quota(&dir, "abc");
     assert!(!file.exists());
 }
+
+#[test]
+fn operator_turns() {
+    use nick::usage::TurnKind::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let human = |kind: &str| json!({"type":"user","timestamp":AT,"origin":{"kind":kind},"message":{"content":"FRASE PRIVADA"}});
+    let mut rows = ["human", "task-notification", "auto-continuation"]
+        .map(human)
+        .to_vec();
+    rows.extend([
+        json!({"type":"user","timestamp":AT,"origin":null,"message":{"content":"summary"}}),
+        json!({"type":"user","timestamp":AT,"origin":{"kind":"human"},"message":{"content":[{"type":"tool_result"}]}}),
+        json!({"type":"user","timestamp":AT,"origin":{"kind":"human"},"message":{"content":[{"type":"image"},{"type":"text","text":"FRASE PRIVADA"}]}}),
+        json!({"type":"user","timestamp":AT,"origin":null,"message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}})
+    ]);
+    let sub = dir.path().join("s/subagents");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("a.jsonl"), format!("{}\n", rows[0])).unwrap();
+    let check = |rows: Vec<serde_json::Value>,
+                 read: fn(&std::path::Path) -> nick::usage::Reading| {
+        fs::write(
+            &path,
+            rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let r = read(&path);
+        assert_eq!(r.status, Ok);
+        assert!(!format!("{r:?}").contains("FRASE PRIVADA"));
+        assert_eq!(
+            r.turns.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [Prompt, Message, Interrupt]
+        );
+    };
+    check(rows, claude::usage::read);
+    let start = |id: &str, trigger: &str| json!({"type":"event_msg","timestamp":AT,"payload":{"type":"task_started","turn_attribution":{"turn_id":id,"turn_trigger":trigger}}});
+    let abort = |reason: &str| json!({"type":"event_msg","timestamp":AT,"payload":{"type":"turn_aborted","reason":reason}});
+    check(
+        vec![
+            start("a", "user"),
+            start("a", "user"),
+            start("b", "exec"),
+            start("c", "user"),
+            abort("other"),
+            abort("interrupted"),
+            json!({"type":"response_item","payload":{"role":"user","content":"FRASE PRIVADA"}}),
+        ],
+        codex::usage::read,
+    );
+}
+
+#[test]
+fn review_history() {
+    use nick::docs::{self, ReviewSummary};
+    let dir = tempfile::tempdir().unwrap();
+    let read = || {
+        docs::review_summary(dir.path(), "NS-1")
+            .unwrap()
+            .map(|v| v.0)
+    };
+    assert_eq!(read(), None);
+    fs::create_dir_all(docs::docs_dir(dir.path(), "NS-1")).unwrap();
+    let parse = |s: &str| {
+        fs::write(dir.path().join(docs::review_path("NS-1")), s).unwrap();
+        read().unwrap()
+    };
+    let first =
+        format!("rodada: 1\ngravada_em: {AT}\nresultado: reprovado\nalta: 1\nmédia: 2\nbaixa: 0");
+    let next = first
+        .replace("rodada: 1", "rodada: 2")
+        .replace("média", "media")
+        .replace("reprovado", "aprovado")
+        .replace("18.184", "19.184");
+    let block = format!("  <!-- nick-review\n{first}\n\n{next}\n-->\nFRASE PRIVADA");
+    let value = parse(&format!("{block}{}", "x".repeat(5000)));
+    assert!(!format!("{value:?}").contains("FRASE PRIVADA"));
+    let ReviewSummary::Rounds(rows) = value else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].severity, [1, 2, 0]);
+    assert!(rows[1].approved);
+    for bad in [
+        "texto".into(),
+        format!("texto{block}"),
+        block.replace("alta: 1", "alta: -1"),
+        block.replace("alta: 1", "alta: x"),
+        block.replace("alta: 1", ""),
+        block.replace("alta: 1", "alta: 1\nalta: 2"),
+        block.replace("rodada: 2", "rodada: 1"),
+    ] {
+        assert_eq!(parse(&bad), ReviewSummary::Unreadable);
+    }
+}
+
+#[test]
+fn quality_storage() {
+    use nick::{
+        db::{Db, migrations::MIGRATIONS},
+        docs::{ReviewRound, ReviewSummary},
+        usage::READER_VERSION,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for sql in &MIGRATIONS[..15] {
+        c.execute_batch(sql).unwrap();
+    }
+    c.execute_batch("PRAGMA user_version=15;
+INSERT INTO projects(module_id,name,path,created_at) VALUES(1,'p','/p','t');
+INSERT INTO tickets(project_id,key,is_provisional,title,created_at) VALUES(1,'NS-1',0,'private','t');
+INSERT INTO agents(ticket_id,stage,session_id,name,opened_at,state) VALUES(1,'review','s','a','t','stopped');
+INSERT INTO usage_sessions(engine,session_id,usage_agent_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at) VALUES('claude','s',1,'p','/p','NS-1','review','agent','ok',1,'t');
+INSERT INTO usage_calls(usage_session_id,engine,call_key,at,output,subagent) VALUES(1,'claude','a','2026-12-21T14:55:18.180Z',7,0);").unwrap();
+    drop(c);
+    let db = Db::open(&path).unwrap();
+    assert_eq!(READER_VERSION, 2);
+    let c = db.connection();
+    for (table, expected) in [
+        ("usage_turns", "usage_session_id,at,kind"),
+        (
+            "review_rounds",
+            "usage_session_id,turn_at,result,high,medium,low,status,file_mtime,recorded_at",
+        ),
+    ] {
+        let cols: String = c
+            .query_row(
+                "SELECT group_concat(name) FROM pragma_table_info(?)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, expected);
+    }
+    let file = dir.path().join("s.jsonl");
+    let msg = |at: &str| json!({"type":"user","timestamp":at,"origin":{"kind":"human"},"message":{"content":"FRASE PRIVADA"}});
+    let later = AT.replace("18.184", "19.184");
+    fs::write(&file, format!("{}\n{}\n", msg(AT), msg(&later))).unwrap();
+    let item = nick::usage::Import {
+        engine: nick::agents::Engine::Claude,
+        session: "s".into(),
+        agent: Some(1),
+        project: "p".into(),
+        path: "/p".into(),
+        named: None,
+        size: 10,
+        mtime: 2,
+        reading: claude::usage::read(&file),
+    };
+    for _ in 0..2 {
+        db.save_usage(&item).unwrap();
+    }
+    let round = |at: &str, approved| ReviewRound {
+        at: at.into(),
+        approved,
+        severity: [1, 2, 3],
+    };
+    for (mtime, rows) in [
+        (1797864919000000000, vec![round(AT, false)]),
+        (
+            1797864920000000000,
+            vec![
+                round(AT, true),
+                round(&later, false),
+                round("2026-12-22T00:00:00Z", true),
+            ],
+        ),
+    ] {
+        db.save_review("/p", "NS-1", &ReviewSummary::Rounds(rows), mtime)
+            .unwrap();
+    }
+    let changes = c.total_changes();
+    db.save_usage(&item).unwrap();
+    assert_eq!(changes, c.total_changes());
+    let mut resumed = item;
+    resumed.session = "resumed".into();
+    resumed.reading.turns.truncate(1);
+    resumed.reading.turns[0].at = "2026-12-21T15:20:00Z".into();
+    db.save_usage(&resumed).unwrap();
+    let prompts: i64 = c
+        .query_row(
+            "SELECT count(*) FROM usage_turns WHERE kind='prompt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prompts, 1);
+    for table in [
+        "usage_turns",
+        "review_rounds",
+        "usage_calls",
+        "usage_sessions",
+        "usage_agents",
+    ] {
+        let mut stmt = c.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..cols {
+                if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(i).unwrap() {
+                    assert!(!String::from_utf8_lossy(bytes).contains("FRASE PRIVADA"));
+                }
+            }
+        }
+    }
+    db.delete_agent(1).unwrap();
+    c.execute_batch("DELETE FROM projects").unwrap();
+    let scalar = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(scalar("SELECT sum(output) FROM usage_calls"), 7);
+    assert_eq!(scalar("SELECT count(*) FROM usage_turns"), 3);
+    assert_eq!(scalar("SELECT count(*) FROM review_rounds"), 2);
+    assert_eq!(
+        scalar("SELECT count(*) FROM review_rounds WHERE result='approved'"),
+        1
+    );
+}

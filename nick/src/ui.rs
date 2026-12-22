@@ -962,7 +962,7 @@ fn short_date(date: &str) -> String {
     let shaped = b.len() == 20
         && date.is_ascii()
         && (b[4], b[7], b[10], b[13], b[16], b[19]) == (b'-', b'-', b'T', b':', b':', b'Z');
-    if shaped {
+    if shaped || crate::usage::utc_timestamp(date).is_some() {
         format!("{} {} UTC", &date[..10], &date[11..16])
     } else {
         printable(date)
@@ -1522,7 +1522,6 @@ fn draw_ticket_detail(
             exists(detail.artifacts.review),
             printable(&docs::review_path(&ticket.key))
         )),
-        Line::from(""),
     ]);
     for (key, m) in &usage.motors {
         top.push(Line::from(format!(
@@ -1531,6 +1530,11 @@ fn draw_ticket_detail(
             compact_usage(&m.total)
         )));
     }
+    top.extend(
+        quality_panel(usage, inner.width)
+            .into_iter()
+            .map(Line::from),
+    );
     let top_rows = u16::try_from(top.len())
         .unwrap_or(u16::MAX)
         .min(inner.height);
@@ -2439,9 +2443,10 @@ pub const CONFIG_TREE_LINES: [&str; 5] = [
 const COMMENT_ROWS: usize = 5;
 
 /// The rows of the config form (NS-82) in a box `width` wide with `budget` rows inside: the file
-/// on top (and, in the update, the keys missing, in red); the fields, two rows each (`<label>
-/// (<KEY>)`, bold when in focus and red when missing, and its value: the text, or the choice
-/// `true`/`false` of a toggle), scrolled so the field in focus is always shown; the tree of the
+/// on top (and, in the update, the keys missing, in yellow since the NS-103); the fields, two rows
+/// each (`<label> (<KEY>)`, bold when in focus and yellow when missing, and its value: the text,
+/// the note of the key, dim, when the text is empty, or the choice `true`/`false` of a toggle),
+/// scrolled so the field in focus is always shown; the tree of the
 /// create form; the note; the buttons; and the comment of the key in focus (`comment_rows`), cut
 /// with a "…" when it does not fit (never a field nor a button). The cursor at the end of the text field in focus.
 fn config_form_lines(
@@ -2450,6 +2455,9 @@ fn config_form_lines(
     budget: usize,
 ) -> (Vec<Line<'static>>, Option<(u16, usize)>) {
     let red = Style::new().fg(Color::Red);
+    // NS-103: a key the file lacks is a notice, not an error: what the form shows in it is the
+    // value it already has (its default).
+    let yellow = Style::new().fg(Color::Yellow);
     let wrapped = |text: &str| wrap_words(&printable(text), width.max(1));
     let file = projects::config_file(&form.dir);
     let mut top: Vec<Line<'static>> = wrapped(&file.to_string_lossy())
@@ -2458,13 +2466,14 @@ fn config_form_lines(
         .collect();
     if form.mode == ConfigMode::Update {
         let warning = format!(
-            "Faltam chaves: {}. Salvar as acrescenta no fim do arquivo.",
+            "Chaves novas: {}. O que aparece nelas é o padrão (vazio usa o padrão da chave); é só \
+             salvar para acrescentá-las no fim do arquivo.",
             form.missing.join(", ")
         );
         top.extend(
             wrapped(&warning)
                 .into_iter()
-                .map(|row| Line::styled(row, red)),
+                .map(|row| Line::styled(row, yellow)),
         );
     }
     top.push(Line::from(""));
@@ -2474,7 +2483,7 @@ fn config_form_lines(
     for (i, key) in config::NICK_KEYS.iter().enumerate() {
         let mut style = Style::new();
         if form.missing.contains(&key.name) {
-            style = style.fg(Color::Red);
+            style = style.fg(Color::Yellow);
         }
         if i == form.focus {
             style = style.add_modifier(Modifier::BOLD);
@@ -2498,7 +2507,17 @@ fn config_form_lines(
             if i == form.focus {
                 cursor_row = Some((fields.len(), typed.chars().count()));
             }
-            fields.push(Line::from(typed));
+            if value.is_empty() && !key.note.is_empty() {
+                // NS-103: what leaving it empty does, in the one row of the value.
+                let hint = if Span::raw(key.note).width() > usize::from(width) {
+                    ending_in_ellipsis(key.note, width)
+                } else {
+                    key.note.to_string()
+                };
+                fields.push(Line::styled(hint, Style::new().add_modifier(Modifier::DIM)));
+            } else {
+                fields.push(Line::from(typed));
+            }
         }
     }
     let mut bottom: Vec<Line<'static>> = vec![Line::from("")];
@@ -2887,6 +2906,216 @@ fn compact_usage(t: &crate::usage::Totals) -> String {
         if t.partial { " (parcial)" } else { "" }
     )
 }
+fn severity_text(values: Option<[i64; 3]>) -> String {
+    values.map_or_else(
+        || "sem dados".into(),
+        |[h, m, l]| format!("alta {h}, média {m}, baixa {l}"),
+    )
+}
+
+fn quality_panel(report: &crate::usage::Report, width: u16) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rounds = 0;
+    let mut known = false;
+    let mut missing = false;
+    let compact = width < 38;
+    let mut sum = [0i64; 3];
+    let mut interventions = None;
+    let mut partial = false;
+    for m in report.motors.values() {
+        rounds += m.quality.rounds.len();
+        if let Some((v, incomplete)) = m.quality.severity() {
+            known = true;
+            missing |= incomplete;
+            for (s, n) in sum.iter_mut().zip(v) {
+                *s = s.saturating_add(n);
+            }
+        } else {
+            missing |= !m.quality.rounds.is_empty();
+        }
+        for a in m.quality.stages.values() {
+            if let Some(n) = a.interventions {
+                *interventions.get_or_insert(0usize) += n;
+            }
+            partial |= a.partial || a.interventions.is_none();
+        }
+    }
+    let count = metric((rounds > 0).then_some(rounds as i64));
+    let totals = known.then_some(sum);
+    let incomplete = if known && missing { " (parcial)" } else { "" };
+    let n = metric(interventions.map(|v| v as i64));
+    let mark = if partial && interventions.is_some() {
+        " (parcial)"
+    } else {
+        ""
+    };
+    let reopened = report.reopened;
+    if rounds == 0
+        && interventions.is_none()
+        && report
+            .motors
+            .values()
+            .all(|m| m.quality.alerts.iter().all(|a| !a.active))
+    {
+        return if !compact {
+            vec![format!("Qualidade: sem dados · reaberto {reopened}×")]
+        } else {
+            vec!["Review: sem dados".into(), format!("Reaberto {reopened}×")]
+        };
+    }
+    let full = format!(
+        "Review: {count} · {}{incomplete} · intervenções {n}{mark} · reaberto {reopened}×",
+        severity_text(totals)
+    );
+    if full.chars().count() <= width as usize {
+        lines.push(full);
+    } else {
+        lines.push(format!("Review: {count}"));
+        lines.push(totals.map_or_else(
+            || "Grav.: sem dados".into(),
+            |[h, m, l]| format!("A{h} M{m} B{l}{incomplete}"),
+        ));
+        lines.push(format!("Interv. {n}{mark}"));
+        lines.push(format!("Reaberto {reopened}×"));
+    }
+    for (engine, m) in &report.motors {
+        for alert in m.quality.alerts.iter().filter(|a| a.active) {
+            use crate::quality::AlertKind;
+            let motor = motor_label(engine);
+            let label = match &alert.kind {
+                AlertKind::Tokens(stage) => stage.as_str(),
+                AlertKind::Rework => "rodadas",
+            };
+            let factor = alert.factor;
+            let full = format!("Alerta: {motor} · {}", alert.reason);
+            lines.push(if compact {
+                let tag = match &alert.kind {
+                    AlertKind::Tokens(stage) => stage.chars().take(3).collect::<String>(),
+                    AlertKind::Rework => "rod".into(),
+                };
+                format!(
+                    "Alerta: {tag} {} >{factor}×",
+                    if engine == "claude" { "Cl" } else { "Cx" }
+                )
+            } else if full.chars().count() <= width as usize {
+                full
+            } else {
+                format!("Alerta: {label} {motor} >{factor}× med.")
+            });
+        }
+    }
+    lines
+}
+
+fn quality_lines(app: &App, lines: &mut Vec<String>) {
+    let report = &app.usage;
+    if matches!(app.selected(), NodeId::Project(_)) {
+        lines.push("Linha de base".into());
+        if report.baseline.is_empty() {
+            lines.push("sem dados".into());
+            return;
+        }
+        let median = |v: &[i64]| {
+            crate::quality::median(v).map_or_else(|| "sem dados".into(), |n| n.to_string())
+        };
+        for ((engine, stage), b) in &report.baseline {
+            lines.push(format!(
+                "{} · {} · {} a {}",
+                motor_label(engine),
+                if stage.is_empty() {
+                    "sem etapa".into()
+                } else {
+                    crate::tickets::stage_label(stage)
+                },
+                short_date(&b.first),
+                short_date(&b.last)
+            ));
+            lines.push(format!(
+                "{} sessões · {} tickets concluídos · mediana {} tokens",
+                b.sessions,
+                b.done,
+                median(&b.tokens)
+            ));
+            if stage == "review" {
+                lines.push(format!("Mediana de rodadas: {}", median(&b.rounds)));
+            }
+        }
+        lines.push("Só tickets concluídos com dados completos entram nas medianas. Sessões sem chamadas ficam fora. Rodadas antigas são estimadas e podem incluir perguntas. Registros apagados não são recuperados. Excluir o ticket apaga as reaberturas.".into());
+        return;
+    }
+    lines.push("Qualidade".into());
+    if !matches!(app.selected(), NodeId::Agent(_)) {
+        lines.push(format!("Reaberturas: {}", report.reopened));
+    }
+    if report.motors.is_empty() {
+        lines.push("sem dados".into());
+    }
+    for (engine, m) in &report.motors {
+        let q = &m.quality;
+        let label = motor_label(engine);
+        if !matches!(app.selected(), NodeId::Agent(_)) {
+            let n = metric((!q.rounds.is_empty()).then_some(q.rounds.len() as i64));
+            lines.push(format!("{label} · rodadas: {n}"));
+        }
+        if matches!(app.selected(), NodeId::Epic(_)) {
+            continue;
+        }
+        if matches!(app.selected(), NodeId::Ticket(_)) {
+            for (i, r) in q.rounds.iter().enumerate() {
+                let status = match r.approved {
+                    Some(true) => "aprovado",
+                    Some(false) => "reprovado",
+                    None if r.estimated => "sem dados (estimado)",
+                    None => "sem dados",
+                };
+                lines.push(format!(
+                    "{} · {} · {status} · {}",
+                    i + 1,
+                    short_date(&r.at),
+                    severity_text(r.severity)
+                ));
+            }
+            if let Some(n) = q.approved_at() {
+                lines.push(format!("Aprovação na rodada {n}"));
+            }
+            if let Some((v, partial)) = q.severity() {
+                lines.push(format!(
+                    "Total: {}{}",
+                    severity_text(Some(v)),
+                    if partial { " (parcial)" } else { "" }
+                ));
+            }
+        }
+        for (stage, a) in &q.stages {
+            lines.push(format!(
+                "{label} · {} · intervenções: {}{}",
+                crate::tickets::stage_label(stage),
+                metric(a.interventions.map(|n| n as i64)),
+                if a.partial { " (parcial)" } else { "" }
+            ));
+        }
+    }
+    if matches!(app.selected(), NodeId::Ticket(_)) {
+        lines.push("Alertas".into());
+        if report.motors.values().all(|m| m.quality.alerts.is_empty()) {
+            lines.push("sem dados".into());
+        }
+        for (engine, m) in &report.motors {
+            for alert in &m.quality.alerts {
+                let reason = &alert.reason;
+                lines.push(format!(
+                    "{} {} · {reason}",
+                    if alert.active {
+                        "Alerta:"
+                    } else {
+                        "Sem alerta:"
+                    },
+                    motor_label(engine)
+                ));
+            }
+        }
+    }
+}
 fn usage_lines(app: &App, width: u16) -> Vec<String> {
     let report = &app.usage;
     let mut lines = vec![
@@ -2992,6 +3221,7 @@ fn usage_lines(app: &App, width: u16) -> Vec<String> {
         }
     }
     lines.push(String::new());
+    quality_lines(app, &mut lines);
     lines.push("Cota".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3135,6 +3365,134 @@ mod tests {
         assert_eq!(compact_usage(&report.motors["codex"].total), "sem dados");
     }
 
+    #[test]
+    fn fractional_date() {
+        assert_eq!(
+            short_date("2026-12-21T14:55:18.184Z"),
+            "2026-12-21 14:55 UTC"
+        );
+    }
+    fn quality_fixture() -> Fixture {
+        let (mut f, _) = with_tree();
+        f.app.select(tnode(&f.app, "NS-1"));
+        f.app.refresh_tree();
+        let m = f.app.usage.motors.entry("claude".into()).or_default();
+        m.quality.rounds.push(crate::quality::Round {
+            at: "2026-12-21T14:55:18Z".into(),
+            estimated: true,
+            ..Default::default()
+        });
+        m.quality.rounds.push(crate::quality::Round {
+            at: "2026-12-21T14:56:18Z".into(),
+            approved: Some(true),
+            severity: Some([0, 1, 0]),
+            estimated: false,
+        });
+        m.quality
+            .stages
+            .entry("review".into())
+            .or_default()
+            .interventions = Some(2);
+        use crate::quality::{Alert, AlertKind};
+        m.quality.alerts.push(Alert {
+            active: true,
+            kind: AlertKind::Tokens("Review".into()),
+            factor: 2.,
+            reason: "Review · 30 tokens acima de 2× a mediana de 8 tickets".into(),
+        });
+        m.quality.alerts.push(Alert {
+            active: false,
+            kind: AlertKind::Rework,
+            factor: 2.,
+            reason: "retrabalho · histórico pequeno: 5 de 8 tickets".into(),
+        });
+        f
+    }
+    #[test]
+    fn quality_panel_at_both_widths() {
+        let mut f = quality_fixture();
+        for width in [40, 80] {
+            f.app.dialog = None;
+            let panel = render_sized(&f.app, width, 30);
+            println!(
+                "Painel {width}
+{}",
+                text(&panel)
+            );
+            assert_has(&panel, "Alerta:");
+            assert_has(&panel, ">2×");
+            assert_eq!(
+                find(&panel, "Claude ·").unwrap().0,
+                find(&panel, "Review (").unwrap().0 + 1
+            );
+        }
+        f.app
+            .usage
+            .motors
+            .get_mut("claude")
+            .unwrap()
+            .quality
+            .alerts
+            .clear();
+        f.app.dialog = None;
+        assert!(!text(&render_sized(&f.app, 80, 30)).contains("Alerta:"));
+    }
+    #[test]
+    fn quality_ticket_at_both_widths() {
+        let mut f = quality_fixture();
+        for width in [40, 80] {
+            f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+            let b = render_sized(&f.app, width, 46);
+            println!(
+                "Ticket {width}
+{}",
+                text(&b)
+            );
+            for word in [
+                "Qualidade",
+                "estimado",
+                "aprovado",
+                "Alertas",
+                "histórico",
+                "intervenções",
+                "sem dados",
+            ] {
+                assert_has(&b, word);
+            }
+        }
+    }
+    #[test]
+    fn quality_project_at_both_widths() {
+        let mut f = fixture();
+        f.app.select(NodeId::Project(1));
+        f.app.usage.baseline.insert(
+            ("claude".into(), "review".into()),
+            crate::quality::Baseline {
+                sessions: 12,
+                done: 8,
+                first: "2026-12-01".into(),
+                last: "2026-12-21".into(),
+                tokens: vec![10, 20],
+                rounds: vec![1, 2],
+            },
+        );
+        f.app
+            .usage
+            .baseline
+            .insert(("codex".into(), String::new()), Default::default());
+        f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+        for width in [40, 80] {
+            let b = render_sized(&f.app, width, 40);
+            println!(
+                "Projeto {width}
+{}",
+                text(&b)
+            );
+            assert_has(&b, "Linha de base");
+            assert_has(&b, "1.5");
+            assert_has(&b, "sem etapa");
+        }
+    }
     #[test]
     fn usage_at_both_widths() {
         let mut f = fixture();
@@ -3445,9 +3803,11 @@ mod tests {
         );
     }
 
-    /// The update form: the missing keys on top and their labels in red; the edit has none.
+    /// The update form: the new keys on top and their labels in yellow, a notice and not an
+    /// error (what the form shows in them is their default, so saving is enough); the edit has
+    /// none.
     #[test]
-    fn the_update_form_shows_the_missing_keys_in_red() {
+    fn the_update_form_shows_the_new_keys_in_yellow() {
         let mut f = fixture();
         let missing = vec!["JIRA_URL", "SENTRY_ENABLED"];
         f.app.dialog = Some(Dialog::Config(Box::new(config_form(
@@ -3456,13 +3816,18 @@ mod tests {
         ))));
         let buffer = render_sized(&f.app, 120, 80);
         assert_has(&buffer, " Atualizar configuração ");
-        let warning = "Faltam chaves: JIRA_URL, SENTRY_ENABLED.";
+        let warning = "Chaves novas: JIRA_URL, SENTRY_ENABLED. O que aparece nelas é o padrão";
         let (y, x) = find(&buffer, warning).unwrap();
-        assert_eq!(buffer[(x, y)].fg, Color::Red);
+        assert_eq!(buffer[(x, y)].fg, Color::Yellow);
+        assert_has(
+            &buffer,
+            "é só salvar para acrescentá-las no fim do arquivo.",
+        );
         for key in config::NICK_KEYS {
             let (y, x) = find(&buffer, &format!("({}):", key.name)).unwrap();
-            let red = buffer[(x, y)].fg == Color::Red;
-            assert_eq!(red, missing.contains(&key.name), "{}", key.name);
+            let yellow = buffer[(x, y)].fg == Color::Yellow;
+            assert_eq!(yellow, missing.contains(&key.name), "{}", key.name);
+            assert_ne!(buffer[(x, y)].fg, Color::Red, "{}", key.name);
         }
         assert!(
             find(&buffer, "Estrutura do nick em .nick/:").is_none(),
@@ -3475,7 +3840,48 @@ mod tests {
         ))));
         let buffer = render_sized(&f.app, 120, 80);
         assert_has(&buffer, " Editar configuração ");
-        assert!(find(&buffer, "Faltam chaves").is_none());
+        assert!(find(&buffer, "Chaves novas").is_none());
+    }
+
+    /// An empty text field of a key with a note shows the note, dim, in place of the value: what
+    /// leaving it empty does. Typing hides it; a key without a note shows nothing; a narrow form
+    /// cuts it with "…" in the one row of the value.
+    #[test]
+    fn an_empty_text_field_shows_the_note_of_its_key() {
+        let key = registry_key("ALERT_FACTOR");
+        assert!(!key.note.is_empty());
+        let index = config::NICK_KEYS
+            .iter()
+            .position(|k| k.name == key.name)
+            .unwrap();
+        let mut f = fixture();
+        let mut form = config_form(ConfigMode::Update, vec!["ALERT_FACTOR"]);
+        form.focus = index;
+        f.app.dialog = Some(Dialog::Config(Box::new(form)));
+        let buffer = render_sized(&f.app, 120, 50);
+        println!("Formulário de atualização, 120 colunas\n{}", text(&buffer));
+        let start: String = key.note.chars().take(40).collect();
+        let (y, x) = find(&buffer, &start).unwrap();
+        assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
+        let (label, _) = find(&buffer, &format!("({}):", key.name)).unwrap();
+        assert_eq!(y, label + 1, "in the row of the value");
+        let stack = registry_key("STACK_DESCRIPTION");
+        assert!(stack.note.is_empty());
+        let mut form = config_form(ConfigMode::Edit, Vec::new());
+        form.values[index] = "3".into();
+        form.focus = index;
+        f.app.dialog = Some(Dialog::Config(Box::new(form)));
+        let buffer = render_sized(&f.app, 120, 80);
+        assert!(find(&buffer, &start).is_none(), "a value hides it");
+        let mut form = config_form(ConfigMode::Edit, Vec::new());
+        form.focus = index;
+        f.app.dialog = Some(Dialog::Config(Box::new(form)));
+        let buffer = render_sized(&f.app, 50, 40);
+        println!("Formulário de edição, 50 colunas\n{}", text(&buffer));
+        let short: String = key.note.chars().take(20).collect();
+        let (y, _) = find(&buffer, &short).unwrap();
+        let row: String = (0..50).map(|x| buffer[(x, y)].symbol()).collect();
+        assert!(row.contains('…'), "{row}");
     }
 
     /// A small terminal scrolls the fields: the field in focus, the note and the buttons are

@@ -117,6 +117,40 @@ impl Db {
                 ])?;
             }
         }
+        {
+            use crate::usage::TurnKind;
+            // A resumed agent can get a new session without a continued-in event.
+            // Session files are scanned by ID, so the earliest prompt may arrive last.
+            let previous: Option<String> = if let Some(agent) = item.agent {
+                tx.query_row(
+                    "SELECT min(t.at) FROM usage_sessions s JOIN usage_turns t
+                  ON t.usage_session_id=s.id WHERE s.usage_agent_id=? AND t.kind='prompt'",
+                    [agent],
+                    |r| r.get(0),
+                )?
+            } else {
+                None
+            };
+            let mut insert =
+                tx.prepare("INSERT INTO usage_turns VALUES(?,?,?) ON CONFLICT DO NOTHING")?;
+            for turn in &item.reading.turns {
+                let kind = match turn.kind {
+                    TurnKind::Prompt if previous.as_ref().is_some_and(|at| *at < turn.at) => {
+                        "message"
+                    }
+                    TurnKind::Prompt => {
+                        if previous.as_ref().is_some_and(|at| *at > turn.at) {
+                            tx.execute("UPDATE usage_turns SET kind='message' WHERE kind='prompt'
+                                AND usage_session_id IN (SELECT id FROM usage_sessions WHERE usage_agent_id=?)",[item.agent])?;
+                        }
+                        "prompt"
+                    }
+                    TurnKind::Message => "message",
+                    TurnKind::Interrupt => "interrupt",
+                };
+                insert.execute(params![id, turn.at, kind])?;
+            }
+        }
         for q in &item.reading.quotas {
             save_quota(&tx, engine, q)?;
         }
@@ -270,6 +304,9 @@ impl Db {
                 ))
             })?
             .collect::<Result<_>>()?;
+        if period.is_none() {
+            self.quality(node, &mut report)?;
+        }
         Ok(report)
     }
 
@@ -307,7 +344,21 @@ impl Db {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_>>()?;
+        let reviews = self.conn.prepare(
+            "SELECT s.project_path,coalesce(a.owner_key,s.owner_key),max(r.file_mtime)
+            FROM usage_sessions s JOIN projects p ON p.path=s.project_path
+            LEFT JOIN usage_agents a ON a.id=s.usage_agent_id LEFT JOIN review_rounds r ON r.usage_session_id=s.id
+            WHERE s.stage='review' AND s.attribution!='none' AND coalesce(a.owner_key,s.owner_key) IS NOT NULL
+            GROUP BY 1,2",
+        )?
+        .query_map([],|r|Ok(((r.get(0)?,r.get(1)?),r.get(2)?)))?
+        .collect::<Result<_>>()?;
+        let reviewers=self.conn.prepare("SELECT id,owner_key FROM usage_agents WHERE stage='review' AND owner_key IS NOT NULL")?
+            .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_>>()?;
         Ok(Collection {
+            legacy_reviews: self.legacy_reviews.clone(),
+            reviews,
+            reviewers,
             continuations,
             projects: self.list_projects("auto_scrum")?,
             agents,
@@ -328,5 +379,96 @@ impl Db {
             save_quota(&self.conn, "claude", &q)?;
         }
         Ok(())
+    }
+}
+
+impl Db {
+    pub fn save_review(
+        &self,
+        path: &str,
+        key: &str,
+        summary: &crate::docs::ReviewSummary,
+        mtime: i64,
+    ) -> Result<()> {
+        use crate::docs::ReviewSummary;
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            // Only accept a file written during a review. Attribute each entry by its own
+            // timestamp, leaving overlapping sessions unresolved rather than guessing.
+            const WINDOWS: &str = "WITH windows AS (
+                SELECT s.id,min(julianday(c.at)) start,max(julianday(c.at))+5.0/1440 finish
+                FROM usage_sessions s JOIN usage_calls c ON c.usage_session_id=s.id
+                LEFT JOIN usage_agents a ON a.id=s.usage_agent_id
+                WHERE s.project_path=?1 AND coalesce(a.owner_key,s.owner_key)=?2
+                AND s.stage='review' AND s.attribution IN ('agent','name')
+                GROUP BY s.id)";
+            let sql=format!("{WINDOWS},
+                active AS (SELECT id FROM windows WHERE julianday(?3) BETWEEN start AND finish)
+                INSERT INTO review_rounds
+                SELECT usage_session_id,at,?4,?5,?6,?7,?8,?9,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                FROM usage_turns WHERE usage_session_id=(SELECT id FROM active)
+                AND EXISTS(SELECT 1 FROM windows WHERE julianday(?9 / 1e9,'unixepoch') BETWEEN start AND finish)
+                AND (SELECT count(*) FROM active)=1 AND kind!='interrupt'
+                AND julianday(at)<=julianday(?3) ORDER BY julianday(at) DESC LIMIT 1
+                ON CONFLICT(usage_session_id,turn_at) DO UPDATE SET result=excluded.result,
+                high=excluded.high,medium=excluded.medium,low=excluded.low,status=excluded.status,
+                file_mtime=excluded.file_mtime,
+                recorded_at=CASE WHEN (result,high,medium,low) IS (excluded.result,excluded.high,excluded.medium,excluded.low)
+                    THEN recorded_at ELSE excluded.recorded_at END
+                WHERE excluded.file_mtime>=file_mtime AND ((result,high,medium,low)
+                IS NOT (excluded.result,excluded.high,excluded.medium,excluded.low)
+                OR (?10 AND file_mtime!=excluded.file_mtime))");
+            let mut save = tx.prepare(&sql)?;
+            let mut unreadable = matches!(summary, ReviewSummary::Unreadable);
+            if let ReviewSummary::Rounds(rows) = summary {
+                for (index, row) in rows.iter().enumerate() {
+                    let latest = index + 1 == rows.len();
+                    let [h, m, l] = row.severity;
+                    let changed = save.execute(params![
+                        path,
+                        key,
+                        row.at,
+                        if row.approved { "approved" } else { "rejected" },
+                        h,
+                        m,
+                        l,
+                        "ok",
+                        mtime,
+                        latest
+                    ])?;
+                    if latest && changed == 0 {
+                        // Only the latest entry can fall back to the current file time.
+                        // Preserve the ambiguity rule when more than one window matches.
+                        let valid = format!(
+                            "{WINDOWS} SELECT EXISTS(
+                            SELECT 1 FROM windows WHERE julianday(?3) BETWEEN start AND finish)"
+                        );
+                        unreadable = !tx.query_row(&valid, params![path, key, row.at], |r| {
+                            r.get::<_, bool>(0)
+                        })?;
+                    }
+                }
+            }
+            if unreadable {
+                let at: String = tx.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',? / 1e9,'unixepoch')",
+                    [mtime],
+                    |r| r.get(0),
+                )?;
+                save.execute(params![
+                    path,
+                    key,
+                    at,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>,
+                    "unreadable",
+                    mtime,
+                    true
+                ])?;
+            }
+        }
+        tx.commit()
     }
 }

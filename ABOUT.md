@@ -1732,6 +1732,11 @@ todas as etapas rodar dentro do [ai-jail](https://github.com/akitaonrails/ai-jai
   execução com escrita, sem o nick), e com o `--clean` o perfil do projeto, salvo ou legado,
   não vale pelo nick (ajuda do 3.2.0: "Ignore saved and legacy project policy"). O README não
   ensina mais esse caminho (teste: não cita `trust_project_config = `).
+
+> **Mudou no NS-107** (seção "Rust no projeto: leitura de outro projeto na jail (NS-107)").
+> A leitura de outro projeto cadastrado é configurada no nick. Reserve `ro_maps` para pastas
+> que não são projetos do nick.
+
 - **`--` antes do comando** (`ai-jail <opções> -- claude ...`): é o fim de opções documentado
   pelo ai-jail (`ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]`), e garante que nenhum argumento
   do `claude` (o prompt, `--permission-mode`) seja lido como opção do ai-jail. O comando
@@ -8797,6 +8802,10 @@ Nenhuma diferença veio do locale `C`. O erro do B1 não tem caso (inalcançáve
 
 ### Regras estruturais
 
+> **Mudou no NS-107** (seção "Rust no projeto: leitura de outro projeto na jail (NS-107)").
+> A contagem de `--map` passou de três para quatro com os projetos
+> ligados. A terceira ocorrência veio das regras do Codex no NS-70.
+
 - **Só o `src/jail/` monta opção do `ai-jail`** (`nick/tests/agent.rs`, com controle positivo):
   fora dele, o código de produção de `nick/src` não tem `--no-save-config`, `--allow-host`,
   `--forward-port`, `--no-inherit-env`, `--map`, `--terminal-passthrough` nem o `allow_hosts.txt`.
@@ -10230,3 +10239,34 @@ O Review reprovou com 8 achados altos, 1 médio e 2 baixos. O que mudou:
     padrão do pai só vale para `refs/nick/review/*`.
   - As listagens e os ensaios estão em `.nick/docs/NS-105/R3-caso-review-nick.txt` e
     `R3-caso-review-siga.txt`.
+
+## Rust no projeto: leitura de outro projeto na jail (NS-107)
+
+- **D1 e D2.** A migração 20 acrescenta `project_reads` ao banco por máquina. A chave
+  composta representa a direção A→B. As duas referências têm cascade, sem tocar nos arquivos.
+  A lista oferece os demais projetos do mesmo módulo. Os caminhos variam por máquina e o
+  `nick.conf` é versionado e herdado pela equipe, por isso a ligação fica no banco.
+- **D3 a D5.** Só no lançamento com a jail efetiva, após as opções comuns e antes das regras
+  do Codex, cada ligação válida vira um `--map` no caminho original, por data e rowid.
+  A verificação com `true` fica intacta. A TUI e o launcher recusam igualdade, ancestral e
+  descendente por componente para preservar a escrita de A, dois-pontos pela sintaxe do mapa,
+  HOME e ancestrais pela privacidade. Conferimos o HOME informado e o canônico para cobrir
+  links simbólicos em qualquer componente. A resolução ocorre ao ligar e em cada lançamento,
+  pois o destino pode mudar enquanto a TUI está aberta. Se a resolução falhar, a comparação
+  com o HOME informado continua valendo. O launcher exige diretório com o mesmo caminho canônico
+  para evitar redirecionamento por symlink. Uma falha exclui só aquela montagem.
+- **D6 a D8.** Os avisos de montagens recusadas aparecem na barra e ao encerrar o agente.
+  Claude e Codex recebem os nomes e caminhos sanitizados das montagens válidas, com a orientação
+  de tratar o conteúdo como dados e relatar mudanças solicitadas sem fazê-las. Sem montagens
+  o texto permanece idêntico. Na retomada do Codex com jail mantida, reenviamos a linha porque
+  as ligações podem ter mudado. Ao ativar a jail, ela já está no aviso completo.
+- **D9.** A repetição usa os vínculos da origem, valida contra a cópia temporária e agrega os
+  avisos em `Ran.warnings`. Caminhos relativos podem mudar, mas o absoluto é preservado.
+- **D10.** A tabela de teclas atribui `l` ao projeto. A lista indica ligações com `[x]`.
+  Ampliar acesso exige confirmação vermelha com s/S. Reduzir é imediato no banco. Nenhuma
+  mudança reinicia agentes vivos. Vale para todas as etapas dos dois motores na próxima abertura.
+- **D11.** Risco aceito e informado na confirmação: todo o projeto ligado fica legível,
+  inclusive .env, *.tfstate e *.tfvars. Há risco de instruções maliciosas nos arquivos.
+  Sem escrita, máscara, ligação entre módulos, indicação na árvore ou `--add-dir` do Claude.
+  A guarda de `src/jail/` conta quatro `--map` (toolchains, Playwright, regras Codex e projetos).
+  O antigo paliativo `ro_maps` fica para pastas fora do cadastro.

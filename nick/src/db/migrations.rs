@@ -584,6 +584,15 @@ pub const MIGRATION_19: &str = "CREATE INDEX repetition_rounds_by_case \
     ON repetition_rounds(project_path, case_name, id);
 ";
 
+/// NS-107, D1: directed grants local to this machine, removed with either project.
+pub const MIGRATION_20: &str = "CREATE TABLE project_reads (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    read_project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, read_project_id),
+    CHECK (project_id <> read_project_id)
+);";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -605,4 +614,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_17,
     MIGRATION_18,
     MIGRATION_19,
+    MIGRATION_20,
 ];

@@ -45,7 +45,7 @@ abre o agente e mostra o erro, com a mesma lista.
    navegadores do Playwright, libera os MCPs do Jira e do Sentry, os hosts e as portas da
    configuração do projeto): a configuração global do ai-jail, `~/.config/ai-jail/config.toml`,
    que é sua (fica fora do repositório e vale pra todo projeto). Ela vale no que o nick não
-   define na linha de comando. Ex: liberar, somente leitura, um diretório de fora do projeto e
+   define na linha de comando. Ex: liberar, somente leitura, uma pasta que não é projeto do nick e
    esconder do agente o `.env`:
 
    ```toml
@@ -60,10 +60,30 @@ abre o agente e mostra o erro, com a mesma lista.
    `~/.ai-jail` são formatos do ai-jail 2.x: o 3.x os migra (e apaga) quando roda sem o nick, e,
    pelo nick, eles não valem.
 
+### Ler outro projeto (somente leitura)
+
+No nó do projeto A, pressione `l` e escolha outro projeto B do mesmo módulo com ↑/↓ ou
+`j`/`k`. Enter ou Espaço alterna a ligação. Para ligar, leia o aviso em vermelho e confirme
+com `s` ou `S`. A marca `[x]` indica que A pode ler B. Para desligar, pressione Enter ou
+Espaço outra vez. Esc fecha a lista.
+
+A ligação vale só nesta máquina, em uma direção, para Claude e Codex em todas as etapas,
+a partir da próxima abertura ou retomada com a jail ligada. Agentes em execução continuam
+como estavam. O nick guarda a ligação no banco local porque os caminhos variam entre máquinas
+e a equipe compartilha o `nick.conf`. Remover um dos cadastros desfaz a ligação.
+
+O nick recusa o próprio projeto, pastas que contêm A ou ficam dentro de A, o diretório
+pessoal, pastas que o contêm e caminhos com `:`. Se B sumir, deixar de ser diretório ou
+mudar de caminho canônico (por exemplo, virar um link simbólico), o nick avisa e abre o
+agente sem B. Na repetição controlada, use o caminho absoluto, pois o repositório temporário
+pode ficar em outra pasta.
+
+### Opções do ai-jail
+
 O nick sempre chama `ai-jail --no-save-config --no-status-bar --clean --agent-state
 --toolchains --no-github --no-ssh --no-aws --no-kube --no-gcloud --no-docker-config --no-docker
 --no-inherit-env [opções do JAIL_CLIPBOARD] [--map das toolchains e --map/--env do Playwright] [--allow-host do MCP, do
-JAIL_ALLOW_HOSTS e da lista padrão do nick] [--forward-port do JAIL_FORWARD_PORTS] -- <motor>
+JAIL_ALLOW_HOSTS e da lista padrão do nick] [--forward-port do JAIL_FORWARD_PORTS] [--map de cada projeto ligado válido] -- <motor>
 ...`. O nick também passa um `--map` somente leitura para as regras ao abrir o
 [Codex](motores.md#codex). As opções têm os seguintes efeitos.
 
@@ -109,6 +129,10 @@ diretório do projeto; o resto do sistema fica somente leitura, e `~/.ssh`, `~/.
 `~/.aws` e os dados de navegador ficam escondidos (o `$HOME` da jail é privado). Isso limita
 o estrago de uma prompt injection ou de um erro do agente, principalmente na etapa de
 Desenvolvimento, que roda em `--permission-mode auto`.
+
+Cada projeto ligado aparece somente para leitura no mesmo caminho absoluto da máquina.
+Se A e B forem irmãos, o agente em A também pode ler `../B`. O Claude pode pedir permissão
+para ler fora da pasta atual.
 
 As credenciais da máquina também ficam fora: o token do GitHub (`GH_TOKEN`/`GITHUB_TOKEN` e o
 `~/.config/gh`), o SSH (chaves e agente), AWS, kube, gcloud, a configuração e o socket do Docker
@@ -190,6 +214,11 @@ levar um trecho pra fora, peça ao agente que o grave num arquivo do projeto, ou
 erro: um erro de digitação nunca escolhe um nível sozinho.
 
 ## Limites de acesso
+
+- A ligação expõe todo o conteúdo de B, inclusive segredos em `.env`, `*.tfstate` e
+  `*.tfvars`. Só ligue projetos cujo conteúdo o agente possa ler. Arquivos podem conter
+  instruções maliciosas. O nick orienta o agente a tratar esse conteúdo como dados e a
+  registrar mudanças pedidas em B no relatório final, para o usuário aplicar.
 
 - O agente tem escrita no projeto inteiro, inclusive no `.git`, e os segredos dentro do
   projeto (ex: `.env`) continuam legíveis, a menos que a sua configuração global do ai-jail

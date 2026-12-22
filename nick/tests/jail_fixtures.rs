@@ -215,7 +215,7 @@ fn check_notice_of(engine: Engine, suffix: &str, seen: &mut BTreeSet<String>) {
                     let file = format!("notice/{name}{suffix}.txt");
                     let expected = replace(&read(&file), "<hosts padrão>".as_bytes(), &docs);
                     let actual =
-                        jail::agent_notice(engine, hosts, ports, &env_of(Some(&home), None));
+                        jail::agent_notice(engine, hosts, ports, &[], &env_of(Some(&home), None));
                     assert_eq!(show(&actual), show(&expected), "{file}");
                     assert!(seen.insert(file));
                 }

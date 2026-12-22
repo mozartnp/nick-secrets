@@ -545,6 +545,7 @@ const THREAD: &str = "01a29dd3-0000-7000-8000-000000000001";
 /// A world for the runs: a project with a case, the state dir of the nick, the folders of claude
 /// and codex, and the fakes first in the PATH of the command.
 struct Lab {
+    reads: Vec<nick::jail::ReadLink>,
     _tmp: tempfile::TempDir,
     root: PathBuf,
     project: PathBuf,
@@ -622,6 +623,7 @@ impl Lab {
         };
         fs::create_dir_all(root.join("fakes-out")).unwrap();
         Lab {
+            reads: vec![],
             project,
             state: root.join("state"),
             host,
@@ -689,6 +691,7 @@ fn run(
     let resolved = rgit::resolve(&g, &lab.project, &c.state, &c.base).unwrap();
     let cancel = AtomicBool::new(false);
     let runner = Runner {
+        reads: &lab.reads,
         host: &lab.host,
         git: &g,
         state_dir: &lab.state,
@@ -1169,7 +1172,20 @@ fn the_prompt_is_the_same_for_the_default_and_a_variant_without_a_template() {
 
 #[test]
 fn a_run_in_the_jail_goes_through_ai_jail() {
-    let lab = Lab::new("true");
+    let mut lab = Lab::new("true");
+    let db = nick::db::Db::open(&lab.root.join("links.db")).unwrap();
+    let add = |name, path: &Path| {
+        db.insert_project("auto_scrum", name, path.to_str().unwrap())
+            .unwrap()
+    };
+    let origin = add("project", &lab.project);
+    for other in [
+        add("infra", &lab.root.join("fakes-out")),
+        add("gone", &lab.root.join("gone")),
+    ] {
+        db.insert_project_read(origin.id, other.id).unwrap();
+    }
+    lab.reads = nick::projects::reads_for_path(&db, &lab.project).unwrap();
     let (c, _) = lab.case(
         "po",
         &[
@@ -1192,6 +1208,11 @@ fn a_run_in_the_jail_goes_through_ai_jail() {
     );
     assert_eq!(ran.result, RunResult::Ok, "{ran:?}");
     let jail = fs::read_to_string(&log).unwrap();
+    assert!(jail.contains(&format!(
+        "--map\n{}\n",
+        lab.root.join("fakes-out").display()
+    )));
+    assert!(ran.warnings.iter().any(|s| s.contains("gone")));
     assert!(
         jail.contains("--\ncodex\nexec\n--json\n--sandbox\ndanger-full-access\n"),
         "{jail}"
@@ -1353,6 +1374,7 @@ fn round_with<'a>(
     let mut session = Session {
         db,
         runner: Runner {
+            reads: &[],
             host: &lab.host,
             git: &g,
             state_dir: &lab.state,
@@ -1795,6 +1817,7 @@ fn without_a_terminal_the_round_is_refused() {
     let mut session = Session {
         db: &db,
         runner: Runner {
+            reads: &[],
             host: &lab.host,
             git: &g,
             state_dir: &lab.state,

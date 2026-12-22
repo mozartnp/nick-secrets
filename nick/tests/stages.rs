@@ -236,6 +236,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         let command = launcher::prepare(
             &project,
             Launch::New {
+                reads: &[],
                 variant: None,
                 kind,
                 engine: nick::agents::Engine::Claude,

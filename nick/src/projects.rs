@@ -157,6 +157,31 @@ pub fn register(db: &Db, module: ModuleKind, canonical: &Path) -> Result<Project
     })
 }
 
+/// Repetitions also accept unregistered repositories, which have no links.
+pub fn reads_for_path(db: &Db, path: &Path) -> rusqlite::Result<Vec<crate::jail::ReadLink>> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    match db
+        .list_projects(ModuleKind::AutoScrum.key())?
+        .into_iter()
+        .find(|p| p.path == path)
+    {
+        Some(p) => read_links(db, p.id),
+        None => Ok(vec![]),
+    }
+}
+
+/// NS-107, D5: convert outgoing grants to launcher inputs without checking the filesystem.
+pub fn read_links(db: &Db, id: i64) -> rusqlite::Result<Vec<crate::jail::ReadLink>> {
+    Ok(db
+        .list_project_reads(id)?
+        .into_iter()
+        .map(|p| crate::jail::ReadLink {
+            name: p.name,
+            path: p.path,
+        })
+        .collect())
+}
+
 /// The status message after a registration.
 pub fn registered_message(project: &Project) -> String {
     format!(

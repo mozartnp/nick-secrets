@@ -3223,8 +3223,8 @@ fn only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden() {
             "{name}"
         );
     }
-    // In src/jail/, each option of the base once, --allow-host and --forward-port once, --map three
-    // times (the toolchains and the browsers of Playwright, read-only, and the rules of codex,
+    // In src/jail/, each option of the base once, --allow-host and --forward-port once, --map four
+    // times (linked projects, the toolchains and the browsers of Playwright, read-only, and the rules of codex,
     // NS-70, `jail::codex_options`) and --env once (PLAYWRIGHT_BROWSERS_PATH), all in the
     // production code.
     let code: String = jail
@@ -3238,7 +3238,7 @@ fn only_src_jail_builds_an_option_of_ai_jail_and_none_is_forbidden() {
     for (option, count) in [
         ("--allow-host", 1),
         ("--forward-port", 1),
-        ("--map", 3),
+        ("--map", 4),
         ("--env", 1),
     ] {
         assert_eq!(token_count(&code, option), count, "{option}");
@@ -5038,7 +5038,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 

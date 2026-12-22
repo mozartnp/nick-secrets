@@ -94,8 +94,9 @@ os arquivos de cada projeto e os que você acrescentou ao diretório de instala�
 
 O ai-jail isola o agente no projeto e limita o acesso a arquivos, credenciais e rede.
 Para ativá-lo, defina `JAIL_ENABLED="true"` na configuração do projeto. O nick verifica a
-jail antes de abrir o agente e mostra o erro quando ela falha. Consulte os requisitos,
-a configuração e os limites no [guia do ai-jail](docs/ai-jail.md).
+jail antes de abrir o agente e mostra o erro quando ela falha. Você pode ligar outros projetos
+do nick para leitura dentro da jail. Consulte os requisitos, a configuração e os limites no
+[guia do ai-jail](docs/ai-jail.md).
 
 ## Ajuda
 

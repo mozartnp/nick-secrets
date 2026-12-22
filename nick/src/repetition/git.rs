@@ -233,6 +233,10 @@ pub fn prepare(
     if resolved.base != resolved.state {
         run(git, &repo, &["reset", "-q", "--mixed", &resolved.base])?;
     }
+    // `.nick` first: a link in its place would take the paths below (and their removal) out of
+    // the temporary repository.
+    let nick = repo.join(".nick");
+    no_link(&nick)?;
     for removed in REMOVED {
         let path = repo.join(removed);
         no_link(&path)?;
@@ -241,8 +245,6 @@ pub fn prepare(
                 .map_err(|e| format!("Não consegui remover {}: {e}.", path.display()))?;
         }
     }
-    let nick = repo.join(".nick");
-    no_link(&nick)?;
     std::fs::create_dir_all(&nick)
         .map_err(|e| format!("Não consegui criar {}: {e}.", nick.display()))?;
     let conf = nick.join("nick.conf");

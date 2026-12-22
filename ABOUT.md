@@ -10056,3 +10056,177 @@ Depois de apagar, o `git gc` do usuário remove os objetos.
   até o `update-ref -d` e o `gc`.
 - A captura tardia pela coleta pode guardar código já corrigido à mão fora do nick antes da coleta
   (não é detectável). A mensagem tem `gravada_em` e `capturado_em`, e o NS-105 decide.
+
+## Repetição controlada (NS-105)
+
+História do épico NS-89 ("Otimizar o consumo de tokens sem perder qualidade"). O plano está em
+`.nick/docs/NS-105/plan.md`, e o guia de uso em [`docs/repeticao.md`](docs/repeticao.md). Para
+PO, Tech Leader e Review, o operador roda um **caso** (`.nick/repeticao/<caso>/`, ignorado pelo
+`.nick/.gitignore`) com o padrão e as variantes do NS-91, várias vezes cada, sem interação, a
+partir do mesmo estado do código e das mesmas respostas. A avaliação das saídas fica para o
+NS-106. O código está em `nick/src/repetition/`: `case.rs` (formato), `git.rs` (repositório
+temporário), `mod.rs` (`run_once`, uma execução), `quota.rs` (limites) e `round.rs` (a rodada e a
+listagem). O guia entra no `DOC_SCOPE` do `tests/test_legacy_refs.sh` (decisão do analista,
+2026-12-22), como os outros documentos de uso: ele não pode citar o que já saiu do repositório.
+
+### Exceção ao NS-82: um subcomando
+
+O NS-82 tirou a linha de comando do nick: tudo passa pela TUI. A repetição abre uma exceção,
+`nick repeticao <projeto> [<caso>]` (decisão do analista, 2026-12-22). Uma rodada leva de
+minutos a horas, com execuções em série. Na TUI, ela prenderia a tela ou exigiria uma tela nova
+de progresso e cancelamento. Num terminal à parte, a TUI continua livre. O `main.rs` só
+despacha, e toda a lógica fica na lib, testável sem o binário. O uso desconhecido ganhou a linha
+`Uso: nick repeticao <projeto> [<caso>]`. A confirmação exige um terminal
+(`std::io::IsTerminal`), e não há flag para pulá-la.
+
+**A TUI e o subcomando podem rodar ao mesmo tempo.** Os dois abrem o mesmo banco, que tem
+`busy_timeout` de 5 s. O subcomando grava só nas tabelas `repetition_rounds` e `repetition_runs`
+(migrações 18 e 19) e, por upserts em transações curtas, em `variants` e `usage_quotas`. Uma rodada que
+ficou `running` porque o processo morreu aparece na listagem como `interrompida`.
+
+### Decisões
+
+- **Sem interação:** `claude -p --output-format json --permission-mode auto` ou `codex exec --json
+  --sandbox <…> -c approval_policy="never"` (`claude::headless_args`, `codex::exec_args`,
+  montados por `launcher::prepare_headless`, que reaproveita o aviso, as regras e a jail de uma
+  abertura). O prompt é o renderizado (`launcher::render`) seguido de
+  `prompt::NO_QUESTIONS_BLOCK` e de `respostas.md` (`prompt::without_questions`). O plano chamava
+  esse bloco de `repetition::NO_QUESTIONS_BLOCK`, mas ele ficou no `prompt.rs`, por causa da
+  regra estrutural do NS-78: os blocos de prompt só existem no `prompt.rs`.
+- **Sem MCP:** o Claude roda com `--strict-mcp-config` (decisão do analista, 2026-12-22), e o
+  Codex com `--disable apps` e sem os MCPs do projeto (`Mcp::default()`). Nenhuma execução sem
+  operador consegue gravar no Jira, e a saída depende só do caso. Os tipos que precisam de MCP
+  (`po_jira`, `po_sentry`, `tech_leader_jira`, `po_discussion`, `po_epic_plan`) ficam fora.
+- **Isolamento num repositório temporário raso, não numa worktree:** `git init` numa pasta de
+  `<estado>/repeticao/tmp/` e `fetch --depth=1 file://<projeto> <STATE> <BASE>`. Uma worktree
+  apontaria para o `.git` do projeto, que a jail não monta, e gravaria em `.git/worktrees`. O
+  repositório temporário é autocontido e roda na jail. O `nick.conf` dele é o atual do projeto
+  (`launcher::config_bytes`, para que só o launcher leia a configuração). No Review, o `plan.md`
+  do caso vai para `.nick/docs/<ID>/plan.md`. A pasta é apagada ao fim de cada execução. A regra
+  estrutural `repetition_git_violations` (`tests/agent.rs`) proíbe `push`, `pull`, `clone`,
+  `remote`, `gc` e qualquer `fetch` que não seja do repositório temporário.
+- **`BASE` vazio:** o pai do `STATE` quando ele é `refs/nick/review/*` (o commit de onde o
+  desenvolvimento partiu, NS-104), senão o próprio `STATE`.
+- **Ordem intercalada** (padrão #1, variante #1, padrão #2…), para diluir efeitos de horário.
+  Cada execução grava o fingerprint do prompt, e o teste exige que ele seja igual para o padrão e
+  para uma variante sem template próprio.
+- **Saídas** em `<estado>/repeticao/run-<id>/`: `prompt.md`, o log do render, `saida.md`,
+  `alteracoes.diff`, `stdout.json`/`stdout.jsonl` e `stderr.txt`.
+  O log do render fica na pasta da execução, ao lado do `prompt.md`, e não em `.nick/logs/` do
+  projeto. A função de uma execução se chama `run_once` (o plano a chamava `repetition::exec`).
+- **Medição** pelos leitores do NS-90: no Claude, o arquivo da sessão do `--session-id`, no
+  diretório do repositório canônico; no Codex, o `thread.started` do `--json` e o rollout achado
+  pelo índice (`codex::index::thread`). Execuções e consumo ficam nas tabelas próprias e não
+  entram no consumo do projeto nem dos tickets.
+- **Limites de cota (Codex):** soma das execuções de repetição do motor na janela semanal atual
+  mais a estimativa, até 20 pp; no dia local, até 10 pp. A estimativa é a mediana das execuções
+  `ok` do mesmo caso e da mesma variante, ou, na falta delas, do mesmo tipo. Como
+  `quality::median` trabalha com i64, os pp são escalados para milésimos. O nick confere de novo
+  antes de cada execução e para antes da que passaria do limite. Uma rodada recusada antes de
+  começar, porque passaria do limite, sai com o código 1 e diz quantas execuções cabem. As somas usam `fold(0.0, …)`,
+  porque a soma vazia de f64 daria `-0,0`.
+- **Sem leitura, o operador dá o limite.** O Claude nunca tem leitura, porque uma execução sem
+  interação não tem status line. No Codex, falta leitura quando não há a janela semanal **ou** a
+  estimativa (decisão do analista, 2026-12-22). Nesse caso, o nick diz o que falta, mostra a
+  última leitura conhecida (`Db::last_quota`, de uma sessão aberta pelo nick) e pergunta o número
+  máximo de execuções. A rodada pergunta esse limite antes da confirmação. Um limite inválido é
+  perguntado de novo, `0` cancela com saída 0, e a resposta diferente de `s` na confirmação
+  também cancela com saída 0. `Ctrl+C` mata o grupo do agente, marca a rodada como parada e sai
+  com o código 130.
+- **Aviso de Codex ativo:** com um agente Codex `active` na TUI (`Db::codex_agent_active`, pelo
+  `state`, porque não há coluna `ended_at`), o resumo avisa que a medida pode vir inflada.
+- **Jail no resumo:** a linha de `jail::status_line` (`launcher::jail_status`, que também confere
+  os requisitos da jail como numa abertura). Com a jail desligada, o resumo avisa, antes da
+  confirmação: "A jail está desligada: o agente roda sem operador e sem sandbox do nick.".
+- **O executor com prazo** (`nick/src/exec.rs`: `run_captured`, `wait`, `kill_group`) foi extraído
+  do `snapshot.rs` (NS-104) e é usado pelos dois. O comportamento da captura não mudou: os testes
+  do snapshot passam iguais.
+- **Adaptações sem mudança de comportamento:** `variants::fnv1a`, `db::variants::upsert`,
+  `db::usage::save_quota` (`pub(super)`), e os trechos privados do launcher (`claude_notice`,
+  `agent_command`, `codex_rules`, `codex_jail_notice` e `codex_new_notice`). Os testes de argv do
+  `prepare`/`prepare_codex` passam sem alteração. O `headless_args`/`exec_args` não recebem a
+  etapa, e o `prepare_headless` não recebe o tipo, porque nenhum dos dois usava esses parâmetros.
+- **Exceções estreitas nas regras estruturais** (`tests/agent.rs`, aprovadas pelo analista): o
+  `repetition/mod.rs` grava na pasta de estado (`create_dir`, `fs::write`, `File::create`), e o
+  launcher tem exatamente um `Command::new(command.program)` (`headless_command`). Cada exceção
+  tem um controle positivo.
+
+### O spike (F0, 2026-12-22)
+
+Resultados completos em `.nick/docs/NS-105/F0.md`. Com `claude` 2.1.353, `codex-cli` 0.179.0 e
+`ai-jail` 3.5.0, as flags previstas existem. O `--permission-mode auto` grava sem o plano B
+`acceptEdits`. O JSON do Claude traz `result` e `session_id`. O `--json` do Codex começa por
+`thread.started` com `thread_id`, e o rollout tem os `rate_limits`. O `fetch --depth=1` por sha
+que não é ponta funciona no protocolo v2 sem `uploadpack.allowAnySHA1InWant`. O `ai-jail` aceita
+como cwd uma pasta da pasta de estado. O `codex exec` não tem `--no-daemon`. O `--help` da
+`VERSION_MIN` (0.174.0) não pôde ser conferido, porque só a 0.179.0 estava instalada.
+
+### Impactos aceitos
+
+- **Gasto de cota** no spike, na validação manual e em cada rodada, sempre com confirmação.
+- **Claude sem garantia de limite:** o limite de execuções do operador é a única trava.
+- **Medida contaminada** por outra sessão do mesmo motor ao mesmo tempo: o resumo avisa quando
+  há um Codex ativo, e as execuções correm em série.
+- **Sem operador fora da jail:** o agente roda num repositório descartável, mas com acesso ao
+  resto da máquina. O resumo avisa antes da confirmação.
+- **Saídas acumulam** em `<estado>/repeticao/` até alguém apagar. São pequenas (texto).
+- **Os casos de exemplo de Review:** primeiro ficaram pendentes, porque não havia reprovação
+  guardada pelo NS-104 e nenhum BUGFIX dava um caso limpo. Na revisão da rodada 3 eles foram
+  criados: um real no nick_secrets (`ns105-r1`) e um fabricado no siga-construcao (`sc379-r1`),
+  como descrito na seção da revisão abaixo. Os casos de PO e de Tech Leader vêm de tickets
+  concluídos, com as respostas reais do operador.
+
+### Revisão de 2026-12-22 (`.nick/docs/NS-105/review.md`, rodadas 1 e 2)
+
+O Review reprovou com 8 achados altos, 1 médio e 2 baixos. O que mudou:
+
+- **`.nick` como link no estado (item 1):** o `git::prepare` confere o `.nick` antes de limpar
+  as pastas de baixo. Antes, um `.nick` que fosse link no commit levava o `remove_dir_all` para
+  fora do repositório temporário. O teste usa uma sentinela fora do checkout.
+- **Leitura da saída sem seguir links (item 2):** o plano e o review que o agente grava são
+  lidos por `openat` com `O_NOFOLLOW`, uma pasta por vez a partir do repositório temporário, e
+  aberto com `O_NONBLOCK`. O nick aceita só um arquivo comum de até 1 MiB. Um link (final ou
+  intermediário) ou um fifo faz a execução falhar, sem copiar nada de fora e sem travar.
+- **Última mensagem do Codex pelo `--json` (item 3):** o `codex exec` não recebe mais
+  `--output-last-message`. Com a jail, o arquivo ficava fora do cwd montado, e um arquivo que o
+  agente pudesse trocar por um link seria escrito pelo `codex` fora do sandbox. O texto do PO é o
+  último `item.completed` do tipo `agent_message` com a fase `final_answer` (ou, sem ela, o último
+  `agent_message`), como o spike F0 mostrou. O `ultima-mensagem.md` deixou de existir.
+- **Configuração da confirmação (item 4):** a rodada lê o `nick.conf` uma vez, antes do resumo,
+  e passa os mesmos bytes a todas as execuções (`run_once` recebe `nick_conf`). A linha da jail é
+  dessa leitura: se o arquivo mudar entre a leitura e a linha, a rodada é recusada.
+- **Estimativa do momento (item 5):** a conferência antes de cada execução, inclusive da
+  primeira, usa o gasto e a mediana atuais, com as execuções desta rodada.
+- **Erros do banco (item 6):** a leitura do histórico ou da cota com erro não vira mais "nada
+  gasto". Uma gravação recusada (o início ou o fim da execução, as amostras de cota, o fim da
+  rodada) para a rodada antes do próximo agente, tenta marcá-la `failed` e sai com o código 1.
+- **Diff depois do resultado (item 7):** o resultado, a saída e a medição vêm primeiro. Um diff
+  que falha transforma um `ok` em `failed`, com o motivo. Em `timeout` ou `stopped`, o resultado
+  fica e a falha vira um aviso na linha da execução e no `reason`.
+- **Quantas execuções cabem (item 9):** é o maior prefixo que cabe nos dois limites juntos, não
+  só no primeiro limite excedido.
+- **Listagem (item 10):** as variantes são lidas uma vez, e a migração 19 cria o índice
+  `repetition_rounds_by_case (project_path, case_name, id)`. É uma migração nova, e não uma
+  edição da 18, porque o banco real já estava na versão 18. A busca em lote das últimas rodadas
+  não foi feita: com o índice, uma consulta por caso é barata.
+- **Duplicações (item 11):** a conversão para UTC ficou em `usage::utc_text`, usada pelo
+  `snapshot` (NS-104) e pela repetição. Os testes do snapshot passam sem mudança. O formato de pp
+  é o `quota::pp`.
+- **Casos de Review (item 8, rodada 3):** o analista pediu os dois casos sem esperar novas
+  reprovações (2026-12-22).
+  - **nick_secrets, `ns105-r1` (real):** a própria reprovação do NS-105 foi guardada pelo NS-104
+    em `refs/nick/review/NS-105/1`. O caso usa essa ref, o plano do NS-105 e o `defeitos.md` da
+    ref, com `[x]` nos 10 defeitos que o desenvolvimento confirmou e corrigiu. O item dos casos de
+    Review fica sem marca, porque é escopo e não código. A ref traz o `review.md` e os defeitos da
+    rodada, mas o `git::prepare` remove `.nick/docs` e o ensaio com agente falso provou que o
+    agente vê só o `plan.md`.
+  - **siga-construcao, `sc379-r1` (fabricado):** sem reprovação guardada no siga, o analista
+    autorizou fabricar um estado reprovado. É o commit `refs/nick/caso-falso/SC-379/1`, com o
+    código real do SC-379 (`4a339e7`) e dois defeitos plantados, sobre o `067ed80`. Ele foi feito
+    por `hash-object`, `update-index --cacheinfo` num índice temporário, `commit-tree` e
+    `update-ref`, sem tocar na árvore, nas branches, no stash nem nas mudanças sem commit. Fica
+    fora de `refs/heads` e `refs/tags`, como as refs do NS-104. Para desfazer:
+    `git update-ref -d refs/nick/caso-falso/SC-379/1`. O `BASE` é explícito (`067ed80`), porque o
+    padrão do pai só vale para `refs/nick/review/*`.
+  - As listagens e os ensaios estão em `.nick/docs/NS-105/R3-caso-review-nick.txt` e
+    `R3-caso-review-siga.txt`.

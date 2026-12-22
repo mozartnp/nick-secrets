@@ -153,8 +153,10 @@ fn instructions_args(argv: &mut Vec<OsString>, instructions: &[u8]) {
 /// bwrap does not start inside ai-jail; `workspace-write` out of it, so the agent writes its plan
 /// or review in the repository thrown away), `-c approval_policy="never"` (no operator to approve;
 /// an ask of the rules becomes a refusal), `--disable apps`, the instructions, the options of the
-/// project and its MCPs (`mcp`), the variant, `--output-last-message <output_file>` and `--` with
-/// the prompt, without the marker of `args` (codex gives the id). No `--no-daemon` (`codex exec`
+/// project and its MCPs (`mcp`), the variant and `--` with the prompt, without the marker of
+/// `args` (codex gives the id). No `--output-last-message`: the last message is the
+/// `agent_message` of the `--json`, so codex writes no file out of its cwd (with the jail, a file
+/// out of it is not mounted; review of the NS-105, item 3). No `--no-daemon` (`codex exec`
 /// has no such flag, spike F0) and no `--ephemeral`: the rollout is what the NS-90 reads.
 pub fn exec_args(
     jail_on: bool,
@@ -162,7 +164,6 @@ pub fn exec_args(
     prompt: &[u8],
     variant: Option<&crate::variants::Applied>,
     mcp: Mcp,
-    output_file: &Path,
 ) -> Vec<OsString> {
     let sandbox = if jail_on {
         "danger-full-access"
@@ -182,12 +183,7 @@ pub fn exec_args(
     instructions_args(&mut argv, instructions);
     append_project_args(&mut argv, mcp);
     append_variant(&mut argv, variant);
-    argv.extend([
-        "--output-last-message".into(),
-        output_file.as_os_str().to_os_string(),
-        "--".into(),
-        OsString::from_vec(prompt.to_vec()),
-    ]);
+    argv.extend(["--".into(), OsString::from_vec(prompt.to_vec())]);
     argv
 }
 
@@ -753,13 +749,12 @@ mod tests {
     /// `codex_exec.txt` and `codex_exec_jail.txt`: the JSON events, the sandbox (full access in
     /// the jail, `workspace-write` out of it: the agent writes its plan), `approval_policy="never"`
     /// (no operator to approve), the apps off, the notice, the options of the project without MCP,
-    /// the variant, the file of the last message and the prompt last after `--`, without the
+    /// the variant and the prompt last after `--` (no file of the last message), without the
     /// marker (the id of the session comes from `thread.started`). No `--no-daemon` (`exec` has no
     /// such flag, spike F0) nor `--ephemeral` (the NS-90 reads the rollout).
     #[test]
     fn the_exec_args_of_codex_are_the_skeletons() {
         let notice = "aviso \"um\"\n\nda jail";
-        let out = Path::new("/estado/repeticao/run-1/ultima.md");
         for jail_on in [false, true] {
             let name = if jail_on {
                 "codex_exec_jail.txt"
@@ -772,8 +767,7 @@ mod tests {
                     let line = line.replace("<aviso>", &toml_basic_string(notice));
                     match line.as_str() {
                         "<prompt>" => argv.push(OsString::from("-P1\nP2")),
-                        "<saida>" => argv.push(out.as_os_str().to_os_string()),
-                        "--output-last-message" => {
+                        "--" => {
                             argv.extend(variant.iter().map(OsString::from));
                             argv.push(line.into());
                         }
@@ -783,14 +777,7 @@ mod tests {
                 argv
             };
             assert_eq!(
-                exec_args(
-                    jail_on,
-                    notice.as_bytes(),
-                    b"-P1\nP2",
-                    None,
-                    Mcp::default(),
-                    out
-                ),
+                exec_args(jail_on, notice.as_bytes(), b"-P1\nP2", None, Mcp::default()),
                 expected(&[]),
                 "{jail_on}"
             );
@@ -804,8 +791,7 @@ mod tests {
                     notice.as_bytes(),
                     b"-P1\nP2",
                     Some(&v),
-                    Mcp::default(),
-                    out
+                    Mcp::default()
                 ),
                 expected(&[
                     "-c",
@@ -815,7 +801,7 @@ mod tests {
                 ]),
                 "{jail_on}"
             );
-            let argv = exec_args(jail_on, b"a", b"p", None, Mcp::default(), out);
+            let argv = exec_args(jail_on, b"a", b"p", None, Mcp::default());
             assert_eq!(argv.iter().filter(|a| *a == "--").count(), 1);
             assert_eq!(
                 argv.iter()
@@ -823,7 +809,12 @@ mod tests {
                     .count(),
                 1
             );
-            for absent in ["--no-daemon", "--ephemeral", "resume"] {
+            for absent in [
+                "--no-daemon",
+                "--ephemeral",
+                "resume",
+                "--output-last-message",
+            ] {
                 assert!(!argv.iter().any(|a| a == absent), "{absent}");
             }
             assert!(
@@ -841,7 +832,6 @@ mod tests {
                 jira: true,
                 sentry: true,
             },
-            out,
         );
         assert_eq!(
             mcp.iter()

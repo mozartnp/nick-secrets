@@ -2691,9 +2691,12 @@ fn the_rules_of_the_launcher_see_what_they_forbid() {
             .is_empty()
     );
     assert!(
-        !agent_command_violations("repetition/mod.rs", "std::process::Command::new(command.program);")
-            .2
-            .is_empty()
+        !agent_command_violations(
+            "repetition/mod.rs",
+            "std::process::Command::new(command.program);"
+        )
+        .2
+        .is_empty()
     );
     let launcher = "let mut builder = CommandBuilder::new(command.program);";
     assert_eq!(
@@ -5035,7 +5038,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 

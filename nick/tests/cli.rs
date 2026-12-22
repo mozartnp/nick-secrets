@@ -1,6 +1,6 @@
-//! Integration test of the command line: `nick --version` is the only accepted argument, and
-//! any other one is refused with the usage, in the pattern of the old bin/nick-init. None of these
-//! cases opens the TUI nor touches the state directory.
+//! Integration test of the command line: `nick --version` and, since the NS-105,
+//! `nick repeticao <projeto> [<caso>]` are the accepted arguments, and any other one is refused
+//! with the usage, in the pattern of the old bin/nick-init. None of these cases opens the TUI.
 
 use std::process::Command;
 
@@ -48,7 +48,7 @@ fn an_unknown_argument_is_refused_with_the_usage() {
     assert!(out.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Erro: argumento desconhecido: '--help'\nUso: nick\n"
+        "Erro: argumento desconhecido: '--help'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n"
     );
 }
 
@@ -58,7 +58,7 @@ fn version_with_another_argument_is_refused() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Erro: argumento desconhecido: 'x'\nUso: nick\n"
+        "Erro: argumento desconhecido: 'x'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n"
     );
 }
 
@@ -124,13 +124,65 @@ fn the_bridge_is_gone() {
         assert!(out.stdout.is_empty(), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "Erro: argumento desconhecido: '__bridge'\nUso: nick\n",
+            "Erro: argumento desconhecido: '__bridge'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n",
             "{args:?}"
         );
     }
     let out = nick(&["--version", "__bridge"]);
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Erro: argumento desconhecido: '__bridge'\nUso: nick\n"
+        "Erro: argumento desconhecido: '__bridge'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n"
+    );
+}
+
+/// NS-105: `nick repeticao` without a project, or with more than a project and a case, is refused
+/// with the usage, which has the line of the repetition.
+#[test]
+fn the_repetition_without_a_project_or_with_more_is_refused_with_the_usage() {
+    let usage = "Uso: nick\nUso: nick repeticao <projeto> [<caso>]\n";
+    let out = nick(&["repeticao"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("Erro: falta o <projeto> da repetição.\n{usage}")
+    );
+    let out = nick(&["repeticao", "a", "b", "c"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("Erro: argumento desconhecido: 'c'\n{usage}")
+    );
+}
+
+/// NS-105: the list of a project without cases, and a round without a terminal (stdin is not
+/// one here), refused before anything.
+#[test]
+fn the_repetition_lists_and_refuses_a_round_without_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(project.join(".nick")).unwrap();
+    std::fs::write(project.join(".nick/nick.conf"), "JAIL_ENABLED=\"false\"\n").unwrap();
+    let project = project.to_str().unwrap();
+    let out = nick(&["repeticao", project]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "Nenhum caso em {project}/.nick/repeticao/.\nComo criar um caso: docs/repeticao.md, \
+             no repositório do nick.\n"
+        )
+    );
+    let out = nick(&["repeticao", project, "caso"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "A repetição pede confirmação: rode num terminal.\n"
+    );
+    let out = nick(&["repeticao", "/nao/existe"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("/nao/existe"),
+        "{out:?}"
     );
 }

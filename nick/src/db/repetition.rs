@@ -66,6 +66,8 @@ pub struct Finished {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LastRound {
     pub started_at: String,
+    /// `started_at` in seconds since the epoch.
+    pub started_epoch: Option<i64>,
     /// `running` (a round whose process died, shown as `interrompida`), `done`, `stopped`,
     /// `failed`.
     pub status: String,
@@ -204,7 +206,8 @@ impl Db {
             .query_row(
                 "SELECT r.started_at, r.status, r.case_fingerprint, r.run_limit, \
                         (SELECT count(*) FROM repetition_runs WHERE round_id = r.id AND result = 'ok'), \
-                        (SELECT count(*) FROM repetition_runs WHERE round_id = r.id) \
+                        (SELECT count(*) FROM repetition_runs WHERE round_id = r.id), \
+                        CAST(strftime('%s', r.started_at) AS INTEGER) \
                  FROM repetition_rounds r WHERE r.project_path = ?1 AND r.case_name = ?2 \
                  ORDER BY r.id DESC LIMIT 1",
                 params![project_path, case_name],
@@ -216,6 +219,7 @@ impl Db {
                         run_limit: row.get(3)?,
                         ok: row.get(4)?,
                         runs: row.get(5)?,
+                        started_epoch: row.get(6)?,
                     })
                 },
             )
@@ -263,6 +267,35 @@ impl Db {
         .collect()
     }
 
+    /// The newest sample of the quota of `engine` in the window of `window_minutes`, with its
+    /// `sampled_at` in seconds since the epoch.
+    pub fn last_quota(
+        &self,
+        engine: &str,
+        window_minutes: i64,
+    ) -> Result<Option<(QuotaSample, Option<i64>)>> {
+        self.conn
+            .query_row(
+                "SELECT window_minutes, used_percent, resets_at, sampled_at, \
+                        CAST(strftime('%s', sampled_at) AS INTEGER) FROM usage_quotas \
+                 WHERE engine = ?1 AND window_minutes = ?2 \
+                 ORDER BY julianday(sampled_at) DESC, used_percent DESC LIMIT 1",
+                params![engine, window_minutes],
+                |row| {
+                    Ok((
+                        QuotaSample {
+                            window_minutes: row.get(0)?,
+                            used_percent: row.get(1)?,
+                            resets_at: row.get(2)?,
+                            sampled_at: row.get(3)?,
+                        },
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+    }
+
     /// Records the samples of the quota of a rollout (the `save_quota` of the NS-90).
     pub fn save_quota_samples(&self, engine: &str, samples: &[QuotaSample]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -289,6 +322,28 @@ mod tests {
     use crate::agents::{Engine, Stage};
     use crate::db::Owner;
     use crate::db::migrations::MIGRATIONS;
+
+    #[test]
+    fn the_last_round_of_a_case_is_found_by_an_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let plan: Vec<String> = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM repetition_rounds \
+                 WHERE project_path = '/p' AND case_name = 'c' ORDER BY id DESC LIMIT 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH")
+                && step.contains("INDEX repetition_rounds_by_case")),
+            "{plan:?}"
+        );
+    }
 
     fn round<'a>(case: &'a str, at: &'a str) -> NewRound<'a> {
         NewRound {
@@ -590,5 +645,9 @@ mod tests {
         );
         assert!(db.quota_samples("codex", 300).unwrap().is_empty());
         assert!(db.quota_samples("claude", 10080).unwrap().is_empty());
+        let (last, epoch) = db.last_quota("codex", 10080).unwrap().unwrap();
+        assert_eq!(last.sampled_at, "2026-12-23T10:01:00Z");
+        assert_eq!(epoch, Some(1_798_020_060));
+        assert!(db.last_quota("claude", 10080).unwrap().is_none());
     }
 }

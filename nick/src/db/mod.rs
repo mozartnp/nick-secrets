@@ -1504,7 +1504,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 18);
+        assert_eq!(user_version(db.connection()), 19);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1548,7 +1548,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 18);
+        assert_eq!(user_version(db.connection()), 19);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1586,7 +1586,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 19;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 20;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1595,7 +1595,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 19, mais nova que a deste nick (18). \
+                "Erro: o banco {} está na versão 20, mais nova que a deste nick (19). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1784,7 +1784,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            18,
+            19,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2068,6 +2068,12 @@ CREATE TABLE repetition_runs (
 CREATE INDEX repetition_runs_by_round ON repetition_runs(round_id);
 "
         );
+        assert_eq!(
+            MIGRATIONS[18],
+            "CREATE INDEX repetition_rounds_by_case \
+    ON repetition_rounds(project_path, case_name, id);
+"
+        );
     }
 
     #[test]
@@ -2234,13 +2240,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 19;")
+            .execute_batch("PRAGMA user_version = 20;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 19, mais nova que a deste nick (18). \
+                "Erro: o banco {} está na versão 20, mais nova que a deste nick (19). \
                  Atualize o nick.",
                 path.display()
             )
@@ -6621,7 +6627,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 18);
+        assert_eq!(user_version(db.connection()), 19);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6646,7 +6652,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 18);
+        assert_eq!(user_version(conn), 19);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

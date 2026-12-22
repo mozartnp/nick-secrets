@@ -129,6 +129,40 @@ fn load_config(dir: &Path, stderr: &mut Vec<u8>) -> Result<Values, String> {
     Ok(read_config(dir, stderr)?.1)
 }
 
+/// `AAAAMMDD_HHMMSS` of `secs` in the local time of the process (`prompt_log::stamp`, the name
+/// of the logs of the prompt): the clock of the controlled repetition (NS-105).
+pub fn local_stamp(secs: i64) -> String {
+    prompt_log::stamp(secs)
+}
+
+/// The bytes of the config of `project` (`read_config`, the old .nick.conf refused as in a
+/// launch): what the controlled repetition (NS-105) writes as the `.nick/nick.conf` of its
+/// temporary repository, so the config is still read only here.
+pub fn config_bytes(project: &Path) -> Result<Vec<u8>, String> {
+    let dir = physical(project)?;
+    Ok(read_config(&dir, &mut Vec::new())?.0)
+}
+
+/// The jail of `project` for the summary of a round of the controlled repetition (NS-105):
+/// whether it is on and its status line (`jail::status_line`, without color), with the
+/// requirements of the jail checked as in a launch (`load_and_check`), so a round that could not
+/// run stops before the confirmation.
+pub fn jail_status(project: &Path, host: &Host) -> Result<(bool, String), String> {
+    let dir = physical(project)?;
+    let checked = load_and_check(&dir, host, &mut Vec::new())?;
+    let enabled = checked.values.get("JAIL_ENABLED");
+    let status = jail::status_line(
+        enabled,
+        checked.values.get("JAIL_CLIPBOARD"),
+        checked.landlock.as_bytes(),
+        false,
+    );
+    Ok((
+        enabled == b"true",
+        String::from_utf8_lossy(&status).trim_end().to_string(),
+    ))
+}
+
 /// `load_config` with the bytes of the file read too.
 fn read_config(dir: &Path, stderr: &mut Vec<u8>) -> Result<(Vec<u8>, Values), String> {
     match config::legacy_check(dir.as_os_str(), Path::exists) {
@@ -1105,8 +1139,8 @@ fn codex_new_notice(jail_notice: Vec<u8>, jail_on: bool) -> Vec<u8> {
 /// (`docs::prepare_nick_dir`) and, as in a launch, the notice of the NS-41 and of the jail:
 /// - Claude: `claude::headless_args` (the `session_id` chosen by the nick);
 /// - Codex: the checks and the rules of a launch (`codex_rules`), then `codex::exec_args`, with
-///   the last message into `output_file` and no MCP (the types of the repetition use neither Jira
-///   nor Sentry).
+///   no MCP (the types of the repetition use neither Jira nor Sentry); its last message comes
+///   from its `--json`, so codex writes no file of its own out of `dir`.
 ///
 /// With the jail, behind `ai-jail` as in a launch. Nothing is run.
 pub fn prepare_headless(
@@ -1115,7 +1149,6 @@ pub fn prepare_headless(
     prompt: &[u8],
     variant: Option<&crate::variants::Applied>,
     session_id: &str,
-    output_file: &Path,
     host: &Host,
 ) -> Result<AgentCommand, String> {
     if prompt.is_empty() {
@@ -1159,7 +1192,6 @@ pub fn prepare_headless(
                 prompt,
                 variant,
                 crate::codex::Mcp::default(),
-                output_file,
             );
             Ok(agent_command(
                 &checked,
@@ -2243,22 +2275,13 @@ mod tests {
     #[test]
     fn a_headless_claude_run_is_its_skeleton_with_the_notice_of_a_launch() {
         let world = World::new();
-        let out = world.root.join("saida.md");
         for jail in [false, true] {
             let proj = world.project(
                 if jail { "com-jail" } else { "sem-jail" },
                 Some(&full_conf(if jail { "true" } else { "false" }, ALL_ON)),
             );
-            let command = prepare_headless(
-                &proj,
-                Engine::Claude,
-                b"P",
-                None,
-                SESSION,
-                &out,
-                &world.host,
-            )
-            .unwrap();
+            let command =
+                prepare_headless(&proj, Engine::Claude, b"P", None, SESSION, &world.host).unwrap();
             let mut expected = if jail {
                 jail_prefix(expected_argv(&proj, true, false, "", &[]))
             } else {
@@ -2282,15 +2305,13 @@ mod tests {
     #[test]
     fn a_headless_codex_run_is_exec_with_the_rules_and_no_mcp() {
         let world = World::new().with_codex(Some("0.174.0"));
-        let out = world.root.join("ultima.md");
         for jail in [false, true] {
             let proj = world.project(
                 if jail { "com-jail" } else { "sem-jail" },
                 Some(&full_conf(if jail { "true" } else { "false" }, ALL_ON)),
             );
             let command =
-                prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &out, &world.host)
-                    .unwrap();
+                prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &world.host).unwrap();
             let mut expected = if jail {
                 jail_prefix(expected_codex_argv(&world, true, false, "P"))
             } else {
@@ -2303,7 +2324,6 @@ mod tests {
                 b"P",
                 None,
                 crate::codex::Mcp::default(),
-                &out,
             ));
             assert_eq!(command.argv(), expected, "{jail}");
             assert!(
@@ -2327,14 +2347,13 @@ mod tests {
     #[test]
     fn a_headless_run_takes_the_variant_and_refuses_what_a_launch_refuses() {
         let world = World::new().with_codex(Some("0.174.0"));
-        let out = world.root.join("saida.md");
         let proj = world.project("p", Some(&full_conf("false", "")));
         let v = crate::variants::Applied {
             model: "m1".into(),
             effort: "high".into(),
         };
         for engine in Engine::ALL {
-            let argv = prepare_headless(&proj, engine, b"P", Some(&v), SESSION, &out, &world.host)
+            let argv = prepare_headless(&proj, engine, b"P", Some(&v), SESSION, &world.host)
                 .unwrap()
                 .argv();
             assert!(
@@ -2342,28 +2361,20 @@ mod tests {
                 "{engine:?}: {argv:?}"
             );
             assert_eq!(
-                prepare_headless(&proj, engine, b"", None, SESSION, &out, &world.host).unwrap_err(),
+                prepare_headless(&proj, engine, b"", None, SESSION, &world.host).unwrap_err(),
                 "Erro: o prompt da execução sem interação está vazio."
             );
         }
         let none = world.project("sem-config", None);
         assert!(
-            prepare_headless(
-                &none,
-                Engine::Claude,
-                b"P",
-                None,
-                SESSION,
-                &out,
-                &world.host
-            )
-            .unwrap_err()
-            .contains("não há configuração do projeto")
+            prepare_headless(&none, Engine::Claude, b"P", None, SESSION, &world.host)
+                .unwrap_err()
+                .contains("não há configuração do projeto")
         );
         let old = World::new().with_codex(Some("0.173.9"));
         let proj = old.project("p", Some(&full_conf("false", "")));
-        let err = prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &out, &old.host)
-            .unwrap_err();
+        let err =
+            prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &old.host).unwrap_err();
         assert!(err.contains(crate::codex::VERSION_MIN), "{err}");
         assert!(!old.root.join("codex-home").exists(), "no rules written");
     }

@@ -577,6 +577,13 @@ CREATE TABLE repetition_runs (
 CREATE INDEX repetition_runs_by_round ON repetition_runs(round_id);
 ";
 
+/// NS-105 (review): the last round of a case (`Db::repetition_last_round`, one per case in the
+/// listing) is found by its project and its name, not by a scan of every round. A migration of
+/// its own, because databases already at version 18 exist.
+pub const MIGRATION_19: &str = "CREATE INDEX repetition_rounds_by_case \
+    ON repetition_rounds(project_path, case_name, id);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -597,4 +604,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_16,
     MIGRATION_17,
     MIGRATION_18,
+    MIGRATION_19,
 ];

@@ -150,7 +150,10 @@ fn append_variant(argv: &mut Vec<OsString>, variant: Option<&crate::variants::Ap
 /// the sibling of `args`: `-p --output-format json` (the answer and the session in one JSON),
 /// `--settings <rules>` (no status line: it does not run in `-p`), `--permission-mode auto` in
 /// every stage (no operator to approve the write of the plan or of the review, in a repository
-/// thrown away; spike F0: it writes the file), the single `--append-system-prompt <notice>`, the
+/// thrown away; spike F0: it writes the file), `--strict-mcp-config` without `--mcp-config` (no
+/// MCP of the project nor of the user, as `Mcp::default()` of codex: these types use neither Jira
+/// nor Sentry, and a `.mcp.json` versioned in the project would reach the temporary repository;
+/// decision of the analyst on 2026-12-22), the single `--append-system-prompt <notice>`, the
 /// variant, `--session-id <id>` and the prompt. No `--name` and no `--no-session-persistence`:
 /// the file of the session is what the NS-90 reads.
 pub fn headless_args(
@@ -167,6 +170,7 @@ pub fn headless_args(
         settings_arg().into(),
         "--permission-mode".into(),
         "auto".into(),
+        "--strict-mcp-config".into(),
         "--append-system-prompt".into(),
         notice.to_os_string(),
     ];

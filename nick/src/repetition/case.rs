@@ -434,6 +434,16 @@ fn read_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, Vec<String>> {
 
 /// The case `name` of `project`, with its variants.
 pub fn load(project: &Path, name: &str) -> Result<(Case, Vec<Variant>), Vec<String>> {
+    load_with(project, name, &variants::load_all(project))
+}
+
+/// `load` with the variants of the project already read (`variants::load_all`), so the list
+/// reads them once and not once per case.
+fn load_with(
+    project: &Path,
+    name: &str,
+    (valid, warnings): &(Vec<Variant>, Vec<String>),
+) -> Result<(Case, Vec<Variant>), Vec<String>> {
     if !jira_id_valid(name) || name.chars().count() > MAX_NAME_CHARS {
         return Err(vec![format!("Nome do caso inválido: '{name}'.")]);
     }
@@ -446,8 +456,7 @@ pub fn load(project: &Path, name: &str) -> Result<(Case, Vec<Variant>), Vec<Stri
         )]);
     }
     let case = parse(name, &read_files(&dir)?)?;
-    let (valid, warnings) = variants::load_all(project);
-    let variants = resolve(&case, &valid, &warnings)?;
+    let variants = resolve(&case, valid, warnings)?;
     Ok((case, variants))
 }
 
@@ -471,10 +480,11 @@ pub fn list(project: &Path) -> Result<Vec<Listed>, String> {
         }
     }
     names.sort();
+    let variants = variants::load_all(project);
     Ok(names
         .into_iter()
         .map(|name| {
-            let loaded = load(project, &name);
+            let loaded = load_with(project, &name, &variants);
             (name, loaded)
         })
         .collect())

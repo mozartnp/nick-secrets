@@ -12,7 +12,5 @@ developer_instructions=<aviso>
 project_doc_fallback_filenames=["CLAUDE.md"]
 -c
 mcp_oauth_credentials_store="file"
---output-last-message
-<saida>
 --
 <prompt>

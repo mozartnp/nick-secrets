@@ -172,6 +172,7 @@ fn handle_args(args: &[OsString]) -> Option<ExitCode> {
             println!("nick {}", nick::version::long());
             Some(ExitCode::SUCCESS)
         }
+        [first, rest @ ..] if first == "repeticao" => Some(repetition(rest)),
         _ => {
             let unknown = args
                 .iter()
@@ -182,9 +183,90 @@ fn handle_args(args: &[OsString]) -> Option<ExitCode> {
                 unknown.to_string_lossy()
             );
             eprintln!("Uso: nick");
+            eprintln!("{}", nick::repetition::round::USAGE);
             Some(ExitCode::FAILURE)
         }
     }
+}
+
+/// `nick repeticao <projeto> [<caso>]` (NS-105, the exception to the "no command line" of the
+/// NS-82, ABOUT.md): only the dispatch here, with the database of the state dir and the `Host`
+/// of the TUI; the list and the round are in nick::repetition::round.
+fn repetition(args: &[OsString]) -> ExitCode {
+    use nick::repetition::{self, round};
+    use std::io::IsTerminal;
+    let usage = || {
+        eprintln!("Uso: nick");
+        eprintln!("{}", round::USAGE);
+        ExitCode::FAILURE
+    };
+    let (project, case) = match args {
+        [] => {
+            eprintln!("Erro: falta o <projeto> da repetição.");
+            return usage();
+        }
+        [project] => (project, None),
+        [project, case] => (project, Some(case)),
+        [_, _, extra, ..] => {
+            eprintln!(
+                "Erro: argumento desconhecido: '{}'",
+                extra.to_string_lossy()
+            );
+            return usage();
+        }
+    };
+    let home = std::env::var_os("HOME");
+    let state_dir = match paths::state_dir(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        home.as_deref(),
+    ) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = paths::create_state_dir(&state_dir) {
+        eprintln!(
+            "Erro: não consegui criar a pasta do banco do nick {}: {err}.",
+            state_dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let db = match Db::open(&state_dir.join(DB_FILE_NAME)) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let host = Host::from_process();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut terminal = round::StdTerminal {
+        cancel: cancel.clone(),
+    };
+    let project = std::path::Path::new(project);
+    let code = match case {
+        None => round::list(&db, project, &mut terminal, &round::SystemClock),
+        Some(case) => {
+            let git = repetition::git::Git::default();
+            let mut session = round::Session {
+                db: &db,
+                runner: repetition::Runner {
+                    host: &host,
+                    git: &git,
+                    state_dir: &state_dir,
+                    cancel: &cancel,
+                    env: Vec::new(),
+                },
+                terminal: &mut terminal,
+                clock: &round::SystemClock,
+                interactive: std::io::stdin().is_terminal(),
+            };
+            round::run_round(&mut session, project, &case.to_string_lossy())
+        }
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 /// The input thread: reads the terminal while its gate is open, polling so a closed gate is

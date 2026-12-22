@@ -7,6 +7,7 @@
 pub mod migrations;
 mod quality;
 mod usage;
+mod variants;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -949,14 +950,41 @@ impl Db {
         opened_key: &str,
         suggestion: Option<&Suggestion>,
     ) -> rusqlite::Result<Agent> {
+        self.insert_with_choice(
+            owner,
+            stage,
+            engine,
+            session_id,
+            name,
+            opened_key,
+            suggestion,
+            &crate::variants::Choice::Outside,
+        )
+    }
+    /// `insert_agent` with the choice of the draw (NS-91): records the version of the variant and
+    /// the `variant_id`, `drawn_variant_id` and `draw` of the agent in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_choice(
+        &self,
+        owner: Owner,
+        stage: &str,
+        engine: &str,
+        session_id: &str,
+        name: &str,
+        opened_key: &str,
+        suggestion: Option<&Suggestion>,
+        choice: &crate::variants::Choice,
+    ) -> rusqlite::Result<Agent> {
         let (suggested_engine, score, status) = suggestion_columns(suggestion);
         let (ticket_id, epic_id) = owner.columns();
-        self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let (actual, drawn, draw) = variants::record(&tx, ticket_id, epic_id, choice)?;
+        let agent = tx.query_row(
             &format!(
                 "INSERT INTO agents \
                  (ticket_id, epic_id, stage, session_id, name, opened_at, state, opened_key, \
-                  engine, suggested_engine, complexity_score, complexity_status) \
-                 VALUES (?1, ?7, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5, ?6, ?8, ?9, ?10, ?11) \
+                  engine, suggested_engine, complexity_score, complexity_status, variant_id, drawn_variant_id, draw) \
+                 VALUES (?1, ?7, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5, ?6, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                  RETURNING {AGENT_COLUMNS}"
             ),
             params![
@@ -967,10 +995,12 @@ impl Db {
                 AgentState::Active.key(),
                 opened_key,
                 epic_id,
-                engine, suggested_engine, score, status
+                engine, suggested_engine, score, status, actual, drawn, draw
             ],
             agent_from_row,
-        )
+        )?;
+        tx.commit()?;
+        Ok(agent)
     }
 
     /// Stores an active agent linked to an external conversation (NS-62, NS-85).
@@ -1473,7 +1503,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 16);
+        assert_eq!(user_version(db.connection()), 17);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1482,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_exactly_the_version_16_tables() {
+    fn the_schema_has_exactly_the_version_17_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1501,6 +1531,7 @@ mod tests {
                 "usage_quotas",
                 "usage_sessions",
                 "usage_turns",
+                "variants",
             ]
         );
     }
@@ -1514,7 +1545,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 16);
+        assert_eq!(user_version(db.connection()), 17);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1552,7 +1583,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 17;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 18;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1561,7 +1592,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 17, mais nova que a deste nick (16). \
+                "Erro: o banco {} está na versão 18, mais nova que a deste nick (17). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1750,7 +1781,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            16,
+            17,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2004,6 +2035,53 @@ ALTER TABLE agents ADD COLUMN complexity_status TEXT
     }
 
     #[test]
+    fn migration_17_is_pinned() {
+        assert_eq!(MIGRATIONS[16],"CREATE TABLE variants (
+    id INTEGER PRIMARY KEY,
+    project_path TEXT NOT NULL, name TEXT NOT NULL,
+    engine TEXT NOT NULL CHECK (engine IN ('claude','codex')),
+    model TEXT, effort TEXT, fingerprint TEXT NOT NULL,
+    stages TEXT NOT NULL,            -- como no variant.conf
+    templates TEXT NOT NULL,         -- JSON {tipo: texto do template}; o texto do prompt, nunca de conversa
+    first_used_at TEXT NOT NULL,
+    UNIQUE (project_path, name, fingerprint)
+);
+ALTER TABLE agents ADD COLUMN variant_id INTEGER REFERENCES variants(id);         -- o que rodou; NULL = padrão
+ALTER TABLE agents ADD COLUMN drawn_variant_id INTEGER REFERENCES variants(id);   -- o sorteado; NULL = padrão
+ALTER TABLE agents ADD COLUMN draw TEXT CHECK (draw IS NULL OR draw IN ('accepted','refused'));
+-- draw NULL: sem sorteio (antes do NS-91, sem variante em teste, ou vínculo)
+ALTER TABLE usage_agents ADD COLUMN variant_id INTEGER REFERENCES variants(id);
+ALTER TABLE usage_agents ADD COLUMN drawn_variant_id INTEGER REFERENCES variants(id);
+ALTER TABLE usage_agents ADD COLUMN draw TEXT;
+DROP TRIGGER usage_open;
+CREATE TRIGGER usage_open AFTER INSERT ON agents BEGIN
+    INSERT INTO usage_agents(agent_id,ticket_id,epic_id,session_id,resume_session_id,engine,stage,project_name,project_path,owner_type,owner_key,name,opened_at,variant_id,drawn_variant_id,draw)
+    SELECT a.id,a.ticket_id,a.epic_id,a.session_id,a.resume_session_id,a.engine,a.stage,
+           p.name,p.path,CASE WHEN a.ticket_id IS NULL THEN 'epic' ELSE 'ticket' END,
+           coalesce(t.key,e.key),a.name,a.opened_at,a.variant_id,a.drawn_variant_id,a.draw
+    FROM agents a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN epics e ON e.id=a.epic_id
+    JOIN projects p ON p.id=coalesce(t.project_id,e.project_id)
+    WHERE a.id=NEW.id
+    ON CONFLICT(session_id) DO UPDATE SET
+        agent_id=excluded.agent_id,
+        ticket_id=excluded.ticket_id,
+        epic_id=excluded.epic_id,
+        resume_session_id=excluded.resume_session_id,
+        engine=excluded.engine,
+        stage=excluded.stage,
+        project_name=excluded.project_name,
+        project_path=excluded.project_path,
+        owner_type=excluded.owner_type,
+        owner_key=excluded.owner_key,
+        name=excluded.name,
+        opened_at=excluded.opened_at,
+        variant_id=excluded.variant_id,
+        drawn_variant_id=excluded.drawn_variant_id,
+        draw=excluded.draw;
+END;
+");
+    }
+    #[test]
     fn migration_16_is_pinned() {
         assert_eq!(
             MIGRATIONS[15],
@@ -2120,13 +2198,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 17;")
+            .execute_batch("PRAGMA user_version = 18;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 17, mais nova que a deste nick (16). \
+                "Erro: o banco {} está na versão 18, mais nova que a deste nick (17). \
                  Atualize o nick.",
                 path.display()
             )
@@ -6507,7 +6585,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 16);
+        assert_eq!(user_version(db.connection()), 17);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6532,7 +6610,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 16);
+        assert_eq!(user_version(conn), 17);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

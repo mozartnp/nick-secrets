@@ -106,6 +106,7 @@ pub fn args(
     session: Session,
     name: &str,
     quota: Option<&Path>,
+    variant: Option<&crate::variants::Applied>,
 ) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec!["--settings".into(), settings_arg().into()];
     if let Some(path) = quota.and_then(Path::to_str) {
@@ -119,6 +120,13 @@ pub fn args(
         argv.extend(["--permission-mode".into(), "auto".into()]);
     }
     argv.extend(["--append-system-prompt".into(), notice.to_os_string()]);
+    if let Some(v) = variant {
+        for (flag, value) in [("--model", &v.model), ("--effort", &v.effort)] {
+            if !value.is_empty() {
+                argv.extend([flag.into(), value.into()]);
+            }
+        }
+    }
     let (id, prompt) = match session {
         Session::New { id, prompt } => (id, Some(prompt)),
         Session::Resume { id } => (id, None),
@@ -422,6 +430,7 @@ mod tests {
                     OsStr::new("<aviso>"),
                     session,
                     "p · Dev · NS-1",
+                    None,
                     None
                 ),
                 expected,
@@ -443,6 +452,7 @@ mod tests {
             Session::Resume { id: "s-1" },
             "n",
             None,
+            None,
         );
         let expected: Vec<std::ffi::OsString> = vec![
             "--settings".into(),
@@ -461,6 +471,7 @@ mod tests {
                 OsStr::new(""),
                 Session::Resume { id: "s" },
                 "n",
+                None,
                 None
             )[3],
             "",

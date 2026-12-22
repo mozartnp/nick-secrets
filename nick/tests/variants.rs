@@ -1,0 +1,233 @@
+use nick::{
+    agents::Stage,
+    claude::{self, Session},
+    codex, prompt,
+    stages::StageType,
+    variants::Applied,
+};
+use std::ffi::OsString;
+#[test]
+fn overrides() {
+    for (model, effort) in [("abc", ""), ("", "high"), ("a\"b\\c", "low")] {
+        let v = Applied {
+            model: model.into(),
+            effort: effort.into(),
+        };
+        for session in [
+            Session::New {
+                id: "id",
+                prompt: "p".into(),
+            },
+            Session::Resume { id: "id" },
+        ] {
+            let args = claude::args(
+                Stage::Po,
+                "notice".as_ref(),
+                session,
+                "name",
+                None,
+                Some(&v),
+            );
+            let mut i = args.iter().position(|x| x == "notice").unwrap() + 1;
+            for (flag, value) in [("--model", model), ("--effort", effort)] {
+                if !value.is_empty() {
+                    assert_eq!(args[i], flag);
+                    assert_eq!(args[i + 1], value);
+                    i += 2;
+                } else {
+                    assert!(!args.iter().any(|x| x == flag));
+                }
+            }
+        }
+        for args in [
+            codex::args(
+                Stage::Po,
+                false,
+                b"",
+                "id",
+                b"p",
+                Default::default(),
+                Some(&v),
+            ),
+            codex::resume_args(
+                Stage::Po,
+                false,
+                "id",
+                Some(b"p"),
+                Default::default(),
+                Some(&v),
+            ),
+        ] {
+            let end = args.iter().position(|x| x == "--").unwrap();
+            assert_eq!(
+                args.last().unwrap(),
+                if args[0] == "resume" {
+                    "p"
+                } else {
+                    "[nick-agent id]\np"
+                }
+            );
+            for (key, value) in [("model", model), ("model_reasoning_effort", effort)] {
+                let pair = [
+                    OsString::from("-c"),
+                    format!("{key}={}", codex::toml_basic_string(value)).into(),
+                ];
+                assert_eq!(args[..end].windows(2).any(|w| w == pair), !value.is_empty());
+            }
+        }
+    }
+}
+#[test]
+fn custom_prompt() {
+    let args = prompt::Answers::default();
+    let flags = prompt::Flags::default();
+    let kind = StageType::Po;
+    assert_eq!(
+        prompt::render(kind, &args, &flags),
+        prompt::render_with(prompt::template(kind), &args, &flags)
+    );
+    assert!(
+        prompt::render_with(b"custom $UNKNOWN", &args, &flags).starts_with(b"custom $UNKNOWN\n")
+    );
+}
+#[test]
+fn migration_and_choices() {
+    use nick::{
+        db::{Db, Owner, migrations::MIGRATIONS},
+        variants::{Choice, parse},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    let db = Db::open_with(&path, &MIGRATIONS[..16]).unwrap();
+    let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+    let owner = Owner::Ticket(
+        db.insert_ticket(project.id, "NS-1", false, "test", None)
+            .unwrap()
+            .id,
+    );
+    db.connection()
+        .execute(
+            "INSERT INTO agents(ticket_id,stage,engine,session_id,name,opened_at,state)
+             VALUES (1,'po','claude','old','name','now','active')",
+            [],
+        )
+        .unwrap();
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    let conn = db.connection();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    for table in ["agents", "usage_agents"] {
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM {table} WHERE draw IS NULL AND variant_id IS NULL AND drawn_variant_id IS NULL"
+            )),
+            1
+        );
+    }
+    let mut v = parse(
+        "fast",
+        b"ENGINE=\"claude\"\nSTAGES=\"po\"\nMODEL=\"abc\"\nEFFORT=\"low\"\nALTERNATE=\"true\"\n",
+        Default::default(),
+    )
+    .unwrap();
+    for id in ["a", "b", "c", "d", "e"] {
+        if id == "e" {
+            v.templates.insert(StageType::Po, b"new".to_vec());
+        }
+        let choice = match id {
+            "b" => Choice::Refused(v.clone()),
+            "c" => Choice::Default,
+            "d" => Choice::Outside,
+            _ => Choice::Accepted(v.clone()),
+        };
+        let agent = db
+            .insert_with_choice(owner, "po", "claude", id, "name", "NS-1", None, &choice)
+            .unwrap();
+        assert_eq!(db.agent_choice(agent.id).unwrap().0, choice.applied());
+    }
+    assert!(
+        conn.execute("UPDATE agents SET draw='invalid'", [])
+            .is_err()
+    );
+    conn.execute("DELETE FROM agents", []).unwrap();
+    assert_eq!(count("SELECT count(*) FROM variants"), 2);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM usage_agents WHERE draw='accepted' AND variant_id=drawn_variant_id"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM usage_agents WHERE draw='refused' AND variant_id IS NULL AND drawn_variant_id IS NOT NULL"
+        ),
+        1
+    ); // The stages are not in the fingerprint: a new reading updates them on the same version.
+    v.stages.push(Stage::Review);
+    db.insert_with_choice(
+        owner,
+        "po",
+        "claude",
+        "f",
+        "name",
+        "NS-1",
+        None,
+        &Choice::Accepted(v),
+    )
+    .unwrap();
+    assert_eq!(count("SELECT count(*) FROM variants"), 2);
+    assert_eq!(
+        count("SELECT count(*) FROM variants WHERE stages='po,review'"),
+        1
+    );
+}
+#[test]
+fn variant_metrics_across_engines() {
+    use nick::{
+        db::{Db, Owner},
+        tree::NodeId,
+        variants::{Choice, parse},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+    let conf = b"ENGINE=\"claude\"\nSTAGES=\"development\"\nMODEL=\"abc\"\nEFFORT=\"low\"\nALTERNATE=\"true\"\n";
+    let v = parse("fast", conf, Default::default()).unwrap();
+    let conn = db.connection();
+    for i in 1..=3 {
+        let key = format!("NS-{i}");
+        let owner = Owner::Ticket(
+            db.insert_ticket(project.id, &key, false, "test", None)
+                .unwrap()
+                .id,
+        );
+        for (stage, engine, choice) in [
+            ("development", "claude", Choice::Accepted(v.clone())),
+            ("review", "codex", Choice::Default),
+        ] {
+            let session = format!("{engine}{i}");
+            db.insert_with_choice(owner, stage, engine, &session, "name", &key, None, &choice)
+                .unwrap();
+        }
+    }
+    conn.execute_batch("UPDATE tickets SET stage='done' WHERE id!=2;
+ INSERT INTO usage_sessions(engine,session_id,usage_agent_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at)
+ SELECT engine,session_id,id,project_name,project_path,owner_key,stage,'agent',CASE WHEN ticket_id=3 THEN 'partial' ELSE 'ok' END,2,'now' FROM usage_agents;
+ INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,cache_read,output,subagent)
+ SELECT id,engine,session_id,'2020',10,0,0,2,0 FROM usage_sessions;
+ INSERT INTO ticket_stage_changes(ticket_id,from_stage,to_stage,source,changed_at)
+ VALUES (1,'done','development','operator','2020'),(1,'development','done','operator','2020');").unwrap();
+    let r = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    let section = &r.variants.sections[&("development".into(), "claude".into())];
+    let summary = &section.groups[0].summary;
+    assert_eq!(summary.n, 1);
+    assert_eq!(summary.ticket, Some(24.));
+    assert_eq!(summary.stage, Some(12.));
+    assert_eq!(summary.reopened, Some(1.));
+    assert_eq!(
+        r.variants.sections[&("review".into(), "codex".into())]
+            .baseline
+            .n,
+        1
+    );
+}

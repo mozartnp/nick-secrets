@@ -155,6 +155,7 @@ fn status_line_keeps_rules_and_captures_only_quota() {
             claude::Session::Resume { id: "abc" },
             "name",
             quota,
+            None,
         )
     };
     let old = args(None);

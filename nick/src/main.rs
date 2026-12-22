@@ -606,6 +606,7 @@ impl Shell {
                 self.app.render_prompt(&mut launcher);
             }
             Action::OpenAgent {
+                variant,
                 suggestion,
                 project,
                 holder,
@@ -619,6 +620,7 @@ impl Shell {
                     &project,
                     &holder,
                     Opening::Prompt {
+                        variant: &variant,
                         suggestion: suggestion.as_ref(),
                         kind,
                         engine,

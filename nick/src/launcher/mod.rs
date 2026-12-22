@@ -641,8 +641,11 @@ pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Re
     }
     let logs_dir = prompt::logs_dir(request.logs_dir.as_deref().map(Path::as_os_str))?;
     let values = &checked.values;
-    let prompt = prompt::render(
-        kind,
+    let prompt = prompt::render_with(
+        request
+            .template
+            .as_deref()
+            .unwrap_or_else(|| prompt::template(kind)),
         &prompt::Answers {
             title: answer("--title"),
             description: answer("--description"),
@@ -842,7 +845,7 @@ pub fn prepare(
         _ => None,
     };
     if let Some(codex) = codex {
-        return prepare_codex(dir, &codex, &checked, host).map_err(|message| {
+        return prepare_codex(launch.variant(), dir, &codex, &checked, host).map_err(|message| {
             stderr.extend_from_slice(message.as_bytes());
             failure(&stderr)
         });
@@ -882,6 +885,7 @@ pub fn prepare(
         session,
         name,
         Some(&docs::quota_path(&dir, session_id)),
+        launch.variant(),
     );
     let command = if jail_on {
         let mut args = jail::options(
@@ -956,6 +960,7 @@ enum CodexSession<'a> {
 /// - `ai-jail <jail::options> <jail::codex_options> -- codex <codex::args>` with the jail, `codex
 ///   <codex::args>` without it.
 fn prepare_codex(
+    variant: Option<&crate::variants::Applied>,
     dir: PathBuf,
     codex: &Codex,
     checked: &Checked,
@@ -1011,6 +1016,7 @@ fn prepare_codex(
                 codex.session_id,
                 prompt,
                 mcp,
+                variant,
             )
         }
         CodexSession::Resume {
@@ -1029,6 +1035,7 @@ fn prepare_codex(
                 codex.session_id,
                 message.as_deref(),
                 mcp,
+                variant,
             )
         }
     };
@@ -1487,6 +1494,7 @@ mod tests {
 
     fn request(world: &World, kind: StageType, answers: &[(&'static str, &str)]) -> RenderRequest {
         RenderRequest {
+            template: None,
             kind,
             answers: answers.iter().map(|(f, v)| (*f, v.to_string())).collect(),
             logs_dir: Some(world.root.join("logs")),
@@ -2086,6 +2094,7 @@ mod tests {
 
     fn new(kind: StageType, file: &Path) -> Launch<'_> {
         Launch::New {
+            variant: None,
             kind,
             engine: Engine::Claude,
             prompt_file: file,
@@ -2096,6 +2105,7 @@ mod tests {
 
     fn new_codex(kind: StageType, file: &Path) -> Launch<'_> {
         Launch::New {
+            variant: None,
             kind,
             engine: Engine::Codex,
             prompt_file: file,
@@ -2430,6 +2440,7 @@ mod tests {
         key: &str,
     ) -> Launch<'_> {
         Launch::Resume {
+            variant: None,
             stage,
             engine: Engine::Codex,
             opened_key: Some("NS-1"),
@@ -2542,6 +2553,7 @@ mod tests {
         let world = World::new().with_codex(Some("0.174.0"));
         let proj = world.project("p", Some(&full_conf("false", ALL_ON)));
         let launch = Launch::Resume {
+            variant: None,
             stage: Stage::Po,
             engine: Engine::Codex,
             opened_key: Some("NS-1"),
@@ -2733,6 +2745,7 @@ mod tests {
         jail_off: bool,
     ) -> Launch<'a> {
         Launch::Resume {
+            variant: None,
             stage,
             engine: Engine::Claude,
             opened_key,

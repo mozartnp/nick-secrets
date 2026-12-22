@@ -24,6 +24,7 @@ use crate::stages::StageType;
 pub enum Launch<'a> {
     /// The type, the engine (NS-70) and the prompt file (the log of the render, NS-35).
     New {
+        variant: Option<&'a crate::variants::Applied>,
         kind: StageType,
         engine: Engine,
         prompt_file: &'a Path,
@@ -34,6 +35,7 @@ pub enum Launch<'a> {
     /// the jail of the project off for this opening only (the operator released the agent, with
     /// `l`), after its check. For Codex, `last_jail` determines which notice to send (NS-85).
     Resume {
+        variant: Option<&'a crate::variants::Applied>,
         stage: Stage,
         engine: Engine,
         opened_key: Option<&'a str>,
@@ -43,6 +45,13 @@ pub enum Launch<'a> {
     },
 }
 
+impl<'a> Launch<'a> {
+    pub fn variant(self) -> Option<&'a crate::variants::Applied> {
+        match self {
+            Self::New { variant, .. } | Self::Resume { variant, .. } => variant,
+        }
+    }
+}
 /// The key now of the ticket or of the epic of a resumed agent (NS-40).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolderKey<'a> {
@@ -94,6 +103,7 @@ pub enum LinkCheck {
 /// The answers of a form, for `launcher::render`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderRequest {
+    pub template: Option<Vec<u8>>,
     pub kind: StageType,
     /// The answers, by their flag, in order (stages::render_args).
     pub answers: Vec<(&'static str, String)>,

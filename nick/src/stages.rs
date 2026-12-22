@@ -18,7 +18,7 @@ use crate::tickets::{INVALID_ID_MESSAGE, jira_id_valid};
 pub const EPIC_STAGES: [Stage; 2] = [Stage::Po, Stage::TechLeader];
 
 /// A type of conversation of the auto_scrum menu (the `$TYPE` of the stages).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StageType {
     Po,
     PoDiscussion,

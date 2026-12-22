@@ -502,6 +502,51 @@ CREATE TABLE review_rounds (
 );
 ";
 
+pub const MIGRATION_17: &str = "CREATE TABLE variants (
+    id INTEGER PRIMARY KEY,
+    project_path TEXT NOT NULL, name TEXT NOT NULL,
+    engine TEXT NOT NULL CHECK (engine IN ('claude','codex')),
+    model TEXT, effort TEXT, fingerprint TEXT NOT NULL,
+    stages TEXT NOT NULL,            -- como no variant.conf
+    templates TEXT NOT NULL,         -- JSON {tipo: texto do template}; o texto do prompt, nunca de conversa
+    first_used_at TEXT NOT NULL,
+    UNIQUE (project_path, name, fingerprint)
+);
+ALTER TABLE agents ADD COLUMN variant_id INTEGER REFERENCES variants(id);         -- o que rodou; NULL = padrão
+ALTER TABLE agents ADD COLUMN drawn_variant_id INTEGER REFERENCES variants(id);   -- o sorteado; NULL = padrão
+ALTER TABLE agents ADD COLUMN draw TEXT CHECK (draw IS NULL OR draw IN ('accepted','refused'));
+-- draw NULL: sem sorteio (antes do NS-91, sem variante em teste, ou vínculo)
+ALTER TABLE usage_agents ADD COLUMN variant_id INTEGER REFERENCES variants(id);
+ALTER TABLE usage_agents ADD COLUMN drawn_variant_id INTEGER REFERENCES variants(id);
+ALTER TABLE usage_agents ADD COLUMN draw TEXT;
+DROP TRIGGER usage_open;
+CREATE TRIGGER usage_open AFTER INSERT ON agents BEGIN
+    INSERT INTO usage_agents(agent_id,ticket_id,epic_id,session_id,resume_session_id,engine,stage,project_name,project_path,owner_type,owner_key,name,opened_at,variant_id,drawn_variant_id,draw)
+    SELECT a.id,a.ticket_id,a.epic_id,a.session_id,a.resume_session_id,a.engine,a.stage,
+           p.name,p.path,CASE WHEN a.ticket_id IS NULL THEN 'epic' ELSE 'ticket' END,
+           coalesce(t.key,e.key),a.name,a.opened_at,a.variant_id,a.drawn_variant_id,a.draw
+    FROM agents a LEFT JOIN tickets t ON t.id=a.ticket_id LEFT JOIN epics e ON e.id=a.epic_id
+    JOIN projects p ON p.id=coalesce(t.project_id,e.project_id)
+    WHERE a.id=NEW.id
+    ON CONFLICT(session_id) DO UPDATE SET
+        agent_id=excluded.agent_id,
+        ticket_id=excluded.ticket_id,
+        epic_id=excluded.epic_id,
+        resume_session_id=excluded.resume_session_id,
+        engine=excluded.engine,
+        stage=excluded.stage,
+        project_name=excluded.project_name,
+        project_path=excluded.project_path,
+        owner_type=excluded.owner_type,
+        owner_key=excluded.owner_key,
+        name=excluded.name,
+        opened_at=excluded.opened_at,
+        variant_id=excluded.variant_id,
+        drawn_variant_id=excluded.drawn_variant_id,
+        draw=excluded.draw;
+END;
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -520,4 +565,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_14,
     MIGRATION_15,
     MIGRATION_16,
+    MIGRATION_17,
 ];

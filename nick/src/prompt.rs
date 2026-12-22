@@ -337,8 +337,14 @@ impl Variable {
 /// substituted with the answers and the blocks of `flags`, then a blank line and the exchange
 /// block.
 pub fn render(kind: StageType, answers: &Answers, flags: &Flags) -> Vec<u8> {
+    render_with(template(kind), answers, flags)
+}
+
+/// `render` with the template `source` in place of the embedded one (NS-91: the template of a
+/// variant). An unknown variable stays literal, as in the `envsubst`.
+pub fn render_with(source: &[u8], answers: &Answers, flags: &Flags) -> Vec<u8> {
     let blocks = blocks(flags);
-    let mut prompt = substitute(template(kind), |name| {
+    let mut prompt = substitute(source, |name| {
         Variable::ALL
             .into_iter()
             .find(|variable| variable.name().as_bytes() == name)

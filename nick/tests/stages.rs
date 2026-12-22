@@ -191,6 +191,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         let rendered = launcher::render(
             &project,
             &RenderRequest {
+                template: None,
                 kind,
                 answers,
                 logs_dir: Some(logs.clone()),
@@ -235,6 +236,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         let command = launcher::prepare(
             &project,
             Launch::New {
+                variant: None,
                 kind,
                 engine: nick::agents::Engine::Claude,
                 prompt_file: &rendered.log,
@@ -296,6 +298,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         let rendered = launcher::render(
             &project,
             &RenderRequest {
+                template: None,
                 kind,
                 answers,
                 logs_dir: Some(logs.clone()),
@@ -352,6 +355,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
         let rendered = launcher::render(
             &project,
             &RenderRequest {
+                template: None,
                 kind,
                 answers,
                 logs_dir: Some(logs.clone()),

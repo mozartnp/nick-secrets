@@ -39,4 +39,5 @@ pub mod tickets;
 pub mod tree;
 pub mod ui;
 pub mod usage;
+pub mod variants;
 pub mod version;

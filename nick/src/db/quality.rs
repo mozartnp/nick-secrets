@@ -14,12 +14,22 @@ struct TicketData {
     done: bool,
     consumption: BTreeMap<String, Totals>,
 }
-type Samples = BTreeMap<(String, i64), TicketData>;
+use crate::variants::{Arm, Group, Sample, Section, VariantReport, group};
+#[derive(Default)]
+struct Samples {
+    metrics: Metrics,
+    project: VariantReport,
+    tickets: BTreeMap<i64, VariantReport>,
+}
+type Metrics = BTreeMap<(String, i64), TicketData>;
 #[derive(Default)]
 pub(super) struct Cache {
     revision: (u64, i64),
     projects: BTreeMap<i64, std::sync::Arc<Samples>>,
 }
+/// A change of stage that reopens a closed ticket (NS-103), over `ticket_stage_changes`.
+const REOPENING: &str = "from_stage IN ('done','rejected') AND to_stage NOT IN ('done','rejected')";
+
 impl Db {
     pub(super) fn quality(&self, node: NodeId, report: &mut Report) -> Result<()> {
         let (filter, id) = match node {
@@ -37,8 +47,7 @@ impl Db {
             };
             let sql = format!(
                 "SELECT count(*) FROM ticket_stage_changes
-                WHERE ticket_id IN (SELECT id FROM tickets WHERE {col}=?)
-                AND from_stage IN ('done','rejected') AND to_stage NOT IN ('done','rejected')"
+                WHERE ticket_id IN (SELECT id FROM tickets WHERE {col}=?) AND {REOPENING}"
             );
             report.reopened = self.conn.query_row(&sql, [id], |r| r.get(0))?;
         }
@@ -48,31 +57,75 @@ impl Db {
             _ => None,
         };
         let data = if let Some(project) = project {
-            // Local writes and commits by another nick both invalidate the snapshot.
-            let revision = (
-                self.conn.total_changes(),
-                self.conn
-                    .query_row("PRAGMA data_version", [], |r| r.get(0))?,
-            );
-            let mut cache = self.quality_cache.borrow_mut();
-            if revision != cache.revision {
-                cache.projects.clear();
-                cache.revision = revision;
-            }
-            match cache.projects.entry(project) {
-                std::collections::btree_map::Entry::Occupied(slot) => slot.get().clone(),
-                std::collections::btree_map::Entry::Vacant(slot) => slot
-                    .insert(self.samples("p.id=?1", project)?.into())
-                    .clone(),
-            }
+            self.project_samples(project)?
         } else {
             std::sync::Arc::new(self.samples(filter, id)?)
         };
-        self.fill_quality(node, report, &data, project)
+        match node {
+            NodeId::Project(_) => report.variants = data.project.clone(),
+            NodeId::Ticket(id) => {
+                report.variants = data.tickets.get(&id).cloned().unwrap_or_default()
+            }
+            NodeId::Agent(id) => {
+                use rusqlite::OptionalExtension;
+                let ticket = self
+                    .conn
+                    .query_row(
+                        "SELECT t.project_id,t.id FROM agents a JOIN tickets t ON a.ticket_id=t.id
+                         WHERE a.id=? AND EXISTS(SELECT 1 FROM usage_agents u
+                                                 WHERE u.ticket_id=t.id AND u.draw IS NOT NULL)",
+                        [id],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                if let Some((project, ticket)) = ticket {
+                    report.variants = self
+                        .project_samples(project)?
+                        .tickets
+                        .get(&ticket)
+                        .cloned()
+                        .unwrap_or_default();
+                } else if let Ok((_, Some(label))) = self.agent_choice(id) {
+                    let key = self.conn.query_row(
+                        "SELECT stage,engine FROM agents WHERE id=?",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    report.variants.labels.insert(key, label);
+                }
+            }
+            _ => {}
+        }
+        self.fill_quality(node, report, &data.metrics, project)
     }
 
+    fn project_samples(&self, project: i64) -> Result<std::sync::Arc<Samples>> {
+        // Local writes and commits by another nick both invalidate the snapshot.
+        let revision = (
+            self.conn.total_changes(),
+            self.conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))?,
+        );
+        let mut cache = self.quality_cache.borrow_mut();
+        if revision != cache.revision {
+            cache.projects.clear();
+            cache.revision = revision;
+        }
+        Ok(match cache.projects.entry(project) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.get().clone(),
+            std::collections::btree_map::Entry::Vacant(slot) => slot
+                .insert({
+                    // NS-91: the comparison of the variants is by project, so it rides only on
+                    // the snapshot of the project.
+                    let mut samples = self.samples("p.id=?1", project)?;
+                    self.variant_samples(project, &mut samples)?;
+                    samples.into()
+                })
+                .clone(),
+        })
+    }
     fn samples(&self, filter: &str, id: i64) -> Result<Samples> {
-        let mut data = Samples::new();
+        let mut data = Metrics::new();
         let scope = format!(
             "WITH scope AS (
           SELECT s.id sid,s.engine,coalesce(a.stage,s.stage,'') stage,s.status,s.reader_version,
@@ -166,13 +219,16 @@ impl Db {
                 });
             }
         }
-        Ok(data)
+        Ok(Samples {
+            metrics: data,
+            ..Default::default()
+        })
     }
     fn fill_quality(
         &self,
         node: NodeId,
         report: &mut Report,
-        data: &Samples,
+        data: &Metrics,
         project: Option<i64>,
     ) -> Result<()> {
         let mut history = BTreeMap::<(String, String), Baseline>::new();
@@ -262,4 +318,148 @@ impl Db {
         }
         Ok(())
     }
+}
+
+struct Assignment {
+    actual: Option<i64>,
+    draw: Option<String>,
+    name: Option<String>,
+}
+impl Db {
+    fn variant_samples(&self, project: i64, data: &mut Samples) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH tested AS (
+                 SELECT DISTINCT u.ticket_id id FROM usage_agents u JOIN tickets t ON t.id=u.ticket_id
+                 WHERE t.project_id=?1 AND u.draw IS NOT NULL),
+             reopened AS (
+                 SELECT ticket_id id,count(*) n FROM ticket_stage_changes
+                 WHERE ticket_id IN (SELECT id FROM tested) AND {REOPENING} GROUP BY ticket_id)
+             SELECT a.ticket_id,a.stage,a.engine,a.variant_id,a.draw,a.drawn_variant_id,v.name,
+                    v.fingerprint,coalesce(r.n,0),
+                    EXISTS(SELECT 1 FROM usage_sessions s WHERE s.usage_agent_id=a.id AND s.status='ok')
+             FROM usage_agents a JOIN tested x ON x.id=a.ticket_id
+             LEFT JOIN reopened r ON r.id=a.ticket_id
+             LEFT JOIN variants v ON v.id=a.drawn_variant_id
+             ORDER BY a.ticket_id,a.id"
+        ))?;
+        let mut rows = stmt.query([project])?;
+        let mut assignments = BTreeMap::new();
+        let mut sections: BTreeMap<_, BTreeMap<Option<i64>, Arm>> = BTreeMap::new();
+        let mut reopened = BTreeMap::new();
+        let mut missing = std::collections::BTreeSet::new();
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let key = (r.get::<_, String>(1)?, r.get::<_, String>(2)?);
+            let draw: Option<String> = r.get(4)?;
+            let name = r
+                .get::<_, Option<String>>(6)?
+                .zip(r.get::<_, Option<String>>(7)?)
+                .map(|(n, hash)| format!("{n} · {hash:.8}"));
+            if let Some(status) = &draw {
+                let arm = sections
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(r.get(5)?)
+                    .or_default();
+                arm.draws += 1;
+                arm.refused += usize::from(status == "refused");
+                if let Some(n) = &name {
+                    arm.name = n.clone();
+                }
+            }
+            reopened.insert(id, r.get::<_, i64>(8)?);
+            if !r.get::<_, bool>(9)? {
+                missing.insert(id);
+            }
+            assignments
+                .entry((id, key))
+                .or_insert_with(Vec::new)
+                .push(Assignment {
+                    actual: r.get(3)?,
+                    draw,
+                    name,
+                });
+        }
+        for ((id, key), agents) in assignments {
+            if !agents.iter().any(|a| a.draw.is_some()) {
+                continue;
+            }
+            let g = group(
+                &agents
+                    .iter()
+                    .map(|a| (a.actual, a.draw.as_deref()))
+                    .collect::<Vec<_>>(),
+            );
+            let label = match g {
+                Group::Outside => "fora do teste".into(),
+                Group::Refused => "recusada".into(),
+                Group::Mixed => "misto".into(),
+                Group::Default => "padrão (sorteado)".into(),
+                Group::Variant(_) => agents[0].name.clone().unwrap_or_default(),
+            };
+            data.tickets
+                .entry(id)
+                .or_default()
+                .labels
+                .insert(key.clone(), label);
+            let arm = match g {
+                Group::Default => None,
+                Group::Variant(v) => Some(v),
+                _ => continue,
+            };
+            if !missing.contains(&id)
+                && let Some(sample) =
+                    ticket_sample(&data.metrics, id, &key.0, &key.1, reopened[&id])
+            {
+                sections
+                    .get_mut(&key)
+                    .unwrap()
+                    .entry(arm)
+                    .or_default()
+                    .samples
+                    .push(sample);
+            }
+        }
+        data.project.sections = sections
+            .into_iter()
+            .map(|(key, arms)| (key, Section::compare(arms)))
+            .collect();
+        Ok(())
+    }
+}
+
+fn ticket_sample(
+    metrics: &Metrics,
+    id: i64,
+    stage: &str,
+    engine: &str,
+    reopened: i64,
+) -> Option<Sample> {
+    let d = metrics.get(&(engine.into(), id))?;
+    let activity = d.quality.stages.get(stage)?;
+    let stage = tokens(d.consumption.get(stage)?)?;
+    let mut ticket = 0i64;
+    let mut quality = Quality::default();
+    for motor in crate::agents::Engine::ALL {
+        let Some(data) = metrics.get(&(motor.key().into(), id)) else {
+            continue;
+        };
+        if !data.done || data.quality.stages.values().any(|a| a.partial) {
+            return None;
+        }
+        for totals in data.consumption.values() {
+            ticket = ticket.checked_add(tokens(totals)?)?;
+        }
+        quality.rounds.extend_from_slice(&data.quality.rounds);
+    }
+    Some(Sample {
+        ticket,
+        stage,
+        reopened,
+        rounds: quality.count(),
+        severity: quality
+            .severity()
+            .and_then(|(s, partial)| (!partial).then_some(s)),
+        interventions: activity.interventions.map(|n| n as i64),
+    })
 }

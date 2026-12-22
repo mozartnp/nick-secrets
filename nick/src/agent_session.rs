@@ -494,6 +494,7 @@ mod tests {
         ) -> AgentSession {
             let prompt = self.path("prompt.md");
             let launch = Launch::New {
+                variant: None,
                 kind: StageType::PoDiscussion,
                 engine: crate::agents::Engine::Claude,
                 prompt_file: &prompt,
@@ -934,6 +935,7 @@ mod tests {
         let case = Case::new();
         let (tx, rx) = mpsc::channel();
         let launch = Launch::Resume {
+            variant: None,
             stage: Stage::Development,
             engine: crate::agents::Engine::Claude,
             opened_key: Some("NS-1"),
@@ -971,6 +973,7 @@ mod tests {
         let case = Case::new();
         let (tx, _rx) = mpsc::channel();
         let launch = Launch::Resume {
+            variant: None,
             stage: Stage::Po,
             engine: crate::agents::Engine::Claude,
             opened_key: None,
@@ -999,6 +1002,7 @@ mod tests {
         let case = Case::new();
         let (tx, _rx) = mpsc::channel();
         let launch = Launch::Resume {
+            variant: None,
             stage: Stage::TechLeader,
             engine: crate::agents::Engine::Claude,
             opened_key: Some("EPIC-1"),
@@ -1033,6 +1037,7 @@ mod tests {
             let jail_log = case.path("jail.argv").display().to_string();
             let (tx, _rx) = mpsc::channel();
             let launch = Launch::Resume {
+                variant: None,
                 stage: Stage::Po,
                 engine: crate::agents::Engine::Claude,
                 opened_key: None,

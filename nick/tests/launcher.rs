@@ -101,6 +101,7 @@ fn run_matrix(root: &Path) -> (usize, Vec<String>) {
             fs::write(proj.join(".nick/nick.conf"), &conf).unwrap();
             let logs = root.join(format!("logs_{name}_{}", kind.key()));
             let request = RenderRequest {
+                template: None,
                 kind,
                 answers: answers(kind),
                 logs_dir: Some(logs),

@@ -360,6 +360,7 @@ mod tests {
                 "n",
                 "K",
                 None,
+                &crate::variants::Choice::Outside,
             )
             .unwrap()
         }

@@ -15,6 +15,7 @@ use nick::mascot::MASCOT_COLS;
 use nick::ui::{MODULE_ICON, PROJECT_ICON};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+pub mod git;
 pub mod menu;
 pub mod snapshot;
 

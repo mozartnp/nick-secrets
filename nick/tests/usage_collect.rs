@@ -1,3 +1,8 @@
+// Only the git of the cases (common/git.rs), without the PTY of the rest of common/.
+#[path = "common/git.rs"]
+mod common_git;
+
+use common_git::git;
 use nick::{claude, db::Db, launcher::Host, usage::Schedule};
 use std::{
     fs,
@@ -179,6 +184,9 @@ fn review_changes_without_new_calls() {
                     .unwrap();
                 n += 1;
             },
+            // NS-104: the root of the case is not a git repository; the reports are the
+            // business of the cases of the capture, below.
+            |_| {},
         );
         let count: i64 = db
             .connection()
@@ -396,4 +404,198 @@ fn reader_upgrade_keeps_every_call_and_adds_turns() {
         .unwrap(),
         1
     );
+}
+
+/// A Review session of `NS-1` in `project` (attributed by its name), for the collection to read
+/// its `review.md`.
+fn review_session(root: &std::path::Path, project: &std::path::Path) {
+    let file = claude::conversation_file(root.as_os_str(), project.as_os_str(), "s".as_ref());
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let at = "2026-12-21T14:55:18.184Z";
+    fs::write(
+        file,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"user","cwd":project,"timestamp":at,"origin":{"kind":"human"},"message":{"content":"x"}}),
+            serde_json::json!({"type":"agent-name","agentName":"p · Review · NS-1"}),
+        ),
+    )
+    .unwrap();
+}
+
+/// The `review.md` of `NS-1` with `rounds` (gravada_em, approved), each mtime a new one.
+fn write_rounds(project: &std::path::Path, rounds: &[(&str, bool)], tick: u64) {
+    let mut text = String::from("<!-- nick-review\n");
+    for (i, (at, approved)) in rounds.iter().enumerate() {
+        text.push_str(&format!(
+            "rodada: {}\ngravada_em: {at}\nresultado: {}\nalta: 1\nmédia: 0\nbaixa: 0\n",
+            i + 1,
+            if *approved { "aprovado" } else { "reprovado" }
+        ));
+    }
+    text.push_str("-->\n# Review\n\n- (alta) Falta validar\n");
+    let path = project.join(nick::docs::review_path("NS-1"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_797_000_000 + tick))
+        .unwrap();
+}
+
+/// A collection with `run_with_reviews`: its snapshot reports (round and outcome).
+fn collect(db: &Db, host: &Host) -> Vec<(String, String, usize, nick::snapshot::Outcome)> {
+    let mut reports = Vec::new();
+    let ok = db.collection().unwrap().run_with_reviews(
+        host,
+        |i| db.save_usage(&i).unwrap(),
+        |i| {
+            db.save_review(&i.path, &i.key, &i.summary, i.mtime)
+                .unwrap()
+        },
+        |r| reports.push((r.path, r.key, r.round, r.outcome)),
+    );
+    assert!(ok);
+    reports
+}
+
+fn has_ref(project: &std::path::Path, round: usize) -> bool {
+    !git(
+        project,
+        &["for-each-ref", &nick::snapshot::reference("NS-1", round)],
+    )
+    .is_empty()
+}
+
+/// NS-104, F4: the collection that reads the `review.md` saves the code of its last round when
+/// it is rejected and no Development opened after it; an approved one, a saved one and one
+/// followed by a Development give no report.
+#[test]
+fn the_collection_saves_the_code_of_a_rejected_round() {
+    use nick::db::Owner;
+    use nick::snapshot::Outcome;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let project = root.join("p");
+    fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    fs::write(project.join("a.rs"), "// a\n").unwrap();
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-qm", "a"]);
+    let host = Host {
+        claude_config_dir: Some(root.clone().into()),
+        home: Some(root.clone().into()),
+        codex_home: None,
+        ..Host::from_process()
+    };
+    let db = Db::open(&root.join("db")).unwrap();
+    db.insert_project("auto_scrum", "p", project.to_str().unwrap())
+        .unwrap();
+    db.connection().execute_batch("INSERT INTO tickets(project_id,key,is_provisional,title,created_at) VALUES(1,'NS-1',0,'t','t')").unwrap();
+    review_session(&root, &project);
+    let path = project.to_str().unwrap().to_string();
+    // Rejected, with no Development: saved.
+    write_rounds(&project, &[("2026-12-20T10:00:00Z", false)], 1);
+    fs::write(project.join("a.rs"), "// revisado\n").unwrap();
+    let reports = collect(&db, &host);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(
+        reports[0],
+        (
+            path.clone(),
+            "NS-1".into(),
+            1,
+            Outcome::Saved {
+                reference: "refs/nick/review/NS-1/1".into(),
+                skipped: vec![],
+                mirrors: vec![],
+            }
+        )
+    );
+    assert_eq!(
+        git(&project, &["show", "refs/nick/review/NS-1/1:a.rs"]),
+        "// revisado\n"
+    );
+    // Nothing new: the file is not read again. Written again: already saved, no report.
+    assert_eq!(collect(&db, &host), []);
+    write_rounds(&project, &[("2026-12-20T10:00:00Z", false)], 2);
+    assert_eq!(collect(&db, &host), []);
+    // The last round approved: nothing.
+    write_rounds(
+        &project,
+        &[
+            ("2026-12-20T10:00:00Z", false),
+            ("2026-12-20T11:00:00Z", true),
+        ],
+        3,
+    );
+    assert_eq!(collect(&db, &host), []);
+    assert!(!has_ref(&project, 2));
+    // A Development opened (now) after the round: the code may have changed, no capture.
+    db.insert_agent(
+        Owner::Ticket(1),
+        "development",
+        "claude",
+        "dddddddd-dddd-4ddd-dddd-dddddddddddd",
+        "p · Dev · NS-1",
+        "NS-1",
+        None,
+    )
+    .unwrap();
+    write_rounds(
+        &project,
+        &[
+            ("2026-12-20T10:00:00Z", false),
+            ("2026-12-20T11:00:00Z", true),
+            ("2026-12-20T12:00:00Z", false),
+        ],
+        4,
+    );
+    assert_eq!(collect(&db, &host), []);
+    assert!(!has_ref(&project, 3));
+    // A round after that Development: saved.
+    write_rounds(
+        &project,
+        &[
+            ("2026-12-20T10:00:00Z", false),
+            ("2026-12-20T11:00:00Z", true),
+            ("2026-12-20T12:00:00Z", false),
+            ("2099-01-01T00:00:00Z", false),
+        ],
+        5,
+    );
+    let reports = collect(&db, &host);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].2, 4);
+    assert!(has_ref(&project, 4));
+}
+
+/// NS-104, F4: a project out of git gives `NotGit`, and the review is still delivered.
+#[test]
+fn the_collection_reports_a_project_out_of_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let project = root.join("p");
+    fs::create_dir_all(&project).unwrap();
+    let host = Host {
+        claude_config_dir: Some(root.clone().into()),
+        home: Some(root.clone().into()),
+        codex_home: None,
+        ..Host::from_process()
+    };
+    let db = Db::open(&root.join("db")).unwrap();
+    db.insert_project("auto_scrum", "p", project.to_str().unwrap())
+        .unwrap();
+    review_session(&root, &project);
+    write_rounds(&project, &[("2026-12-20T10:00:00Z", false)], 1);
+    let mut reviews = 0;
+    let mut reports = Vec::new();
+    db.collection().unwrap().run_with_reviews(
+        &host,
+        |i| db.save_usage(&i).unwrap(),
+        |_| reviews += 1,
+        |r| reports.push((r.round, r.outcome)),
+    );
+    assert_eq!(reviews, 1);
+    assert_eq!(reports, [(1, nick::snapshot::Outcome::NotGit)]);
 }

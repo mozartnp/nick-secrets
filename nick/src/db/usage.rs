@@ -355,7 +355,21 @@ impl Db {
         .collect::<Result<_>>()?;
         let reviewers=self.conn.prepare("SELECT id,owner_key FROM usage_agents WHERE stage='review' AND owner_key IS NOT NULL")?
             .query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_>>()?;
+        let mut corrections = std::collections::BTreeMap::new();
+        for row in self
+            .conn
+            .prepare(&format!(
+                "SELECT project_path,owner_key,opened_at {DEVELOPMENTS}
+                 ORDER BY julianday(opened_at),id"
+            ))?
+            .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+        {
+            // In the order of the instant: the last one wins.
+            let (owner, opened_at): ((String, String), String) = row?;
+            corrections.insert(owner, opened_at);
+        }
         Ok(Collection {
+            corrections,
             legacy_reviews: self.legacy_reviews.clone(),
             reviews,
             reviewers,
@@ -382,7 +396,25 @@ impl Db {
     }
 }
 
+/// NS-104, D7: the Development agents of tickets. Ordered by the instant they opened
+/// (`julianday`, never the text: the formats of RFC 3339 differ). From `usage_agents`, which
+/// outlives the removal of an agent (NS-90).
+const DEVELOPMENTS: &str = "FROM usage_agents WHERE stage='development' AND owner_type='ticket'";
+
 impl Db {
+    /// NS-104, D7: the `opened_at` of the last Development agent of the ticket `key` of the
+    /// project at `path`.
+    pub fn last_development(&self, path: &str, key: &str) -> Result<Option<String>> {
+        self.conn
+            .prepare(&format!(
+                "SELECT opened_at {DEVELOPMENTS} AND project_path=?1 AND owner_key=?2
+                 ORDER BY julianday(opened_at) DESC,id DESC LIMIT 1"
+            ))?
+            .query_map([path, key], |r| r.get(0))?
+            .next()
+            .transpose()
+    }
+
     pub fn save_review(
         &self,
         path: &str,

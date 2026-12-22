@@ -145,18 +145,165 @@ const MAX_PLAN_BYTES: usize = 1024 * 1024;
 
 /// Reads the default plan for a Jira key, rejecting plans larger than `MAX_PLAN_BYTES`.
 pub fn read_plan(project: &Path, key: &str) -> io::Result<Vec<u8>> {
+    read_capped(project, key, PLAN_FILE_NAME, MAX_PLAN_BYTES)
+}
+
+/// The file `name` of the docs of `key`, whole, when it has at most `max` bytes (`InvalidData`
+/// past it; `InvalidInput` for a key that is not a Jira ID). The reader of `read_plan`, shared
+/// with `read_review_file` since the NS-104.
+fn read_capped(project: &Path, key: &str, name: &str, max: usize) -> io::Result<Vec<u8>> {
     if !crate::tickets::jira_id_valid(key) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let path = docs_dir(project, key).join(PLAN_FILE_NAME);
-    let mut plan = Vec::new();
+    let path = docs_dir(project, key).join(name);
+    let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(MAX_PLAN_BYTES as u64 + 1)
-        .read_to_end(&mut plan)?;
-    if plan.len() > MAX_PLAN_BYTES {
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
         return Err(ErrorKind::InvalidData.into());
     }
-    Ok(plan)
+    Ok(bytes)
+}
+
+/// The gravity of a problem the Review marked in its report (NS-104): the template of the Review
+/// (prompt.rs) asks to mark each one with `(alta)`, `(média)` or `(baixa)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    High,
+    Medium,
+    Low,
+}
+
+impl Severity {
+    /// The word of the marker, in PT-BR (`média` with the accent, whatever the report wrote).
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::High => "alta",
+            Severity::Medium => "média",
+            Severity::Low => "baixa",
+        }
+    }
+}
+
+/// A problem pointed by the Review, for the checklist of the saved code (NS-104, D1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Defect {
+    pub severity: Severity,
+    pub text: String,
+}
+
+/// The markers of the gravity, lowercase, and their `Severity`: `media` without the accent too.
+const SEVERITY_MARKERS: [(&str, Severity); 4] = [
+    ("(alta)", Severity::High),
+    ("(média)", Severity::Medium),
+    ("(media)", Severity::Medium),
+    ("(baixa)", Severity::Low),
+];
+
+/// The most characters of the text of a defect.
+const MAX_DEFECT_CHARS: usize = 300;
+
+/// The first gravity marker of `line`, any case: its byte range in `line` and its gravity.
+fn severity_marker(line: &str) -> Option<(std::ops::Range<usize>, Severity)> {
+    line.char_indices().find_map(|(at, _)| {
+        SEVERITY_MARKERS.iter().find_map(|(marker, severity)| {
+            let rest = &line[at..];
+            let len = rest
+                .char_indices()
+                .nth(marker.chars().count())
+                .map_or(rest.len(), |(end, _)| end);
+            (rest[..len].to_lowercase() == *marker).then(|| (at..at + len, *severity))
+        })
+    })
+}
+
+/// `line` without its list marker (`-`, `*` or `1.`) at the start.
+fn without_list_marker(line: &str) -> &str {
+    let line = line.trim_start();
+    if let Some(rest) = line.strip_prefix(['-', '*']) {
+        return rest;
+    }
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    match line[digits..].strip_prefix('.') {
+        Some(rest) if digits > 0 => rest,
+        _ => line,
+    }
+}
+
+/// The problems of a `review.md` (NS-104, plan 3.4): each line out of the `nick-review` block
+/// of the NS-103 with a gravity marker, `(alta)`, `(média)` (or `(media)`) or `(baixa)`, in
+/// any case, as the template of the Review (prompt.rs) asks. The text is the line without its
+/// list marker and without that first marker of gravity (decision of the analyst, 2026-12-22:
+/// the checklist writes the gravity before it), up to `MAX_DEFECT_CHARS` characters. A report
+/// that is not UTF-8, or whose block is never closed, has none.
+pub fn review_defects(bytes: &[u8]) -> Vec<Defect> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let body = match text.trim_start().strip_prefix("<!-- nick-review") {
+        Some(block) => match block.split_once("-->") {
+            Some((_, body)) => body,
+            None => return Vec::new(),
+        },
+        None => text,
+    };
+    body.lines()
+        .filter_map(|line| {
+            let line = without_list_marker(line);
+            let (range, severity) = severity_marker(line)?;
+            let text = [line[..range.start].trim(), line[range.end..].trim()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(Defect {
+                severity,
+                text: text.chars().take(MAX_DEFECT_CHARS).collect(),
+            })
+        })
+        .collect()
+}
+
+/// `defeitos-rodada-<round>.md`: the checklist saved beside the `review.md` (NS-104).
+pub fn defects_file_name(round: usize) -> String {
+    format!("defeitos-rodada-{round}.md")
+}
+
+/// The content of `defects_file_name(round)` (NS-104, plan 3.4): a `- [ ]` per defect, for the
+/// analyst to mark the confirmed ones (read by the NS-105), and the counts the block declared
+/// (`declared`: alta, média, baixa) against the ones found.
+pub fn defects_document(key: &str, round: usize, declared: [i64; 3], defects: &[Defect]) -> String {
+    let [high, medium, low] = declared;
+    let total: i64 = declared.iter().sum();
+    let found = defects.len();
+    let mut out = format!(
+        "# Defeitos apontados pelo Review - {key}, rodada {round}\n\n\
+         Marque [x] nos defeitos confirmados. O nick não lê esta marca neste ticket (NS-105).\n\
+         O review.md desta rodada declarou alta {high}, média {medium}, baixa {low}; a lista \
+         abaixo achou {found}"
+    );
+    if total != found as i64 {
+        out.push_str(&format!(", diferente do total declarado ({total})"));
+    }
+    out.push_str(".\n\n");
+    if defects.is_empty() {
+        out.push_str("Nenhum problema marcado com gravidade foi encontrado no review.md.\n");
+    }
+    for defect in defects {
+        out.push_str(&format!(
+            "- [ ] ({}) {}\n",
+            defect.severity.label(),
+            defect.text
+        ));
+    }
+    out
+}
+
+/// The whole `review.md` of `key` (NS-104: the code saved when the Review rejects carries it),
+/// rejecting one larger than `MAX_PLAN_BYTES` (`read_review` reads only the block, 4 KiB).
+pub fn read_review_file(project: &Path, key: &str) -> io::Result<Vec<u8>> {
+    read_capped(project, key, REVIEW_FILE_NAME, MAX_PLAN_BYTES)
 }
 
 /// `.nick/docs/<key>/review.md`, relative to the project.
@@ -494,6 +641,114 @@ mod tests {
         assert_eq!(
             read_plan(&root, "NS-1").unwrap_err().kind(),
             ErrorKind::InvalidData
+        );
+    }
+
+    /// NS-104, F2: the whole review, past the 4 KiB of `read_review`, up to the limit of the plan.
+    #[test]
+    fn reads_the_whole_review_up_to_one_mib() {
+        let (_tmp, root) = project();
+        with_docs(&root, "NS-1");
+        let file = docs_dir(&root, "NS-1").join(REVIEW_FILE_NAME);
+        let big = vec![b'r'; 5000];
+        fs::write(&file, &big).unwrap();
+        assert_eq!(read_review_file(&root, "NS-1").unwrap(), big);
+        let limit = vec![b'r'; 1024 * 1024];
+        fs::write(&file, &limit).unwrap();
+        assert_eq!(read_review_file(&root, "NS-1").unwrap(), limit);
+        fs::write(&file, [limit.as_slice(), b"x"].concat()).unwrap();
+        assert_eq!(
+            read_review_file(&root, "NS-1").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_review_file(&root, "NS-2").unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        for key in [".", "../docs/NS-1"] {
+            assert_eq!(
+                read_review_file(&root, key).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    fn defect(severity: Severity, text: &str) -> Defect {
+        Defect {
+            severity,
+            text: text.into(),
+        }
+    }
+
+    /// NS-104, plan 3.4: the block of the NS-103 is skipped, the three gravities (média without
+    /// the accent too, any case), the list markers and the first gravity marker leave the text.
+    #[test]
+    fn the_defects_are_the_lines_marked_with_a_gravity() {
+        let review = "<!-- nick-review\nrodada: 1\ngravada_em: 2026-12-22T10:00:00Z\n\
+            resultado: reprovado\nalta: 1\nmédia: 2\nbaixa: 1\n(alta) dentro do bloco\n-->\n\
+            # Review\n\n- (alta) Falta validar o ID\n* Teste fraco (MÉDIA)\n  \
+            12. (media) Nome confuso\nTexto solto (Baixa) no fim\nSem gravidade nenhuma\n\
+            - (alta) e (baixa) na mesma linha\n";
+        assert_eq!(
+            review_defects(review.as_bytes()),
+            [
+                defect(Severity::High, "Falta validar o ID"),
+                defect(Severity::Medium, "Teste fraco"),
+                defect(Severity::Medium, "Nome confuso"),
+                defect(Severity::Low, "Texto solto no fim"),
+                defect(Severity::High, "e (baixa) na mesma linha"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_defect_is_cut_at_300_characters() {
+        let long = format!("- (baixa) {}", "é".repeat(400));
+        let defects = review_defects(long.as_bytes());
+        assert_eq!(defects.len(), 1);
+        assert_eq!(defects[0].text, "é".repeat(300));
+    }
+
+    #[test]
+    fn a_review_without_defects_or_not_utf8_has_none() {
+        assert_eq!(review_defects(b"# Review\n\nTudo certo.\n"), []);
+        assert_eq!(review_defects(b""), []);
+        assert_eq!(review_defects(b"- (alta) \xff\xfe quebrado\n"), []);
+        // An unclosed block is not a review with defects either: nothing after it is read.
+        assert_eq!(review_defects(b"<!-- nick-review\n- (alta) x\n"), []);
+    }
+
+    #[test]
+    fn the_defects_document_is_a_checklist_with_the_counts() {
+        assert_eq!(defects_file_name(2), "defeitos-rodada-2.md");
+        let defects = [
+            defect(Severity::High, "Falta validar o ID"),
+            defect(Severity::Medium, "Teste fraco"),
+        ];
+        assert_eq!(
+            defects_document("NS-7", 2, [1, 1, 0], &defects),
+            "# Defeitos apontados pelo Review - NS-7, rodada 2\n\n\
+             Marque [x] nos defeitos confirmados. O nick não lê esta marca neste ticket (NS-105).\n\
+             O review.md desta rodada declarou alta 1, média 1, baixa 0; a lista abaixo achou 2.\n\n\
+             - [ ] (alta) Falta validar o ID\n\
+             - [ ] (média) Teste fraco\n"
+        );
+        assert_eq!(
+            defects_document("NS-7", 3, [2, 1, 1], &defects),
+            "# Defeitos apontados pelo Review - NS-7, rodada 3\n\n\
+             Marque [x] nos defeitos confirmados. O nick não lê esta marca neste ticket (NS-105).\n\
+             O review.md desta rodada declarou alta 2, média 1, baixa 1; a lista abaixo achou 2, \
+             diferente do total declarado (4).\n\n\
+             - [ ] (alta) Falta validar o ID\n\
+             - [ ] (média) Teste fraco\n"
+        );
+        assert_eq!(
+            defects_document("NS-7", 1, [1, 0, 0], &[]),
+            "# Defeitos apontados pelo Review - NS-7, rodada 1\n\n\
+             Marque [x] nos defeitos confirmados. O nick não lê esta marca neste ticket (NS-105).\n\
+             O review.md desta rodada declarou alta 1, média 0, baixa 0; a lista abaixo achou 0, \
+             diferente do total declarado (1).\n\n\
+             Nenhum problema marcado com gravidade foi encontrado no review.md.\n"
         );
     }
 
@@ -839,6 +1094,7 @@ mod tests {
 /// the questions, and the save of the form).
 #[cfg(test)]
 mod config_tests {
+    use super::test_support::git;
     use super::*;
     use crate::projects::snapshot::snapshot;
     use std::fs;
@@ -876,24 +1132,6 @@ mod config_tests {
             fs::remove_file(dir.join("probe")).unwrap();
             true
         })
-    }
-
-    /// git without the global and the system config of the machine (a core.excludesFile that
-    /// ignores .nick/ would pass or fail the case for nothing), as the git_isolated of the bash.
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
     }
 
     /// The names agree (NS-82: moved from tests/test_gitignore.sh, which read them from the
@@ -1217,5 +1455,35 @@ mod config_tests {
         fs::create_dir_all(conf(&root)).unwrap();
         assert!(update_config(&root, b"", &[("JIRA_URL", "b")], true).is_err());
         assert!(conf(&root).is_dir());
+    }
+}
+
+/// Helpers of the unit tests of the crate (the mold of `agents::test_support`).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// git without the global and the system config of the machine (a core.excludesFile that
+    /// ignores .nick/ would pass or fail the case for nothing), as the git_isolated of the bash;
+    /// NS-104: with `main` as the first branch and a fixed author, for the commits of a case.
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Teste")
+            .env("GIT_AUTHOR_EMAIL", "teste@example.com")
+            .env("GIT_COMMITTER_NAME", "Teste")
+            .env("GIT_COMMITTER_EMAIL", "teste@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
     }
 }

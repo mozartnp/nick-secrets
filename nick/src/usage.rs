@@ -329,6 +329,16 @@ pub struct ReviewImport {
     pub mtime: i64,
 }
 
+/// NS-104: what the capture of the code of a rejected round gave (not `AlreadySaved`), for the
+/// status bar (`App::report_snapshot`).
+#[derive(Debug)]
+pub struct SnapshotReport {
+    pub path: String,
+    pub key: String,
+    pub round: usize,
+    pub outcome: crate::snapshot::Outcome,
+}
+
 pub(crate) type LegacyReviews = std::sync::Arc<std::sync::Mutex<BTreeMap<std::path::PathBuf, i64>>>;
 
 /// Snapshot of projects, attribution and file metadata for a background scan.
@@ -341,6 +351,8 @@ pub struct Collection {
     pub(crate) projects: Vec<Project>,
     pub(crate) agents: Vec<Snapshot>,
     pub(crate) known: BTreeMap<(String, String), (i64, i64, Option<i64>)>,
+    /// NS-104, D7: by project and ticket, the `opened_at` of its last Development agent.
+    pub(crate) corrections: BTreeMap<(String, String), String>,
 }
 pub(crate) fn stamp(path: &Path) -> std::io::Result<(i64, i64)> {
     let m = path.metadata()?;
@@ -351,11 +363,15 @@ pub(crate) fn stamp(path: &Path) -> std::io::Result<(i64, i64)> {
     Ok((m.len() as i64, time.as_nanos() as i64))
 }
 impl Collection {
+    /// `run`, then the `review.md` of the tickets with a Review session (NS-103). NS-104: when
+    /// the last round read is rejected, the code of the project is saved
+    /// (`snapshot::capture_last`), and `snapshot` gets what it gave (but `AlreadySaved`).
     pub fn run_with_reviews(
         &self,
         host: &Host,
         mut send: impl FnMut(Import),
         mut review: impl FnMut(ReviewImport),
+        mut snapshot: impl FnMut(SnapshotReport),
     ) -> bool {
         let mut reviews = self.reviews.clone();
         let mut ok = self.run(host, |item| {
@@ -396,12 +412,31 @@ impl Collection {
                 crate::docs::ReviewMode::RequireMarker
             };
             match crate::docs::read_review(project, &key, mode) {
-                Ok(Some((summary, mtime))) => review(ReviewImport {
-                    path,
-                    key,
-                    summary,
-                    mtime,
-                }),
+                Ok(Some((summary, mtime))) => {
+                    if let crate::docs::ReviewSummary::Rounds(rows) = &summary {
+                        let last = self.corrections.get(&(path.clone(), key.clone()));
+                        if let Some((round, outcome)) = crate::snapshot::capture_last(
+                            project,
+                            &key,
+                            rows,
+                            last.map(String::as_str),
+                        ) && outcome != crate::snapshot::Outcome::AlreadySaved
+                        {
+                            snapshot(SnapshotReport {
+                                path: path.clone(),
+                                key: key.clone(),
+                                round,
+                                outcome,
+                            });
+                        }
+                    }
+                    review(ReviewImport {
+                        path,
+                        key,
+                        summary,
+                        mtime,
+                    })
+                }
                 Ok(None) => {
                     self.legacy_reviews.lock().unwrap().insert(file, stamp);
                 }

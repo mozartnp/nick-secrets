@@ -108,6 +108,7 @@ pub struct Ran {
 
 /// What every run of a round shares.
 pub struct Runner<'a> {
+    pub reads: &'a [crate::jail::ReadLink],
     pub host: &'a Host,
     pub git: &'a git::Git,
     /// The state dir of the nick (`paths::state_dir`).
@@ -197,14 +198,16 @@ fn run_into(
         model: v.model.clone(),
         effort: v.effort.clone(),
     });
-    let command = launcher::prepare_headless(
+    let mut command = launcher::prepare_headless(
         &repo,
         case.engine,
         prompt.as_bytes(),
         applied.as_ref(),
         session_id,
         runner.host,
+        runner.reads,
     )?;
+    ran.warnings.append(&mut command.warnings);
     let stdout_file = out.join(match case.engine {
         Engine::Claude => "stdout.json",
         Engine::Codex => "stdout.jsonl",

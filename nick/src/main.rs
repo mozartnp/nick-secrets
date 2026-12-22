@@ -250,9 +250,17 @@ fn repetition(args: &[OsString]) -> ExitCode {
         None => round::list(&db, project, &mut terminal, &round::SystemClock),
         Some(case) => {
             let git = repetition::git::Git::default();
+            let reads = match nick::projects::reads_for_path(&db, project) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{}", nick::projects::db_error_message(&e));
+                    return ExitCode::FAILURE;
+                }
+            };
             let mut session = round::Session {
                 db: &db,
                 runner: repetition::Runner {
+                    reads: &reads,
                     host: &host,
                     git: &git,
                     state_dir: &state_dir,

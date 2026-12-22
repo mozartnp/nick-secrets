@@ -552,6 +552,35 @@ impl Db {
             .collect()
     }
 
+    /// NS-107, D1: grant read access once, preserving the original creation order.
+    pub fn insert_project_read(&self, project: i64, other: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO project_reads (project_id, read_project_id, created_at) \
+             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            [project, other],
+        )?;
+        Ok(())
+    }
+
+    /// NS-107, D1: revoke only the grant from project to other.
+    pub fn delete_project_read(&self, project: i64, other: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM project_reads WHERE project_id=?1 AND read_project_id=?2",
+            [project, other],
+        )?;
+        Ok(())
+    }
+
+    /// NS-107, D1: outgoing grants in creation order, including ties within a second.
+    pub fn list_project_reads(&self, project: i64) -> rusqlite::Result<Vec<Project>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, p.path, p.created_at FROM project_reads r \
+             JOIN projects p ON p.id = r.read_project_id WHERE r.project_id = ?1 \
+             ORDER BY r.created_at, r.rowid",
+        )?;
+        stmt.query_map([project], project_from_row)?.collect()
+    }
+
     /// True when the module already has a project at `path`.
     pub fn project_exists(&self, module_key: &str, path: &str) -> rusqlite::Result<bool> {
         self.conn.query_row(
@@ -1504,7 +1533,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 19);
+        assert_eq!(user_version(db.connection()), 20);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1513,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_exactly_the_version_18_tables() {
+    fn the_schema_has_exactly_the_version_20_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1522,6 +1551,7 @@ mod tests {
                 "agents",
                 "epics",
                 "modules",
+                "project_reads",
                 "projects",
                 "repetition_rounds",
                 "repetition_runs",
@@ -1548,7 +1578,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 19);
+        assert_eq!(user_version(db.connection()), 20);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1586,7 +1616,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 20;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 21;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1595,7 +1625,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 20, mais nova que a deste nick (19). \
+                "Erro: o banco {} está na versão 21, mais nova que a deste nick (20). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1784,7 +1814,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            19,
+            20,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2240,13 +2270,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 20;")
+            .execute_batch("PRAGMA user_version = 21;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 20, mais nova que a deste nick (19). \
+                "Erro: o banco {} está na versão 21, mais nova que a deste nick (20). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2577,6 +2607,47 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
             );
         }
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn project_reads_migrate_and_cascade() {
+        assert_eq!(
+            MIGRATIONS[19],
+            "CREATE TABLE project_reads (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    read_project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, read_project_id),
+    CHECK (project_id <> read_project_id)
+);"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let db = Db::open_with(&path, &MIGRATIONS[..19]).unwrap();
+        let add = |name| db.insert_project("auto_scrum", name, name).unwrap();
+        let (a, b, c) = (add("/a"), add("/b"), add("/c"));
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        for id in [c.id, b.id, c.id] {
+            db.insert_project_read(a.id, id).unwrap();
+        }
+        assert_eq!(db.list_project_reads(a.id).unwrap(), [c.clone(), b.clone()]);
+        assert!(db.list_project_reads(b.id).unwrap().is_empty());
+        assert!(
+            db.connection()
+                .execute("INSERT INTO project_reads VALUES (?1,?1,'')", [a.id])
+                .is_err()
+        );
+        db.delete_project(b.id).unwrap();
+        assert_eq!(
+            db.list_project_reads(a.id).unwrap(),
+            std::slice::from_ref(&c)
+        );
+        db.delete_project_read(a.id, c.id).unwrap();
+        assert!(db.list_project_reads(a.id).unwrap().is_empty());
+        db.insert_project_read(a.id, c.id).unwrap();
+        db.delete_project(a.id).unwrap();
+        assert!(db.list_project_reads(a.id).unwrap().is_empty());
     }
 
     #[test]
@@ -6627,7 +6698,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 19);
+        assert_eq!(user_version(db.connection()), 20);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6652,7 +6723,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 19);
+        assert_eq!(user_version(conn), 20);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

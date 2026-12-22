@@ -250,6 +250,8 @@ pub enum Command {
     RemoveProject,
     /// NS-82: the config form of the project (create, edit or update).
     ProjectConfig,
+    /// NS-107, D10: manage read-only links on a project node.
+    ProjectReads,
     NewTicketInEpic,
     EditEpicTitle,
     HideOrRestoreEpic,
@@ -298,6 +300,7 @@ impl Command {
         Command::NewEpic,
         Command::RemoveProject,
         Command::ProjectConfig,
+        Command::ProjectReads,
         Command::NewTicketInEpic,
         Command::EditEpicTitle,
         Command::HideOrRestoreEpic,
@@ -504,6 +507,12 @@ pub const BINDINGS: &[Binding] = &[
         "c",
         "configuração",
         letter!('c', Command::ProjectConfig),
+    ),
+    shown(
+        &[Place::Project],
+        "l",
+        "leitura na jail",
+        letter!('l', Command::ProjectReads),
     ),
     shown(
         &[Place::Epic],
@@ -922,11 +931,12 @@ mod tests {
             Command::NextPreferredEngine => 40,
             Command::AutomaticEngines => 41,
             Command::Usage => 42,
+            Command::ProjectReads => 43,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 43;
+    const COMMANDS: usize = 44;
 
     #[test]
     fn all_has_every_command_once() {
@@ -1046,6 +1056,7 @@ mod tests {
                     ('r', C::RemoveProject),
                     // NS-82: the config of the project.
                     ('c', C::ProjectConfig),
+                    ('l', C::ProjectReads),
                 ],
             ),
             (

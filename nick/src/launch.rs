@@ -24,6 +24,8 @@ use crate::stages::StageType;
 pub enum Launch<'a> {
     /// The type, the engine (NS-70) and the prompt file (the log of the render, NS-35).
     New {
+        /// NS-107, D5: links of the holder project, before launch-time checks.
+        reads: &'a [crate::jail::ReadLink],
         variant: Option<&'a crate::variants::Applied>,
         kind: StageType,
         engine: Engine,
@@ -35,6 +37,8 @@ pub enum Launch<'a> {
     /// the jail of the project off for this opening only (the operator released the agent, with
     /// `l`), after its check. For Codex, `last_jail` determines which notice to send (NS-85).
     Resume {
+        /// NS-107, D5: links of the holder project, before launch-time checks.
+        reads: &'a [crate::jail::ReadLink],
         variant: Option<&'a crate::variants::Applied>,
         stage: Stage,
         engine: Engine,
@@ -46,6 +50,12 @@ pub enum Launch<'a> {
 }
 
 impl<'a> Launch<'a> {
+    /// NS-107, D5: the registered links for this opening or resume.
+    pub fn reads(self) -> &'a [crate::jail::ReadLink] {
+        match self {
+            Self::New { reads, .. } | Self::Resume { reads, .. } => reads,
+        }
+    }
     pub fn variant(self) -> Option<&'a crate::variants::Applied> {
         match self {
             Self::New { variant, .. } | Self::Resume { variant, .. } => variant,
@@ -175,7 +185,7 @@ pub trait AgentLauncher {
         session_id: &str,
         name: &str,
         launch: Launch,
-    ) -> Result<(), SpawnError>;
+    ) -> Result<Vec<String>, SpawnError>;
 }
 
 /// The size (rows, columns) of the PTY of an agent, from its name (its header, which wraps,
@@ -242,9 +252,10 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
         session_id: &str,
         name: &str,
         launch: Launch,
-    ) -> Result<(), SpawnError> {
-        let command = launcher::prepare(project, launch, session_id, name, &self.host)
+    ) -> Result<Vec<String>, SpawnError> {
+        let mut command = launcher::prepare(project, launch, session_id, name, &self.host)
             .map_err(SpawnError::Refused)?;
+        let warnings = std::mem::take(&mut command.warnings);
         let session = AgentSession::spawn(
             launcher::pty_command(command),
             agent_id,
@@ -253,7 +264,7 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
         )
         .map_err(|err| SpawnError::Pty(err.to_string()))?;
         self.session = Some(session);
-        Ok(())
+        Ok(warnings)
     }
 }
 

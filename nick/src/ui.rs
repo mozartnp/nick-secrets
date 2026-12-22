@@ -554,6 +554,8 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::ConfirmHideEpic { .. } => "s ocultar · qualquer outra tecla cancela",
         Dialog::EditEpicId { .. } => "Enter confirmar · Esc cancelar",
         Dialog::ConfirmEditEpicId { .. } => "s trocar · qualquer outra tecla cancela",
+        Dialog::ProjectReads { .. } => "↑/↓ escolher · Enter/Espaço alternar · Esc fechar",
+        Dialog::ConfirmProjectRead { .. } => "s ligar · qualquer outra tecla cancela",
         Dialog::MoveTicket { .. } => "↑/↓ escolher · Enter mover · Esc cancelar",
         Dialog::ChooseRole { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
         Dialog::ChooseType { back: Some(_), .. } => "↑/↓ escolher · Enter abrir · Esc voltar",
@@ -1984,6 +1986,50 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             confirm_id_lines(&epic.key, "o épico", new, *moves),
             None,
         ),
+        Dialog::ProjectReads {
+            project,
+            choices,
+            index,
+        } => {
+            let mut lines = vec![Line::from(format!(
+                "Projetos que {} pode ler",
+                printable(&project.name)
+            ))];
+            for (i, (p, on)) in choices.iter().enumerate() {
+                lines.push(choice_line(
+                    format!(
+                        "[{}] {} ({})",
+                        if *on { "x" } else { " " },
+                        printable(&p.name),
+                        printable(&p.path.display().to_string())
+                    ),
+                    i == *index,
+                ));
+            }
+            // Keep the selected project visible even when earlier paths wrap.
+            let width = dialog_width(area).saturating_sub(2);
+            let height = area.height.saturating_sub(2);
+            let mut rows = 0u16;
+            for i in (0..=index + 1).rev() {
+                rows = rows.saturating_add(wrapped_rows(&lines[i..=i], width));
+                if rows > height {
+                    lines.drain(..(i + 1).min(index + 1));
+                    break;
+                }
+            }
+            (" Leitura na jail ", lines, None)
+        }
+        Dialog::ConfirmProjectRead { project, other } => {
+            let a = printable(&project.name);
+            let b = printable(&other.name);
+            (
+                " Leitura na jail ",
+                vec![Line::from(format!(
+                    "Ligar {b} à jail de {a}? Os agentes de {a} vão LER todo o {b}, inclusive segredos (ex: .env, *.tfstate, *.tfvars). Somente leitura nesta máquina, para todas as etapas e os dois motores. (s/N)"
+                ))],
+                None,
+            )
+        }
         Dialog::MoveTicket {
             ticket,
             choices,
@@ -5651,8 +5697,8 @@ mod tests {
             _: &str,
             _: &str,
             _: crate::launch::Launch,
-        ) -> Result<(), crate::launch::SpawnError> {
-            Ok(())
+        ) -> Result<Vec<String>, crate::launch::SpawnError> {
+            Ok(vec![])
         }
     }
 
@@ -7259,7 +7305,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
+             r remover · c configuração · l leitura na jail · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
         );
         f.app.screen = Screen::Settings;
         assert_eq!(
@@ -8359,7 +8405,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             r remover · c configuração · l leitura na jail · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // NS-57: 89 (the 3 places of the `l`); 65 before.
         assert_eq!(HELP_STATES.len(), 89);
@@ -8370,6 +8416,45 @@ mod tests {
                 .count(),
             8
         );
+    }
+
+    #[test]
+    fn project_reads_and_secret_warning() {
+        let (mut f, _, _) = with_epic_tree();
+        let source = project(1, "app", "/p/app");
+        let other = project(2, "infra", "/p/infra");
+        f.app.dialog = Some(Dialog::ProjectReads {
+            project: source.clone(),
+            choices: vec![
+                (other.clone(), true),
+                (project(3, "docs", "/p/docs"), false),
+            ],
+            index: 0,
+        });
+        let buf = render(&f.app);
+        assert_has(&buf, "> [x] infra (/p/infra)");
+        assert_has(&buf, "[ ] docs (/p/docs)");
+        f.app.dialog = Some(Dialog::ProjectReads {
+            project: source.clone(),
+            choices: (0..50)
+                .map(|id| (project(id, &format!("repo{id}"), "/p"), false))
+                .collect(),
+            index: 49,
+        });
+        assert_has(&render(&f.app), "> [ ] repo49");
+        f.app.dialog = Some(Dialog::ConfirmProjectRead {
+            project: source.clone(),
+            other,
+        });
+        let buf = render(&f.app);
+        for s in [
+            " Leitura na jail ",
+            "*.tfstate",
+            "*.tfvars",
+            "s ligar · qualquer outra tecla cancela",
+        ] {
+            assert_has(&buf, s);
+        }
     }
 
     #[test]

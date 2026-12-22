@@ -730,6 +730,8 @@ pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Re
 /// argv of claude and of ai-jail never comes from anywhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommand {
+    /// NS-107, D6: mounts skipped without preventing the agent from starting.
+    pub warnings: Vec<String>,
     /// The program, `ai-jail` or `claude` (looked up in the PATH as the `exec` of bash did): a
     /// field of its own, so the PTY never needs a default one (NS-81 review: no path may fall back
     /// to claude, which would run it out of the jail).
@@ -740,6 +742,21 @@ pub struct AgentCommand {
     dir: PathBuf,
 }
 
+/// NS-107, D5–D6: validated mounts and warnings for this opening only.
+#[derive(Default)]
+struct Reads {
+    mounts: Vec<jail::ReadLink>,
+    warnings: Vec<String>,
+}
+impl Reads {
+    fn validated(on: bool, dir: &Path, links: &[jail::ReadLink], host: &Host) -> Self {
+        if !on {
+            return Self::default();
+        }
+        let (mounts, warnings) = jail::read_mounts(dir, links, &host.jail);
+        Self { mounts, warnings }
+    }
+}
 impl AgentCommand {
     /// The program and its arguments.
     pub fn argv(&self) -> Vec<OsString> {
@@ -841,6 +858,7 @@ pub fn prepare(
     let values = &checked.values;
     let jail_off = matches!(launch, Launch::Resume { jail_off: true, .. });
     let jail_on = values.is_true("JAIL_ENABLED") && !jail_off;
+    let reads = Reads::validated(jail_on, &dir, launch.reads(), host);
     docs::prepare_nick_dir(&dir).map_err(|message| {
         stderr.extend_from_slice(message.as_bytes());
         failure(&stderr)
@@ -879,12 +897,14 @@ pub fn prepare(
         _ => None,
     };
     if let Some(codex) = codex {
-        return prepare_codex(launch.variant(), dir, &codex, &checked, host).map_err(|message| {
-            stderr.extend_from_slice(message.as_bytes());
-            failure(&stderr)
-        });
+        return prepare_codex(launch.variant(), dir, &codex, reads, &checked, host).map_err(
+            |message| {
+                stderr.extend_from_slice(message.as_bytes());
+                failure(&stderr)
+            },
+        );
     }
-    let mut notice = claude_notice(&checked, host, jail_on);
+    let mut notice = claude_notice(&checked, host, jail_on, &reads.mounts);
     let stage = match launch {
         Launch::New { kind, .. } => kind.stage(),
         Launch::Resume { stage, .. } => stage,
@@ -911,6 +931,7 @@ pub fn prepare(
     Ok(agent_command(
         &checked,
         host,
+        reads,
         jail_on.then(Vec::new),
         "claude",
         claude_args,
@@ -920,7 +941,12 @@ pub fn prepare(
 
 /// The notice of a Claude agent (`--append-system-prompt`): the instruction of the NS-41 and,
 /// with the jail on, after a blank line, the notice of the jail.
-fn claude_notice(checked: &Checked, host: &Host, jail_on: bool) -> Vec<u8> {
+fn claude_notice(
+    checked: &Checked,
+    host: &Host,
+    jail_on: bool,
+    reads: &[jail::ReadLink],
+) -> Vec<u8> {
     let mut notice = claude::permission_notice()
         .trim_end_matches('\n')
         .as_bytes()
@@ -930,6 +956,7 @@ fn claude_notice(checked: &Checked, host: &Host, jail_on: bool) -> Vec<u8> {
             Engine::Claude,
             &checked.hosts,
             checked.values.get("JAIL_FORWARD_PORTS"),
+            reads,
             &host.jail,
         );
         notice.extend_from_slice(b"\n\n");
@@ -944,6 +971,7 @@ fn claude_notice(checked: &Checked, host: &Host, jail_on: bool) -> Vec<u8> {
 fn agent_command(
     checked: &Checked,
     host: &Host,
+    reads: Reads,
     jail: Option<Vec<OsString>>,
     program: &str,
     args: Vec<OsString>,
@@ -958,16 +986,19 @@ fn agent_command(
                 values.get("JAIL_FORWARD_PORTS"),
                 &host.jail,
             );
+            all.extend(jail::read_options(&reads.mounts));
             all.extend(options);
             all.extend(["--".into(), program.into()]);
             all.extend(args);
             AgentCommand {
+                warnings: reads.warnings,
                 program: "ai-jail".into(),
                 args: all,
                 dir,
             }
         }
         None => AgentCommand {
+            warnings: vec![],
             program: program.into(),
             args,
             dir,
@@ -1027,12 +1058,13 @@ fn prepare_codex(
     variant: Option<&crate::variants::Applied>,
     dir: PathBuf,
     codex: &Codex,
+    reads: Reads,
     checked: &Checked,
     host: &Host,
 ) -> Result<AgentCommand, String> {
     let jail_options = codex_rules(host, codex.jail_on)?;
     let values = &checked.values;
-    let jail_notice = codex_jail_notice(checked, host, codex.jail_on);
+    let jail_notice = codex_jail_notice(checked, host, codex.jail_on, &reads.mounts);
     let mcp = crate::codex::Mcp {
         jira: values.is_true("JIRA_ENABLED"),
         sentry: values.is_true("SENTRY_ENABLED"),
@@ -1058,6 +1090,7 @@ fn prepare_codex(
                 *last_jail,
                 codex.jail_on,
                 &jail_notice,
+                jail::read_notice_line(&reads.mounts).as_deref(),
                 id_notice.as_deref(),
             );
             crate::codex::resume_args(
@@ -1073,6 +1106,7 @@ fn prepare_codex(
     Ok(agent_command(
         checked,
         host,
+        reads,
         jail_options,
         crate::codex::PROGRAM,
         codex_args,
@@ -1108,12 +1142,18 @@ fn codex_rules(host: &Host, jail_on: bool) -> Result<Option<Vec<OsString>>, Stri
 }
 
 /// The notice of the jail of codex, empty without the jail.
-fn codex_jail_notice(checked: &Checked, host: &Host, jail_on: bool) -> Vec<u8> {
+fn codex_jail_notice(
+    checked: &Checked,
+    host: &Host,
+    jail_on: bool,
+    reads: &[jail::ReadLink],
+) -> Vec<u8> {
     if jail_on {
         jail::agent_notice(
             Engine::Codex,
             &checked.hosts,
             checked.values.get("JAIL_FORWARD_PORTS"),
+            reads,
             &host.jail,
         )
     } else {
@@ -1150,6 +1190,7 @@ pub fn prepare_headless(
     variant: Option<&crate::variants::Applied>,
     session_id: &str,
     host: &Host,
+    reads: &[jail::ReadLink],
 ) -> Result<AgentCommand, String> {
     if prompt.is_empty() {
         return Err("Erro: o prompt da execução sem interação está vazio.".to_string());
@@ -1158,13 +1199,14 @@ pub fn prepare_headless(
     let mut stderr = Vec::new();
     let checked = load_and_check(&dir, host, &mut stderr)?;
     let jail_on = checked.values.is_true("JAIL_ENABLED");
+    let reads = Reads::validated(jail_on, &dir, reads, host);
     docs::prepare_nick_dir(&dir).map_err(|message| {
         stderr.extend_from_slice(message.as_bytes());
         failure(&stderr)
     })?;
     match engine {
         Engine::Claude => {
-            let notice = claude_notice(&checked, host, jail_on);
+            let notice = claude_notice(&checked, host, jail_on, &reads.mounts);
             let args = claude::headless_args(
                 OsStr::from_bytes(&notice),
                 session_id,
@@ -1174,6 +1216,7 @@ pub fn prepare_headless(
             Ok(agent_command(
                 &checked,
                 host,
+                reads,
                 jail_on.then(Vec::new),
                 "claude",
                 args,
@@ -1185,7 +1228,10 @@ pub fn prepare_headless(
                 stderr.extend_from_slice(message.as_bytes());
                 failure(&stderr)
             })?;
-            let notice = codex_new_notice(codex_jail_notice(&checked, host, jail_on), jail_on);
+            let notice = codex_new_notice(
+                codex_jail_notice(&checked, host, jail_on, &reads.mounts),
+                jail_on,
+            );
             let args = crate::codex::exec_args(
                 jail_on,
                 &notice,
@@ -1196,6 +1242,7 @@ pub fn prepare_headless(
             Ok(agent_command(
                 &checked,
                 host,
+                reads,
                 jail,
                 crate::codex::PROGRAM,
                 args,
@@ -2254,6 +2301,7 @@ mod tests {
 
     fn new(kind: StageType, file: &Path) -> Launch<'_> {
         Launch::New {
+            reads: &[],
             variant: None,
             kind,
             engine: Engine::Claude,
@@ -2270,6 +2318,87 @@ mod tests {
         argv[..=end].to_vec()
     }
 
+    #[test]
+    fn linked_launches() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let file = prompt_file(&world, b"P");
+        let path = world.project("other", None);
+        let reads = [
+            jail::ReadLink {
+                name: "infra".into(),
+                path: path.clone(),
+            },
+            jail::ReadLink {
+                name: "gone".into(),
+                path: path.join("gone"),
+            },
+        ];
+        for on in [true, false] {
+            let proj = world.project(
+                if on { "on" } else { "off" },
+                Some(&full_conf(if on { "true" } else { "false" }, ALL_ON)),
+            );
+            for engine in [Engine::Claude, Engine::Codex] {
+                let launch = Launch::New {
+                    engine,
+                    reads: &reads,
+                    variant: None,
+                    kind: StageType::Development,
+                    prompt_file: &file,
+                };
+                for jail_off in [true, false] {
+                    let resume = Launch::Resume {
+                        engine,
+                        reads: &reads,
+                        variant: None,
+                        stage: Stage::Po,
+                        opened_key: Some("NS-1"),
+                        holder_key: HolderKey::Ticket("NS-1"),
+                        jail_off,
+                        last_jail: Some(true),
+                    };
+                    let cmd = prepare(&proj, resume, SESSION, NAME, &world.host).unwrap();
+                    assert_eq!(cmd.warnings.len(), usize::from(on && !jail_off));
+                    assert_eq!(
+                        cmd.argv()
+                            .iter()
+                            .any(|a| a.to_string_lossy().contains("infra (")),
+                        on && !jail_off
+                    );
+                }
+                for cmd in [
+                    prepare(&proj, launch, SESSION, NAME, &world.host).unwrap(),
+                    prepare_headless(&proj, engine, b"P", None, SESSION, &world.host, &reads)
+                        .unwrap(),
+                ] {
+                    assert_eq!(cmd.warnings.len(), usize::from(on));
+                    let args = cmd.argv();
+                    assert_eq!(
+                        args.iter().any(|s| s.to_string_lossy().contains("infra (")),
+                        on
+                    );
+                    if on {
+                        let base = jail_prefix(expected_argv(&proj, true, false, "", &[]));
+                        let at = base.len() - 1; // Before the separator or the Codex rules.
+                        let mut expected = match engine {
+                            Engine::Claude => base,
+                            Engine::Codex => {
+                                jail_prefix(expected_codex_argv(&world, true, false, "P"))
+                            }
+                        };
+                        expected.splice(
+                            at..at,
+                            [OsString::from("--map"), path.clone().into_os_string()],
+                        );
+                        assert_eq!(jail_prefix(args), expected);
+                    } else {
+                        assert!(!args.iter().any(|arg| arg == path.as_os_str()));
+                    }
+                }
+            }
+        }
+    }
+
     /// Claude: the notice of the launch (the NS-41 and, with the jail, the jail), the skeleton of
     /// `claude::headless_args`, behind ai-jail with the jail; the cwd in the project given.
     #[test]
@@ -2281,7 +2410,8 @@ mod tests {
                 Some(&full_conf(if jail { "true" } else { "false" }, ALL_ON)),
             );
             let command =
-                prepare_headless(&proj, Engine::Claude, b"P", None, SESSION, &world.host).unwrap();
+                prepare_headless(&proj, Engine::Claude, b"P", None, SESSION, &world.host, &[])
+                    .unwrap();
             let mut expected = if jail {
                 jail_prefix(expected_argv(&proj, true, false, "", &[]))
             } else {
@@ -2311,7 +2441,8 @@ mod tests {
                 Some(&full_conf(if jail { "true" } else { "false" }, ALL_ON)),
             );
             let command =
-                prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &world.host).unwrap();
+                prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &world.host, &[])
+                    .unwrap();
             let mut expected = if jail {
                 jail_prefix(expected_codex_argv(&world, true, false, "P"))
             } else {
@@ -2353,7 +2484,7 @@ mod tests {
             effort: "high".into(),
         };
         for engine in Engine::ALL {
-            let argv = prepare_headless(&proj, engine, b"P", Some(&v), SESSION, &world.host)
+            let argv = prepare_headless(&proj, engine, b"P", Some(&v), SESSION, &world.host, &[])
                 .unwrap()
                 .argv();
             assert!(
@@ -2361,20 +2492,20 @@ mod tests {
                 "{engine:?}: {argv:?}"
             );
             assert_eq!(
-                prepare_headless(&proj, engine, b"", None, SESSION, &world.host).unwrap_err(),
+                prepare_headless(&proj, engine, b"", None, SESSION, &world.host, &[]).unwrap_err(),
                 "Erro: o prompt da execução sem interação está vazio."
             );
         }
         let none = world.project("sem-config", None);
         assert!(
-            prepare_headless(&none, Engine::Claude, b"P", None, SESSION, &world.host)
+            prepare_headless(&none, Engine::Claude, b"P", None, SESSION, &world.host, &[])
                 .unwrap_err()
                 .contains("não há configuração do projeto")
         );
         let old = World::new().with_codex(Some("0.173.9"));
         let proj = old.project("p", Some(&full_conf("false", "")));
-        let err =
-            prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &old.host).unwrap_err();
+        let err = prepare_headless(&proj, Engine::Codex, b"P", None, SESSION, &old.host, &[])
+            .unwrap_err();
         assert!(err.contains(crate::codex::VERSION_MIN), "{err}");
         assert!(!old.root.join("codex-home").exists(), "no rules written");
     }
@@ -2383,6 +2514,7 @@ mod tests {
 
     fn new_codex(kind: StageType, file: &Path) -> Launch<'_> {
         Launch::New {
+            reads: &[],
             variant: None,
             kind,
             engine: Engine::Codex,
@@ -2718,6 +2850,7 @@ mod tests {
         key: &str,
     ) -> Launch<'_> {
         Launch::Resume {
+            reads: &[],
             variant: None,
             stage,
             engine: Engine::Codex,
@@ -2831,6 +2964,7 @@ mod tests {
         let world = World::new().with_codex(Some("0.174.0"));
         let proj = world.project("p", Some(&full_conf("false", ALL_ON)));
         let launch = Launch::Resume {
+            reads: &[],
             variant: None,
             stage: Stage::Po,
             engine: Engine::Codex,
@@ -3023,6 +3157,7 @@ mod tests {
         jail_off: bool,
     ) -> Launch<'a> {
         Launch::Resume {
+            reads: &[],
             variant: None,
             stage,
             engine: Engine::Claude,

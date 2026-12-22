@@ -252,6 +252,7 @@ pub fn resume_message(
     last_jail: Option<bool>,
     jail_on: bool,
     jail_notice: &[u8],
+    read_notice: Option<&[u8]>,
     id_notice: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let mut message = RESUME_HEADER.as_bytes().to_vec();
@@ -268,6 +269,12 @@ pub fn resume_message(
             (Some(true), false) => append(JAIL_OFF_NOTICE.as_bytes()),
             _ => {}
         }
+    }
+    if last_jail == Some(true)
+        && jail_on
+        && let Some(line) = read_notice
+    {
+        append(line);
     }
     if let Some(id_notice) = id_notice {
         append(id_notice);
@@ -1011,6 +1018,20 @@ mod resume_tests {
     }
 
     #[test]
+    fn read_notice_on_resume() {
+        assert_eq!(
+            resume_message(Some(true), false, b"full linked", Some(b"linked"), None),
+            resume_message(Some(true), false, b"", None, None)
+        );
+        for last in [Some(true), Some(false), None] {
+            let msg = resume_message(last, true, b"full linked", Some(b"linked"), None).unwrap();
+            let s = String::from_utf8(msg).unwrap();
+            assert_eq!(s.matches("linked").count(), 1);
+            assert_eq!(s.contains("full"), last != Some(true));
+        }
+    }
+
+    #[test]
     fn resume_preserves_the_message_bytes_after_the_session() {
         let session = "01a25336-098b-76c1-8bbe-5ae48613245f";
         let message = b"-aviso\n\xff";
@@ -1066,7 +1087,7 @@ mod message_tests {
                     expected.join("\n\n").into_bytes()
                 });
                 assert_eq!(
-                    resume_message(last, now, b"jail\n", id_notice.map(str::as_bytes)),
+                    resume_message(last, now, b"jail\n", None, id_notice.map(str::as_bytes)),
                     expected
                 );
             }

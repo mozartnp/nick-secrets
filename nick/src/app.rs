@@ -188,6 +188,14 @@ fn field_value(key: &config::Key, value: Option<&[u8]>) -> String {
 /// A dialog over the list. While one is open, `q` does not quit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
+    /// NS-107, D10: other projects of the module and whether this project can read each one.
+    ProjectReads {
+        project: Project,
+        choices: Vec<(Project, bool)>,
+        index: usize,
+    },
+    /// NS-107, D10: red confirmation before granting access to another project and its secrets.
+    ConfirmProjectRead { project: Project, other: Project },
     /// Consumption of the selected node, scrolled by wrapped lines.
     Usage { scroll: usize },
     /// The text field of a new project's path.
@@ -431,6 +439,7 @@ impl Dialog {
             | Dialog::ConfirmHide { .. }
             | Dialog::ConfirmHideEpic { .. }
             | Dialog::ConfirmEditEpicId { .. }
+            | Dialog::ProjectReads { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
@@ -442,6 +451,7 @@ impl Dialog {
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
+            | Dialog::ConfirmProjectRead { .. }
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
@@ -500,6 +510,7 @@ impl Dialog {
             | Dialog::ConfirmHide { .. }
             | Dialog::ConfirmHideEpic { .. }
             | Dialog::ConfirmEditEpicId { .. }
+            | Dialog::ProjectReads { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
@@ -511,6 +522,7 @@ impl Dialog {
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
+            | Dialog::ConfirmProjectRead { .. }
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
@@ -548,6 +560,7 @@ impl Dialog {
             | Dialog::ConfirmHideEpic { .. }
             | Dialog::EditEpicId { .. }
             | Dialog::ConfirmEditEpicId { .. }
+            | Dialog::ProjectReads { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
@@ -561,6 +574,7 @@ impl Dialog {
             | Dialog::ConfirmPrompt { .. }
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
+            | Dialog::ConfirmProjectRead { .. }
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
@@ -580,7 +594,7 @@ impl Dialog {
     /// must decide.
     pub fn touches_jail(&self) -> bool {
         match self {
-            Dialog::ConfirmJailToggle { .. } => true,
+            Dialog::ConfirmProjectRead { .. } | Dialog::ConfirmJailToggle { .. } => true,
             Dialog::AddPath { .. }
             | Dialog::NeedsConfig { .. }
             | Dialog::Config(_)
@@ -592,6 +606,7 @@ impl Dialog {
             | Dialog::ConfirmHideEpic { .. }
             | Dialog::EditEpicId { .. }
             | Dialog::ConfirmEditEpicId { .. }
+            | Dialog::ProjectReads { .. }
             | Dialog::MoveTicket { .. }
             | Dialog::ChooseRole { .. }
             | Dialog::ChooseType { .. }
@@ -1649,6 +1664,25 @@ impl App {
             Some(Dialog::ConfirmEditEpicId { epic, new, .. }) => {
                 self.confirm_edit_id(key, &epic, epic.project_id, &new, epics::edit_id)
             }
+            Some(Dialog::ProjectReads {
+                project,
+                choices,
+                index,
+            }) => self.key_project_reads(key, project, choices, index),
+            Some(Dialog::ConfirmProjectRead { project, other }) => {
+                if matches!(key.code, KeyCode::Char('s' | 'S')) {
+                    self.status = Some(match self.db.insert_project_read(project.id, other.id) {
+                        Ok(()) => format!(
+                            "Projeto {} ligado à leitura na jail de {}. Vale na próxima abertura ou retomada.",
+                            printable(&other.name),
+                            printable(&project.name)
+                        ),
+                        Err(e) => projects::db_error_message(&e),
+                    });
+                }
+                self.show_reads(project, Some(other.id));
+                Action::None
+            }
             Some(Dialog::MoveTicket {
                 ticket,
                 choices,
@@ -2611,6 +2645,12 @@ impl App {
                     }
                 }
             }
+            Command::ProjectReads => {
+                if let Some(project) = self.selected_project().cloned() {
+                    self.status = None;
+                    self.show_reads(project, None);
+                }
+            }
             Command::MoveTicket => {
                 if let Some(ticket) = self.selected_ticket() {
                     self.ask_move(ticket);
@@ -3013,6 +3053,90 @@ impl App {
         };
         self.status = Some(format!("O agente {} {what} do nick. {kept}", now.name));
         self.select(now.owner.into());
+    }
+
+    /// NS-107, D10: reload the choices, preserving the selection after confirmation.
+    fn show_reads(&mut self, project: Project, selected: Option<i64>) {
+        let choices = self.db.list_projects(self.module().key()).and_then(|all| {
+            let linked = self.db.list_project_reads(project.id)?;
+            Ok(all
+                .into_iter()
+                .filter(|p| p.id != project.id)
+                .map(|p| {
+                    let on = linked.iter().any(|l| l.id == p.id);
+                    (p, on)
+                })
+                .collect::<Vec<_>>())
+        });
+        match choices {
+            Err(e) => self.status = Some(projects::db_error_message(&e)),
+            Ok(c) if c.is_empty() => {
+                self.status = Some("Não há outro projeto cadastrado no módulo.".into())
+            }
+            Ok(choices) => {
+                let index = choices
+                    .iter()
+                    .position(|(p, _)| Some(p.id) == selected)
+                    .unwrap_or(0);
+                self.dialog = Some(Dialog::ProjectReads {
+                    project,
+                    choices,
+                    index,
+                });
+            }
+        }
+    }
+
+    /// NS-107, D10: unlink immediately, but check and confirm each new grant.
+    fn key_project_reads(
+        &mut self,
+        key: KeyEvent,
+        project: Project,
+        mut choices: Vec<(Project, bool)>,
+        mut index: usize,
+    ) -> Action {
+        match key.code {
+            KeyCode::Esc => {
+                self.status = None;
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => index = index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => index = (index + 1).min(choices.len() - 1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let (other, on) = &mut choices[index];
+                if *on {
+                    self.status = Some(match self.db.delete_project_read(project.id, other.id) {
+                        Ok(()) => {
+                            *on = false;
+                            format!(
+                                "Projeto {} desligado da leitura na jail de {}.",
+                                printable(&other.name),
+                                printable(&project.name)
+                            )
+                        }
+                        Err(e) => projects::db_error_message(&e),
+                    });
+                } else if let Some(reason) =
+                    crate::jail::read_check(&project.path, self.home.as_deref())(&other.path)
+                {
+                    self.status = Some(format!("O projeto {} {reason}.", printable(&other.name)));
+                } else {
+                    self.status = None;
+                    self.dialog = Some(Dialog::ConfirmProjectRead {
+                        project,
+                        other: other.clone(),
+                    });
+                    return Action::None;
+                }
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::ProjectReads {
+            project,
+            choices,
+            index,
+        });
+        Action::None
     }
 
     /// Opens the dialog "Novo ticket" of the project for `item` (a ticket, in an epic or not, or
@@ -3705,6 +3829,22 @@ impl App {
         }
     }
 
+    /// NS-107, D6: show skipped mounts now and again when the newly started agent ends.
+    fn launch_warnings(&mut self, warnings: Vec<String>) {
+        for warning in warnings {
+            self.append_status(&warning);
+            if let Some(agent) = self.agents.last_mut() {
+                match &mut agent.warning {
+                    Some(w) => {
+                        w.push('\n');
+                        w.push_str(&warning)
+                    }
+                    None => agent.warning = Some(warning),
+                }
+            }
+        }
+    }
+
     fn append_status(&mut self, message: &str) {
         match &mut self.status {
             Some(status) => {
@@ -3791,7 +3931,15 @@ impl App {
             }
         };
         let opened = agents::opened_key(&record.agent);
+        let reads = match projects::read_links(&self.db, holder.project_id) {
+            Ok(r) => r,
+            Err(e) => {
+                self.spawn_failed(record, SpawnError::Refused(projects::db_error_message(&e)));
+                return;
+            }
+        };
         let launch = Launch::Resume {
+            reads: &reads,
             variant: applied.as_ref(),
             stage,
             engine: record.agent.engine(),
@@ -3803,10 +3951,13 @@ impl App {
         let id = record.agent.id;
         let name = record.agent.name.clone();
         let session_id = record.agent.effective_session().to_string();
-        if let Err(err) = launcher.spawn(project, id, &session_id, &name, launch) {
-            self.spawn_failed(record, err);
-            return;
-        }
+        let warnings = match launcher.spawn(project, id, &session_id, &name, launch) {
+            Ok(w) => w,
+            Err(err) => {
+                self.spawn_failed(record, err);
+                return;
+            }
+        };
         // Review NS-57, P2: the message of the jail it runs in now (the check of this resume),
         // not the one asked: back in a project whose jail is off now, it runs out of it.
         let project_jail = check.jail;
@@ -3846,6 +3997,7 @@ impl App {
             ));
         }
         self.status = Some(message);
+        self.launch_warnings(warnings);
         if let Err(err) = jail_write {
             self.append_status(&projects::db_error_message(&err));
         }
@@ -4762,16 +4914,25 @@ impl App {
             Opening::Prompt { variant, .. } => variant.applied(),
             _ => None,
         };
+        let reads = match projects::read_links(&self.db, holder.project_id) {
+            Ok(r) => r,
+            Err(e) => {
+                self.spawn_failed(record, SpawnError::Refused(projects::db_error_message(&e)));
+                return self.put_first(snapshot);
+            }
+        };
         let launch = match opening {
             Opening::Prompt {
                 kind, engine, log, ..
             } => Launch::New {
+                reads: &reads,
                 variant: applied.as_ref(),
                 kind,
                 engine,
                 prompt_file: log,
             },
             Opening::Linked { engine, .. } => Launch::Resume {
+                reads: &reads,
                 variant: None,
                 stage,
                 engine,
@@ -4781,10 +4942,13 @@ impl App {
                 last_jail: None,
             },
         };
-        if let Err(err) = launcher.spawn(project, id, &session_id, &name, launch) {
-            self.spawn_failed(record, err);
-            return self.put_first(snapshot);
-        }
+        let warnings = match launcher.spawn(project, id, &session_id, &name, launch) {
+            Ok(w) => w,
+            Err(err) => {
+                self.spawn_failed(record, err);
+                return self.put_first(snapshot);
+            }
+        };
         // A new agent of a later stage moves its ticket to it (NS-45, plan D4), before the
         // `start_running`, which reads the tree again and clears the bar. A failing advance ends
         // no agent: it already runs, and only the bar says so.
@@ -4823,6 +4987,7 @@ impl App {
                 Some(message)
             }
         };
+        self.launch_warnings(warnings);
         if let Err(err) = jail_write {
             self.append_status(&projects::db_error_message(&err));
         }
@@ -6813,6 +6978,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn project_reads_refuse_the_real_home_behind_a_symlink() {
+        let (mut f, _) = with_one_project();
+        let real = f.dir("private", true);
+        let alias = f.root.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        f.app.home = Some(alias);
+        f.app
+            .db
+            .insert_project("auto_scrum", "private", real.to_str().unwrap())
+            .unwrap();
+        f.ch('l');
+        f.key(KeyCode::Enter);
+        assert!(matches!(f.app.dialog, Some(Dialog::ProjectReads { .. })));
+        assert!(f.status().unwrap().contains("HOME"));
+    }
+
+    #[test]
+    fn project_reads_dialog() {
+        let (mut f, p) = with_one_project();
+        let a = f.app.selected_project().unwrap().id;
+        f.ch('l');
+        assert!(f.app.dialog.is_none());
+        assert!(f.app.status.as_deref().unwrap().contains("Não há outro"));
+        let b = f
+            .app
+            .db
+            .insert_project("auto_scrum", "B", "/other")
+            .unwrap();
+        f.app
+            .db
+            .insert_project("auto_scrum", "C", p.join("sub").to_str().unwrap())
+            .unwrap();
+        f.ch('l');
+        f.key(KeyCode::Enter);
+        assert!(f.app.dialog.as_ref().unwrap().touches_jail());
+        f.ch('n');
+        assert!(f.app.db.list_project_reads(a).unwrap().is_empty());
+        f.ch(' ');
+        f.ch('s');
+        assert_eq!(f.app.db.list_project_reads(a).unwrap(), [b]);
+        assert!(matches!(
+            &f.app.dialog,
+            Some(Dialog::ProjectReads { choices, .. }) if choices.len() == 2 && choices[0].1
+        ));
+        f.key(KeyCode::Enter);
+        f.ch('j');
+        f.key(KeyCode::Enter);
+        assert!(f.app.status.as_deref().unwrap().contains("dentro"));
+        assert!(f.app.db.list_project_reads(a).unwrap().is_empty());
+        f.key(KeyCode::Esc);
+        assert!(f.app.dialog.is_none());
+    }
+
+    #[test]
     fn r_asks_for_confirmation_with_the_project() {
         let (mut f, p) = with_one_project();
         assert_eq!(f.ch('r'), Action::None);
@@ -7451,7 +7670,8 @@ pub(crate) mod tests {
         link_engines: Vec<Engine>,
         /// The answer of `link_check` (NS-62).
         link: Result<LinkCheck, String>,
-        spawn: Result<(), SpawnError>,
+        reads: Vec<Vec<crate::jail::ReadLink>>,
+        spawn: Result<Vec<String>, SpawnError>,
         /// NS-104: the round (key, number) whose saved ref is looked for at each spawn, and what
         /// `snapshot::saved` said then.
         probe: Option<(String, usize)>,
@@ -7502,7 +7722,8 @@ pub(crate) mod tests {
                 link_checks: Vec::new(),
                 link_engines: Vec::new(),
                 link: Ok(LinkCheck::Missing),
-                spawn: Ok(()),
+                reads: vec![],
+                spawn: Ok(vec![]),
                 probe: None,
                 probed: Vec::new(),
             }
@@ -7566,7 +7787,8 @@ pub(crate) mod tests {
             session_id: &str,
             name: &str,
             launch: Launch,
-        ) -> Result<(), SpawnError> {
+        ) -> Result<Vec<String>, SpawnError> {
+            self.reads.push(launch.reads().to_vec());
             self.ids.push(agent_id);
             if let Some((key, round)) = &self.probe {
                 self.probed
@@ -7575,6 +7797,7 @@ pub(crate) mod tests {
             self.variants.push(launch.variant().cloned());
             match launch {
                 Launch::New {
+                    reads: _,
                     variant: _,
                     kind,
                     engine,
@@ -7584,6 +7807,7 @@ pub(crate) mod tests {
                     self.kinds.push((kind, prompt_file.to_path_buf()));
                 }
                 Launch::Resume {
+                    reads: _,
                     variant: _,
                     stage,
                     engine,
@@ -10688,7 +10912,7 @@ pub(crate) mod tests {
         assert_eq!(f.status(), Some("Não consegui abrir o agente: sem PTY."));
         assert_eq!(f.stage_of("NS-2"), "open");
         // A failing `agents::open` (the folder of the locks can't be made).
-        launcher.spawn = Ok(());
+        launcher.spawn = Ok(vec![]);
         let file = f.root.join("not-a-dir");
         fs::write(&file, "").unwrap();
         f.app.agents_dir = Some(file.join("agents"));
@@ -11713,6 +11937,68 @@ pub(crate) mod tests {
     }
 
     // ---- NS-39: resuming and archiving the agents ----
+
+    #[test]
+    fn project_reads_only_go_to_agents_of_the_source() {
+        let mut f = two_projects();
+        f.app.agents_dir = Some(f.root.join("state/agents"));
+        f.app.prompt_logs = Some(f.root.join("state"));
+        f.app
+            .db
+            .insert_project_read(f.pid("a"), f.pid("b"))
+            .unwrap();
+        let mut launcher = FakeLauncher::new(true);
+        for key in ["A-1", "B-1"] {
+            f.app.reveal_and_select(f.tnode(key));
+            f.open_agent(1, &mut launcher);
+            f.app.agent_ended(*launcher.ids.last().unwrap(), 0);
+        }
+        assert_eq!(launcher.reads[0][0].name, "b");
+        assert!(launcher.reads[1].is_empty());
+    }
+
+    #[test]
+    fn project_reads_reach_launch_and_resume() {
+        let (mut f, p) = with_agents();
+        let mut launcher = FakeLauncher::new(true);
+        let a = f.pid("proj");
+        let b = f
+            .app
+            .db
+            .insert_project("auto_scrum", "infra", "/infra")
+            .unwrap();
+        f.app.db.insert_project_read(a, b.id).unwrap();
+        assert!(projects::read_links(&f.app.db, b.id).unwrap().is_empty());
+        assert_eq!(
+            projects::reads_for_path(&f.app.db, &p).unwrap()[0].name,
+            "infra"
+        );
+        launcher.spawn = Ok(vec!["aviso de montagem".into()]);
+        f.select(f.tnode("NS-2"));
+        f.open_agent(1, &mut launcher);
+        let id = launcher.ids[0];
+        for i in 0..2 {
+            if i == 1 {
+                assert!(f.r(&mut launcher));
+            }
+            assert_eq!(launcher.reads[i][0].name, "infra");
+            assert!(
+                f.app
+                    .status
+                    .as_deref()
+                    .unwrap()
+                    .contains("aviso de montagem")
+            );
+            f.app.agent_ended(id, 0);
+            assert!(
+                f.app
+                    .status
+                    .as_deref()
+                    .unwrap()
+                    .contains("aviso de montagem")
+            );
+        }
+    }
 
     /// The Tech Leader agent of NS-2 (`running`), ended: stopped, its node selected.
     fn stopped_agent() -> (Fixture, FakeLauncher, i64) {
@@ -13810,6 +14096,15 @@ pub(crate) mod tests {
                 Vec::new(),
                 Vec::new(),
             ))),
+            Dialog::ProjectReads {
+                project: project.clone(),
+                choices: vec![(project.clone(), false)],
+                index: 0,
+            },
+            Dialog::ConfirmProjectRead {
+                project: project.clone(),
+                other: project.clone(),
+            },
             Dialog::ConfirmRemove {
                 project,
                 tickets: 2,
@@ -14018,12 +14313,12 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Each of the 35 variants appears once, including Usage since NS-90.
+        // Each of the 37 variants appears once, including Usage since NS-90.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 35);
-        assert_eq!(dialogs.len(), 35);
+        assert_eq!(names.len(), 37);
+        assert_eq!(dialogs.len(), 37);
     }
 
     /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
@@ -14043,25 +14338,25 @@ pub(crate) mod tests {
                 "ConfirmDeleteAgentAgain"
             ]
         );
-        // Each of the 35 variants appears once, including Usage since NS-90.
+        // Each of the 37 variants appears once, including Usage since NS-90.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 35);
-        assert_eq!(dialogs.len(), 35);
+        assert_eq!(names.len(), 37);
+        assert_eq!(dialogs.len(), 37);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
     /// of its own (it has a way back: `irreversible` stays only the removal's).
     #[test]
-    fn only_the_jail_toggle_touches_the_jail() {
+    fn access_confirmations_touch_the_jail() {
         let dialogs = one_of_each_dialog();
         let jail: Vec<String> = dialogs
             .iter()
             .filter(|dialog| dialog.touches_jail())
             .map(variant)
             .collect();
-        assert_eq!(jail, ["ConfirmJailToggle"]);
+        assert_eq!(jail, ["ConfirmProjectRead", "ConfirmJailToggle"]);
         assert!(
             dialogs
                 .iter()
@@ -16722,6 +17017,15 @@ pub(crate) mod tests {
             Dialog::NeedsConfig {
                 dir: p.to_path_buf(),
                 focus: Button::Cancel,
+            },
+            Dialog::ProjectReads {
+                project: project.clone(),
+                choices: vec![(project.clone(), false)],
+                index: 0,
+            },
+            Dialog::ConfirmProjectRead {
+                project: project.clone(),
+                other: project.clone(),
             },
             Dialog::ConfirmRemove {
                 project,

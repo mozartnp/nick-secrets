@@ -10270,3 +10270,53 @@ O Review reprovou com 8 achados altos, 1 médio e 2 baixos. O que mudou:
   Sem escrita, máscara, ligação entre módulos, indicação na árvore ou `--add-dir` do Claude.
   A guarda de `src/jail/` conta quatro `--map` (toolchains, Playwright, regras Codex e projetos).
   O antigo paliativo `ro_maps` fica para pastas fora do cadastro.
+
+## Avaliação às cegas e resultado da repetição (NS-106)
+
+O [guia](docs/repeticao.md) descreve os comandos. O analista escolheu o subcomando e o editor
+para avaliar uma saída por vez. O sorteio Fisher–Yates usa bytes do SQLite e grava as letras
+na primeira avaliação. A ordem original também é válida, pois forçar uma troca com duas
+saídas tornaria a letra A previsível. A marcação e a observação de cada saída são gravadas em uma transação.
+A migração aditiva 21 guarda juiz, juízos, marcas, avaliações, decisões, letras e os critérios
+e defeitos da rodada. As versões 19 e 20 já eram do NS-105 e NS-107. Para uma rodada anterior
+à migração só se recuperam critérios do caso atual se o fingerprint coincidir.
+
+O juiz é opcional e recebe uma saída por chamada, depois de uma execução bem-sucedida.
+O fingerprint FNV-1a inclui motor, modelo, esforço e bytes do template com campos delimitados
+pelo comprimento. O template padrão fica no prompt.rs. O nick substitui nomes das variantes e
+modelos explícitos por `[oculto]`. O juiz recebe tipo, critérios e saída, além dos problemas
+extraídos pelo leitor do NS-104 e dos defeitos conhecidos no Review. O nick não anexa a identidade
+do participante, o prompt original, o diff, o log de execução nem as medições. A avaliação é
+procedural. O operador ainda pode abrir os arquivos brutos, e o texto pode dar pistas de autoria.
+
+O launcher reaproveita a configuração capturada na rodada. O juiz roda numa pasta temporária,
+sem cópia do nick.conf nem montagens de projetos adicionais. O Claude usa `--tools ""` com a
+exceção de `StructuredOutput` confirmada no teste real. O Codex usa `read-only`, sem configuração
+do usuário, apps, shell ou execução unificada. O nick recusa registros de ferramentas no JSONL.
+O texto integral pode ser longo e conter instruções. O template delimita a saída como material
+para análise. O juiz usa o mesmo executor, cancelamento e leitores de consumo das execuções.
+Uma resposta inválida não exclui a saída da avaliação humana. Cada execução pode custar mais
+uma chamada, estimada separadamente e somada aos limites do motor correspondente.
+
+O analista decidiu permitir o resultado automático sem uma opção extra. Uma rodada terminada
+entra no resultado pela avaliação humana completa ou, na falta dela, pela avaliação completa
+do juiz. Uma avaliação humana parcial continua disponível para retomada. O resultado pode
+revelar participantes antes da avaliação humana, por isso o guia recomenda avaliar primeiro
+quando se quer manter o sigilo. O nick lê as duas fontes na mesma transação e separa os grupos
+por fonte, versão do caso, motor e fingerprint do juiz. O motivo da decisão registra quando
+a sugestão veio do juiz. A escolha final continua com o analista.
+
+O intervalo de 90% usa o bootstrap determinístico do NS-91. A partir de seis saídas por
+participante, a sugestão considera consumo, critérios da fonte escolhida e omissões no Review.
+Só a avaliação humana permite comparar alarmes falsos. Só há concordância com as duas fontes.
+O template orienta o juiz a distinguir ações da execução de requisitos do produto. Na validação
+real do NS-106, o juiz confundiu pedidos de esclarecimento do fluxo proposto com perguntas
+ao analista e criação futura de épico com uma gravação no Jira.
+Um problema real fora da lista não é alarme falso. Ambos correspondem a “não confere” do juiz,
+que não consulta o código. O banco registra a decisão do analista sem alterar variantes.
+
+**Meta do NS-89.** Em 2026-12-22, após a linha de base do NS-103 e a reavaliação do
+`ns66-po` no NS-106, o analista definiu a meta de reduzir em **10%** o consumo total de tokens
+por ticket até a aprovação, incluindo correções e novos Reviews, sem piorar a qualidade.
+A comparação é separada por projeto e motor. A rodada de PO avalia só uma etapa e não
+demonstra economia no ticket inteiro. A decisão para `codex-medio` foi testar mais.

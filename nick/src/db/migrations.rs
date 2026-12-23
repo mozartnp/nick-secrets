@@ -593,6 +593,49 @@ pub const MIGRATION_20: &str = "CREATE TABLE project_reads (
     CHECK (project_id <> read_project_id)
 );";
 
+/// NS-106: blind evaluations, judgments and decisions.
+pub const MIGRATION_21: &str = "CREATE TABLE repetition_judges (
+    id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    engine TEXT NOT NULL CHECK (engine IN ('claude','codex')), model TEXT NOT NULL,
+    effort TEXT NOT NULL, template TEXT NOT NULL,
+    UNIQUE (project_path, fingerprint));
+ALTER TABLE repetition_rounds ADD COLUMN judge_id INTEGER REFERENCES repetition_judges(id); -- NULL: sem juiz
+ALTER TABLE repetition_rounds ADD COLUMN criteria TEXT;  -- JSON dos itens de critério no início da rodada
+ALTER TABLE repetition_rounds ADD COLUMN defects TEXT;   -- JSON dos defeitos conhecidos (Review)
+ALTER TABLE repetition_runs ADD COLUMN blind_label TEXT;
+CREATE UNIQUE INDEX repetition_runs_label ON repetition_runs(round_id, blind_label)
+    WHERE blind_label IS NOT NULL;
+CREATE TABLE repetition_judgments (
+    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL UNIQUE REFERENCES repetition_runs(id),
+    judge_id INTEGER NOT NULL REFERENCES repetition_judges(id),
+    session_id TEXT, output_dir TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+    result TEXT CHECK (result IS NULL OR result IN ('ok','failed','timeout','stopped')), reason TEXT,
+    input INTEGER, cache INTEGER, output INTEGER, peak INTEGER, calls INTEGER, tokens INTEGER,
+    partial INTEGER NOT NULL DEFAULT 0,
+    quota_before REAL, quota_after REAL, quota_resets_at INTEGER, quota_used REAL);
+CREATE TABLE repetition_marks (
+    run_id INTEGER NOT NULL REFERENCES repetition_runs(id),
+    source TEXT NOT NULL CHECK (source IN ('judge','analyst')),
+    item TEXT NOT NULL CHECK (item IN ('criterion','finding')), number INTEGER NOT NULL,
+    mark TEXT NOT NULL CHECK (mark IN ('met','unmet','known','unmatched','false_alarm','real_unlisted')),
+    defect INTEGER,           -- 'known': o número do defeito
+    reason TEXT,              -- o motivo do juiz
+    PRIMARY KEY (run_id, source, item, number));
+CREATE TABLE repetition_evaluations (
+    run_id INTEGER NOT NULL REFERENCES repetition_runs(id),
+    source TEXT NOT NULL CHECK (source IN ('judge','analyst')),
+    finished_at TEXT NOT NULL, note TEXT, findings INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, source));
+CREATE TABLE repetition_decisions (
+    id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, case_name TEXT NOT NULL,
+    case_fingerprint TEXT NOT NULL, engine TEXT NOT NULL, judge_fingerprint TEXT,  -- NULL: sem juiz
+    variant_id INTEGER REFERENCES variants(id),
+    decision TEXT NOT NULL CHECK (decision IN ('adopt','reject','more')),
+    suggestion TEXT NOT NULL CHECK (suggestion IN ('adopt','reject','more')),
+    reason TEXT NOT NULL, note TEXT, runs_variant INTEGER NOT NULL, runs_default INTEGER NOT NULL,
+    decided_at TEXT NOT NULL);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -615,4 +658,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_18,
     MIGRATION_19,
     MIGRATION_20,
+    MIGRATION_21,
 ];

@@ -1533,7 +1533,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 20);
+        assert_eq!(user_version(db.connection()), 21);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_exactly_the_version_20_tables() {
+    fn the_schema_has_exactly_the_version_21_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1553,6 +1553,11 @@ mod tests {
                 "modules",
                 "project_reads",
                 "projects",
+                "repetition_decisions",
+                "repetition_evaluations",
+                "repetition_judges",
+                "repetition_judgments",
+                "repetition_marks",
                 "repetition_rounds",
                 "repetition_runs",
                 "review_rounds",
@@ -1578,7 +1583,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 20);
+        assert_eq!(user_version(db.connection()), 21);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1616,7 +1621,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 21;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 22;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1625,7 +1630,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 21, mais nova que a deste nick (20). \
+                "Erro: o banco {} está na versão 22, mais nova que a deste nick (21). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1814,7 +1819,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            20,
+            21,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2270,13 +2275,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 21;")
+            .execute_batch("PRAGMA user_version = 22;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 21, mais nova que a deste nick (20). \
+                "Erro: o banco {} está na versão 22, mais nova que a deste nick (21). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2607,6 +2612,51 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
             );
         }
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn migration_21_is_pinned() {
+        assert_eq!(MIGRATIONS[20],"CREATE TABLE repetition_judges (
+    id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    engine TEXT NOT NULL CHECK (engine IN ('claude','codex')), model TEXT NOT NULL,
+    effort TEXT NOT NULL, template TEXT NOT NULL,
+    UNIQUE (project_path, fingerprint));
+ALTER TABLE repetition_rounds ADD COLUMN judge_id INTEGER REFERENCES repetition_judges(id); -- NULL: sem juiz
+ALTER TABLE repetition_rounds ADD COLUMN criteria TEXT;  -- JSON dos itens de critério no início da rodada
+ALTER TABLE repetition_rounds ADD COLUMN defects TEXT;   -- JSON dos defeitos conhecidos (Review)
+ALTER TABLE repetition_runs ADD COLUMN blind_label TEXT;
+CREATE UNIQUE INDEX repetition_runs_label ON repetition_runs(round_id, blind_label)
+    WHERE blind_label IS NOT NULL;
+CREATE TABLE repetition_judgments (
+    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL UNIQUE REFERENCES repetition_runs(id),
+    judge_id INTEGER NOT NULL REFERENCES repetition_judges(id),
+    session_id TEXT, output_dir TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+    result TEXT CHECK (result IS NULL OR result IN ('ok','failed','timeout','stopped')), reason TEXT,
+    input INTEGER, cache INTEGER, output INTEGER, peak INTEGER, calls INTEGER, tokens INTEGER,
+    partial INTEGER NOT NULL DEFAULT 0,
+    quota_before REAL, quota_after REAL, quota_resets_at INTEGER, quota_used REAL);
+CREATE TABLE repetition_marks (
+    run_id INTEGER NOT NULL REFERENCES repetition_runs(id),
+    source TEXT NOT NULL CHECK (source IN ('judge','analyst')),
+    item TEXT NOT NULL CHECK (item IN ('criterion','finding')), number INTEGER NOT NULL,
+    mark TEXT NOT NULL CHECK (mark IN ('met','unmet','known','unmatched','false_alarm','real_unlisted')),
+    defect INTEGER,           -- 'known': o número do defeito
+    reason TEXT,              -- o motivo do juiz
+    PRIMARY KEY (run_id, source, item, number));
+CREATE TABLE repetition_evaluations (
+    run_id INTEGER NOT NULL REFERENCES repetition_runs(id),
+    source TEXT NOT NULL CHECK (source IN ('judge','analyst')),
+    finished_at TEXT NOT NULL, note TEXT, findings INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, source));
+CREATE TABLE repetition_decisions (
+    id INTEGER PRIMARY KEY, project_path TEXT NOT NULL, case_name TEXT NOT NULL,
+    case_fingerprint TEXT NOT NULL, engine TEXT NOT NULL, judge_fingerprint TEXT,  -- NULL: sem juiz
+    variant_id INTEGER REFERENCES variants(id),
+    decision TEXT NOT NULL CHECK (decision IN ('adopt','reject','more')),
+    suggestion TEXT NOT NULL CHECK (suggestion IN ('adopt','reject','more')),
+    reason TEXT NOT NULL, note TEXT, runs_variant INTEGER NOT NULL, runs_default INTEGER NOT NULL,
+    decided_at TEXT NOT NULL);
+");
     }
 
     #[test]
@@ -6698,7 +6748,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 20);
+        assert_eq!(user_version(db.connection()), 21);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6723,7 +6773,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 20);
+        assert_eq!(user_version(conn), 21);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

@@ -33,7 +33,7 @@ fn review_conf(variants: &str) -> String {
 fn review_files(variants: &str) -> Vec<(&'static str, String)> {
     vec![
         (case::CONF_FILE, review_conf(variants)),
-        (case::CRITERIA_FILE, "acha o defeito do prazo".into()),
+        (case::CRITERIA_FILE, "- acha o defeito do prazo".into()),
         (case::DEFECTS_FILE, "- [x] (alta) prazo\n".into()),
         (case::PLAN_FILE, "# plano\n".into()),
     ]
@@ -747,7 +747,7 @@ fn a_tech_leader_run_of_claude_keeps_the_plan_the_prompt_the_diff_and_the_consum
             ),
             (case::DESCRIPTION_FILE, "Contexto da tarefa"),
             (case::ANSWERS_FILE, "Use a lib X."),
-            (case::CRITERIA_FILE, "CRITERIO-SECRETO"),
+            (case::CRITERIA_FILE, "- CRITERIO-SECRETO"),
         ],
     );
     let out = lab.out("run-1");
@@ -827,7 +827,7 @@ fn a_review_run_never_sees_the_defects_and_a_missing_output_fails() {
                 case::CONF_FILE,
                 &conf_of("review", "claude", "NS-1", "", ""),
             ),
-            (case::CRITERIA_FILE, "acha o prazo"),
+            (case::CRITERIA_FILE, "- acha o prazo"),
             (case::DEFECTS_FILE, "- [x] (alta) DEFEITO-SECRETO\n"),
             (case::PLAN_FILE, "# PLANO-DO-CASO\n"),
         ],
@@ -876,7 +876,7 @@ fn the_output_is_read_without_following_a_link_nor_a_special_file() {
             ),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
     // Out of the temporary repository, readable by the nick: what a link would copy.
@@ -949,7 +949,7 @@ fn a_po_run_of_each_engine_keeps_the_text_of_the_po() {
                 (case::CONF_FILE, &conf_of("po", engine, "", "Pedido", "")),
                 (case::DESCRIPTION_FILE, "descrição"),
                 (case::ANSWERS_FILE, "r"),
-                (case::CRITERIA_FILE, "c"),
+                (case::CRITERIA_FILE, "- c"),
             ],
         );
         let out = lab.out("run-1");
@@ -997,7 +997,7 @@ fn a_missing_session_file_is_no_data_never_zero() {
             (case::CONF_FILE, &conf_of("po", "claude", "", "Pedido", "")),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
     let mut env = lab.fake_env("");
@@ -1026,7 +1026,7 @@ fn a_failed_diff_keeps_the_result_and_the_measure_of_the_agent() {
             ),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
     // The agent leaves the index locked (as after an interruption): `git add -N` fails.
@@ -1065,7 +1065,7 @@ fn past_the_time_limit_the_whole_group_dies_and_the_temporary_repository_goes() 
             (case::CONF_FILE, &conf_of("po", "claude", "", "Pedido", "")),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
     let mut env = lab.fake_env("");
@@ -1131,7 +1131,7 @@ fn the_prompt_is_the_same_for_the_default_and_a_variant_without_a_template() {
             ),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
     let env = lab.fake_env("");
@@ -1192,7 +1192,7 @@ fn a_run_in_the_jail_goes_through_ai_jail() {
             (case::CONF_FILE, &conf_of("po", "codex", "", "Pedido", "")),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
     let mut env = lab.fake_env("");
@@ -1340,7 +1340,7 @@ fn po_case(lab: &Lab, engine: &str) {
             (case::CONF_FILE, &conf_of("po", engine, "", "Pedido", "")),
             (case::DESCRIPTION_FILE, "d"),
             (case::ANSWERS_FILE, "r"),
-            (case::CRITERIA_FILE, "c"),
+            (case::CRITERIA_FILE, "- c"),
         ],
     );
 }
@@ -1754,18 +1754,23 @@ fn a_database_that_refuses_a_write_stops_the_round_with_1() {
 
 #[test]
 fn a_codex_round_without_an_estimate_asks_the_operator() {
-    let lab = Lab::new("false");
-    po_case(&lab, "codex");
-    let db = Db::open(&lab.root.join("nick.db")).unwrap();
-    sample_before(&db, 5.0);
-    let cancel = AtomicBool::new(false);
-    let (code, out) = round_of(&lab, &db, &["2", "s"], lab.fake_env(""), &cancel);
-    assert_eq!(code, 0, "{out}");
-    assert!(
-        out.contains("Não há estimativa de consumo deste caso (é a primeira rodada do tipo).\n"),
-        "{out}"
-    );
-    assert!(out.contains("[2/2] padrão #2 … ok"), "{out}");
+    for spent in [0., 16., 21.] {
+        let lab = Lab::new("false");
+        po_case(&lab, "codex");
+        let db = Db::open(&lab.root.join("nick.db")).unwrap();
+        past_run(&db, "failed", spent);
+        sample_before(&db, 5.0);
+        let cancel = AtomicBool::new(false);
+        let (code, out) = round_of(&lab, &db, &["2", "s"], lab.fake_env(""), &cancel);
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(
+                "Não há estimativa de consumo deste caso (é a primeira rodada do tipo).\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("[2/2] padrão #2 … ok"), "{out}");
+    }
 }
 
 #[test]
@@ -1910,4 +1915,482 @@ fn the_list_shows_each_case_and_its_last_round() {
     .unwrap();
     let (_, out) = list(&db);
     assert!(out.starts_with("po  po · Claude · 1 participante × 2 · última rodada 2026-12-23 13:00 (interrompida, 0/0) · o caso mudou depois\n"), "{out}");
+}
+
+#[test]
+fn judge_sees_one_output_and_tools_invalidate_only_the_judgment() {
+    for tools in [false, true] {
+        let lab = Lab::new("false");
+        po_case(&lab, "claude");
+        write(
+            &lab.project,
+            ".nick/repeticao/juiz.conf",
+            "ENGINE=\"codex\"\nMODEL=\"judge\"\nEFFORT=\"medium\"\n",
+        );
+        let fake = r#"#!/bin/sh
+[ "$1" = "--version" ] && { echo "codex-cli 0.179.0"; exit; }
+printf '%s\n' "$@" > "$FAKE_DIR/judge.argv"
+[ ! -e .nick/nick.conf ] && [ ! -e .git ] && [ -e schema.json ] || exit 5
+echo '{"criterios":[{"n":1,"atende":true,"motivo":"privado"}],"achados":[]}' > resposta.json
+echo '{"type":"thread.started","thread_id":"01a29dd3-0000-7000-8000-000000000001"}'
+if [ -n "$TOOL" ]; then echo '{"type":"item.started","item":{"type":"command_execution"}}'; fi
+echo '{"type":"turn.completed"}'
+"#;
+        write_executable(&lab.root.join("fakes/codex"), fake);
+        let db = Db::open(&lab.root.join("nick.db")).unwrap();
+        let mut env = lab.fake_env("");
+        if tools {
+            env.push(("TOOL".into(), "yes".into()));
+        }
+        let (code, out) = round_of(&lab, &db, &["2", "s"], env, &AtomicBool::new(false));
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            rows(&db, "SELECT result FROM repetition_runs"),
+            ["ok", "ok"]
+        );
+        assert_eq!(
+            rows(&db, "SELECT result FROM repetition_judgments"),
+            [if tools { "failed" } else { "ok" }; 2],
+            "{out}"
+        );
+        assert!(!out.contains("privado"));
+        assert_eq!(out.contains("juiz ok"), !tools);
+        let argv = fs::read_to_string(lab.root.join("fakes-out/judge.argv")).unwrap();
+        for flag in [
+            "read-only",
+            "--disable\nshell_tool",
+            "--disable\nunified_exec",
+            "--ignore-user-config",
+            "--output-schema",
+            "texto do PO",
+        ] {
+            assert!(argv.contains(flag), "{argv}");
+        }
+        assert!(
+            lab.state
+                .join("repeticao/run-1/juiz/resposta.json")
+                .exists()
+        );
+        assert_eq!(
+            fs::read_dir(repetition::tmp_root(&lab.state))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn claude_judges_only_successes_and_respects_interrupts() {
+    for mode in ["invalid-conf", "ok", "bad", "failed", "interrupt"] {
+        let lab = Lab::new("false");
+        po_case(&lab, "claude");
+        let conf = "ENGINE=\"claude\"\nMODEL=\"judge\"\nEFFORT=\"medium\"\n";
+        write(
+            &lab.project,
+            ".nick/repeticao/juiz.conf",
+            if mode == "invalid-conf" { "" } else { conf },
+        );
+        let db = Db::open(&lab.root.join("nick.db")).unwrap();
+        let fake = r#"#!/bin/sh
+case "$*" in
+ *--json-schema*)
+    if [ "$MODE" = interrupt ]; then touch "$FAKE_DIR/started"; sleep 30; fi
+    if [ "$MODE" = bad ]; then echo '{}'; exit; fi
+    echo '{"structured_output":{"criterios":[{"n":1,"atende":true,"motivo":"privado"}],"achados":[]}}'
+    exit;;
+esac
+[ "$MODE" = failed ] && exit 1
+echo '{"result":"texto do PO"}'
+"#;
+        write_executable(&lab.root.join("fakes/claude"), fake);
+        let cancel = AtomicBool::new(false);
+        let mut env = lab.fake_env("");
+        env.push(("MODE".into(), mode.into()));
+        let (code, out) = std::thread::scope(|scope| {
+            if mode == "interrupt" {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        if lab.root.join("fakes-out/started").exists() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            round_of(&lab, &db, &["2", "s"], env, &cancel)
+        });
+        assert_eq!(
+            code,
+            match mode {
+                "interrupt" => 130,
+                "invalid-conf" => 1,
+                _ => 0,
+            },
+            "{mode} {out}"
+        );
+        let expected = match mode {
+            "ok" => vec!["ok"; 2],
+            "interrupt" => vec!["stopped"],
+            "bad" => vec!["failed"; 2],
+            _ => vec![],
+        };
+        assert_eq!(
+            rows(&db, "SELECT result FROM repetition_judgments"),
+            expected,
+            "{mode} {out}"
+        );
+        assert!(!out.contains("privado"));
+    }
+}
+#[test]
+fn codex_guard_counts_judgments_before_confirmation() {
+    for engine in ["codex", "claude"] {
+        let lab = Lab::new("false");
+        po_case(&lab, engine);
+        write(
+            &lab.project,
+            ".nick/repeticao/juiz.conf",
+            "ENGINE=\"codex\"\nMODEL=\"judge\"\nEFFORT=\"medium\"\n",
+        );
+        let db = Db::open(&lab.root.join("nick.db")).unwrap();
+        let judge = repetition::judge::load(&lab.project).unwrap().unwrap();
+        let id = db.repetition_judge("/outro", &judge).unwrap();
+        past_run(&db, "ok", 1.);
+        sample_before(&db, 7.);
+        db.repetition_start_judgment(1, id, "dir", "t").unwrap();
+        db.repetition_finish_judgment(
+            1,
+            &Finished {
+                finished_at: "2026-12-01T10:05:00Z".into(),
+                result: "ok".into(),
+                quota_used: Some(7.),
+                quota_resets_at: Some(WINDOW),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let (code, out) = round_of(&lab, &db, &[], lab.fake_env(""), &AtomicBool::new(false));
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.contains("Cabe 1 execução.") && !out.contains("Confirmar"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn blind_editor_pauses_and_resumes_without_disclosing_runs() {
+    use nick::editor::{EditorOutcome, EditorRunner};
+    #[derive(Default)]
+    struct Editor {
+        forms: Vec<String>,
+    }
+    impl EditorRunner for Editor {
+        fn edit(&mut self, label: &str, text: &str) -> EditorOutcome {
+            self.forms.push(format!("{label}\n{text}"));
+            match self.forms.len() {
+                1 => EditorOutcome::Text(text.replace("[ ]", "[?]")),
+                3 => EditorOutcome::Empty,
+                _ => EditorOutcome::Text(text.replace("[?]", "[x]").replace("[ ]", "[x]")),
+            }
+        }
+    }
+    let lab = Lab::new("false");
+    po_case(&lab, "claude");
+    let db = Db::open(&lab.root.join("nick.db")).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        round_of(&lab, &db, &["2", "s"], lab.fake_env(""), &cancel).0,
+        0
+    );
+    let mut editor = Editor::default();
+    let mut term = Script::default();
+    for expected in [1, 2] {
+        assert_eq!(
+            repetition::evaluate::evaluate(
+                &db,
+                &lab.project,
+                "po",
+                &mut term,
+                &Fixed,
+                true,
+                &mut editor
+            ),
+            0
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT CAST(count(*) AS TEXT) FROM repetition_evaluations"
+            ),
+            [expected.to_string()]
+        );
+    }
+    assert_eq!(editor.forms.len(), 4);
+    assert!(term.out.contains("Avaliação pausada: 1 de 2"));
+    assert!(editor.forms[1].contains("critério 1"));
+    assert!(editor.forms[3].contains("Saída B"));
+    let full = format!("{}{}", term.out, editor.forms.join(""));
+    for forbidden in [
+        "run-",
+        "padrão",
+        "13 tokens",
+        "juiz",
+        "claude",
+        lab.state.to_str().unwrap(),
+    ] {
+        assert!(!full.contains(forbidden), "{full}");
+    }
+}
+
+#[test]
+fn results_prefer_complete_human_rounds_and_keep_judges_separate() {
+    use repetition::judge::{Mark, parse};
+    let lab = Lab::new("false");
+    po_case(&lab, "claude");
+    let db = Db::open(&lab.root.join("nick.db")).unwrap();
+    let key = lab.project.to_str().unwrap();
+    let case = case::load(&lab.project, "po").unwrap().0;
+    let variant=nick::variants::parse("trial",b"ENGINE=\"claude\"\nMODEL=\"abc\"\nEFFORT=\"medium\"\nSTAGES=\"po\"\nALTERNATE=\"false\"\n",Default::default()).unwrap();
+    let v = db.repetition_variant(key, &variant).unwrap();
+    let mark = Mark {
+        item: "criterion",
+        number: 1,
+        value: "met",
+        reason: None,
+        defect: None,
+    };
+    for template in ["a", "b", "c"] {
+        let j = parse(
+            b"ENGINE=\"claude\"\nMODEL=\"judge\"\nEFFORT=\"high\"\n",
+            template,
+        )
+        .unwrap();
+        let id = db.repetition_judge(key, &j).unwrap();
+        let r = db
+            .repetition_start_snapshot(
+                &NewRound {
+                    project_path: key,
+                    case_name: "po",
+                    case_fingerprint: &case.fingerprint,
+                    kind: "po",
+                    engine: "claude",
+                    state_sha: "a",
+                    base_sha: "a",
+                    estimate_pp: None,
+                    run_limit: None,
+                    started_at: "now",
+                },
+                Some(id),
+                &["c".into()],
+                &[],
+            )
+            .unwrap();
+        for variant_id in [None, Some(v)] {
+            let (x, _) = db
+                .repetition_start_run(&NewRun {
+                    round_id: r,
+                    variant_id,
+                    repetition: 1,
+                    output_root: "/s",
+                    started_at: "now",
+                })
+                .unwrap();
+            let f = Finished {
+                finished_at: "now".into(),
+                result: "ok".into(),
+                ..Default::default()
+            };
+            db.repetition_finish_run(x, &f).unwrap();
+            db.repetition_start_judgment(x, id, "dir", "now").unwrap();
+            db.repetition_finish_judgment(
+                x,
+                &f,
+                &[Mark {
+                    value: "unmet",
+                    ..mark.clone()
+                }],
+            )
+            .unwrap();
+            if template != "c" || variant_id.is_none() {
+                db.repetition_save_evaluation(x, std::slice::from_ref(&mark), "now", "")
+                    .unwrap();
+            }
+        }
+        db.repetition_finish_round(r, "done", "now").unwrap();
+        db.repetition_assign_labels(r, |_| 0).unwrap();
+    }
+    let mut term = Script {
+        answers: ["a", "nota", ""].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        repetition::result::show(&db, &lab.project, "po", &mut term, &Fixed, true),
+        0
+    );
+    let out = term.out;
+    assert_eq!(out.matches("Resultado ·").count(), 3, "{out}");
+    assert_eq!(
+        out.matches("Avaliação exclusivamente automática").count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(out.matches("juiz pouco calibrado").count(), 2, "{out}");
+    for expected in [
+        "Amostra pequena",
+        "sem dados",
+        "juiz pouco calibrado",
+        "critério 1",
+        "Concordância juiz × analista: indisponível",
+        "trial",
+        "testar mais",
+    ] {
+        assert!(out.contains(expected), "{out}");
+    }
+    assert_eq!(
+        rows(&db, "SELECT decision||' '||note FROM repetition_decisions"),
+        ["adopt nota"]
+    );
+}
+
+#[test]
+fn automatic_results_require_complete_judgments_and_preserve_blind_evaluation() {
+    let lab = Lab::new("false");
+    po_case(&lab, "claude");
+    let key = lab.project.to_str().unwrap();
+    let db = Db::open(&lab.root.join("nick.db")).unwrap();
+    let judge = repetition::judge::parse(
+        b"ENGINE=\"claude\"\nMODEL=\"judge\"\nEFFORT=\"medium\"\n",
+        "fixed",
+    )
+    .unwrap();
+    let id = db.repetition_judge(key, &judge).unwrap();
+    let v=nick::variants::parse("trial",b"ENGINE=\"claude\"\nMODEL=\"abc\"\nEFFORT=\"medium\"\nSTAGES=\"po\"\nALTERNATE=\"false\"\n",Default::default()).unwrap();
+    let variant = db.repetition_variant(key, &v).unwrap();
+    let show = || {
+        let mut term = Script::default();
+        assert_eq!(
+            repetition::result::show(&db, &lab.project, "po", &mut term, &Fixed, false),
+            0
+        );
+        term.out
+    };
+    for n in 0..7 {
+        let r = db
+            .repetition_start_snapshot(
+                &NewRound {
+                    project_path: key,
+                    case_name: "po",
+                    case_fingerprint: "same",
+                    kind: "po",
+                    engine: "claude",
+                    state_sha: "a",
+                    base_sha: "a",
+                    estimate_pp: None,
+                    run_limit: None,
+                    started_at: "now",
+                },
+                Some(id),
+                &["c".into()],
+                &[],
+            )
+            .unwrap();
+        for variant_id in [None, Some(variant)] {
+            let (x, _) = db
+                .repetition_start_run(&NewRun {
+                    round_id: r,
+                    variant_id,
+                    repetition: 1,
+                    output_root: "/s",
+                    started_at: "now",
+                })
+                .unwrap();
+            let mut f = Finished {
+                finished_at: "now".into(),
+                result: "ok".into(),
+                tokens: Some(if variant_id.is_some() {
+                    50_000
+                } else {
+                    100_000
+                }),
+                ..Default::default()
+            };
+            db.repetition_finish_run(x, &f).unwrap();
+            db.repetition_start_judgment(x, id, "dir", "now").unwrap();
+            if n == 0 && variant_id.is_some() {
+                f.result = "failed".into();
+            }
+            let m = repetition::judge::Mark {
+                item: "criterion",
+                number: 1,
+                value: if variant_id.is_some() { "unmet" } else { "met" },
+                reason: None,
+                defect: None,
+            };
+            db.repetition_finish_judgment(x, &f, &[m]).unwrap();
+        }
+        if n == 1 {
+            assert!(!show().contains("trial"));
+        }
+        db.repetition_finish_round(r, "done", "now").unwrap();
+        if n == 0 {
+            assert!(!show().contains("trial"));
+        }
+    }
+    let out = show();
+    for expected in [
+        "Avaliação exclusivamente automática",
+        "Concordância juiz × analista: indisponível",
+        "trial · 6 saídas · 50,0 mil tokens",
+        "PO · Claude",
+        "Sugestão: rejeitar",
+        "Menos critérios atendidos",
+    ] {
+        assert!(out.contains(expected), "{out}");
+    }
+    let mut term = Script {
+        answers: ["t", "observação"].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        repetition::result::show(&db, &lab.project, "po", &mut term, &Fixed, true),
+        0
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT decision||' '||suggestion||' '||runs_variant||' '||runs_default||' '||note FROM repetition_decisions"
+        ),
+        ["more reject 6 6 observação"]
+    );
+    assert!(
+        rows(&db, "SELECT reason FROM repetition_decisions")[0]
+            .starts_with("Avaliação exclusivamente automática")
+    );
+    assert_eq!(db.repetition_progress(key, "po").unwrap(), (0, 14));
+    assert_eq!(db.repetition_pending(key, "po").unwrap().len(), 7);
+    assert!(
+        db.repetition_results(key, "po")
+            .unwrap()
+            .iter()
+            .all(|r| r.runs.iter().all(|x| x.analyst.is_empty()))
+    );
+    let mark = repetition::judge::Mark {
+        item: "criterion",
+        number: 1,
+        value: "met",
+        reason: None,
+        defect: None,
+    };
+    for x in 3..=14 {
+        db.repetition_save_evaluation(x, std::slice::from_ref(&mark), "now", "")
+            .unwrap();
+    }
+    let human = show();
+    assert!(!human.contains("exclusivamente automática"), "{human}");
+    assert!(human.contains("Sugestão: adotar"), "{human}");
+    assert!(human.contains("aguarda"), "{human}");
 }

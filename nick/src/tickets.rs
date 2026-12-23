@@ -18,6 +18,7 @@ use crate::db::{
 use crate::docs::{self, Renamed};
 use crate::epics;
 use crate::projects::db_error_message;
+use crate::stages::StageType;
 
 /// How many provisional IDs are tried before giving up (plan D2).
 pub const MAX_ID_ATTEMPTS: usize = 5;
@@ -139,6 +140,28 @@ fn create_in_with(
 /// The fixed title of a ticket of migration of the instructions (NS-92).
 pub const INSTRUCTION_TICKET_TITLE: &str =
     "Migrar as instruções do projeto para o padrão AGENTS.md (ver docs/regras/instrucoes.md)";
+
+/// The brief of the migration (NS-92): the description the form of the Tech Leader of a ticket of
+/// migration starts with, editable, so the agent knows what the ticket is and its rules (the
+/// plan carries them on to the Dev and the Review). It names the ID of the ticket generically,
+/// as the ID of the form can still be changed.
+pub const MIGRATION_BRIEF: &str = include_str!("instructions/migracao_tech_leader.md");
+
+/// Fills the form of `kind` of a ticket of migration (NS-92): in the Tech Leader forms
+/// (`TechLeader`, `TechLeaderJira`), the title with `title` and the description with
+/// `MIGRATION_BRIEF`; any other stage, and every other field, as it is.
+pub fn fill_migration_form(kind: StageType, values: &mut [String], title: &str) {
+    if !matches!(kind, StageType::TechLeader | StageType::TechLeaderJira) {
+        return;
+    }
+    for (field, value) in kind.fields().iter().zip(values.iter_mut()) {
+        match field.flag {
+            "--title" => *value = title.to_string(),
+            "--description" => *value = MIGRATION_BRIEF.to_string(),
+            _ => {}
+        }
+    }
+}
 
 /// Creates the ticket of migration of the instructions of the project (NS-92, the button "Criar
 /// ticket de migração"): a common ticket right under the project, with a provisional ID and
@@ -885,6 +908,40 @@ mod tests {
     }
 
     /// NS-92: a common ticket of the project, provisional, with the fixed title, marked.
+    /// NS-92: the brief of the migration fills the title and the description of the Tech Leader
+    /// forms only; the ID stays as given; the other stages are not touched.
+    #[test]
+    fn the_brief_fills_only_the_forms_of_the_tech_leader() {
+        let mut values = StageType::TechLeader.initial_values("abcd1234", None);
+        fill_migration_form(StageType::TechLeader, &mut values, "Título");
+        assert_eq!(values, ["abcd1234", "Título", MIGRATION_BRIEF]);
+        let mut values = vec!["https://j/1".to_string(), String::new()];
+        fill_migration_form(StageType::TechLeaderJira, &mut values, "Título");
+        assert_eq!(values, ["https://j/1", MIGRATION_BRIEF]);
+        for kind in [StageType::Po, StageType::Development, StageType::Review] {
+            let mut values = kind.initial_values("abcd1234", None);
+            let before = values.clone();
+            fill_migration_form(kind, &mut values, "Título");
+            assert_eq!(values, before, "{kind:?}");
+        }
+        for needle in [
+            "docs/regras/instrucoes.md",
+            "Como migrar",
+            ".nick/docs/<ID do ticket>/regras-revisao.md",
+            "espera o operador aprovar **antes**",
+            "`@AGENTS.md`",
+            "<!-- fim das instruções: <ID do ticket> -->",
+            "16 KiB",
+            "8 KiB",
+            "4 KiB",
+            "6 linhas",
+            "nos dois motores",
+            "nenhuma regra se",
+        ] {
+            assert!(MIGRATION_BRIEF.contains(needle), "{needle}");
+        }
+    }
+
     #[test]
     fn a_ticket_of_migration_is_common_provisional_and_marked() {
         let f = fixture();

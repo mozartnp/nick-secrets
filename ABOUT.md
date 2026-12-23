@@ -10363,5 +10363,10 @@ como `docs/regras/instrucoes.md`; a documentação de usuário é `docs/instruco
   conferência aprovada; um ticket de migração aberto por projeto, conferido dentro da transação
   da criação (`BEGIN IMMEDIATE`), então dois nicks não criam dois; Rejeitado não registra; sair de Concluído anula; ticket comum mantém a
   mensagem de antes. O NS-92 não cria alerta nem cor (escopo do NS-94).
+- **Briefing do Tech Leader (pedido do analista, 2026-12-23):** o ticket de migração não tem
+  descrição, então o formulário do Tech Leader (`TechLeader` e `TechLeaderJira`) dele abre com o
+  título e com `tickets::MIGRATION_BRIEF` (modelo `nick/src/instructions/migracao_tech_leader.md`),
+  editável; o ID é citado de forma genérica porque o do formulário ainda pode mudar. As outras
+  etapas e os tickets comuns não mudam; Dev e Review recebem as regras pelo plano.
 - **Abertura após criar a configuração (D1):** o diálogo abre depois de um `create_config` com
   sucesso (não quando a configuração já existia); `Esc` não grava nada.

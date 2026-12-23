@@ -4506,7 +4506,15 @@ impl App {
                     &holder.key,
                     holder.provisional,
                 );
-                let values = kind.initial_values(&holder.key, link.as_deref());
+                let mut values = kind.initial_values(&holder.key, link.as_deref());
+                // NS-92: the ticket of migration comes with its brief for the Tech Leader.
+                if let Owner::Ticket(id) = holder.owner {
+                    match self.db.is_instruction_ticket(id) {
+                        Ok(true) => tickets::fill_migration_form(kind, &mut values, &holder.title),
+                        Ok(false) => {}
+                        Err(err) => self.status = Some(projects::db_error_message(&err)),
+                    }
+                }
                 let (definitions, warnings) = crate::variants::load_all(&project);
                 let fresh: Vec<_> = warnings
                     .into_iter()
@@ -16877,6 +16885,63 @@ pub(crate) mod tests {
     }
 
     /// `Sessão nova` opens the form exactly as the Enter on the type opened it before the NS-62:
+    /// NS-92: the form of the Tech Leader of the ticket of migration comes with its title and
+    /// the brief of the migration (editable); a common ticket and the other stages stay as
+    /// before.
+    #[test]
+    fn the_form_of_the_tech_leader_of_a_migration_comes_filled() {
+        for kind in [
+            StageType::TechLeader,
+            StageType::TechLeaderJira,
+            StageType::Development,
+        ] {
+            for marked in [true, false] {
+                let (mut f, _p) = with_agents();
+                let ticket = f.ticket_of("NS-1");
+                if marked {
+                    f.app
+                        .db
+                        .connection()
+                        .execute(
+                            "INSERT INTO instruction_cleanups (ticket_id, project_id, created_at, \
+                             before) VALUES (?1, ?2, '2026-12-23T00:00:00Z', '{}')",
+                            [ticket.id, ticket.project_id],
+                        )
+                        .unwrap();
+                }
+                let mut launcher = FakeLauncher::new(false);
+                launcher.check = Ok(Precheck {
+                    jail: false,
+                    jira: true,
+                    sentry: false,
+                    jira_url: Some("https://x.atlassian.net".into()),
+                    warning: None,
+                });
+                f.g(&mut launcher);
+                f.open_session_choice(kind);
+                assert_eq!(f.key(KeyCode::Enter), Action::None);
+                let Some(Dialog::StageForm { values, .. }) = &f.app.dialog else {
+                    panic!("{kind:?}: {:?}", f.app.dialog)
+                };
+                let link = tickets::jira_link(Some("https://x.atlassian.net"), "NS-1", false);
+                let mut expected = kind.initial_values("NS-1", link.as_deref());
+                if marked {
+                    match kind {
+                        StageType::TechLeader => {
+                            expected[1] = ticket.title.clone();
+                            expected[2] = tickets::MIGRATION_BRIEF.to_string();
+                        }
+                        StageType::TechLeaderJira => {
+                            expected[1] = tickets::MIGRATION_BRIEF.to_string();
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(values, &expected, "{kind:?} marked={marked}");
+            }
+        }
+    }
+
     /// the same values (the link of the check of this `g`), the same `plan_missing`.
     #[test]
     fn a_new_session_opens_the_form_of_before() {

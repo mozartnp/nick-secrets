@@ -39,7 +39,11 @@ Os botões aparecem só quando fazem sentido. `Esc` fecha o diálogo sem gravar 
   git falhar, a conferência também falha.
 - **Criar ticket de migração** cria, com confirmação, um ticket comum do projeto, com o título
   "Migrar as instruções do projeto para o padrão AGENTS.md". Ele segue o fluxo Tech Leader →
-  Dev → Review como qualquer ticket. Cada projeto tem no máximo um ticket de migração aberto,
+  Dev → Review como qualquer ticket. Ao abrir o Tech Leader dele (`g`), o formulário já vem com
+  o título e com uma descrição pronta: o que é a migração, o guia a seguir, a lista
+  `regras-revisao.md`, a sua aprovação antes de apagar o texto antigo, a sentinela e os limites.
+  Você pode editar o texto antes de enviar. O Dev e o Review recebem essas regras pelo plano.
+  Cada projeto tem no máximo um ticket de migração aberto,
   mesmo com dois nicks abertos ao mesmo tempo. Com um aberto, o diálogo mostra o ID dele em vez
   do botão.
 

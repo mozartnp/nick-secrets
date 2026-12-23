@@ -5038,7 +5038,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 21);
+    assert_eq!(version, 22);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 
@@ -5294,7 +5294,9 @@ fn only_the_three_writers_of_the_db_write_a_ticket_and_they_reopen_the_epic() {
     assert_eq!(
         ticket_writes(&db),
         [
-            ("INSERT INTO tickets", "insert_ticket_reopening".to_string()),
+            // NS-92: the one insert of `insert_ticket_reopening` and of
+            // `insert_instruction_ticket` (the ticket and its mark in one transaction).
+            ("INSERT INTO tickets", "insert_ticket_in".to_string()),
             ("UPDATE tickets SET epic_id", "set_ticket_epic".to_string()),
             (
                 "UPDATE tickets SET stage",
@@ -5303,14 +5305,32 @@ fn only_the_three_writers_of_the_db_write_a_ticket_and_they_reopen_the_epic() {
         ],
         "once each, in the three writers"
     );
-    for writer in [
-        "insert_ticket_reopening",
-        "set_ticket_epic",
-        "change_ticket_stage",
-    ] {
+    for writer in ["set_ticket_epic", "change_ticket_stage"] {
         let body = body_of(&db, writer);
         assert!(body.contains("unchecked_transaction()"), "{writer}");
         assert!(body.contains("reopen_if_pending(&tx,"), "{writer}");
+        assert!(body.contains("tx.commit()"), "{writer}");
+    }
+    // NS-92: the insert reopens the epic inside the transaction it gets, and both of its callers
+    // open the transaction, insert through it and commit it.
+    let insert = &db[db
+        .find("\nfn insert_ticket_in(")
+        .expect("fn insert_ticket_in")..];
+    let insert = &insert[..insert[1..].find("\n}\n").unwrap()];
+    assert!(insert.contains("tx: &rusqlite::Transaction"), "{insert}");
+    assert!(insert.contains("reopen_if_pending(tx,"), "{insert}");
+    // Review of the NS-92, 4: the insert of the ticket of migration takes the write lock first
+    // (`BEGIN IMMEDIATE`), to read the open one in the same transaction.
+    for (writer, begin) in [
+        ("insert_ticket_reopening", "unchecked_transaction()"),
+        (
+            "insert_instruction_ticket",
+            "TransactionBehavior::Immediate",
+        ),
+    ] {
+        let body = body_of(&db, writer);
+        assert!(body.contains(begin), "{writer}");
+        assert!(body.contains("insert_ticket_in(&tx,"), "{writer}");
         assert!(body.contains("tx.commit()"), "{writer}");
     }
     // Positive control: a write in another function or source is found, with its function, and

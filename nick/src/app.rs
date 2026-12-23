@@ -80,6 +80,44 @@ pub enum Button {
     Cancel,
 }
 
+/// The buttons of the dialog "Instruções do projeto" (NS-92), in the order they show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionsButton {
+    /// Some file of the skeleton, or the line of the `.gitignore`, is missing.
+    CreateMissing,
+    /// The check fails and the project has no ticket of migration open.
+    CreateTicket,
+    Close,
+}
+
+/// What the dialog "Instruções do projeto" shows (NS-92), read when it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionsView {
+    pub project: Project,
+    pub report: crate::instructions::Report,
+    /// The key of the ticket of migration open in the project.
+    pub open_ticket: Option<String>,
+    pub last: Option<crate::db::InstructionCleanup>,
+    pub focus: InstructionsButton,
+}
+
+impl InstructionsView {
+    /// Only the buttons that make sense in the state (D1, D2): "Criar o que falta" when something
+    /// is missing, "Criar ticket de migração" when the check fails and no ticket of migration is
+    /// open (with one, the dialog shows its ID), and Fechar.
+    pub fn buttons(&self) -> Vec<InstructionsButton> {
+        let mut buttons = Vec::new();
+        if !crate::instructions::missing(&self.report).is_empty() {
+            buttons.push(InstructionsButton::CreateMissing);
+        }
+        if self.open_ticket.is_none() && !crate::instructions::check(&self.report).is_empty() {
+            buttons.push(InstructionsButton::CreateTicket);
+        }
+        buttons.push(InstructionsButton::Close);
+        buttons
+    }
+}
+
 /// What the dialog "Novo ticket" creates (NS-40): a ticket, in an epic or not (`a` on the node of
 /// the project or of the epic), or an epic (`n` on the node of the project). The same two fields
 /// and the same typing for both.
@@ -196,6 +234,18 @@ pub enum Dialog {
     },
     /// NS-107, D10: red confirmation before granting access to another project and its secrets.
     ConfirmProjectRead { project: Project, other: Project },
+    /// NS-92, D1: the state of the instructions of a project and its buttons (`i` on the project,
+    /// and right after its config is created).
+    ProjectInstructions(Box<InstructionsView>),
+    /// NS-92, D1: the `(s/N)` of "Criar o que falta", with exactly what will be created
+    /// (`labels`, one per item).
+    ConfirmAdoptInstructions {
+        project: Project,
+        items: Vec<crate::instructions::Item>,
+        labels: Vec<String>,
+    },
+    /// NS-92, D2: the `(s/N)` of "Criar ticket de migração".
+    ConfirmMigrationTicket { project: Project },
     /// Consumption of the selected node, scrolled by wrapped lines.
     Usage { scroll: usize },
     /// The text field of a new project's path.
@@ -452,6 +502,9 @@ impl Dialog {
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
             | Dialog::ConfirmProjectRead { .. }
+            | Dialog::ProjectInstructions(_)
+            | Dialog::ConfirmAdoptInstructions { .. }
+            | Dialog::ConfirmMigrationTicket { .. }
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
@@ -523,6 +576,9 @@ impl Dialog {
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
             | Dialog::ConfirmProjectRead { .. }
+            | Dialog::ProjectInstructions(_)
+            | Dialog::ConfirmAdoptInstructions { .. }
+            | Dialog::ConfirmMigrationTicket { .. }
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
@@ -575,6 +631,9 @@ impl Dialog {
             | Dialog::AgentError { .. }
             | Dialog::ConfirmEndAgent { .. }
             | Dialog::ConfirmProjectRead { .. }
+            | Dialog::ProjectInstructions(_)
+            | Dialog::ConfirmAdoptInstructions { .. }
+            | Dialog::ConfirmMigrationTicket { .. }
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
@@ -595,7 +654,10 @@ impl Dialog {
     pub fn touches_jail(&self) -> bool {
         match self {
             Dialog::ConfirmProjectRead { .. } | Dialog::ConfirmJailToggle { .. } => true,
-            Dialog::AddPath { .. }
+            Dialog::ProjectInstructions(_)
+            | Dialog::ConfirmAdoptInstructions { .. }
+            | Dialog::ConfirmMigrationTicket { .. }
+            | Dialog::AddPath { .. }
             | Dialog::NeedsConfig { .. }
             | Dialog::Config(_)
             | Dialog::ConfirmRemove { .. }
@@ -1669,6 +1731,27 @@ impl App {
                 choices,
                 index,
             }) => self.key_project_reads(key, project, choices, index),
+            Some(Dialog::ProjectInstructions(view)) => self.key_project_instructions(key, *view),
+            Some(Dialog::ConfirmAdoptInstructions { project, items, .. }) => {
+                if is_yes(key) {
+                    self.status = Some(match docs::adopt_instructions(&project.path, &items) {
+                        Ok(message) | Err(message) => message,
+                    });
+                } else {
+                    self.status = None;
+                }
+                self.show_instructions(project);
+                Action::None
+            }
+            Some(Dialog::ConfirmMigrationTicket { project }) => {
+                if is_yes(key) {
+                    self.create_migration_ticket(&project);
+                } else {
+                    self.status = None;
+                    self.show_instructions(project);
+                }
+                Action::None
+            }
             Some(Dialog::ConfirmProjectRead { project, other }) => {
                 if matches!(key.code, KeyCode::Char('s' | 'S')) {
                     self.status = Some(match self.db.insert_project_read(project.id, other.id) {
@@ -1934,7 +2017,22 @@ impl App {
                     return Action::None;
                 }
                 match tickets::change_stage(&self.db, &ticket, to, reason.as_deref()) {
-                    Ok(message) => self.stage_changed(&ticket, to, message),
+                    Ok(message) => {
+                        // NS-92, D3: a ticket of migration of the instructions, checked on its
+                        // Done; a common one keeps the message of today.
+                        let message = match self.project_row(ticket.project_id).and_then(|row| {
+                            tickets::instructions_after_stage(
+                                &self.db,
+                                &row.project.path,
+                                &ticket,
+                                to,
+                            )
+                        }) {
+                            Some(extra) => format!("{message} {extra}"),
+                            None => message,
+                        };
+                        self.stage_changed(&ticket, to, message)
+                    }
                     Err(message) => {
                         self.status = Some(message);
                         Action::None
@@ -2651,6 +2749,12 @@ impl App {
                     self.show_reads(project, None);
                 }
             }
+            Command::ProjectInstructions => {
+                if let Some(project) = self.selected_project().cloned() {
+                    self.status = None;
+                    self.show_instructions(project);
+                }
+            }
             Command::MoveTicket => {
                 if let Some(ticket) = self.selected_ticket() {
                     self.ask_move(ticket);
@@ -3053,6 +3157,91 @@ impl App {
         };
         self.status = Some(format!("O agente {} {what} do nick. {kept}", now.name));
         self.select(now.owner.into());
+    }
+
+    /// NS-92, D1: opens the dialog "Instruções do projeto" of `project`, its state read now (the
+    /// disk and the database), the focus on its first button. The bar keeps what it says.
+    fn show_instructions(&mut self, project: Project) {
+        let read = self
+            .db
+            .open_instruction_ticket(project.id)
+            .and_then(|open| Ok((open, self.db.last_instruction_cleanup(project.id)?)));
+        let (open, last) = match read {
+            Ok(read) => read,
+            Err(err) => {
+                self.status = Some(projects::db_error_message(&err));
+                return;
+            }
+        };
+        let mut view = InstructionsView {
+            report: crate::instructions::inspect(&project.path),
+            project,
+            open_ticket: open.map(|ticket| ticket.key),
+            last,
+            focus: InstructionsButton::Close,
+        };
+        view.focus = view.buttons()[0];
+        self.dialog = Some(Dialog::ProjectInstructions(Box::new(view)));
+    }
+
+    /// NS-92: the keys of the dialog "Instruções do projeto": ←/→/Tab choose a button, Enter
+    /// presses it (each action asks first), Esc closes writing nothing.
+    fn key_project_instructions(&mut self, key: KeyEvent, mut view: InstructionsView) -> Action {
+        let buttons = view.buttons();
+        let at = buttons.iter().position(|b| *b == view.focus).unwrap_or(0);
+        match key.code {
+            KeyCode::Esc => {
+                self.status = None;
+                return Action::None;
+            }
+            KeyCode::Right | KeyCode::Tab => view.focus = buttons[(at + 1) % buttons.len()],
+            KeyCode::Left | KeyCode::BackTab => {
+                view.focus = buttons[(at + buttons.len() - 1) % buttons.len()];
+            }
+            KeyCode::Enter => match view.focus {
+                InstructionsButton::Close => {
+                    self.status = None;
+                    return Action::None;
+                }
+                InstructionsButton::CreateMissing => {
+                    let items = crate::instructions::missing(&view.report);
+                    let labels = items.iter().map(|item| item.label(&view.report)).collect();
+                    self.dialog = Some(Dialog::ConfirmAdoptInstructions {
+                        project: view.project,
+                        items,
+                        labels,
+                    });
+                    return Action::None;
+                }
+                InstructionsButton::CreateTicket => {
+                    self.dialog = Some(Dialog::ConfirmMigrationTicket {
+                        project: view.project,
+                    });
+                    return Action::None;
+                }
+            },
+            _ => {}
+        }
+        self.dialog = Some(Dialog::ProjectInstructions(Box::new(view)));
+        Action::None
+    }
+
+    /// NS-92, D2: the `s` of "Criar ticket de migração": refused when the project has one open
+    /// now (another nick may have created it after the dialog opened); otherwise the ticket,
+    /// marked with the "before" measured now, selected on the tree as a new ticket is.
+    /// The refusal when the project already has an open one is read inside the transaction of
+    /// the insert (`Db::insert_instruction_ticket`), so two nicks never create two.
+    fn create_migration_ticket(&mut self, project: &Project) {
+        let before = crate::instructions::fingerprint(&crate::instructions::inspect(&project.path));
+        match tickets::create_instruction_ticket(&self.db, project.id, &before.to_json()) {
+            Ok(ticket) => {
+                self.status = Some(tickets::created_message(&ticket));
+                self.tree.open(NodeId::Module(self.module()));
+                self.tree.open(NodeId::Project(project.id));
+                self.selected = NodeId::Ticket(ticket.id);
+            }
+            Err(message) => self.status = Some(message),
+        }
     }
 
     /// NS-107, D10: reload the choices, preserving the selection after confirmation.
@@ -5808,25 +5997,39 @@ impl App {
         if let Some(warning) = created.legacy {
             message = format!("{message} {warning}");
         }
-        self.config_found(form.project_id, &form.dir, message);
+        // NS-92, D1: the standard of the instructions is offered to the new project.
+        if let Some(project) = self.config_found(form.project_id, &form.dir, message) {
+            self.show_instructions(project);
+        }
     }
 
     /// After the create form found the config of `dir` in place (created by it, or already there,
     /// D3): `message` on the bar, after the one of the registration when the project was not
     /// registered (`project_id` None), or with the tree read again when it was.
-    fn config_found(&mut self, project_id: Option<i64>, dir: &Path, message: String) {
+    /// The project, when it is registered (NS-92: for the dialog of the instructions).
+    fn config_found(
+        &mut self,
+        project_id: Option<i64>,
+        dir: &Path,
+        message: String,
+    ) -> Option<Project> {
         match project_id {
-            Some(_) => {
+            Some(id) => {
                 self.status = Some(message);
                 self.refresh_tree();
+                self.project_row(id).map(|row| row.project.clone())
             }
             None => match projects::register(&self.db, self.module(), dir) {
                 Ok(project) => {
                     self.registered(&project);
                     let registered = self.status.take().unwrap_or_default();
                     self.status = Some(format!("{registered} {message}"));
+                    Some(project)
                 }
-                Err(error) => self.status = Some(format!("{message} {error}")),
+                Err(error) => {
+                    self.status = Some(format!("{message} {error}"));
+                    None
+                }
             },
         }
     }
@@ -6567,7 +6770,8 @@ pub(crate) mod tests {
         f.key(KeyCode::Backspace);
         f.key(KeyCode::Backspace);
         f.save_form();
-        assert_eq!(f.app.dialog, None);
+        // NS-92, D1: created, the dialog of the instructions opens.
+        assert!(matches!(f.app.dialog, Some(Dialog::ProjectInstructions(_))));
         assert_eq!(f.stored(), [bare]);
     }
 
@@ -6581,7 +6785,8 @@ pub(crate) mod tests {
         f.focus_field("JAIL_ENABLED");
         f.key(KeyCode::Char(' '));
         assert_eq!(f.save_form(), Action::None);
-        assert_eq!(f.app.dialog, None);
+        // NS-92, D1: created, the dialog of the instructions opens.
+        assert!(matches!(f.app.dialog, Some(Dialog::ProjectInstructions(_))));
         let file = bare.join(".nick/nick.conf");
         assert_eq!(
             f.status(),
@@ -6770,7 +6975,11 @@ pub(crate) mod tests {
         f.focus_field("JIRA_URL");
         f.type_text("https://j/browse/");
         f.save_form();
-        assert_eq!(f.app.dialog, None);
+        // NS-92, D1: created, the dialog of the instructions opens, for the project registered.
+        assert!(matches!(
+            &f.app.dialog,
+            Some(Dialog::ProjectInstructions(view)) if view.project.path == p
+        ));
         assert_eq!(
             f.status(),
             Some(
@@ -11469,9 +11678,9 @@ pub(crate) mod tests {
             assert_eq!(f.ch(c), Action::None, "{c}");
             assert_eq!(f.app.dialog, None, "{c}");
         }
-        // On a project: no `c`, no ticket key.
+        // On a project: no `c`, no ticket key (NS-92: `i` is the instructions of the project).
         f.select(NodeId::Project(f.pid("a")));
-        for c in ['c', 'e', 'o', 'g', 'm', 'i', 'x'] {
+        for c in ['c', 'e', 'o', 'g', 'm', 'x'] {
             assert_eq!(f.ch(c), Action::None, "{c}");
             assert_eq!(f.app.dialog, None, "{c}");
             assert_eq!(f.app.screen, Screen::Tree);
@@ -14105,6 +14314,22 @@ pub(crate) mod tests {
                 project: project.clone(),
                 other: project.clone(),
             },
+            // NS-92: the instructions of the project and their two confirmations.
+            Dialog::ProjectInstructions(Box::new(InstructionsView {
+                project: project.clone(),
+                report: crate::instructions::inspect(&path),
+                open_ticket: None,
+                last: None,
+                focus: InstructionsButton::CreateMissing,
+            })),
+            Dialog::ConfirmAdoptInstructions {
+                project: project.clone(),
+                items: vec![crate::instructions::Item::History],
+                labels: vec!["criar .nick/HISTORY.md".into()],
+            },
+            Dialog::ConfirmMigrationTicket {
+                project: project.clone(),
+            },
             Dialog::ConfirmRemove {
                 project,
                 tickets: 2,
@@ -14313,12 +14538,13 @@ pub(crate) mod tests {
                 "EditId"
             ]
         );
-        // Each of the 37 variants appears once, including Usage since NS-90.
+        // Each of the 40 variants appears once, including Usage since NS-90 and the three of the
+        // instructions since NS-92.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 37);
-        assert_eq!(dialogs.len(), 37);
+        assert_eq!(names.len(), 40);
+        assert_eq!(dialogs.len(), 40);
     }
 
     /// NS-46; NS-68: deleting an agent (its two confirmations) has no way back either.
@@ -14338,12 +14564,13 @@ pub(crate) mod tests {
                 "ConfirmDeleteAgentAgain"
             ]
         );
-        // Each of the 37 variants appears once, including Usage since NS-90.
+        // Each of the 40 variants appears once, including Usage since NS-90 and the three of the
+        // instructions since NS-92.
         let mut names: Vec<String> = dialogs.iter().map(variant).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 37);
-        assert_eq!(dialogs.len(), 37);
+        assert_eq!(names.len(), 40);
+        assert_eq!(dialogs.len(), 40);
     }
 
     /// NS-57, D4: the border of the dialog that releases or jails an agent is red too, by a rule
@@ -15981,6 +16208,381 @@ pub(crate) mod tests {
         assert_eq!(f.reasons_of("NS-1").len(), 4);
     }
 
+    // ---- NS-92: the dialog "Instruções do projeto" ----
+
+    fn instructions_view(f: &Fixture) -> InstructionsView {
+        match &f.app.dialog {
+            Some(Dialog::ProjectInstructions(view)) => (**view).clone(),
+            other => panic!("not in the dialog of the instructions: {other:?}"),
+        }
+    }
+
+    /// From the node of the project: `i`.
+    fn open_instructions(f: &mut Fixture) -> InstructionsView {
+        f.on_project();
+        assert_eq!(f.ch('i'), Action::None);
+        instructions_view(f)
+    }
+
+    /// Moves the focus of the dialog to `button` and presses Enter.
+    fn press_instructions(f: &mut Fixture, button: InstructionsButton) {
+        let buttons = instructions_view(f).buttons();
+        assert!(buttons.contains(&button), "{button:?} not in {buttons:?}");
+        while instructions_view(f).focus != button {
+            f.key(KeyCode::Tab);
+        }
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+    }
+
+    #[test]
+    fn i_on_the_project_opens_the_instructions_and_esc_writes_nothing() {
+        let (mut f, p) = with_tickets("proj");
+        let before = crate::projects::snapshot::snapshot(&p);
+        let view = open_instructions(&mut f);
+        assert_eq!(view.project.path, p);
+        assert_eq!(view.report, crate::instructions::inspect(&p));
+        assert_eq!((view.open_ticket.clone(), view.last.clone()), (None, None));
+        assert_eq!(
+            view.buttons(),
+            [
+                InstructionsButton::CreateMissing,
+                InstructionsButton::CreateTicket,
+                InstructionsButton::Close
+            ]
+        );
+        assert_eq!(view.focus, InstructionsButton::CreateMissing);
+        // Tab and the arrows go round the buttons; Esc closes, writing nothing.
+        f.key(KeyCode::Tab);
+        assert_eq!(
+            instructions_view(&f).focus,
+            InstructionsButton::CreateTicket
+        );
+        f.key(KeyCode::Right);
+        assert_eq!(instructions_view(&f).focus, InstructionsButton::Close);
+        f.key(KeyCode::Right);
+        assert_eq!(
+            instructions_view(&f).focus,
+            InstructionsButton::CreateMissing
+        );
+        f.key(KeyCode::Left);
+        assert_eq!(instructions_view(&f).focus, InstructionsButton::Close);
+        f.key(KeyCode::BackTab);
+        assert_eq!(
+            instructions_view(&f).focus,
+            InstructionsButton::CreateTicket
+        );
+        f.key(KeyCode::Esc);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(crate::projects::snapshot::snapshot(&p), before);
+        // Fechar closes too, writing nothing; `i` is only of the project node.
+        open_instructions(&mut f);
+        press_instructions(&mut f, InstructionsButton::Close);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(crate::projects::snapshot::snapshot(&p), before);
+        f.new_ticket("Um", "NS-1");
+        f.select(f.tnode("NS-1"));
+        f.ch('i');
+        assert!(
+            !matches!(f.app.dialog, Some(Dialog::ProjectInstructions(_))),
+            "{:?}",
+            f.app.dialog
+        );
+    }
+
+    #[test]
+    fn create_missing_asks_first_and_creates_only_what_is_missing() {
+        let (mut f, p) = with_tickets("proj");
+        fs::write(p.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        open_instructions(&mut f);
+        press_instructions(&mut f, InstructionsButton::CreateMissing);
+        let report = crate::instructions::inspect(&p);
+        let items = crate::instructions::missing(&report);
+        assert_eq!(
+            f.app.dialog,
+            Some(Dialog::ConfirmAdoptInstructions {
+                project: instructions_view_project(&f),
+                labels: items.iter().map(|item| item.label(&report)).collect(),
+                items: items.clone(),
+            })
+        );
+        // Any key but s goes back to the dialog, writing nothing.
+        let before = crate::projects::snapshot::snapshot(&p);
+        f.ch('n');
+        instructions_view(&f);
+        assert_eq!(crate::projects::snapshot::snapshot(&p), before);
+        press_instructions(&mut f, InstructionsButton::CreateMissing);
+        assert_eq!(f.ch('s'), Action::None);
+        assert_eq!(
+            f.status(),
+            Some(
+                "Instruções do projeto: AGENTS.md criado; .nick/HISTORY.md criado; \
+                 docs/regras/instrucoes.md criado; .nick/.gitignore criado com a linha \
+                 !HISTORY.md."
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("CLAUDE.md")).unwrap(),
+            "@AGENTS.md\n"
+        );
+        // The dialog again, read now: in day, only Fechar.
+        let view = instructions_view(&f);
+        assert_eq!(view.report, crate::instructions::inspect(&p));
+        assert_eq!(view.buttons(), [InstructionsButton::Close]);
+    }
+
+    /// The project of the dialog of the confirmation (or of the instructions).
+    fn instructions_view_project(f: &Fixture) -> Project {
+        f.app.selected_project().unwrap().clone()
+    }
+
+    #[test]
+    fn the_ticket_of_migration_is_created_marked_with_its_before_and_focused() {
+        let (mut f, p) = with_tickets("proj");
+        fs::write(p.join("CLAUDE.md"), "regra própria\n").unwrap();
+        let view = open_instructions(&mut f);
+        // A CLAUDE.md of its own: no AGENTS.md offered (decision of 2026-12-22).
+        assert_eq!(
+            crate::instructions::missing(&view.report),
+            [
+                crate::instructions::Item::History,
+                crate::instructions::Item::Standard,
+                crate::instructions::Item::HistoryLine
+            ]
+        );
+        press_instructions(&mut f, InstructionsButton::CreateTicket);
+        let project = instructions_view_project(&f);
+        assert_eq!(
+            f.app.dialog,
+            Some(Dialog::ConfirmMigrationTicket {
+                project: project.clone()
+            })
+        );
+        // n creates nothing, back to the dialog.
+        f.ch('n');
+        instructions_view(&f);
+        assert_eq!(f.app.db.open_instruction_ticket(project.id).unwrap(), None);
+        press_instructions(&mut f, InstructionsButton::CreateTicket);
+        let before = crate::instructions::fingerprint(&crate::instructions::inspect(&p));
+        assert_eq!(f.ch('s'), Action::None);
+        assert_eq!(f.app.dialog, None);
+        let ticket = f
+            .app
+            .db
+            .open_instruction_ticket(project.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.title, tickets::INSTRUCTION_TICKET_TITLE);
+        assert_eq!(f.status(), Some(tickets::created_message(&ticket).as_str()));
+        assert_eq!(f.app.selected, NodeId::Ticket(ticket.id), "focused");
+        let stored: String = f
+            .app
+            .db
+            .connection()
+            .query_row(
+                "SELECT before FROM instruction_cleanups WHERE ticket_id = ?1",
+                [ticket.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, before.to_json());
+        // With it open: its ID in place of the button, never a second one.
+        let view = open_instructions(&mut f);
+        assert_eq!(view.open_ticket.as_deref(), Some(ticket.key.as_str()));
+        assert_eq!(
+            view.buttons(),
+            [InstructionsButton::CreateMissing, InstructionsButton::Close]
+        );
+        // A confirmation open when another nick created one: refused, nothing created.
+        f.app.dialog = Some(Dialog::ConfirmMigrationTicket {
+            project: project.clone(),
+        });
+        f.ch('s');
+        assert_eq!(
+            f.status(),
+            Some(
+                format!(
+                    "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+                    ticket.key
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(f.app.db.list_tickets(project.id, true).unwrap().len(), 1);
+    }
+
+    /// Done, the ticket is no longer open: the button comes back while the check fails, and the
+    /// last cleanup shows.
+    #[test]
+    fn the_dialog_shows_the_last_cleanup_and_offers_a_new_ticket_after_done() {
+        let (mut f, p, key) = with_instruction_ticket();
+        adopt_all(&p);
+        move_to(&mut f, &key, TicketStage::Done);
+        let view = open_instructions(&mut f);
+        assert_eq!(view.open_ticket, None);
+        assert_eq!(
+            view.last.as_ref().map(|c| c.ticket_key.as_str()),
+            Some(key.as_str())
+        );
+        assert_eq!(view.buttons(), [InstructionsButton::Close]);
+        f.key(KeyCode::Esc);
+        fs::write(p.join("CLAUDE.md"), "regra nova\n").unwrap();
+        let view = open_instructions(&mut f);
+        assert_eq!(
+            view.buttons(),
+            [InstructionsButton::CreateTicket, InstructionsButton::Close]
+        );
+    }
+
+    /// After the config of a new project is created, the dialog opens (D1); Esc writes nothing.
+    #[test]
+    fn the_dialog_opens_after_the_config_is_created() {
+        let (mut f, bare) = create_form();
+        f.save_form();
+        let view = instructions_view(&f);
+        assert_eq!(view.project.path, bare);
+        assert!(f.status().unwrap().contains("Projeto criado em"));
+        let before = crate::projects::snapshot::snapshot(&bare);
+        f.key(KeyCode::Esc);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(crate::projects::snapshot::snapshot(&bare), before);
+    }
+
+    // ---- NS-92: the Done of a ticket of migration of the instructions ----
+
+    /// A project with a ticket of migration (marked, before `{}`: nothing of the standard then)
+    /// and a common one, `NS-1`; the marked one selected.
+    fn with_instruction_ticket() -> (Fixture, PathBuf, String) {
+        let (mut f, p) = with_tickets("proj");
+        f.new_ticket("Comum", "NS-1");
+        let project = f.app.selected_project().unwrap().id;
+        let ticket = tickets::create_instruction_ticket(&f.app.db, project, "{}").unwrap();
+        f.app.refresh_tree();
+        f.select(f.tnode(&ticket.key));
+        (f, p, ticket.key)
+    }
+
+    /// The project follows the standard (the four files and the line).
+    fn adopt_all(p: &Path) {
+        use crate::instructions::Item;
+        docs::adopt_instructions(
+            p,
+            &[
+                Item::Agents,
+                Item::Claude,
+                Item::History,
+                Item::Standard,
+                Item::HistoryLine,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn move_to(f: &mut Fixture, key: &str, to: TicketStage) {
+        f.select(f.tnode(key));
+        f.choose_ticket_stage(to);
+        assert!(
+            matches!(f.app.dialog, Some(Dialog::ConfirmStageChange { .. })),
+            "{:?}",
+            f.app.dialog
+        );
+        f.ch('s');
+    }
+
+    #[test]
+    fn the_done_of_a_marked_ticket_that_passes_the_check_records_the_cleanup() {
+        let (mut f, p, key) = with_instruction_ticket();
+        adopt_all(&p);
+        move_to(&mut f, &key, TicketStage::Done);
+        let after = crate::instructions::fingerprint(&crate::instructions::inspect(&p));
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "Etapa do ticket {key}: Aberto → Concluído. Limpeza das instruções registrada: \
+                 0,0 KiB → {}.",
+                crate::instructions::kib(after.total())
+            )
+        );
+        let project = f.app.selected_project().unwrap().id;
+        let record = f.app.db.last_instruction_cleanup(project).unwrap().unwrap();
+        assert_eq!((record.ticket_key, record.before), (key, "{}".to_string()));
+        assert_eq!(
+            crate::instructions::Snapshot::from_json(&record.after),
+            Some(after)
+        );
+    }
+
+    #[test]
+    fn the_done_of_a_marked_ticket_that_fails_the_check_records_nothing_and_says_why() {
+        let (mut f, _p, key) = with_instruction_ticket();
+        move_to(&mut f, &key, TicketStage::Done);
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "Etapa do ticket {key}: Aberto → Concluído. Limpeza das instruções não \
+                 registrada: Falta o AGENTS.md na raiz do projeto (e mais 2)."
+            )
+        );
+        assert_eq!(f.stage_of(&key), "done", "the operator decides: it is done");
+        let project = f.app.selected_project().unwrap().id;
+        assert_eq!(f.app.db.last_instruction_cleanup(project).unwrap(), None);
+    }
+
+    #[test]
+    fn leaving_done_annuls_the_record_and_rejected_records_nothing() {
+        let (mut f, p, key) = with_instruction_ticket();
+        adopt_all(&p);
+        move_to(&mut f, &key, TicketStage::Done);
+        let project = f.app.selected_project().unwrap().id;
+        assert!(
+            f.app
+                .db
+                .last_instruction_cleanup(project)
+                .unwrap()
+                .is_some()
+        );
+        move_to(&mut f, &key, TicketStage::Development);
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "Etapa do ticket {key}: Concluído → Dev. Limpeza das instruções anulada: o \
+                 ticket saiu de Concluído."
+            )
+        );
+        assert_eq!(f.app.db.last_instruction_cleanup(project).unwrap(), None);
+        // Rejected never records, even with the check passing.
+        f.ask_rejection(&key, "não precisa");
+        f.ch('s');
+        assert_eq!(
+            f.status().unwrap(),
+            format!("Etapa do ticket {key}: Dev → Rejeitado.")
+        );
+        assert_eq!(f.app.db.last_instruction_cleanup(project).unwrap(), None);
+        // A Done without record left: nothing to annul, the message of today.
+        let (mut f, _p, key) = with_instruction_ticket();
+        move_to(&mut f, &key, TicketStage::Done);
+        move_to(&mut f, &key, TicketStage::Review);
+        assert_eq!(
+            f.status().unwrap(),
+            format!("Etapa do ticket {key}: Concluído → Review.")
+        );
+    }
+
+    /// A common ticket keeps the message of today, even in a project that follows the standard.
+    #[test]
+    fn a_common_ticket_keeps_the_message_of_today() {
+        let (mut f, p, _) = with_instruction_ticket();
+        adopt_all(&p);
+        move_to(&mut f, "NS-1", TicketStage::Done);
+        assert_eq!(
+            f.status(),
+            Some("Etapa do ticket NS-1: Aberto → Concluído.")
+        );
+        move_to(&mut f, "NS-1", TicketStage::Po);
+        assert_eq!(f.status(), Some("Etapa do ticket NS-1: Concluído → PO."));
+        let project = f.app.selected_project().unwrap().id;
+        assert_eq!(f.app.db.last_instruction_cleanup(project).unwrap(), None);
+    }
+
     #[test]
     fn rejecting_is_refused_with_an_agent_active_in_another_nick_at_the_choice_and_at_the_s() {
         let (mut f, _) = with_agents();
@@ -17026,6 +17628,22 @@ pub(crate) mod tests {
             Dialog::ConfirmProjectRead {
                 project: project.clone(),
                 other: project.clone(),
+            },
+            // NS-92: the instructions of the project and their two confirmations.
+            Dialog::ProjectInstructions(Box::new(InstructionsView {
+                project: project.clone(),
+                report: crate::instructions::inspect(p),
+                open_ticket: Some("NS-9".into()),
+                last: None,
+                focus: InstructionsButton::Close,
+            })),
+            Dialog::ConfirmAdoptInstructions {
+                project: project.clone(),
+                items: vec![crate::instructions::Item::History],
+                labels: vec!["criar .nick/HISTORY.md".into()],
+            },
+            Dialog::ConfirmMigrationTicket {
+                project: project.clone(),
             },
             Dialog::ConfirmRemove {
                 project,

@@ -227,6 +227,12 @@ fn the_nick_installed_opens_agents_without_the_checkout() {
     );
     assert!(!nick.flat_screen().contains("src-movido"));
     nick.keep_screen("NS-82: nick instalado cria a configuração pelo formulário");
+    // NS-92, D1: the dialog of the instructions opens after the creation; Esc closes it.
+    nick.wait_for(" Instruções do projeto ");
+    nick.send(common::ESC);
+    nick.wait_screen("the dialog closed", |screen| {
+        !screen.contents().contains("Instruções do projeto")
+    });
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 

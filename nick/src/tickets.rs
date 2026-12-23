@@ -136,6 +136,108 @@ fn create_in_with(
     )
 }
 
+/// The fixed title of a ticket of migration of the instructions (NS-92).
+pub const INSTRUCTION_TICKET_TITLE: &str =
+    "Migrar as instruções do projeto para o padrão AGENTS.md (ver docs/regras/instrucoes.md)";
+
+/// Creates the ticket of migration of the instructions of the project (NS-92, the button "Criar
+/// ticket de migração"): a common ticket right under the project, with a provisional ID and
+/// `INSTRUCTION_TICKET_TITLE`, marked with `before` (`instructions::Snapshot` as JSON) in the same
+/// transaction (`Db::insert_instruction_ticket`), through the loop of every creation.
+pub fn create_instruction_ticket(db: &Db, project_id: i64, before: &str) -> Result<Ticket, String> {
+    let inserted = create_key_with(
+        db,
+        project_id,
+        "",
+        NO_UNIQUE_ID_MESSAGE,
+        &mut || db.random_short_id(),
+        &mut |key, provisional| {
+            db.insert_instruction_ticket(
+                project_id,
+                key,
+                provisional,
+                INSTRUCTION_TICKET_TITLE,
+                before,
+            )
+        },
+    )?;
+    match inserted {
+        crate::db::InstructionInsert::Created(ticket, _) => Ok(ticket),
+        // Review of the NS-92, 4: one open per project, read inside the transaction.
+        crate::db::InstructionInsert::AlreadyOpen(open) => Err(format!(
+            "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+            open.key
+        )),
+    }
+}
+
+/// What a change of stage by the operator does to a ticket of migration of the instructions
+/// (NS-92, D3), after `change_stage` stored it: to `Done`, the check of the instructions of
+/// `project` now and, when it passes, the cleanup recorded with the "after"; out of `Done`, the
+/// record annulled. The sentence the bar adds to the message of the change; `None` for a common
+/// ticket (its message stays the one of today), for `Rejected` and for the other changes.
+pub fn instructions_after_stage(
+    db: &Db,
+    project: &std::path::Path,
+    ticket: &Ticket,
+    to: TicketStage,
+) -> Option<String> {
+    use crate::instructions as ins;
+    let not_recorded = |why: String| Some(format!("Limpeza das instruções não registrada: {why}"));
+    match db.is_instruction_ticket(ticket.id) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(err) => return not_recorded(db_error_message(&err)),
+    }
+    if to == TicketStage::Done {
+        let report = ins::inspect(project);
+        let failures = ins::check(&report);
+        if let Some(first) = failures.first() {
+            let first = first.message();
+            let first = first.strip_suffix('.').unwrap_or(&first);
+            let more = match failures.len() - 1 {
+                0 => String::new(),
+                n => format!(" (e mais {n})"),
+            };
+            return not_recorded(format!("{first}{more}."));
+        }
+        let after = ins::fingerprint(&report);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let at = crate::usage::utc_text(i64::try_from(now).unwrap_or(i64::MAX));
+        return match db.finish_instruction_cleanup(ticket.id, &after.to_json(), &at) {
+            Ok(before) => {
+                let before = before
+                    .as_deref()
+                    .and_then(ins::Snapshot::from_json)
+                    .unwrap_or_default();
+                Some(format!(
+                    "Limpeza das instruções registrada: {} → {}.",
+                    ins::kib(before.total()),
+                    ins::kib(after.total())
+                ))
+            }
+            Err(err) => not_recorded(db_error_message(&err)),
+        };
+    }
+    if ticket.stage != TicketStage::Done.key() {
+        return None;
+    }
+    match db.annul_instruction_cleanup(ticket.id) {
+        Ok(true) => Some(format!(
+            "Limpeza das instruções anulada: o ticket saiu de {}.",
+            TicketStage::Done.label()
+        )),
+        Ok(false) => None,
+        Err(err) => Some(format!(
+            "A limpeza das instruções não foi anulada: {}",
+            db_error_message(&err)
+        )),
+    }
+}
+
 /// The loop of a creation of a ticket or of an epic (NS-40, extracted from `create_with`):
 /// `jira_input` trimmed is the Jira ID (valid, and not the key of a ticket nor of an epic of the
 /// project), or, when empty, a provisional one by `generate`, generated again when it collides
@@ -780,6 +882,35 @@ mod tests {
         fn all(&self) -> Vec<Ticket> {
             self.db.list_tickets(self.project, true).unwrap()
         }
+    }
+
+    /// NS-92: a common ticket of the project, provisional, with the fixed title, marked.
+    #[test]
+    fn a_ticket_of_migration_is_common_provisional_and_marked() {
+        let f = fixture();
+        let ticket = create_instruction_ticket(&f.db, f.project, "{}").unwrap();
+        assert!(ticket.is_provisional);
+        assert_eq!(ticket.title, INSTRUCTION_TICKET_TITLE);
+        assert_eq!(
+            INSTRUCTION_TICKET_TITLE,
+            "Migrar as instruções do projeto para o padrão AGENTS.md (ver docs/regras/instrucoes.md)"
+        );
+        assert_eq!((ticket.epic_id, ticket.stage.as_str()), (None, "open"));
+        assert!(f.db.is_instruction_ticket(ticket.id).unwrap());
+        assert_eq!(f.all(), std::slice::from_ref(&ticket));
+        assert_eq!(
+            f.db.open_instruction_ticket(f.project).unwrap(),
+            Some(ticket.clone())
+        );
+        // Review of the NS-92, 4: a second one, while it is open, is refused with its ID.
+        assert_eq!(
+            create_instruction_ticket(&f.db, f.project, "{}"),
+            Err(format!(
+                "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+                ticket.key
+            ))
+        );
+        assert_eq!(f.all(), std::slice::from_ref(&ticket));
     }
 
     #[test]

@@ -109,6 +109,67 @@ pub struct Ticket {
 }
 
 /// The columns of a ticket, in the order of `ticket_from_row`.
+/// A cleanup of the instructions recorded (NS-92): its ticket of migration, the "before" (when
+/// the ticket was created) and the "after" (when its Done passed the check), both
+/// `instructions::Snapshot` as JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionCleanup {
+    pub ticket_id: i64,
+    pub ticket_key: String,
+    pub before: String,
+    pub finished_at: String,
+    pub after: String,
+}
+
+/// What `Db::insert_instruction_ticket` did: the ticket created (with the key of the done epic it
+/// opened again), or the open ticket of migration the project already had (nothing created).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstructionInsert {
+    Created(Ticket, Option<String>),
+    AlreadyOpen(Ticket),
+}
+
+/// The open ticket of migration of the project (NS-92: marked, neither done nor rejected), the
+/// newest, read in `conn` (a transaction too).
+fn open_instruction_ticket_in(
+    conn: &rusqlite::Connection,
+    project_id: i64,
+) -> rusqlite::Result<Option<Ticket>> {
+    conn.query_row(
+        &format!(
+            "SELECT {TICKET_COLUMNS} FROM tickets WHERE id = (SELECT t.id FROM tickets t \
+             JOIN instruction_cleanups c ON c.ticket_id = t.id WHERE c.project_id = ?1 \
+             AND t.stage NOT IN ('done', 'rejected') ORDER BY t.id DESC LIMIT 1)"
+        ),
+        [project_id],
+        ticket_from_row,
+    )
+    .optional()
+}
+
+/// The insert of a ticket inside `tx`, with the key of the done epic it opened again (NS-54): the
+/// one body of `Db::insert_ticket_reopening` and `Db::insert_instruction_ticket` (NS-92).
+fn insert_ticket_in(
+    tx: &rusqlite::Transaction,
+    project_id: i64,
+    key: &str,
+    is_provisional: bool,
+    title: &str,
+    epic_id: Option<i64>,
+) -> rusqlite::Result<(Ticket, Option<String>)> {
+    let ticket = tx.query_row(
+        &format!(
+            "INSERT INTO tickets (project_id, key, is_provisional, title, created_at, epic_id) \
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5) \
+             RETURNING {TICKET_COLUMNS}"
+        ),
+        params![project_id, key, is_provisional, title, epic_id],
+        ticket_from_row,
+    )?;
+    let reopened = reopen_if_pending(tx, ticket.epic_id)?;
+    Ok((ticket, reopened))
+}
+
 const TICKET_COLUMNS: &str =
     "id, project_id, key, is_provisional, title, created_at, hidden_at, stage, epic_id";
 
@@ -697,19 +758,113 @@ impl Db {
     ) -> rusqlite::Result<(Ticket, Option<String>)> {
         // The Db has &self, so the transaction is unchecked; it rolls back when dropped.
         let tx = self.conn.unchecked_transaction()?;
-        let ticket = tx.query_row(
-            &format!(
-                "INSERT INTO tickets (project_id, key, is_provisional, title, created_at, \
-                 epic_id) \
-                 VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?5) \
-                 RETURNING {TICKET_COLUMNS}"
-            ),
-            params![project_id, key, is_provisional, title, epic_id],
-            ticket_from_row,
-        )?;
-        let reopened = reopen_if_pending(&tx, ticket.epic_id)?;
+        let inserted = insert_ticket_in(&tx, project_id, key, is_provisional, title, epic_id)?;
         tx.commit()?;
-        Ok((ticket, reopened))
+        Ok(inserted)
+    }
+
+    /// A ticket of migration of the instructions of a project (NS-92, the button "Criar ticket de
+    /// migração"): the ticket as `insert_ticket_reopening` stores it (right under the project) and
+    /// its mark with the "before" (`instructions::Snapshot` as JSON) in the same transaction, so a
+    /// ticket of migration never exists unmarked, nor a mark without its ticket.
+    pub fn insert_instruction_ticket(
+        &self,
+        project_id: i64,
+        key: &str,
+        is_provisional: bool,
+        title: &str,
+        before: &str,
+    ) -> rusqlite::Result<InstructionInsert> {
+        // Review of the NS-92, 4: `BEGIN IMMEDIATE` takes the write lock before the read of the
+        // open one, so another nick waits (busy_timeout) and then sees the ticket created here.
+        // The Db has &self, so the transaction is unchecked; it rolls back when dropped.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if let Some(open) = open_instruction_ticket_in(&tx, project_id)? {
+            return Ok(InstructionInsert::AlreadyOpen(open));
+        }
+        let (ticket, reopened) =
+            insert_ticket_in(&tx, project_id, key, is_provisional, title, None)?;
+        tx.execute(
+            "INSERT INTO instruction_cleanups (ticket_id, project_id, created_at, before) \
+             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?3)",
+            params![ticket.id, project_id, before],
+        )?;
+        tx.commit()?;
+        Ok(InstructionInsert::Created(ticket, reopened))
+    }
+
+    /// Whether the ticket is a ticket of migration of the instructions (NS-92).
+    pub fn is_instruction_ticket(&self, ticket_id: i64) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM instruction_cleanups WHERE ticket_id = ?1)",
+            [ticket_id],
+            |row| row.get(0),
+        )
+    }
+
+    /// The open ticket of migration of the project (NS-92: marked, neither done nor rejected),
+    /// the newest when another nick made a second one meanwhile.
+    pub fn open_instruction_ticket(&self, project_id: i64) -> rusqlite::Result<Option<Ticket>> {
+        open_instruction_ticket_in(&self.conn, project_id)
+    }
+
+    /// Records the cleanup of a ticket of migration (NS-92: its Done passed the check): the
+    /// "after" and the moment `at`; the "before" of its mark comes back. `None` for a ticket
+    /// without the mark (nothing stored).
+    pub fn finish_instruction_cleanup(
+        &self,
+        ticket_id: i64,
+        after: &str,
+        at: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "UPDATE instruction_cleanups SET finished_at = ?2, after = ?3 WHERE ticket_id = ?1 \
+                 RETURNING before",
+                params![ticket_id, at, after],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// Annuls the record of the cleanup of a ticket of migration (NS-92: it left Done); the mark
+    /// and the "before" stay. `false` when there was no record (no mark, or a Done that did not
+    /// pass the check).
+    pub fn annul_instruction_cleanup(&self, ticket_id: i64) -> rusqlite::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE instruction_cleanups SET finished_at = NULL, after = NULL \
+             WHERE ticket_id = ?1 AND finished_at IS NOT NULL",
+            [ticket_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The last cleanup recorded in the project (NS-92: for the dialog, and for the NS-94).
+    pub fn last_instruction_cleanup(
+        &self,
+        project_id: i64,
+    ) -> rusqlite::Result<Option<InstructionCleanup>> {
+        self.conn
+            .query_row(
+                "SELECT c.ticket_id, t.key, c.before, c.finished_at, c.after \
+                 FROM instruction_cleanups c JOIN tickets t ON t.id = c.ticket_id \
+                 WHERE c.project_id = ?1 AND c.finished_at IS NOT NULL \
+                 ORDER BY c.finished_at DESC, c.ticket_id DESC LIMIT 1",
+                [project_id],
+                |row| {
+                    Ok(InstructionCleanup {
+                        ticket_id: row.get(0)?,
+                        ticket_key: row.get(1)?,
+                        before: row.get(2)?,
+                        finished_at: row.get(3)?,
+                        after: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     /// Moves the ticket into the epic `epic_id`, or out of any epic (None): only the database
@@ -1533,7 +1688,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 21);
+        assert_eq!(user_version(db.connection()), 22);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1542,7 +1697,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_exactly_the_version_21_tables() {
+    fn the_schema_has_exactly_the_version_22_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1550,6 +1705,7 @@ mod tests {
             [
                 "agents",
                 "epics",
+                "instruction_cleanups",
                 "modules",
                 "project_reads",
                 "projects",
@@ -1583,7 +1739,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 21);
+        assert_eq!(user_version(db.connection()), 22);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1621,7 +1777,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 22;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 23;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1630,7 +1786,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 22, mais nova que a deste nick (21). \
+                "Erro: o banco {} está na versão 23, mais nova que a deste nick (22). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1819,7 +1975,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            21,
+            22,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2275,13 +2431,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 22;")
+            .execute_batch("PRAGMA user_version = 23;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 22, mais nova que a deste nick (21). \
+                "Erro: o banco {} está na versão 23, mais nova que a deste nick (22). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2698,6 +2854,284 @@ CREATE TABLE repetition_decisions (
         db.insert_project_read(a.id, c.id).unwrap();
         db.delete_project(a.id).unwrap();
         assert!(db.list_project_reads(a.id).unwrap().is_empty());
+    }
+
+    /// NS-92: the migration 22, pinned, applied over a database with the data of the migrations
+    /// before it, changing nothing there.
+    #[test]
+    fn instruction_cleanups_migrate_over_existing_data() {
+        assert_eq!(
+            MIGRATIONS[21],
+            "CREATE TABLE instruction_cleanups (
+    ticket_id   INTEGER PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL,
+    before      TEXT NOT NULL,      -- Snapshot do \"antes\" (JSON: arquivo -> bytes, id)
+    finished_at TEXT,               -- NULL até um Feito com conferência aprovada
+    after       TEXT                -- Snapshot do \"depois\", junto com finished_at
+);"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let db = Db::open_with(&path, &MIGRATIONS[..21]).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let (ticket, _) = db
+            .insert_ticket_reopening(project.id, "NS-1", false, "t", None)
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(user_version(db.connection()), 22);
+        assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
+        assert!(!db.is_instruction_ticket(ticket.id).unwrap());
+        assert_eq!(db.open_instruction_ticket(project.id).unwrap(), None);
+        assert_eq!(db.last_instruction_cleanup(project.id).unwrap(), None);
+    }
+
+    /// NS-92: the ticket and its mark in one transaction; open while not done nor rejected.
+    #[test]
+    fn an_instruction_ticket_is_marked_with_its_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let other = db.insert_project("auto_scrum", "q", "/q").unwrap();
+        let (common, _) = db
+            .insert_ticket_reopening(project.id, "NS-1", false, "comum", None)
+            .unwrap();
+        let InstructionInsert::Created(marked, reopened) = db
+            .insert_instruction_ticket(project.id, "abcd1234", true, "Migrar", "{\"a\":1}")
+            .unwrap()
+        else {
+            panic!("created")
+        };
+        assert_eq!(reopened, None);
+        assert_eq!(
+            (marked.key.as_str(), marked.is_provisional),
+            ("abcd1234", true)
+        );
+        assert_eq!(marked.epic_id, None);
+        assert!(db.is_instruction_ticket(marked.id).unwrap());
+        assert!(!db.is_instruction_ticket(common.id).unwrap());
+        assert_eq!(
+            db.open_instruction_ticket(project.id).unwrap(),
+            Some(marked.clone())
+        );
+        assert_eq!(db.open_instruction_ticket(other.id).unwrap(), None);
+        let row: (i64, String, Option<String>, Option<String>) = db
+            .connection()
+            .query_row(
+                "SELECT project_id, before, finished_at, after FROM instruction_cleanups \
+                 WHERE ticket_id = ?1",
+                [marked.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (project.id, "{\"a\":1}".to_string(), None, None));
+        // A duplicate key fails whole: no ticket and no mark (in another project, where no
+        // ticket of migration is open).
+        let (_, _) = db
+            .insert_ticket_reopening(other.id, "NS-9", false, "comum", None)
+            .unwrap();
+        assert!(
+            db.insert_instruction_ticket(other.id, "NS-9", false, "Migrar", "{}")
+                .is_err()
+        );
+        assert_eq!(db.list_tickets(other.id, true).unwrap().len(), 1);
+        assert_eq!(db.list_tickets(project.id, true).unwrap().len(), 2);
+        // Done or rejected, it is no longer open.
+        for stage in ["done", "rejected"] {
+            db.connection()
+                .execute(
+                    "UPDATE tickets SET stage = ?2 WHERE id = ?1",
+                    params![marked.id, stage],
+                )
+                .unwrap();
+            assert_eq!(
+                db.open_instruction_ticket(project.id).unwrap(),
+                None,
+                "{stage}"
+            );
+        }
+    }
+
+    /// Review of the NS-92, 4: one open ticket of migration per project, checked inside the
+    /// transaction of the insert (`BEGIN IMMEDIATE`): another nick on the same database (another
+    /// connection) gets the open one back and creates nothing; done or rejected, a new one is
+    /// created.
+    #[test]
+    fn a_second_open_instruction_ticket_is_refused_across_connections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nick.db");
+        let db = Db::open(&path).unwrap();
+        let other_nick = Db::open(&path).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let InstructionInsert::Created(open, _) = db
+            .insert_instruction_ticket(project.id, "NS-1", false, "a", "{}")
+            .unwrap()
+        else {
+            panic!("created")
+        };
+        assert_eq!(
+            other_nick
+                .insert_instruction_ticket(project.id, "NS-2", false, "b", "{}")
+                .unwrap(),
+            InstructionInsert::AlreadyOpen(open.clone())
+        );
+        assert_eq!(
+            db.list_tickets(project.id, true).unwrap(),
+            std::slice::from_ref(&open)
+        );
+        let marks: i64 = db
+            .connection()
+            .query_row("SELECT COUNT(*) FROM instruction_cleanups", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(marks, 1);
+        // While the first nick holds a write, the other waits (busy_timeout) and then sees it.
+        db.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+        let waiting = std::thread::spawn(move || {
+            other_nick
+                .insert_instruction_ticket(project.id, "NS-3", false, "c", "{}")
+                .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        db.connection().execute_batch("COMMIT").unwrap();
+        assert_eq!(
+            waiting.join().unwrap(),
+            InstructionInsert::AlreadyOpen(open.clone())
+        );
+        for stage in ["done", "rejected"] {
+            db.connection()
+                .execute(
+                    "UPDATE tickets SET stage = ?2 WHERE project_id = ?1",
+                    params![project.id, stage],
+                )
+                .unwrap();
+            let key = format!("NS-{stage}");
+            assert!(
+                matches!(
+                    db.insert_instruction_ticket(project.id, &key, false, "d", "{}").unwrap(),
+                    InstructionInsert::Created(ticket, _) if ticket.key == key
+                ),
+                "{stage}"
+            );
+        }
+    }
+
+    /// NS-92: finished with the after and the date; annulled when it leaves Done; the last
+    /// finished one of the project.
+    #[test]
+    fn an_instruction_cleanup_is_finished_annulled_and_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let created = |key: &str, before: &str| match db
+            .insert_instruction_ticket(project.id, key, false, "a", before)
+            .unwrap()
+        {
+            InstructionInsert::Created(ticket, _) => ticket,
+            InstructionInsert::AlreadyOpen(_) => panic!("created"),
+        };
+        // One open per project: the first goes to Done before the second.
+        let first = created("NS-1", "{\"b\":1}");
+        db.connection()
+            .execute(
+                "UPDATE tickets SET stage = 'done' WHERE id = ?1",
+                [first.id],
+            )
+            .unwrap();
+        let second = created("NS-2", "{\"b\":2}");
+        let (common, _) = db
+            .insert_ticket_reopening(project.id, "NS-3", false, "c", None)
+            .unwrap();
+        assert_eq!(
+            db.finish_instruction_cleanup(first.id, "{\"a\":1}", "2026-12-20T10:00:00Z")
+                .unwrap(),
+            Some("{\"b\":1}".into()),
+            "the before comes back"
+        );
+        assert_eq!(
+            db.finish_instruction_cleanup(common.id, "{}", "2026-12-20T10:00:00Z")
+                .unwrap(),
+            None,
+            "a common ticket has no mark"
+        );
+        assert_eq!(
+            db.last_instruction_cleanup(project.id).unwrap(),
+            Some(InstructionCleanup {
+                ticket_id: first.id,
+                ticket_key: "NS-1".into(),
+                before: "{\"b\":1}".into(),
+                finished_at: "2026-12-20T10:00:00Z".into(),
+                after: "{\"a\":1}".into(),
+            })
+        );
+        db.finish_instruction_cleanup(second.id, "{\"a\":2}", "2026-12-21T10:00:00Z")
+            .unwrap();
+        assert_eq!(
+            db.last_instruction_cleanup(project.id)
+                .unwrap()
+                .unwrap()
+                .ticket_key,
+            "NS-2"
+        );
+        assert!(db.annul_instruction_cleanup(second.id).unwrap());
+        assert!(!db.annul_instruction_cleanup(common.id).unwrap());
+        assert!(
+            !db.annul_instruction_cleanup(second.id).unwrap(),
+            "no record to annul any more"
+        );
+        assert_eq!(
+            db.last_instruction_cleanup(project.id)
+                .unwrap()
+                .unwrap()
+                .ticket_key,
+            "NS-1"
+        );
+        let row: (Option<String>, Option<String>) = db
+            .connection()
+            .query_row(
+                "SELECT finished_at, after FROM instruction_cleanups WHERE ticket_id = ?1",
+                [second.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None), "the mark stays, the record goes");
+        assert!(db.is_instruction_ticket(second.id).unwrap());
+    }
+
+    /// NS-92: the mark goes with its ticket and with its project (`ON DELETE CASCADE`).
+    #[test]
+    fn the_mark_goes_with_the_ticket_and_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let created = |key: &str| match db
+            .insert_instruction_ticket(project.id, key, false, "a", "{}")
+            .unwrap()
+        {
+            InstructionInsert::Created(ticket, _) => ticket,
+            InstructionInsert::AlreadyOpen(_) => panic!("created"),
+        };
+        let gone = created("NS-1");
+        db.connection()
+            .execute("UPDATE tickets SET stage = 'done' WHERE id = ?1", [gone.id])
+            .unwrap();
+        let kept = created("NS-2");
+        db.connection()
+            .execute("DELETE FROM tickets WHERE id = ?1", [gone.id])
+            .unwrap();
+        let count = |db: &Db| -> i64 {
+            db.connection()
+                .query_row("SELECT count(*) FROM instruction_cleanups", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(&db), 1);
+        assert!(db.is_instruction_ticket(kept.id).unwrap());
+        db.delete_project(project.id).unwrap();
+        assert_eq!(count(&db), 0);
     }
 
     #[test]
@@ -6748,7 +7182,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 21);
+        assert_eq!(user_version(db.connection()), 22);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -6773,7 +7207,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 21);
+        assert_eq!(user_version(conn), 22);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

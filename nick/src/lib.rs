@@ -22,6 +22,7 @@ pub mod editor;
 pub mod engines;
 pub mod epics;
 pub(crate) mod exec;
+pub mod instructions;
 pub mod jail;
 pub mod keys;
 pub mod launch;

@@ -70,8 +70,11 @@ A configuração guarda a stack e as opções do projeto e pode ser compartilhad
 
 A pasta `.nick/` fica na raiz do projeto. Ela contém a configuração, o `.gitignore` da
 pasta, `troca/` para passar arquivos aos agentes e `docs/<ID>/` para os planos, reviews e
-prints de cada ticket. Por padrão, o `.gitignore` gerado permite versionar apenas ele mesmo
-e `nick.conf`.
+prints de cada ticket. Por padrão, o `.gitignore` gerado permite versionar apenas ele mesmo,
+`nick.conf` e o histórico de decisões (`HISTORY.md`).
+
+Pressione `i` no projeto para ver e adotar o padrão curto de instruções dos agentes
+(`AGENTS.md`). Veja [Instruções do projeto](docs/instrucoes.md).
 
 ## Onde ficam seus dados
 

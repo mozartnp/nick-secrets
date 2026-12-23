@@ -149,6 +149,52 @@ pub fn saved_with(git: &Git, project: &Path, key: &str, round: usize) -> Option<
     runner.exists(&top, &reference(key, round)).ok()
 }
 
+/// What git does with a path of a project (`check_ignore`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ignore {
+    /// The project is not in a repository.
+    NotGit,
+    NotIgnored,
+    /// Ignored, by the rule git gives (`<source>:<line>:<pattern>`).
+    Ignored(String),
+    /// git failed (its error) or passed its time limit.
+    Failed(String),
+}
+
+/// Whether git ignores `path` (relative to `project`), by every source of rules (the
+/// `.gitignore` files, `.git/info/exclude`, `core.excludesFile`): `git check-ignore -v`, read
+/// only, through the same runner as the capture (its limits and environment). Added by the review
+/// of the NS-92 (round 2) for the check of the history; nothing of the capture changed. A tracked
+/// path is not ignored (it is versioned). With `-v` git exits 0 also when the last rule that
+/// matches is a `!` one: that is not ignored either.
+pub fn check_ignore(git: &Git, project: &Path, path: &str) -> Ignore {
+    let mut runner = Runner::new(git, None);
+    let run = match runner.run(project, &["check-ignore", "-v", "--", path], None) {
+        Ok(run) => run,
+        Err(failure) => return Ignore::Failed(failure.text()),
+    };
+    match run.code {
+        Some(1) => Ignore::NotIgnored,
+        Some(0) => {
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let rule = stdout.split('\t').next().unwrap_or_default().trim();
+            if rule
+                .splitn(3, ':')
+                .nth(2)
+                .is_some_and(|pattern| pattern.starts_with('!'))
+            {
+                Ignore::NotIgnored
+            } else {
+                Ignore::Ignored(rule.to_string())
+            }
+        }
+        _ if String::from_utf8_lossy(&run.stderr).contains("not a git repository") => {
+            Ignore::NotGit
+        }
+        _ => Ignore::Failed(run.error()),
+    }
+}
+
 /// Whether a Development agent opened at `opened_at` may have changed the code reviewed in the
 /// round written at `round_at` (D7): when it opened after it. Both are RFC 3339 in UTC, maybe with
 /// different fractions (`usage::utc_timestamp`), so compared as instants, never as text. One that

@@ -636,6 +636,18 @@ CREATE TABLE repetition_decisions (
     decided_at TEXT NOT NULL);
 ";
 
+/// NS-92: the tickets of migration of the instructions of a project (marked by the dialog
+/// "Instruções do projeto"), with the measure of their files when created and when a Done passed
+/// the check.
+pub const MIGRATION_22: &str = "CREATE TABLE instruction_cleanups (
+    ticket_id   INTEGER PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL,
+    before      TEXT NOT NULL,      -- Snapshot do \"antes\" (JSON: arquivo -> bytes, id)
+    finished_at TEXT,               -- NULL até um Feito com conferência aprovada
+    after       TEXT                -- Snapshot do \"depois\", junto com finished_at
+);";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -659,4 +671,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_19,
     MIGRATION_20,
     MIGRATION_21,
+    MIGRATION_22,
 ];

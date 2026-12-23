@@ -404,9 +404,10 @@ fn rename_with(
     }
 }
 
-/// The lines of `.nick/.gitignore`: everything in `.nick/` is ignored but the file itself and the
-/// config (`nick.conf`), which the team versions.
-const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
+/// The lines of `.nick/.gitignore`: everything in `.nick/` is ignored but the file itself, the
+/// config (`nick.conf`) and, since the NS-92, the history of the decisions (`HISTORY.md`), which
+/// the team versions.
+const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n";
 
 /// Creates the `.nick/` tree of `project` before an agent opens (NS-81, C1: the
 /// `config_dir_prepare` of the old lib/config/config.sh) and before the config is created (NS-82,
@@ -434,6 +435,137 @@ pub fn prepare_nick_dir(project: &Path) -> Result<(), String> {
          {EXCHANGE_DIR_NAME}/ e {DOCS_DIR_NAME}/) em {}.",
         project.display()
     ))
+}
+
+/// Creates in `project` the `items` of the standard of the instructions (NS-92, the button
+/// "Criar o que falta" of the dialog "Instruções do projeto"), in order, never overwriting: each
+/// file is created with `create_new` (`O_EXCL`), so one that appeared after the dialog read the
+/// state stays as it is (said "já existia"), as the race of `create_config`; the line `!HISTORY.md`
+/// goes to the end of `.nick/.gitignore` only when it is not there (with a `\n` before it when the
+/// file does not end with one), and a missing `.gitignore` is created whole (`GITIGNORE`). The
+/// message lists what was done; the first failure stops, and its message says what was already
+/// done (no partial write is hidden).
+pub fn adopt_instructions(
+    project: &Path,
+    items: &[crate::instructions::Item],
+) -> Result<String, String> {
+    use crate::instructions::{self as ins, Item};
+    let mut done: Vec<String> = Vec::new();
+    for item in items {
+        let (name, content) = match item {
+            Item::Agents => (ins::AGENTS_FILE.to_string(), ins::AGENTS_TEMPLATE),
+            Item::Claude => (ins::CLAUDE_FILE.to_string(), ins::CLAUDE_TEMPLATE),
+            Item::History => (ins::history_path(), ins::HISTORY_TEMPLATE),
+            Item::Standard => (ins::STANDARD_FILE.to_string(), ins::STANDARD_TEMPLATE),
+            Item::HistoryLine => match append_history_line(project) {
+                Ok(note) => {
+                    done.push(note);
+                    continue;
+                }
+                Err(err) => return Err(adopt_error(&ins::gitignore_path(), &err, &done)),
+            },
+        };
+        match create_new(project, &name, content) {
+            Ok(true) => done.push(format!("{name} criado")),
+            Ok(false) => done.push(format!("{name} já existia (não foi tocado)")),
+            Err(err) => return Err(adopt_error(&name, &err, &done)),
+        }
+    }
+    if done.is_empty() {
+        return Ok("Instruções do projeto: nada a criar.".into());
+    }
+    Ok(format!("Instruções do projeto: {}.", done.join("; ")))
+}
+
+/// The failure of `adopt_instructions` on `name`, with what was done before it.
+fn adopt_error(name: &str, err: &io::Error, done: &[String]) -> String {
+    let before = if done.is_empty() {
+        "Nada foi criado.".to_string()
+    } else {
+        format!("Já feito: {}.", done.join("; "))
+    };
+    format!("Erro: não foi possível criar {name}: {err}. {before}")
+}
+
+/// The folder of `rel` (a path inside `project`, with no `..`) opened from the root, one
+/// component at a time and never through a link (`O_NOFOLLOW`; review of the NS-92, 1), creating
+/// each missing folder, and the name of the file in it.
+fn open_parent_beneath<'a>(
+    project: &Path,
+    rel: &'a str,
+) -> io::Result<(std::os::fd::OwnedFd, &'a str)> {
+    use nix::fcntl::{AT_FDCWD, OFlag, openat};
+    use nix::sys::stat::{Mode, mkdirat};
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_RDONLY;
+    let mut dir = openat(
+        AT_FDCWD,
+        project,
+        OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let name = parts.pop().unwrap_or_default();
+    for part in parts {
+        match mkdirat(&dir, part, Mode::from_bits_truncate(0o777)) {
+            Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+            Err(err) => return Err(err.into()),
+        }
+        dir = openat(&dir, part, flags, Mode::empty())?;
+    }
+    Ok((dir, name))
+}
+
+/// Writes `content` to `rel` (inside `project`) only when nothing is there (`O_EXCL`, which never
+/// follows a link either), creating its folders first without following links: `false` when
+/// something already was (nothing written).
+fn create_new(project: &Path, rel: &str, content: &str) -> io::Result<bool> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::io::Write;
+    let (dir, name) = open_parent_beneath(project, rel)?;
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+    match openat(&dir, name, flags, Mode::from_bits_truncate(0o666)) {
+        Ok(fd) => std::fs::File::from(fd)
+            .write_all(content.as_bytes())
+            .map(|()| true),
+        Err(nix::errno::Errno::EEXIST) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The line `!HISTORY.md` in `.nick/.gitignore` (see `adopt_instructions`), read and appended
+/// through one descriptor opened without following links: the note of what was done. The line
+/// is read as the check reads it (`instructions::has_history_line`).
+fn append_history_line(project: &Path) -> io::Result<String> {
+    use crate::instructions::{self as ins};
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::io::{Read, Write};
+    let rel = ins::gitignore_path();
+    let (dir, name) = open_parent_beneath(project, &rel)?;
+    let flags = OFlag::O_RDWR | OFlag::O_APPEND | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut file = match openat(&dir, name, flags, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(nix::errno::Errno::ENOENT) => {
+            create_new(project, &rel, GITIGNORE)?;
+            return Ok(format!("{rel} criado com a linha {}", ins::HISTORY_LINE));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut current = Vec::new();
+    file.read_to_end(&mut current)?;
+    // Only the line is written here; a conflict with git (the line there and the history still
+    // ignored) is shown by the dialog, to fix by hand.
+    if ins::has_history_line(&current) {
+        return Ok(format!("a linha {} já estava no {rel}", ins::HISTORY_LINE));
+    }
+    let newline = if current.is_empty() || current.ends_with(b"\n") {
+        ""
+    } else {
+        "\n"
+    };
+    file.write_all(format!("{newline}{}\n", ins::HISTORY_LINE).as_bytes())?;
+    Ok(format!("linha {} acrescentada ao {rel}", ins::HISTORY_LINE))
 }
 
 /// Temporary status line file for a Claude session in this project.
@@ -935,7 +1067,7 @@ mod tests {
 
     // ---- NS-81 (C1): the .nick/ tree, as the config_dir_prepare of lib/config/config.sh ----
 
-    const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
+    const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n";
 
     /// A project dir with nothing in it, physical (the message shows it as it comes).
     fn empty_project() -> (tempfile::TempDir, PathBuf) {
@@ -1102,7 +1234,7 @@ mod config_tests {
     use std::path::{Path, PathBuf};
 
     const SKELETON_DEFAULTS: &str = include_str!("../tests/fixtures/config/nick.conf");
-    const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n";
+    const GITIGNORE: &str = "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n";
 
     fn empty_project() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -1485,5 +1617,366 @@ pub(crate) mod test_support {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+/// The adoption of the standard of the instructions (NS-92): only what is missing is created,
+/// nothing is ever overwritten.
+#[cfg(test)]
+mod instructions_tests {
+    use super::test_support::git;
+    use super::*;
+    use crate::instructions::{self as ins, Item};
+    use crate::projects::snapshot::snapshot;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    const ALL: [Item; 5] = [
+        Item::Agents,
+        Item::Claude,
+        Item::History,
+        Item::Standard,
+        Item::HistoryLine,
+    ];
+
+    /// A project with its config, as the nick creates it.
+    fn configured() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap().join("p");
+        fs::create_dir_all(&root).unwrap();
+        create_config(&root, &[]).unwrap();
+        (tmp, root)
+    }
+
+    fn read(root: &Path, name: &str) -> String {
+        fs::read_to_string(root.join(name)).unwrap()
+    }
+
+    /// The new `.gitignore` versions the history too; `prepare_nick_dir` writes it.
+    #[test]
+    fn the_gitignore_of_a_new_project_versions_the_history() {
+        assert_eq!(GITIGNORE, "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n");
+        assert_eq!(
+            GITIGNORE.lines().last(),
+            Some(ins::HISTORY_LINE),
+            "the line is the one of the check"
+        );
+    }
+
+    #[test]
+    fn an_empty_project_gets_the_four_files_of_the_templates() {
+        let (_tmp, root) = configured();
+        fs::write(
+            root.join(".nick/.gitignore"),
+            "*\n!.gitignore\n!nick.conf\n",
+        )
+        .unwrap();
+        let report = ins::inspect(&root);
+        assert_eq!(ins::missing(&report), ALL);
+        assert_eq!(
+            adopt_instructions(&root, &ALL),
+            Ok(
+                "Instruções do projeto: AGENTS.md criado; CLAUDE.md criado; \
+                .nick/HISTORY.md criado; docs/regras/instrucoes.md criado; linha !HISTORY.md \
+                acrescentada ao .nick/.gitignore."
+                    .into()
+            )
+        );
+        assert_eq!(read(&root, "AGENTS.md"), ins::AGENTS_TEMPLATE);
+        assert_eq!(read(&root, "CLAUDE.md"), ins::CLAUDE_TEMPLATE);
+        assert_eq!(read(&root, ".nick/HISTORY.md"), ins::HISTORY_TEMPLATE);
+        assert_eq!(
+            read(&root, "docs/regras/instrucoes.md"),
+            ins::STANDARD_TEMPLATE
+        );
+        assert_eq!(
+            read(&root, ".nick/.gitignore"),
+            "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n"
+        );
+        let report = ins::inspect(&root);
+        assert_eq!(ins::check(&report), []);
+        assert_eq!(ins::missing(&report), []);
+    }
+
+    /// The `AGENTS.md` and the `CLAUDE.md` there stay byte by byte, even when the plan asked for
+    /// them (they appeared after the dialog read the state).
+    #[test]
+    fn existing_files_are_never_overwritten() {
+        let (_tmp, root) = configured();
+        fs::write(root.join("AGENTS.md"), "minhas regras\n").unwrap();
+        fs::write(root.join("CLAUDE.md"), "regras do claude\n").unwrap();
+        fs::create_dir_all(root.join("docs/regras")).unwrap();
+        fs::write(root.join("docs/regras/instrucoes.md"), "meu padrão\n").unwrap();
+        fs::write(root.join(".nick/HISTORY.md"), "meu histórico\n").unwrap();
+        let before = snapshot(&root);
+        assert_eq!(
+            adopt_instructions(&root, &ALL[..4]),
+            Ok(
+                "Instruções do projeto: AGENTS.md já existia (não foi tocado); CLAUDE.md já \
+                existia (não foi tocado); .nick/HISTORY.md já existia (não foi tocado); \
+                docs/regras/instrucoes.md já existia (não foi tocado)."
+                    .into()
+            )
+        );
+        assert_eq!(snapshot(&root), before);
+    }
+
+    /// The siga: only the CLAUDE.md of its own, which stays; the AGENTS.md is not offered.
+    #[test]
+    fn a_claude_md_of_its_own_stays_and_gets_no_agents_md() {
+        let (_tmp, root) = configured();
+        fs::write(root.join("CLAUDE.md"), "regra\n".repeat(100)).unwrap();
+        let claude = fs::read(root.join("CLAUDE.md")).unwrap();
+        let items = ins::missing(&ins::inspect(&root));
+        assert_eq!(items, [Item::History, Item::Standard]);
+        assert!(adopt_instructions(&root, &items).is_ok());
+        assert_eq!(fs::read(root.join("CLAUDE.md")).unwrap(), claude);
+        assert!(!root.join("AGENTS.md").exists());
+        assert_eq!(
+            ins::check(&ins::inspect(&root)),
+            [ins::Failure::NoAgents, ins::Failure::ClaudeNotImport]
+        );
+    }
+
+    #[test]
+    fn an_edited_gitignore_gets_only_the_line_at_its_end_once() {
+        let (_tmp, root) = configured();
+        let edited = "*\n!.gitignore\n!nick.conf\n!docs/\n!docs/**\n";
+        fs::write(root.join(".nick/.gitignore"), edited).unwrap();
+        assert!(adopt_instructions(&root, &[Item::HistoryLine]).is_ok());
+        assert_eq!(
+            read(&root, ".nick/.gitignore"),
+            format!("{edited}!HISTORY.md\n")
+        );
+        // Twice: the line is there already, nothing appended.
+        assert_eq!(
+            adopt_instructions(&root, &[Item::HistoryLine]),
+            Ok("Instruções do projeto: a linha !HISTORY.md já estava no .nick/.gitignore.".into())
+        );
+        assert_eq!(
+            read(&root, ".nick/.gitignore"),
+            format!("{edited}!HISTORY.md\n")
+        );
+    }
+
+    #[test]
+    fn a_gitignore_without_a_final_newline_gets_one_before_the_line() {
+        let (_tmp, root) = configured();
+        fs::write(root.join(".nick/.gitignore"), "*\n!nick.conf").unwrap();
+        assert!(adopt_instructions(&root, &[Item::HistoryLine]).is_ok());
+        assert_eq!(
+            read(&root, ".nick/.gitignore"),
+            "*\n!nick.conf\n!HISTORY.md\n"
+        );
+    }
+
+    #[test]
+    fn a_missing_gitignore_is_created_whole() {
+        let (_tmp, root) = configured();
+        fs::remove_file(root.join(".nick/.gitignore")).unwrap();
+        assert_eq!(
+            adopt_instructions(&root, &[Item::HistoryLine]),
+            Ok("Instruções do projeto: .nick/.gitignore criado com a linha !HISTORY.md.".into())
+        );
+        assert_eq!(read(&root, ".nick/.gitignore"), GITIGNORE);
+    }
+
+    #[test]
+    fn nothing_to_create_says_so() {
+        let (_tmp, root) = configured();
+        assert_eq!(
+            adopt_instructions(&root, &[]),
+            Ok("Instruções do projeto: nada a criar.".into())
+        );
+    }
+
+    /// Review of the NS-92, round 2, 1: a `.gitignore` that ignores nothing (empty, only
+    /// comments) still gets the line, once: the second adoption appends nothing.
+    #[test]
+    fn a_gitignore_that_ignores_nothing_still_gets_the_line_once() {
+        for text in ["", "# local\n"] {
+            let (_tmp, root) = configured();
+            fs::write(root.join(".nick/.gitignore"), text).unwrap();
+            assert_eq!(
+                ins::missing(&ins::inspect(&root)),
+                [
+                    Item::Agents,
+                    Item::Claude,
+                    Item::History,
+                    Item::Standard,
+                    Item::HistoryLine
+                ]
+            );
+            assert_eq!(
+                adopt_instructions(&root, &[Item::HistoryLine]),
+                Ok(
+                    "Instruções do projeto: linha !HISTORY.md acrescentada ao .nick/.gitignore."
+                        .into()
+                ),
+                "{text:?}"
+            );
+            assert_eq!(
+                read(&root, ".nick/.gitignore"),
+                format!("{text}!HISTORY.md\n")
+            );
+            assert_eq!(
+                adopt_instructions(&root, &[Item::HistoryLine]),
+                Ok(
+                    "Instruções do projeto: a linha !HISTORY.md já estava no .nick/.gitignore."
+                        .into()
+                )
+            );
+            assert_eq!(
+                read(&root, ".nick/.gitignore"),
+                format!("{text}!HISTORY.md\n")
+            );
+            assert_eq!(ins::inspect(&root).gitignore, ins::Gitignore::Versioned);
+        }
+    }
+
+    /// A line that git overrides (a rule after it) is a conflict the dialog shows, to fix by
+    /// hand: the adoption never appends the line again.
+    #[test]
+    fn an_overridden_line_is_not_appended_again() {
+        let (_tmp, root) = configured();
+        let text = "!HISTORY.md\n*\n";
+        fs::write(root.join(".nick/.gitignore"), text).unwrap();
+        git(&root, &["init", "-q"]);
+        assert_eq!(
+            adopt_instructions(&root, &[Item::HistoryLine]),
+            Ok("Instruções do projeto: a linha !HISTORY.md já estava no .nick/.gitignore.".into())
+        );
+        assert_eq!(read(&root, ".nick/.gitignore"), text);
+        assert!(matches!(
+            ins::inspect(&root).gitignore,
+            ins::Gitignore::Ignored(_)
+        ));
+    }
+
+    /// Review of the NS-92, 1: no write follows a link out of the project, in the file or in a
+    /// folder of its path; the target outside stays intact and the error says what was done.
+    #[test]
+    fn no_write_follows_a_link_out_of_the_project() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = configured();
+        let outside = tmp.path().join("fora");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("gitignore"), "*\n").unwrap();
+        fs::remove_file(root.join(".nick/.gitignore")).unwrap();
+        symlink(outside.join("gitignore"), root.join(".nick/.gitignore")).unwrap();
+        let result = adopt_instructions(&root, &[Item::HistoryLine]).unwrap_err();
+        assert!(
+            result.starts_with("Erro: não foi possível criar .nick/.gitignore: ")
+                && result.ends_with("Nada foi criado."),
+            "{result}"
+        );
+        assert_eq!(read(&outside, "gitignore"), "*\n");
+
+        // A folder of the path (docs/regras, or docs) that is a link.
+        for link in ["docs/regras", "docs"] {
+            let (tmp, root) = configured();
+            let outside = tmp.path().join("fora");
+            fs::create_dir_all(&outside).unwrap();
+            if link == "docs/regras" {
+                fs::create_dir_all(root.join("docs")).unwrap();
+            }
+            symlink(&outside, root.join(link)).unwrap();
+            let result = adopt_instructions(&root, &[Item::History, Item::Standard]).unwrap_err();
+            assert!(
+                result.starts_with("Erro: não foi possível criar docs/regras/instrucoes.md: ")
+                    && result.ends_with("Já feito: .nick/HISTORY.md criado."),
+                "{link}: {result}"
+            );
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{link}");
+        }
+
+        // A link with nothing behind it, in the place of a file: taken as there, nothing
+        // created through it.
+        let (tmp, root) = configured();
+        let target = tmp.path().join("nada.md");
+        symlink(&target, root.join("AGENTS.md")).unwrap();
+        assert_eq!(
+            adopt_instructions(&root, &[Item::Agents]),
+            Ok("Instruções do projeto: AGENTS.md já existia (não foi tocado).".into())
+        );
+        assert!(!target.exists());
+    }
+
+    /// A read-only project: the error in PT-BR, with what was already created (nothing hidden).
+    #[test]
+    fn a_read_only_project_is_the_error_with_what_was_done() {
+        let (_tmp, root) = configured();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(root.join("probe"), "").is_ok() {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = adopt_instructions(&root, &[Item::History, Item::Agents, Item::Claude]);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.starts_with(
+                "Erro: não foi possível criar AGENTS.md: Permission denied (os error 13). \
+                 Já feito: .nick/HISTORY.md criado."
+            ),
+            "{error}"
+        );
+        assert!(!root.join("AGENTS.md").exists());
+        assert!(
+            !root.join("CLAUDE.md").exists(),
+            "stops at the first failure"
+        );
+        // Nothing done before the failure: said too.
+        fs::remove_file(root.join(".nick/HISTORY.md")).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = adopt_instructions(&root, &[Item::Agents]);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            result,
+            Err(
+                "Erro: não foi possível criar AGENTS.md: Permission denied (os error 13). \
+                 Nada foi criado."
+                    .into()
+            )
+        );
+    }
+
+    /// With the real git: after the adoption, only .gitignore, nick.conf and HISTORY.md of
+    /// .nick/ can be versioned; troca/, docs/, uso/ and repeticao/ stay ignored.
+    #[test]
+    fn with_the_real_git_the_history_is_versioned_and_nothing_else_of_the_nick() {
+        let (_tmp, root) = configured();
+        git(&root, &["init", "-q"]);
+        let items = ins::missing(&ins::inspect(&root));
+        adopt_instructions(&root, &items).unwrap();
+        for dir in ["troca", "docs/SC-1", "uso", "repeticao"] {
+            fs::create_dir_all(root.join(".nick").join(dir)).unwrap();
+            fs::write(root.join(".nick").join(dir).join("x.md"), "x").unwrap();
+        }
+        let status = git(&root, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(
+            status,
+            "?? .nick/.gitignore\n?? .nick/HISTORY.md\n?? .nick/nick.conf\n?? AGENTS.md\n\
+             ?? CLAUDE.md\n?? docs/regras/instrucoes.md\n"
+        );
+    }
+
+    /// An existing project whose `.gitignore` is the old one: the adoption appends the line, and
+    /// the history becomes versionable.
+    #[test]
+    fn with_the_real_git_an_old_gitignore_gets_the_history_versioned() {
+        let (_tmp, root) = configured();
+        fs::write(
+            root.join(".nick/.gitignore"),
+            "*\n!.gitignore\n!nick.conf\n",
+        )
+        .unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".nick/HISTORY.md"), "h").unwrap();
+        let status = || git(&root, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(!status().contains("HISTORY"), "ignored before the line");
+        adopt_instructions(&root, &[Item::HistoryLine]).unwrap();
+        assert!(status().contains("?? .nick/HISTORY.md\n"), "{}", status());
     }
 }

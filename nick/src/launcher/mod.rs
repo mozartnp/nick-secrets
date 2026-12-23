@@ -3183,7 +3183,7 @@ mod tests {
         for proj in [&launched, &resumed] {
             assert_eq!(
                 fs::read_to_string(proj.join(".nick/.gitignore")).unwrap(),
-                "*\n!.gitignore\n!nick.conf\n"
+                "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n"
             );
             assert!(proj.join(".nick/troca").is_dir() && proj.join(".nick/docs").is_dir());
         }

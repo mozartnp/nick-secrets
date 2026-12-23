@@ -10320,3 +10320,48 @@ que não consulta o código. O banco registra a decisão do analista sem alterar
 por ticket até a aprovação, incluindo correções e novos Reviews, sem piorar a qualidade.
 A comparação é separada por projeto e motor. A rodada de PO avalia só uma etapa e não
 demonstra economia no ticket inteiro. A decisão para `codex-medio` foi testar mais.
+
+## Padrão de instruções e histórico (NS-92)
+
+Regra vigente até a migração do próprio nick_secrets (Parte B do NS-92), e a primeira seção a
+migrar. O padrão em si é o modelo `nick/src/instructions/instrucoes.md`, gravado nos projetos
+como `docs/regras/instrucoes.md`; a documentação de usuário é `docs/instrucoes.md`.
+
+- **Onde mora:** `nick/src/instructions.rs` só lê (nomes, limites, modelos `include_str!`,
+  `inspect`, a conferência `check`, `missing`, `fingerprint`). As escritas no projeto ficam em
+  `docs.rs` (`adopt_instructions`), a única escrita do nick dentro de um projeto; o registro fica
+  no banco (`instruction_cleanups`, migração 22) e o gancho no Concluído em
+  `tickets::instructions_after_stage`, chamado depois do `Ok` de `change_stage` (que não mudou).
+- **Limites (constantes, reusadas pelo NS-94):** `AGENTS.md` + `CLAUDE.md` ≤ 16 KiB (metade dos
+  32 KiB padrão do `project_doc_max_bytes` do Codex, conferido na documentação oficial em
+  2026-12-22; o Claude Code ≥ 2.1.277 lê o `AGENTS.md` só sem `CLAUDE.md`); cada
+  `docs/regras/*.md` ≤ 8 KiB (aviso); registro do histórico ≤ 6 linhas; `ABOUT.md` ≤ 4 KiB.
+- **Nunca sobrescreve nem segue link (review do NS-92):** cada caminho é aberto a partir da
+  raiz do projeto com `openat`, pasta por pasta, com `O_NOFOLLOW` (crate `nix`); cada arquivo é
+  criado com `O_EXCL`; a linha `!HISTORY.md` só é acrescentada ao fim do `.nick/.gitignore` pelo
+  mesmo descritor em que ele foi lido, e só quando ela falta.
+- **`.gitignore`: a linha no arquivo, o efeito no git (review do NS-92, rodada 2):** a linha
+  `!HISTORY.md` é sempre exigida (`has_history_line`, a mesma leitura na inspeção e na adoção),
+  mesmo que nenhuma regra ignore o histórico. Com ela presente, quem decide é o próprio
+  `git check-ignore -v` (todas as fontes: `.gitignore` da raiz, `.git/info/exclude`,
+  `core.excludesFile`), rodado por `snapshot::check_ignore` com o executor da captura do NS-104
+  (prazo, `LC_ALL=C`, `GIT_*` removidas; a captura não mudou e o teste estrutural continua com um
+  só `Command::new` ali); o nick não interpreta padrões. Saída 0 com regra que não
+  começa com `!` = conflito para ajuste manual (`Failure::HistoryIgnored`, com a regra); erro do
+  git = `Failure::HistoryUnchecked` (sem falso positivo); fora de repositório vale a linha.
+- **`CLAUDE.md` do padrão:** exatamente uma linha `@AGENTS.md`, mais linhas em branco e
+  comentários de uma linha; vazio, só comentários ou dois imports reprovam. Só um `CLAUDE.md`
+  com outra linha (`has_rules`) impede oferecer o `AGENTS.md`. O `GITIGNORE` de
+  projeto novo passou a `*`, `!.gitignore`, `!nick.conf`, `!HISTORY.md`.
+- **Sem `AGENTS.md` ao lado de um `CLAUDE.md` próprio** (decisão do analista, 2026-12-22): o
+  Codex usa o `CLAUDE.md` só sem `AGENTS.md` (`project_doc_fallback_filenames`, mantido sem
+  mudança), então um esqueleto esconderia as regras do projeto até a migração; quem cria o
+  `AGENTS.md` nesse caso é o ticket de migração.
+- **Sem falso positivo (D3):** o ticket de migração nasce marcado na mesma transação da criação
+  (`Db::insert_instruction_ticket`, que compartilha o `INSERT` com `insert_ticket_reopening` por
+  `insert_ticket_in`); o "antes" é medido na criação e o "depois" só num Concluído com a
+  conferência aprovada; um ticket de migração aberto por projeto, conferido dentro da transação
+  da criação (`BEGIN IMMEDIATE`), então dois nicks não criam dois; Rejeitado não registra; sair de Concluído anula; ticket comum mantém a
+  mensagem de antes. O NS-92 não cria alerta nem cor (escopo do NS-94).
+- **Abertura após criar a configuração (D1):** o diálogo abre depois de um `create_config` com
+  sucesso (não quando a configuração já existia); `Esc` não grava nada.

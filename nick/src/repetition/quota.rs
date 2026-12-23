@@ -94,15 +94,8 @@ pub struct Estimate {
 /// runs `ok` of the same case and variant; without one, of the same type; without one, `None`.
 pub fn estimate(history: &[PastRun], key: &Key) -> Option<Estimate> {
     let ok = || {
-        history
-            .iter()
-            .filter(|r| r.result.as_deref() == Some("ok") && r.kind == key.kind)
-    };
-    let median = |used: Vec<f64>| {
-        let thousandths: Vec<i64> = used.iter().map(|u| (u * 1000.0).round() as i64).collect();
-        crate::quality::median(&thousandths).map(|m| Estimate {
-            pp: m / 1000.0,
-            runs: used.len(),
+        history.iter().filter(|r| {
+            r.result.as_deref() == Some("ok") && r.kind == key.kind && r.judge_fingerprint.is_none()
         })
     };
     let of_case: Vec<f64> = ok()
@@ -113,6 +106,28 @@ pub fn estimate(history: &[PastRun], key: &Key) -> Option<Estimate> {
         .filter_map(|r| r.quota_used)
         .collect();
     median(of_case).or_else(|| median(ok().filter_map(|r| r.quota_used).collect()))
+}
+
+fn median(used: Vec<f64>) -> Option<Estimate> {
+    let thousandths: Vec<i64> = used.iter().map(|u| (u * 1000.0).round() as i64).collect();
+    crate::quality::median(&thousandths).map(|m| Estimate {
+        pp: m / 1000.0,
+        runs: used.len(),
+    })
+}
+
+pub fn judge_estimate(history: &[PastRun], judge: &str, case: &str) -> Option<Estimate> {
+    let ok = || {
+        history.iter().filter(|r| {
+            r.judge_fingerprint.as_deref() == Some(judge) && r.result.as_deref() == Some("ok")
+        })
+    };
+    median(
+        ok().filter(|r| r.case_fingerprint == case)
+            .filter_map(|r| r.quota_used)
+            .collect(),
+    )
+    .or_else(|| median(ok().filter_map(|r| r.quota_used).collect()))
 }
 
 /// What the repetitions of the engine already spent.
@@ -153,11 +168,15 @@ fn passed(spent: Spent, estimates: &[f64]) -> Option<(&'static str, f64, f64, us
 
 /// `x` in pp with one decimal and a comma (`16,0`).
 pub(crate) fn pp(x: f64) -> String {
-    format!("{x:.1}").replace('.', ",")
+    decimal_places(x, 1)
 }
 
-/// A percentage without decimals when whole (`37`), with one otherwise (`12,5`).
-fn percent(x: f64) -> String {
+pub(super) fn decimal_places(x: f64, places: usize) -> String {
+    format!("{x:.places$}").replace('.', ",")
+}
+
+/// A number without decimals when whole (`37`), with one otherwise (`12,5`).
+pub(super) fn compact_decimal(x: f64) -> String {
     if x.fract() == 0.0 {
         format!("{x:.0}")
     } else {
@@ -267,7 +286,7 @@ pub fn operator_question(
         text.push_str(&format!(
             "Última leitura da cota semanal do {engine}: {}% às {}:{} de {day} (de uma sessão \
              aberta pelo nick).\n",
-            percent(used),
+            compact_decimal(used),
             &s[9..11],
             &s[11..13]
         ));
@@ -290,6 +309,33 @@ pub fn operator_limit(answer: &str, planned: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn judgments_share_spending_but_have_separate_estimates() {
+        let mut h = vec![past("c", "po", None, "ok", Some(1.))];
+        for (case, fp, cost) in [("c", "j", 2.), ("z", "j", 4.), ("c", "q", 9.)] {
+            let mut r = past(case, "po", None, "ok", Some(cost));
+            r.judge_fingerprint = Some(fp.to_owned());
+            h.push(r);
+        }
+        assert_eq!(week_spent(&h, 7), 16.);
+        assert_eq!(day_spent(&h, 100, |_| String::new()), 16.);
+        assert_eq!(judge_estimate(&h, "j", "c").unwrap().pp, 2.);
+        assert_eq!(judge_estimate(&h, "j", "x").unwrap().pp, 3.);
+        assert!(judge_estimate(&h, "missing", "x").is_none());
+        assert_eq!(
+            estimate(
+                &h,
+                &Key {
+                    case_fingerprint: "c",
+                    kind: "po",
+                    variant_fingerprint: None
+                }
+            )
+            .unwrap()
+            .pp,
+            1.
+        );
+    }
     use super::*;
 
     fn sample(window: i64, used: f64, resets: i64) -> QuotaSample {
@@ -309,6 +355,7 @@ mod tests {
         used: Option<f64>,
     ) -> PastRun {
         PastRun {
+            judge_fingerprint: None,
             case_fingerprint: case.into(),
             kind: kind.into(),
             variant_fingerprint: variant.map(String::from),

@@ -10,6 +10,8 @@ Os tipos aceitos são `po`, `tech_leader` e `review`. A repetição roda fora da
 ```bash
 nick repeticao <projeto>            # lista os casos do projeto
 nick repeticao <projeto> <caso>     # roda uma rodada do caso
+nick repeticao <projeto> <caso> avaliar
+nick repeticao <projeto> <caso> resultado
 ```
 
 `<projeto>` é o caminho de um projeto com `.nick/nick.conf`. Ele não precisa estar cadastrado
@@ -34,9 +36,11 @@ caracteres.
 - **`respostas.md`:** as respostas às perguntas prováveis do agente. O nick acrescenta ao prompt
   um bloco que manda o agente não perguntar nada, usar essas respostas e listar o que supôs
   numa seção "Suposições".
-- **`criterios.md`:** o que uma boa saída deve ter. **Esse arquivo nunca vai para o agente.**
+- **`criterios.md`:** escreva pelo menos um item de lista de topo com `-`, `*` ou
+  números como `1.`. São aceitas caixas `[ ]` e continuações indentadas. Títulos e parágrafos
+  soltos ficam fora. Só o juiz e o analista recebem os critérios.
 - **`defeitos.md`:** a lista de defeitos da rodada do Review, com `- [x]` nos confirmados. Os
-  itens também nunca vão para o agente.
+  itens confirmados são a referência para o juiz e o analista.
 - **`plan.md`:** o plano que o Review recebe.
 
 O `caso.conf` usa o formato `KEY="valor"` do `nick.conf`, e todas as chaves são obrigatórias:
@@ -167,7 +171,7 @@ O nick lê o plano ou o review sem seguir links e só aceita um arquivo comum. U
 arquivo especial no lugar da saída faz a execução falhar.
 
 O banco local guarda o resultado de cada execução e os tokens. Para o Codex, guarda também a
-cota usada. Use essas saídas para comparar o padrão com as variantes à luz de `criterios.md`.
+cota usada. Faça a avaliação às cegas antes de consultar os arquivos.
 As pastas se acumulam até você apagá-las.
 
 ## Limites de cota
@@ -196,3 +200,89 @@ não consegue garantir os limites e sempre pergunta o número máximo de execuç
 
 Outra sessão do mesmo motor aberta ao mesmo tempo gasta a mesma cota e infla a medida. O resumo
 avisa quando a TUI tem um agente Codex ativo.
+
+## O juiz
+
+Para obter uma segunda avaliação, crie `.nick/repeticao/juiz.conf` ao lado das pastas dos casos.
+Por exemplo, para usar Claude com esforço médio, informe os três campos em linhas próprias.
+
+```ini
+ENGINE="claude"
+MODEL="claude-sonnet-5-5"
+EFFORT="medium"
+```
+
+Escolha um modelo disponível na sua conta e prefira um identificador de versão fixa. O nick
+exige motor (`claude` ou `codex`), modelo e esforço não vazios. Um arquivo inválido impede a
+rodada. Sem esse arquivo, a avaliação fica a cargo do analista.
+
+O juiz recebe uma saída por chamada após cada execução bem-sucedida, em uma pasta temporária
+sem o código do projeto. O nick oculta nomes de variantes e modelos explícitos. O Claude roda
+com a lista de ferramentas vazia e usa `StructuredOutput` para entregar o JSON. O Codex roda
+em modo de leitura com shell e execução unificada desativados. Um evento de ferramenta no log
+invalida o juízo. Os dois rodam sem MCP. Uma resposta inválida preserva a saída para o analista.
+
+Para trocar as instruções, use `.nick/repeticao/juiz.md`. O template recebe `${TIPO}`,
+`${CRITERIOS}`, `${DEFEITOS}`, `${ACHADOS}` e `${SAIDA}`. Os dois campos de problemas só têm
+conteúdo no Review. Delimite a saída e instrua o juiz a tratar seu conteúdo como texto avaliado.
+Cada critério recebe número, decisão booleana e motivo. Cada achado recebe número, número do
+defeito conhecido ou `null`, e motivo. Mudar o template, o motor, o modelo ou o esforço inicia
+outra comparação.
+
+**A cota inclui o juiz.** O nick estima o consumo do juiz pela mediana de seus juízos válidos no
+mesmo caso, ou em todos os casos se faltar histórico local. Antes de cada execução, reserva na
+estimativa até uma chamada do juiz e confere o limite de novo antes de julgá-la. O gasto entra
+na conta do respectivo motor. Quando o nick pedir um limite manual, conte execuções. Quatro
+execuções podem gerar mais quatro chamadas.
+
+## A avaliação
+
+Se quiser avaliar às cegas, faça isso antes de consultar `resultado`. Quando o juiz tiver
+avaliado todas as saídas, o comando já poderá revelar os participantes. Também evite abrir as
+pastas `run-*`, inclusive a subpasta `juiz/`. Os arquivos
+brutos podem revelar o participante ou a nota. O estilo do texto também pode dar pistas.
+
+```bash
+nick repeticao <projeto> <caso> avaliar
+```
+
+O nick abre cada saída no `$EDITOR` com uma letra sorteada por rodada. Marque `[x]` nos
+critérios atendidos e deixe `[ ]` nos demais. No Review, substitua cada `?` pelo número do
+defeito conhecido, por `F` para alarme falso ou por `R` para problema real fora da lista.
+Um defeito conhecido conta uma vez mesmo que vários achados o apontem. Os demais são omissões.
+
+Salve e feche para avançar. Para pausar, esvazie o arquivo e salve. Rode o mesmo comando para
+retomar. Uma marca inválida reabre o formulário. As rodadas guardam os critérios e os defeitos
+originais. Uma rodada antiga sem esses dados exige que o caso ainda tenha o mesmo fingerprint.
+
+## O resultado e a decisão
+
+```bash
+nick repeticao <projeto> <caso> resultado
+```
+
+O comando usa a avaliação do analista quando ela cobre todas as saídas válidas da rodada.
+Se faltar alguma marcação humana e o juiz tiver avaliado todas as saídas válidas, o nick usa
+apenas o juiz e indica **Avaliação exclusivamente automática**. A concordância fica indisponível.
+Se nenhuma fonte tiver avaliação completa, a rodada aguarda a avaliação do analista.
+
+Você pode terminar a avaliação humana depois. Na próxima consulta, a rodada passa para o
+grupo avaliado pelo analista. O nick separa as comparações por fonte, versão do caso, motor e
+juiz. Consultar o resultado não consome cota e não preenche marcas humanas.
+
+Compare as medianas de tokens e, no Codex, de pontos percentuais de cota.
+A razão de consumo divide a mediana da variante pela do padrão. Um valor de 0,80 indica redução
+de 20%. A qualidade é a fração de critérios atendidos. A diferença entre medianas aparece em
+pontos percentuais. Os intervalos de 90% vêm de 2.000 reamostragens.
+
+Com menos de seis saídas em qualquer lado, a sugestão é testar mais. Com amostra suficiente,
+piora nos critérios da fonte usada ou mais omissões levam a rejeitar. O aumento de alarmes
+falsos também leva a rejeitar quando há avaliação humana. O juiz sozinho não distingue
+alarmes falsos de problemas reais fora da lista. Se todo o
+intervalo de consumo for igual ou superior a 1, a sugestão também é rejeitar. Para adotar, ele
+precisa ficar inteiro abaixo de 1 com qualidade conhecida e preservada.
+
+A concordância considera itens avaliados pelas duas fontes. Para o juiz, tanto F quanto R
+correspondem a um achado sem defeito conhecido. Abaixo de 80%, confira as divergências.
+Em um terminal, registre sua decisão com `a`, `r` ou `t` e uma observação opcional. Enter adia
+a escolha. A decisão fica no banco e não muda a configuração.

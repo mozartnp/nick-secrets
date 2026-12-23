@@ -142,6 +142,38 @@ fn text(
     }
 }
 
+/// Top-level Markdown list items with their indented continuation lines.
+pub fn criteria_items(text: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let mut continuing = false;
+    for line in text.lines() {
+        if continuing && line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+            let last = items.last_mut().unwrap();
+            last.push(' ');
+            last.push_str(line.trim());
+            continue;
+        }
+        continuing = false;
+        let Some((marker, body)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !matches!(marker, "-" | "*")
+            && !marker
+                .strip_suffix('.')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let body = body.trim();
+        let item = body.strip_prefix("[ ]").unwrap_or(body).trim();
+        if !item.is_empty() {
+            items.push(item.into());
+            continuing = true;
+        }
+    }
+    items
+}
+
 fn blank(text: &str) -> bool {
     text.trim().is_empty()
 }
@@ -259,6 +291,14 @@ pub fn parse(name: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Case, Vec<
     {
         problems.push(format!(
             "{CRITERIA_FILE}: o arquivo é obrigatório e não pode ser vazio."
+        ));
+    }
+    if let Some(text) = criteria.as_deref()
+        && !blank(text)
+        && criteria_items(text).is_empty()
+    {
+        problems.push(format!(
+            r#"{CRITERIA_FILE}: nenhum critério em lista (use "- " ou "1. ")."#
         ));
     }
     let mut defects = Vec::new();
@@ -517,7 +557,7 @@ mod tests {
             (CONF_FILE, &conf("po", "claude", "", "Pedido", "")),
             (DESCRIPTION_FILE, "descrição"),
             (ANSWERS_FILE, "respostas"),
-            (CRITERIA_FILE, "critérios"),
+            (CRITERIA_FILE, "- critérios"),
         ])
     }
     fn tech_leader() -> BTreeMap<String, Vec<u8>> {
@@ -528,13 +568,13 @@ mod tests {
             ),
             (DESCRIPTION_FILE, "contexto"),
             (ANSWERS_FILE, "respostas"),
-            (CRITERIA_FILE, "critérios"),
+            (CRITERIA_FILE, "- critérios"),
         ])
     }
     fn review() -> BTreeMap<String, Vec<u8>> {
         files(&[
             (CONF_FILE, &conf("review", "codex", "NS-1", "", "a")),
-            (CRITERIA_FILE, "critérios"),
+            (CRITERIA_FILE, "- critérios"),
             (DEFECTS_FILE, DEFECTS),
             (PLAN_FILE, "# plano"),
         ])
@@ -544,6 +584,16 @@ mod tests {
         parse(name, f).expect_err("invalid")
     }
 
+    #[test]
+    fn rejects_prose_without_criteria() {
+        let mut files = po();
+        files.insert(CRITERIA_FILE.into(), b"no list".to_vec());
+        assert!(
+            problems("po", &files)
+                .iter()
+                .any(|s| s.contains("nenhum critério em lista"))
+        );
+    }
     #[test]
     fn a_valid_case_of_each_type() {
         let c = parse("ns1-po", &po()).unwrap();
@@ -571,7 +621,7 @@ mod tests {
             ["(alta) falta o teste do prazo", "(média) erro calado"]
         );
         assert_eq!(c.answers, None, "respostas.md is optional in the Review");
-        assert_eq!(c.criteria, "critérios");
+        assert_eq!(c.criteria, "- critérios");
         let mut with_answers = review();
         with_answers.insert(ANSWERS_FILE.into(), b"r".to_vec());
         assert_eq!(

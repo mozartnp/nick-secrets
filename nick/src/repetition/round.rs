@@ -1,4 +1,5 @@
-//! NS-105: `nick repeticao <projeto> [<caso>]` (plan 3.2 and 3.8): the list of the cases of a
+//! NS-105: `nick repeticao <projeto> [<caso> [avaliar|resultado]]`
+//! (plan 3.2 and 3.8): the list of the cases of a
 //! project and a round of one, with the terminal and the clock injected (the tests drive both).
 //! The round asks for a confirmation (only in a terminal), holds the limits of the quota
 //! (`quota.rs`) or asks the operator for the most runs, runs each run in sequence (`run_once`),
@@ -17,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// The usage of the subcommand, after the one of the nick.
-pub const USAGE: &str = "Uso: nick repeticao <projeto> [<caso>]";
+pub const USAGE: &str = "Uso: nick repeticao <projeto> [<caso> [avaliar|resultado]]";
 /// The exit of a round stopped by the Ctrl+C (128 + SIGINT).
 pub const INTERRUPTED: i32 = 130;
 
@@ -117,18 +118,19 @@ fn local_minute(stamp: &str) -> String {
 }
 
 /// `x` with one decimal and a comma (`quota::pp`).
-fn decimal(x: f64) -> String {
+pub(super) fn decimal(x: f64) -> String {
     quota::pp(x)
 }
 
 /// A count of tokens: `13`, `12,3 mil`, `1,2 mi`.
-fn tokens_text(n: i64) -> String {
-    if n < 1_000 {
-        format!("{n} tokens")
-    } else if n < 1_000_000 {
-        format!("{} mil tokens", decimal(n as f64 / 1e3))
+pub(super) fn tokens_text(n: impl Into<f64>) -> String {
+    let n = n.into();
+    if n < 1_000. {
+        format!("{} tokens", quota::compact_decimal(n))
+    } else if n < 1_000_000. {
+        format!("{} mil tokens", decimal(n / 1e3))
     } else {
-        format!("{} mi tokens", decimal(n as f64 / 1e6))
+        format!("{} mi tokens", decimal(n / 1e6))
     }
 }
 
@@ -138,7 +140,7 @@ fn label(variant: Option<&Variant>) -> &str {
 }
 
 /// The physical path of the project, the key of its rounds in the database.
-fn project_key(project: &Path) -> String {
+pub(super) fn project_key(project: &Path) -> String {
     std::fs::canonicalize(project)
         .unwrap_or_else(|_| project.to_path_buf())
         .display()
@@ -169,6 +171,7 @@ pub fn list(db: &Db, project: &Path, terminal: &mut dyn Terminal, clock: &dyn Cl
         return 0;
     }
     let key = project_key(project);
+    let mut details = String::new();
     for (name, loaded) in cases {
         let line = match loaded {
             Err(problems) => format!("{name}  inválido: {}", problems.join(" ")),
@@ -189,6 +192,33 @@ pub fn list(db: &Db, project: &Path, terminal: &mut dyn Terminal, clock: &dyn Cl
             }
         };
         terminal.print(&format!("{line}\n"));
+        let progress = (|| -> rusqlite::Result<String> {
+            let (k, n): (i64, i64) = db.repetition_progress(&key, &name)?;
+            let mut text = format!("{name} · avaliação: {k} de {n} saídas");
+            if let Some(decision) = db.repetition_last_decision(&key, &name)? {
+                text.push_str(&format!(
+                    " · decisão: {}",
+                    super::result::decision_name(&decision)
+                ));
+            }
+            Ok(text)
+        })();
+        details.push_str(&format!(
+            "{}\n",
+            progress.unwrap_or_else(|e| format!("Erro no banco: {e}"))
+        ));
+    }
+    terminal.print(&details);
+    match super::judge::load(project) {
+        Ok(None) => terminal.print("Sem juiz\n"),
+        Ok(Some(j)) => terminal.print(&format!(
+            "Juiz: {} · {} · {} · {}\n",
+            j.engine.label(),
+            j.model,
+            j.effort,
+            &j.fingerprint()[..7]
+        )),
+        Err(problems) => terminal.print(&format!("Juiz: {}\n", problems.join(" "))),
     }
     0
 }
@@ -218,9 +248,21 @@ fn last_round(last: &LastRound, c: &case::Case, clock: &dyn Clock) -> String {
 
 /// The limits of the round: what was spent and the estimate of each participant.
 struct Budget {
+    judge: Option<Estimate>,
     window: Option<i64>,
     spent: Spent,
     estimates: Vec<Option<Estimate>>,
+}
+
+impl Budget {
+    fn cost(&self, engine: Engine, index: usize) -> f64 {
+        let participant = if engine == Engine::Codex {
+            self.estimates[index].map_or(0., |e| e.pp)
+        } else {
+            0.
+        };
+        participant + self.judge.map_or(0., |j| j.pp)
+    }
 }
 
 /// The limits now. An error of the database is an error, never "nothing spent" (review of the
@@ -229,8 +271,14 @@ fn budget(
     session: &Session,
     c: &case::Case,
     people: &[Option<&Variant>],
+    judge: Option<&super::judge::Judge>,
 ) -> Result<Budget, String> {
-    let engine = c.engine.key();
+    let codex_judge = judge.filter(|j| j.engine == Engine::Codex);
+    let engine = if codex_judge.is_some() {
+        Engine::Codex.key()
+    } else {
+        c.engine.key()
+    };
     let history = session
         .db
         .repetition_history(engine)
@@ -260,6 +308,8 @@ fn budget(
         })
         .collect();
     Ok(Budget {
+        judge: codex_judge
+            .and_then(|j| quota::judge_estimate(&history, &j.fingerprint(), &c.fingerprint)),
         window,
         spent,
         estimates,
@@ -311,6 +361,16 @@ pub fn run_round(session: &mut Session, project: &Path, name: &str) -> i32 {
                 text.push_str(&format!("- {p}\n"));
             }
             session.terminal.fail(&text);
+            return 1;
+        }
+    };
+    let judge = match super::judge::load(project) {
+        Ok(j) => j,
+        Err(problems) => {
+            session.terminal.fail(&format!(
+                "O juiz tem problemas:\n- {}\n",
+                problems.join("\n- ")
+            ));
             return 1;
         }
     };
@@ -368,7 +428,19 @@ pub fn run_round(session: &mut Session, project: &Path, name: &str) -> i32 {
     if !jail_on {
         summary.push_str(JAIL_OFF);
     }
-    let budget = match budget(session, &c, &people) {
+    if let Some(j) = &judge {
+        summary.push_str(&format!(
+            "Juiz: {} · {} · {} · {} · até {} chamadas\n",
+            j.engine.label(),
+            j.model,
+            j.effort,
+            &j.fingerprint()[..7],
+            plan.len()
+        ));
+    } else {
+        summary.push_str("Sem juiz: crie .nick/repeticao/juiz.conf para ter a segunda avaliação (veja docs/repeticao.md).\n");
+    }
+    let budget = match budget(session, &c, &people, judge.as_ref()) {
         Ok(budget) => budget,
         Err(message) => {
             session.terminal.fail(&format!("{message}\n"));
@@ -376,7 +448,8 @@ pub fn run_round(session: &mut Session, project: &Path, name: &str) -> i32 {
         }
     };
     let known: Option<Vec<Estimate>> = budget.estimates.iter().copied().collect();
-    let codex = c.engine == Engine::Codex;
+    let codex_judge = judge.as_ref().is_some_and(|j| j.engine == Engine::Codex);
+    let codex = c.engine == Engine::Codex || codex_judge;
     if codex {
         if budget.window.is_some() {
             summary.push_str(&format!(
@@ -390,7 +463,9 @@ pub fn run_round(session: &mut Session, project: &Path, name: &str) -> i32 {
             decimal(budget.spent.day),
             quota::DAILY_LIMIT_PP
         ));
-        if let Some(known) = &known {
+        if c.engine == Engine::Codex
+            && let Some(known) = &known
+        {
             let of: Vec<usize> = plan.iter().map(|(p, _)| *p).collect();
             summary.push_str(&estimate_line(known, &people, &of));
         }
@@ -398,22 +473,48 @@ pub fn run_round(session: &mut Session, project: &Path, name: &str) -> i32 {
             summary.push_str(CODEX_ACTIVE);
         }
     }
+    if let Some(j) = budget.judge {
+        summary.push_str(&format!(
+            "Estimativa do juiz: {} pp por chamada.\n",
+            decimal(j.pp)
+        ));
+    }
     session.terminal.print(&summary);
-    let missing = quota::missing(c.engine, budget.window.is_some(), known.is_some());
-    let limit = match missing {
-        None => {
-            let known = known.as_deref().unwrap_or_default();
-            let each: Vec<f64> = plan.iter().map(|(p, _)| known[*p].pp).collect();
-            if let Err(message) = quota::check(budget.spent, &each) {
-                session.terminal.fail(&format!("{message}\n"));
-                return 1;
-            }
-            None
+    let missing =
+        quota::missing(c.engine, budget.window.is_some(), known.is_some()).or_else(|| {
+            judge.as_ref().and_then(|j| {
+                quota::missing(j.engine, budget.window.is_some(), budget.judge.is_some())
+            })
+        });
+    // Without a judge, the operator's limit applies throughout an unestimated round.
+    let guarded = codex && (judge.is_some() || missing.is_none());
+    if guarded && budget.window.is_some() {
+        let each: Vec<f64> = plan
+            .iter()
+            .map(|(p, _)| budget.cost(c.engine, *p))
+            .collect();
+        if let Err(message) = quota::check(budget.spent, &each) {
+            session.terminal.fail(&format!("{message}\n"));
+            return 1;
         }
-        Some(missing) => match operator_limit(session, c.engine, missing, plan.len()) {
+    }
+    let limit = if let Some(missing) = missing {
+        if judge.is_some() {
+            session
+                .terminal
+                .print("Limite do operador: cada execução tem até uma chamada do juiz.\n");
+        }
+        let engine = if missing == Missing::Claude {
+            Engine::Claude
+        } else {
+            Engine::Codex
+        };
+        match operator_limit(session, engine, missing, plan.len()) {
             Some(0) | None => return cancelled(session),
             Some(n) => Some(n),
-        },
+        }
+    } else {
+        None
     };
     match session.terminal.ask("Confirmar a rodada? [s/N] ") {
         Some(answer) if matches!(answer.trim(), "s" | "S" | "sim" | "Sim") => {}
@@ -422,7 +523,17 @@ pub fn run_round(session: &mut Session, project: &Path, name: &str) -> i32 {
     let planned: Vec<(usize, u32)> = plan.into_iter().take(limit.unwrap_or(usize::MAX)).collect();
     session.terminal.arm_interrupt();
     run_planned(
-        session, project, &c, &people, &resolved, &nick_conf, &planned, limit, &budget, missing,
+        session,
+        project,
+        &c,
+        &people,
+        &resolved,
+        &nick_conf,
+        &planned,
+        guarded,
+        limit,
+        &budget,
+        judge.as_ref(),
     )
 }
 
@@ -504,9 +615,10 @@ fn run_planned(
     resolved: &git::Resolved,
     nick_conf: &[u8],
     planned: &[(usize, u32)],
+    guarded: bool,
     limit: Option<usize>,
     budget: &Budget,
-    missing: Option<Missing>,
+    judge: Option<&super::judge::Judge>,
 ) -> i32 {
     let db = session.db;
     let key = project_key(project);
@@ -517,19 +629,42 @@ fn run_planned(
         .iter()
         .copied()
         .collect::<Option<Vec<Estimate>>>()
-        .map(|known| planned.iter().map(|(p, _)| known[*p].pp).sum());
-    let round = match db.repetition_start_round(&NewRound {
-        project_path: &key,
-        case_name: &c.name,
-        case_fingerprint: &c.fingerprint,
-        kind: c.kind.key(),
-        engine,
-        state_sha: &resolved.state,
-        base_sha: &resolved.base,
-        estimate_pp,
-        run_limit: limit.map(|n| n as i64),
-        started_at: &now(),
-    }) {
+        .filter(|_| {
+            c.engine == Engine::Codex
+                && !judge.is_some_and(|j| j.engine == Engine::Codex && budget.judge.is_none())
+        })
+        .map(|_| planned.iter().map(|(p, _)| budget.cost(c.engine, *p)).sum());
+    let judge_id = match judge.map(|j| db.repetition_judge(&key, j)).transpose() {
+        Ok(id) => id,
+        Err(e) => {
+            session
+                .terminal
+                .fail(&format!("Erro ao gravar o juiz: {e}.\n"));
+            return 1;
+        }
+    };
+    let terms = people
+        .iter()
+        .flatten()
+        .flat_map(|v| [v.name.clone(), v.model.clone()])
+        .collect::<Vec<_>>();
+    let round = match db.repetition_start_snapshot(
+        &NewRound {
+            project_path: &key,
+            case_name: &c.name,
+            case_fingerprint: &c.fingerprint,
+            kind: c.kind.key(),
+            engine,
+            state_sha: &resolved.state,
+            base_sha: &resolved.base,
+            estimate_pp,
+            run_limit: limit.map(|n| n as i64),
+            started_at: &now(),
+        },
+        judge_id,
+        &case::criteria_items(&c.criteria),
+        &c.defects,
+    ) {
         Ok(id) => id,
         Err(err) => {
             session.terminal.fail(&format!(
@@ -558,7 +693,6 @@ fn run_planned(
     }
     let variant_ids: Vec<Option<i64>> = std::iter::once(None).chain(ids).collect();
     let output_root = super::output_root(session.runner.state_dir);
-    let guarded = c.engine == Engine::Codex && missing.is_none();
     let total = planned.len();
     let (mut ok, mut done, mut status, mut codex_seen) = (0, 0, "done", false);
     let mut dirs = Vec::new();
@@ -567,14 +701,14 @@ fn run_planned(
         // with what was spent now and the estimate of now (the runs of this round count in the
         // median): review of the NS-105, item 5.
         if guarded {
-            let now_budget = match self::budget(session, c, people) {
+            let now_budget = match self::budget(session, c, people, judge) {
                 Ok(now_budget) => now_budget,
                 Err(message) => return fail_round(session.terminal, db, round, &now(), &message),
             };
-            let estimate = now_budget.estimates[p]
-                .or(budget.estimates[p])
-                .map_or(0.0, |e| e.pp);
-            if let Err(message) = quota::next_fits(now_budget.spent, estimate, i + 1) {
+            let estimate = now_budget.cost(c.engine, p);
+            if now_budget.window.is_some()
+                && let Err(message) = quota::next_fits(now_budget.spent, estimate, i + 1)
+            {
                 session.terminal.print(&format!("{message}\n"));
                 status = "stopped";
                 break;
@@ -627,26 +761,8 @@ fn run_planned(
         } else {
             db.save_quota_samples(engine, &ran.measure.quotas)
         };
-        let totals = ran.measure.totals.as_ref();
-        let tokens = totals.and_then(crate::quality::tokens);
-        let finished = Finished {
-            finished_at: now(),
-            prompt_fingerprint: ran.prompt_fingerprint.clone(),
-            result: ran.result.key().to_string(),
-            reason: reason(&ran),
-            session_id: ran.measure.session_id.clone(),
-            input: totals.and_then(|t| t.input),
-            cache: totals.and_then(|t| t.cache),
-            output: totals.and_then(|t| t.output),
-            peak: totals.and_then(|t| t.peak),
-            calls: totals.map(|t| t.calls as i64),
-            tokens,
-            partial: totals.is_none_or(|t| t.partial),
-            quota_before: used.as_ref().map(|u| u.before),
-            quota_after: used.as_ref().map(|u| u.after),
-            quota_resets_at: used.as_ref().map(|u| u.resets_at),
-            quota_used: used.as_ref().map(|u| u.used),
-        };
+        let finished = finish(&ran, used.as_ref(), now());
+        let tokens = finished.tokens;
         let recorded = db.repetition_finish_run(run, &finished);
         done += 1;
         let result = match &ran.result {
@@ -662,10 +778,76 @@ fn run_planned(
             "[{}/{total}] {} #{rep} … {result} · {}",
             i + 1,
             label(people[p]),
-            tokens.map_or_else(|| "sem dados".to_string(), tokens_text)
+            tokens.map_or_else(|| "sem dados".to_string(), |n| tokens_text(n as f64))
         );
         if let Some(u) = &used {
             line.push_str(&format!(" · {} pp", decimal(u.used)));
+        }
+        if let (Some(j), Some(id)) = (judge, judge_id)
+            && recorded.is_ok()
+            && saved.is_ok()
+            && ran.result == RunResult::Ok
+            && !session.runner.cancel.load(Ordering::SeqCst)
+        {
+            if j.engine == Engine::Codex {
+                let current = match self::budget(session, c, people, judge) {
+                    Ok(value) => value,
+                    Err(e) => return fail_round(session.terminal, db, round, &now(), &e),
+                };
+                if current.window.is_some()
+                    && let Err(message) =
+                        quota::next_fits(current.spent, current.judge.map_or(0., |v| v.pp), i + 1)
+                {
+                    session.terminal.print(&format!(
+                        "{line} · juiz não executado\n{}\n",
+                        message.replace("antes da execução", "antes do juízo da execução")
+                    ));
+                    status = "stopped";
+                    break;
+                }
+            }
+            let call = (|| -> rusqlite::Result<super::Ran> {
+                let before = db
+                    .last_quota(j.engine.key(), WEEKLY_WINDOW)?
+                    .map(|(sample, _)| sample);
+                let sid = db.random_session_id()?;
+                db.repetition_start_judgment(run, id, &format!("{dir}/juiz"), &now())?;
+                let (judged, marks) = super::judge::run(
+                    &session.runner,
+                    j,
+                    c,
+                    &terms,
+                    nick_conf,
+                    &sid,
+                    Path::new(&dir),
+                    timeout,
+                );
+                let measured = quota::measured(before.as_ref(), &judged.measure.quotas);
+                db.repetition_finish_judgment(
+                    run,
+                    &finish(&judged, measured.as_ref(), now()),
+                    &marks,
+                )?;
+                if !judged.measure.quotas.is_empty() {
+                    db.save_quota_samples(j.engine.key(), &judged.measure.quotas)?;
+                }
+                Ok(judged)
+            })();
+            match call {
+                Err(e) => {
+                    return fail_round(
+                        session.terminal,
+                        db,
+                        round,
+                        &now(),
+                        &format!("Erro ao registrar o juízo: {e}."),
+                    );
+                }
+                Ok(judged) => match judged.result.reason() {
+                    None => line.push_str(" · juiz ok"),
+                    Some(reason) => line.push_str(&format!(" · juiz falhou: {reason}")),
+                },
+            }
         }
         session.terminal.print(&format!("{line}\n"));
         for warning in &ran.warnings {
@@ -720,6 +902,29 @@ fn run_planned(
     0
 }
 
+fn finish(ran: &super::Ran, used: Option<&quota::Used>, at: String) -> Finished {
+    let totals = ran.measure.totals.as_ref();
+    let tokens = totals.and_then(crate::quality::tokens);
+    Finished {
+        finished_at: at,
+        prompt_fingerprint: ran.prompt_fingerprint.clone(),
+        result: ran.result.key().to_string(),
+        reason: reason(ran),
+        session_id: ran.measure.session_id.clone(),
+        input: totals.and_then(|t| t.input),
+        cache: totals.and_then(|t| t.cache),
+        output: totals.and_then(|t| t.output),
+        peak: totals.and_then(|t| t.peak),
+        calls: totals.map(|t| t.calls as i64),
+        tokens,
+        partial: totals.is_none_or(|t| t.partial),
+        quota_before: used.map(|u| u.before),
+        quota_after: used.map(|u| u.after),
+        quota_resets_at: used.map(|u| u.resets_at),
+        quota_used: used.map(|u| u.used),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +940,7 @@ mod tests {
 
     #[test]
     fn the_tokens_are_short() {
+        assert_eq!(tokens_text(13.5), "13,5 tokens");
         assert_eq!(tokens_text(13), "13 tokens");
         assert_eq!(tokens_text(12_345), "12,3 mil tokens");
         assert_eq!(tokens_text(1_234_567), "1,2 mi tokens");

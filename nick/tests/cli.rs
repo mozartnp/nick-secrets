@@ -1,5 +1,6 @@
 //! Integration test of the command line: `nick --version` and, since the NS-105,
-//! `nick repeticao <projeto> [<caso>]` are the accepted arguments, and any other one is refused
+//! `nick repeticao <projeto> [<caso> [avaliar|resultado]]`
+//! are the accepted arguments, and any other one is refused
 //! with the usage, in the pattern of the old bin/nick-init. None of these cases opens the TUI.
 
 use std::process::Command;
@@ -48,7 +49,7 @@ fn an_unknown_argument_is_refused_with_the_usage() {
     assert!(out.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Erro: argumento desconhecido: '--help'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n"
+        "Erro: argumento desconhecido: '--help'\nUso: nick\nUso: nick repeticao <projeto> [<caso> [avaliar|resultado]]\n"
     );
 }
 
@@ -58,7 +59,7 @@ fn version_with_another_argument_is_refused() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Erro: argumento desconhecido: 'x'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n"
+        "Erro: argumento desconhecido: 'x'\nUso: nick\nUso: nick repeticao <projeto> [<caso> [avaliar|resultado]]\n"
     );
 }
 
@@ -124,14 +125,14 @@ fn the_bridge_is_gone() {
         assert!(out.stdout.is_empty(), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "Erro: argumento desconhecido: '__bridge'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n",
+            "Erro: argumento desconhecido: '__bridge'\nUso: nick\nUso: nick repeticao <projeto> [<caso> [avaliar|resultado]]\n",
             "{args:?}"
         );
     }
     let out = nick(&["--version", "__bridge"]);
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Erro: argumento desconhecido: '__bridge'\nUso: nick\nUso: nick repeticao <projeto> [<caso>]\n"
+        "Erro: argumento desconhecido: '__bridge'\nUso: nick\nUso: nick repeticao <projeto> [<caso> [avaliar|resultado]]\n"
     );
 }
 
@@ -139,7 +140,7 @@ fn the_bridge_is_gone() {
 /// with the usage, which has the line of the repetition.
 #[test]
 fn the_repetition_without_a_project_or_with_more_is_refused_with_the_usage() {
-    let usage = "Uso: nick\nUso: nick repeticao <projeto> [<caso>]\n";
+    let usage = "Uso: nick\nUso: nick repeticao <projeto> [<caso> [avaliar|resultado]]\n";
     let out = nick(&["repeticao"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(

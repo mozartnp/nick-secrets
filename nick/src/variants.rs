@@ -19,7 +19,7 @@ pub struct Applied {
 }
 
 /// A key of `variant.conf`, read by `config::scan_keys` like the ones of `nick.conf`.
-const fn key(name: &'static str) -> Key {
+pub(crate) const fn key(name: &'static str) -> Key {
     Key {
         name,
         default: "",
@@ -49,6 +49,20 @@ pub struct Variant {
     pub effort: String,
     pub templates: Templates,
     pub alternate: bool,
+}
+
+pub(crate) fn valid_model(model: &str) -> bool {
+    !(model.chars().count() > 80
+        || model
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'')))
+}
+pub(crate) fn valid_effort(engine: Engine, effort: &str) -> bool {
+    matches!(effort, "" | "low" | "medium" | "high" | "xhigh" | "max")
+        || engine == Engine::Codex && matches!(effort, "minimal" | "ultra")
+}
+pub(crate) fn engine_named(name: &str) -> Option<Engine> {
+    Engine::ALL.into_iter().find(|e| e.key() == name)
 }
 
 /// The variant `name` from the bytes of its `variant.conf` and its `templates`, without reading
@@ -84,10 +98,7 @@ pub fn parse(name: &str, bytes: &[u8], mut templates: Templates) -> Result<Varia
             .and_then(|(_, v)| std::str::from_utf8(v).ok())
             .ok_or_else(|| invalid(field))
     };
-    let engine = Engine::ALL
-        .into_iter()
-        .find(|e| Ok(e.key()) == get("ENGINE"))
-        .ok_or_else(|| invalid("ENGINE"))?;
+    let engine = engine_named(get("ENGINE")?).ok_or_else(|| invalid("ENGINE"))?;
     let stages = get("STAGES")?
         .split(',')
         .map(|s| {
@@ -98,17 +109,11 @@ pub fn parse(name: &str, bytes: &[u8], mut templates: Templates) -> Result<Varia
         })
         .collect::<Result<Vec<_>, _>>()?;
     let model = get("MODEL")?;
-    if model.chars().count() > 80
-        || model
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
-    {
+    if !valid_model(model) {
         return Err(invalid("MODEL"));
     }
     let effort = get("EFFORT")?;
-    if !(matches!(effort, "" | "low" | "medium" | "high" | "xhigh" | "max")
-        || engine == Engine::Codex && matches!(effort, "minimal" | "ultra"))
-    {
+    if !valid_effort(engine, effort) {
         return Err(invalid("EFFORT"));
     }
     let alternate = get("ALTERNATE")?
@@ -290,8 +295,16 @@ pub struct Interval {
 /// resamples by a xorshift64 of fixed seed, so the same samples always give the same interval.
 /// `None` without data or with a zero median.
 pub fn interval(variant: &[i64], base: &[i64]) -> Option<Interval> {
+    bootstrap(variant, base, |v, b| v / b)
+}
+
+pub fn bootstrap(
+    variant: &[i64],
+    base: &[i64],
+    stat: impl Fn(f64, f64) -> f64,
+) -> Option<Interval> {
     use crate::quality::median;
-    let point = median(variant)? / median(base)?;
+    let point = stat(median(variant)?, median(base)?);
     if !point.is_finite() {
         return None;
     }
@@ -309,7 +322,7 @@ pub fn interval(variant: &[i64], base: &[i64]) -> Option<Interval> {
     };
     let mut ratios = Vec::with_capacity(2000);
     for _ in 0..2000 {
-        let ratio = sample(variant) / sample(base);
+        let ratio = stat(sample(variant), sample(base));
         if !ratio.is_finite() {
             return None;
         }

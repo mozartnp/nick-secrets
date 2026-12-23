@@ -189,7 +189,8 @@ fn handle_args(args: &[OsString]) -> Option<ExitCode> {
     }
 }
 
-/// `nick repeticao <projeto> [<caso>]` (NS-105, the exception to the "no command line" of the
+/// `nick repeticao <projeto> [<caso> [avaliar|resultado]]`
+/// (NS-105, the exception to the "no command line" of the
 /// NS-82, ABOUT.md): only the dispatch here, with the database of the state dir and the `Host`
 /// of the TUI; the list and the round are in nick::repetition::round.
 fn repetition(args: &[OsString]) -> ExitCode {
@@ -207,6 +208,9 @@ fn repetition(args: &[OsString]) -> ExitCode {
         }
         [project] => (project, None),
         [project, case] => (project, Some(case)),
+        [project, case, action] if action == "avaliar" || action == "resultado" => {
+            (project, Some(case))
+        }
         [_, _, extra, ..] => {
             eprintln!(
                 "Erro: argumento desconhecido: '{}'",
@@ -271,7 +275,29 @@ fn repetition(args: &[OsString]) -> ExitCode {
                 clock: &round::SystemClock,
                 interactive: std::io::stdin().is_terminal(),
             };
-            round::run_round(&mut session, project, &case.to_string_lossy())
+            let name = case.to_string_lossy();
+            match args.get(2).and_then(|s| s.to_str()) {
+                Some("avaliar") => repetition::evaluate::evaluate(
+                    &db,
+                    project,
+                    &name,
+                    session.terminal,
+                    session.clock,
+                    session.interactive,
+                    &mut repetition::evaluate::Editor(nick::editor::editor_of(
+                        std::env::var_os("EDITOR").as_deref(),
+                    )),
+                ),
+                Some("resultado") => repetition::result::show(
+                    &db,
+                    project,
+                    &name,
+                    session.terminal,
+                    session.clock,
+                    session.interactive,
+                ),
+                _ => round::run_round(&mut session, project, &name),
+            }
         }
     };
     ExitCode::from(u8::try_from(code).unwrap_or(1))

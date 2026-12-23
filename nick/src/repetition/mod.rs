@@ -5,8 +5,11 @@
 //! its consumption measured by the readers of the NS-90 and limits of quota (`quota.rs`).
 
 pub mod case;
+pub mod evaluate;
 pub mod git;
+pub mod judge;
 pub mod quota;
+pub mod result;
 pub mod round;
 
 use crate::agents::Engine;
@@ -198,7 +201,7 @@ fn run_into(
         model: v.model.clone(),
         effort: v.effort.clone(),
     });
-    let mut command = launcher::prepare_headless(
+    let command = launcher::prepare_headless(
         &repo,
         case.engine,
         prompt.as_bytes(),
@@ -207,53 +210,25 @@ fn run_into(
         runner.host,
         runner.reads,
     )?;
-    ran.warnings.append(&mut command.warnings);
-    let stdout_file = out.join(match case.engine {
-        Engine::Claude => "stdout.json",
-        Engine::Codex => "stdout.jsonl",
-    });
-    let stderr_file = out.join(STDERR_FILE);
-    let stdout = fs::File::create(&stdout_file).map_err(|e| written(&stdout_file, e))?;
-    let stderr = fs::File::create(&stderr_file).map_err(|e| written(&stderr_file, e))?;
-    let mut built = launcher::headless_command(command, runner.host);
-    built
-        .envs(runner.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .process_group(0);
-    let mut child = built
-        .spawn()
-        .map_err(|e| format!("O agente não pôde ser executado: {e}."))?;
-    let waited = exec::wait(
-        &mut child,
-        Instant::now() + timeout,
-        POLL,
-        Some(runner.cancel),
-    );
-
-    // The result and the measure first: a failure of an artifact below (the output, the diff)
-    // never loses what the agent spent nor turns a timeout or a Ctrl+C into another result.
-    let stdout = fs::read(&stdout_file).unwrap_or_default();
-    ran.measure = measure(runner.host, case.engine, &repo, session_id, &stdout);
-    ran.result = match waited {
-        Waited::TimedOut => RunResult::Timeout,
-        Waited::Cancelled => RunResult::Stopped,
-        Waited::Exited(status) if !status.success() => RunResult::Failed(match status.code() {
-            Some(code) => format!("o agente terminou com o código {code}"),
-            None => "o agente terminou por um sinal".to_string(),
-        }),
-        Waited::Exited(_) => match output(case, &repo, &stdout) {
-            Ok(text) => {
-                let file = out.join(OUTPUT_FILE);
-                match fs::write(&file, text) {
-                    Ok(()) => RunResult::Ok,
-                    Err(e) => RunResult::Failed(written(&file, e)),
-                }
-            }
+    let stdout = execute(
+        runner,
+        command,
+        case.engine,
+        &repo,
+        session_id,
+        out,
+        timeout,
+        ran,
+    )?;
+    if ran.result == RunResult::Ok {
+        ran.result = match output(case, &repo, &stdout) {
+            Ok(text) => match fs::write(out.join(OUTPUT_FILE), text) {
+                Ok(()) => RunResult::Ok,
+                Err(e) => RunResult::Failed(written(&out.join(OUTPUT_FILE), e)),
+            },
             Err(reason) => RunResult::Failed(reason),
-        },
-    };
+        };
+    }
     let diff_file = out.join(DIFF_FILE);
     let diff = git::diff(runner.git, &repo, &resolved.base)
         .and_then(|diff| fs::write(&diff_file, diff).map_err(|e| written(&diff_file, e)));
@@ -456,4 +431,120 @@ fn totals(reading: &Reading, engine: Engine) -> Option<Totals> {
         t.add(call, engine.key(), reading.status == ReadStatus::Partial);
     }
     Some(t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    runner: &Runner,
+    mut command: launcher::AgentCommand,
+    engine: Engine,
+    repo: &Path,
+    session_id: &str,
+    out: &Path,
+    timeout: Duration,
+    ran: &mut Ran,
+) -> Result<Vec<u8>, String> {
+    let written = |path: &Path, err: std::io::Error| {
+        format!("Não consegui gravar {}: {err}.", path.display())
+    };
+    ran.warnings.append(&mut command.warnings);
+    let stdout_file = out.join(match engine {
+        Engine::Claude => "stdout.json",
+        Engine::Codex => "stdout.jsonl",
+    });
+    let stderr_file = out.join(STDERR_FILE);
+    let stdout = fs::File::create(&stdout_file).map_err(|e| written(&stdout_file, e))?;
+    let stderr = fs::File::create(&stderr_file).map_err(|e| written(&stderr_file, e))?;
+    let mut built = launcher::headless_command(command, runner.host);
+    built
+        .envs(runner.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .process_group(0);
+    let mut child = built
+        .spawn()
+        .map_err(|e| format!("O agente não pôde ser executado: {e}."))?;
+    let waited = exec::wait(
+        &mut child,
+        Instant::now() + timeout,
+        POLL,
+        Some(runner.cancel),
+    );
+
+    // The result and the measure first: a failure of an artifact below (the output, the diff)
+    // never loses what the agent spent nor turns a timeout or a Ctrl+C into another result.
+    let stdout = fs::read(&stdout_file).unwrap_or_default();
+    ran.measure = measure(runner.host, engine, repo, session_id, &stdout);
+    ran.result = match waited {
+        Waited::TimedOut => RunResult::Timeout,
+        Waited::Cancelled => RunResult::Stopped,
+        Waited::Exited(status) if !status.success() => RunResult::Failed(match status.code() {
+            Some(code) => format!("o agente terminou com o código {code}"),
+            None => "o agente terminou por um sinal".to_string(),
+        }),
+        Waited::Exited(_) => RunResult::Ok,
+    };
+    Ok(stdout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_call(
+    runner: &Runner,
+    judge: &judge::Judge,
+    conf: &[u8],
+    session_id: &str,
+    out: &Path,
+    timeout: Duration,
+    prompt: &str,
+    ran: &mut Ran,
+) -> Result<serde_json::Value, String> {
+    let err = |e: std::io::Error| format!("erro nos arquivos do juiz: {e}");
+    fs::create_dir_all(out).map_err(err)?;
+    let root = tmp_root(runner.state_dir);
+    fs::create_dir_all(&root).map_err(err)?;
+    let temp = tempfile::tempdir_in(root).map_err(err)?;
+    let dir = fs::canonicalize(temp.path()).map_err(err)?;
+    fs::write(out.join(PROMPT_FILE), prompt).map_err(err)?;
+    fs::write(dir.join(PROMPT_FILE), prompt).map_err(err)?;
+    if judge.engine == Engine::Codex {
+        fs::write(dir.join("schema.json"), judge::SCHEMA).map_err(err)?;
+    }
+    let command = launcher::prepare_judge(
+        &dir,
+        judge,
+        prompt.as_bytes(),
+        session_id,
+        runner.host,
+        conf,
+    )?;
+    let stdout = execute(
+        runner,
+        command,
+        judge.engine,
+        &dir,
+        session_id,
+        out,
+        timeout,
+        ran,
+    )?;
+    if ran.result != RunResult::Ok {
+        return Ok(serde_json::Value::Null);
+    }
+    let invalid = "resposta do juiz inválida";
+    let bytes = match judge.engine {
+        Engine::Claude => {
+            let json: serde_json::Value = serde_json::from_slice(&stdout).map_err(|_| invalid)?;
+            if json["is_error"] == true {
+                return Err(invalid.into());
+            }
+            json["structured_output"].to_string().into_bytes()
+        }
+        Engine::Codex => read_inside(&dir, "resposta.json")?.ok_or(invalid)?,
+    };
+    fs::write(out.join("resposta.json"), &bytes).map_err(err)?;
+    if judge.engine == Engine::Codex && !judge::tool_free(&stdout) {
+        return Err("registro do juiz inválido ou com uso de ferramenta".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid.into())
 }

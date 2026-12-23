@@ -187,6 +187,40 @@ pub fn exec_args(
     argv
 }
 
+pub fn judge_args(
+    instructions: &[u8],
+    prompt: &[u8],
+    variant: &crate::variants::Applied,
+) -> Vec<OsString> {
+    let mut args = vec![
+        "exec",
+        "--json",
+        "--sandbox",
+        "read-only",
+        "--ignore-user-config",
+        "--skip-git-repo-check",
+        "-c",
+        "approval_policy=\"never\"",
+        "--disable",
+        "apps",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "unified_exec",
+        "--output-schema",
+        "schema.json",
+        "-o",
+        "resposta.json",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    instructions_args(&mut args, instructions);
+    append_variant(&mut args, Some(variant));
+    args.extend(["--".into(), OsString::from_vec(prompt.to_vec())]);
+    args
+}
+
 fn mode_args(stage: Stage, jail_on: bool) -> Vec<OsString> {
     let development = stage == Stage::Development;
     // Spike NS-69, step 2, and manual proof 12 of the NS-70: the sandbox of codex (bwrap) does not

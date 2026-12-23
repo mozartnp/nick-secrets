@@ -179,6 +179,22 @@ pub fn headless_args(
     argv
 }
 
+pub fn judge_args(
+    notice: &OsStr,
+    session_id: &str,
+    prompt: OsString,
+    variant: &crate::variants::Applied,
+    schema: &str,
+) -> Vec<OsString> {
+    let mut args = headless_args(notice, session_id, prompt, Some(variant));
+    let pos = args.len() - 1;
+    args.splice(
+        pos..pos,
+        ["--tools", "", "--json-schema", schema].map(OsString::from),
+    );
+    args
+}
+
 // ---- the conversations of claude ----
 //
 // The layout and the records below are internal details of claude, accepted in the NS-39, NS-50
@@ -475,6 +491,24 @@ mod tests {
                 "{stage:?}"
             );
         }
+    }
+
+    #[test]
+    fn judge_argv() {
+        let v = crate::variants::Applied {
+            model: "sonnet".into(),
+            effort: "medium".into(),
+        };
+        assert_eq!(
+            judge_args(
+                OsStr::new("<aviso>"),
+                "<sessao>",
+                "<prompt>".into(),
+                &v,
+                "<schema>"
+            ),
+            skeleton("claude_judge.txt")
+        );
     }
 
     /// NS-105: the argv of a run without interaction (`-p`), the skeleton `claude_headless.txt`:

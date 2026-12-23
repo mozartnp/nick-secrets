@@ -5,6 +5,7 @@
 
 use super::Db;
 use crate::agents::AgentState;
+use crate::repetition::judge::{Judge, Mark};
 use crate::usage::QuotaSample;
 use crate::variants::Variant;
 use rusqlite::{OptionalExtension, Result, params};
@@ -82,6 +83,7 @@ pub struct LastRound {
 /// A finished run of the repetition, for the estimate and the spending of the quota.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PastRun {
+    pub judge_fingerprint: Option<String>,
     pub case_fingerprint: String,
     pub kind: String,
     /// The fingerprint of its variant (`None`: the default).
@@ -98,6 +100,31 @@ impl Db {
     /// same case of the same project left `running` (its process died) becomes `stopped`, and so
     /// do its runs without a result, in the same transaction.
     pub fn repetition_start_round(&self, r: &NewRound) -> Result<i64> {
+        self.start_round(r, None, None, None)
+    }
+
+    pub fn repetition_start_snapshot(
+        &self,
+        r: &NewRound,
+        judge: Option<i64>,
+        criteria: &[String],
+        defects: &[String],
+    ) -> Result<i64> {
+        self.start_round(
+            r,
+            judge,
+            Some(serde_json::json!(criteria).to_string()),
+            Some(serde_json::json!(defects).to_string()),
+        )
+    }
+
+    fn start_round(
+        &self,
+        r: &NewRound,
+        judge: Option<i64>,
+        criteria: Option<String>,
+        defects: Option<String>,
+    ) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE repetition_runs SET result = 'stopped', reason = 'rodada interrompida', \
@@ -113,8 +140,9 @@ impl Db {
         )?;
         let id = tx.query_row(
             "INSERT INTO repetition_rounds (project_path, case_name, case_fingerprint, type, \
-             engine, state_sha, base_sha, estimate_pp, run_limit, started_at, status) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'running') RETURNING id",
+             engine, state_sha, base_sha, estimate_pp, run_limit, started_at, status, \
+             judge_id, criteria, defects) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'running', ?11, ?12, ?13) RETURNING id",
             params![
                 r.project_path,
                 r.case_name,
@@ -125,7 +153,10 @@ impl Db {
                 r.base_sha,
                 r.estimate_pp,
                 r.run_limit,
-                r.started_at
+                r.started_at,
+                judge,
+                criteria,
+                defects
             ],
             |row| row.get(0),
         )?;
@@ -230,13 +261,20 @@ impl Db {
     pub fn repetition_history(&self, engine: &str) -> Result<Vec<PastRun>> {
         let mut stmt = self.conn.prepare(
             "SELECT r.case_fingerprint, r.type, v.fingerprint, x.result, x.quota_used, \
-                    x.quota_resets_at, CAST(strftime('%s', x.finished_at) AS INTEGER) \
+                    x.quota_resets_at, CAST(strftime('%s', x.finished_at) AS INTEGER), NULL, x.id \
              FROM repetition_runs x JOIN repetition_rounds r ON r.id = x.round_id \
              LEFT JOIN variants v ON v.id = x.variant_id \
-             WHERE r.engine = ?1 AND x.finished_at IS NOT NULL ORDER BY x.id",
+             WHERE r.engine = ?1 AND x.finished_at IS NOT NULL \
+             UNION ALL \
+             SELECT r.case_fingerprint, r.type, NULL, x.result, x.quota_used, x.quota_resets_at, \
+                    CAST(strftime('%s', x.finished_at) AS INTEGER), j.fingerprint, x.run_id \
+             FROM repetition_judgments x JOIN repetition_judges j ON j.id = x.judge_id \
+             JOIN repetition_runs u ON u.id = x.run_id JOIN repetition_rounds r ON r.id = u.round_id \
+             WHERE j.engine = ?1 AND x.finished_at IS NOT NULL ORDER BY 9, 8",
         )?;
         stmt.query_map([engine], |row| {
             Ok(PastRun {
+                judge_fingerprint: row.get(7)?,
                 case_fingerprint: row.get(0)?,
                 kind: row.get(1)?,
                 variant_fingerprint: row.get(2)?,
@@ -316,8 +354,609 @@ impl Db {
     }
 }
 
+#[derive(Debug)]
+pub struct EvaluationRound {
+    pub id: i64,
+    pub fingerprint: String,
+    pub kind: String,
+    pub engine: String,
+    pub started: String,
+    pub status: String,
+    pub criteria: Option<Vec<String>>,
+    pub defects: Option<Vec<String>>,
+    pub judge_fp: Option<String>,
+    pub judge_name: Option<String>,
+    pub runs: Vec<EvaluationRun>,
+}
+#[derive(Debug)]
+pub struct EvaluationRun {
+    pub id: i64,
+    pub label: String,
+    pub dir: String,
+    pub variant: Option<i64>,
+    pub name: Option<String>,
+    pub tokens: Option<i64>,
+    pub pp: Option<f64>,
+    pub analyst: Vec<Mark>,
+    pub judge: Vec<Mark>,
+}
+pub struct Decision<'a> {
+    pub variant: i64,
+    pub decision: &'a str,
+    pub suggestion: &'a str,
+    pub reason: &'a str,
+    pub note: &'a str,
+    pub runs: usize,
+    pub defaults: usize,
+    pub at: &'a str,
+}
+
+fn label(mut index: usize) -> String {
+    let mut text = String::new();
+    loop {
+        text.insert(0, (b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            return text;
+        }
+        index = index / 26 - 1;
+    }
+}
+
+fn save_marks(
+    tx: &rusqlite::Transaction,
+    run: i64,
+    source: &str,
+    marks: &[Mark],
+    at: &str,
+) -> Result<()> {
+    let mut findings = 0;
+    for m in marks {
+        let valid = match (m.item, m.value) {
+            ("criterion", "met" | "unmet") => true,
+            ("finding", "known") => m.defect.is_some_and(|n| n > 0),
+            ("finding", "unmatched") => source == "judge",
+            ("finding", "false_alarm" | "real_unlisted") => source == "analyst",
+            _ => false,
+        };
+        if !valid || m.number == 0 || (m.value == "known") != m.defect.is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        findings += i64::from(m.item == "finding");
+        tx.execute(
+            "INSERT INTO repetition_marks(run_id, source, item, number, mark, defect, reason) \
+             VALUES(?,?,?,?,?,?,?)",
+            params![
+                run,
+                source,
+                m.item,
+                m.number as i64,
+                m.value,
+                m.defect.map(|n| n as i64),
+                m.reason
+            ],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO repetition_evaluations(run_id, source, finished_at, findings) \
+             VALUES(?,?,?,?)",
+        params![run, source, at, findings],
+    )?;
+    Ok(())
+}
+impl Db {
+    pub fn repetition_judge(&self, project: &str, j: &Judge) -> Result<i64> {
+        self.conn.query_row(
+            "INSERT INTO repetition_judges(project_path, fingerprint, engine, model, effort, \
+             template) VALUES(?,?,?,?,?,?) ON CONFLICT(project_path, fingerprint) DO UPDATE SET \
+             fingerprint=excluded.fingerprint RETURNING id",
+            params![
+                project,
+                j.fingerprint(),
+                j.engine.key(),
+                j.model,
+                j.effort,
+                j.template
+            ],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn repetition_start_judgment(
+        &self,
+        run: i64,
+        judge: i64,
+        dir: &str,
+        at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repetition_judgments(run_id, judge_id, output_dir, started_at) \
+             VALUES(?,?,?,?)",
+            params![run, judge, dir, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn repetition_finish_judgment(&self, run: i64, f: &Finished, marks: &[Mark]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if tx.execute(
+            "UPDATE repetition_judgments SET finished_at=?, result=?, reason=?, session_id=?, \
+             input=?, cache=?, output=?, peak=?, calls=?, tokens=?, partial=?, quota_before=?, \
+             quota_after=?, quota_resets_at=?, quota_used=? WHERE run_id=? AND result IS NULL",
+            params![
+                f.finished_at,
+                f.result,
+                f.reason,
+                f.session_id,
+                f.input,
+                f.cache,
+                f.output,
+                f.peak,
+                f.calls,
+                f.tokens,
+                f.partial,
+                f.quota_before,
+                f.quota_after,
+                f.quota_resets_at,
+                f.quota_used,
+                run
+            ],
+        )? != 1
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        if f.result == "ok" {
+            save_marks(&tx, run, "judge", marks, &f.finished_at)?;
+        }
+        tx.commit()
+    }
+
+    pub fn repetition_save_evaluation(
+        &self,
+        run: i64,
+        marks: &[Mark],
+        at: &str,
+        note: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        save_marks(&tx, run, "analyst", marks, at)?;
+        tx.execute(
+            "UPDATE repetition_evaluations SET note=nullif(?,'') WHERE run_id=? AND \
+             source='analyst'",
+            params![note, run],
+        )?;
+        tx.commit()
+    }
+
+    pub fn repetition_terms(&self, round: i64) -> Result<Vec<String>> {
+        self.conn
+            .prepare(
+                "SELECT DISTINCT v.name, coalesce(v.model,'') FROM repetition_runs x JOIN variants \
+             v ON x.variant_id=v.id WHERE x.round_id=?",
+            )?
+            .query_map([round], |r| Ok([r.get::<_, String>(0)?, r.get(1)?]))?
+            .collect::<Result<Vec<_>>>()
+            .map(|pairs| pairs.into_iter().flatten().collect())
+    }
+
+    pub fn repetition_prepare_evaluation(
+        &self,
+        round: i64,
+        criteria: &[String],
+        defects: &[String],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE repetition_rounds SET criteria=?, defects=? WHERE id=? AND criteria IS NULL \
+             AND status!='running'",
+            params![
+                serde_json::json!(criteria).to_string(),
+                serde_json::json!(defects).to_string(),
+                round
+            ],
+        )?;
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM repetition_runs WHERE round_id=? AND result='ok' AND \
+             blind_label IS NULL",
+            [round],
+            |r| r.get(0),
+        )?;
+        let bytes: Vec<u8> = self
+            .conn
+            .query_row("SELECT randomblob(?)", [8 * n], |r| r.get(0))?;
+        let mut draws = bytes.chunks_exact(8);
+        self.repetition_assign_labels(round, |_| {
+            u64::from_le_bytes(draws.next().unwrap().try_into().unwrap()) as usize
+        })
+    }
+
+    pub fn repetition_assign_labels(
+        &self,
+        round: i64,
+        mut draw: impl FnMut(usize) -> usize,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.query_row(
+            "SELECT id FROM repetition_rounds WHERE id=? AND status!='running'",
+            [round],
+            |_| Ok(()),
+        )?;
+        let sql = "SELECT id FROM repetition_runs WHERE round_id = ? AND result = 'ok' \
+                   AND blind_label IS NULL ORDER BY id";
+        let mut ids = tx
+            .prepare(sql)?
+            .query_map([round], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>>>()?;
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, draw(i + 1) % (i + 1));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE repetition_runs SET blind_label=? WHERE id=?",
+                params![label(i), id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn repetition_decide(&self, round: i64, d: &Decision) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repetition_decisions(project_path, case_name, case_fingerprint, \
+             engine, judge_fingerprint, variant_id, decision, suggestion, reason, note, \
+             runs_variant, runs_default, decided_at) SELECT r.project_path, r.case_name, \
+             r.case_fingerprint, r.engine, j.fingerprint,?,?,?,?,?,?,?,? FROM repetition_rounds \
+             r LEFT JOIN repetition_judges j ON j.id=r.judge_id WHERE r.id=?",
+            params![
+                d.variant,
+                d.decision,
+                d.suggestion,
+                d.reason,
+                d.note,
+                d.runs as i64,
+                d.defaults as i64,
+                d.at,
+                round
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn repetition_progress(&self, project: &str, case: &str) -> Result<(i64, i64)> {
+        self.conn.query_row(
+            "SELECT count(e.run_id), count(*) FROM repetition_rounds r JOIN repetition_runs x \
+             ON r.id=x.round_id LEFT JOIN repetition_evaluations e ON e.run_id=x.id AND \
+             e.source='analyst' WHERE r.project_path=? AND r.case_name=? AND x.result='ok'",
+            [project, case],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    pub fn repetition_last_decision(&self, project: &str, case: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT decision FROM repetition_decisions WHERE project_path=? AND case_name=? \
+             ORDER BY id DESC LIMIT 1",
+                [project, case],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn repetition_pending(&self, project: &str, case: &str) -> Result<Vec<EvaluationRound>> {
+        self.evaluation_rounds(project, case, None, |r| {
+            r.status == "running" || r.runs.iter().any(|x| x.analyst.is_empty())
+        })
+    }
+
+    pub(crate) fn repetition_pending_round(
+        &self,
+        project: &str,
+        case: &str,
+        id: i64,
+    ) -> Result<Option<EvaluationRound>> {
+        Ok(self
+            .evaluation_rounds(project, case, Some(id), |r| {
+                r.status != "running" && r.runs.iter().any(|x| x.analyst.is_empty())
+            })?
+            .pop())
+    }
+
+    /// Read both sources in one snapshot so an assessment saved concurrently cannot
+    /// make a round appear twice or switch its source during the report.
+    pub fn repetition_results(&self, project: &str, case: &str) -> Result<Vec<EvaluationRound>> {
+        self.evaluation_rounds(project, case, None, |r| {
+            r.status == "running" || !r.runs.is_empty()
+        })
+    }
+
+    fn evaluation_rounds(
+        &self,
+        project: &str,
+        case: &str,
+        round_id: Option<i64>,
+        include: impl Fn(&EvaluationRound) -> bool,
+    ) -> Result<Vec<EvaluationRound>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let list = |r: &rusqlite::Row<'_>, i: usize| -> Result<Option<Vec<String>>> {
+            r.get::<_, Option<String>>(i)?
+                .map(|s| {
+                    serde_json::from_str(&s).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            i,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+                })
+                .transpose()
+        };
+        let (filter, args) = if round_id.is_some() {
+            (
+                "r.project_path = ?1 AND r.case_name = ?2 AND r.id = ?3",
+                params![project, case, round_id],
+            )
+        } else {
+            (
+                "r.project_path = ?1 AND r.case_name = ?2",
+                params![project, case],
+            )
+        };
+        let sql = format!(
+            "SELECT r.id, r.case_fingerprint, r.type, r.engine, r.started_at, r.status, \
+                    r.criteria, r.defects, j.fingerprint, j.model||'/'||j.effort \
+             FROM repetition_rounds r LEFT JOIN repetition_judges j ON j.id = r.judge_id \
+             WHERE {filter} ORDER BY r.id"
+        );
+        let mut rounds = tx
+            .prepare(&sql)?
+            .query_map(args, |r| {
+                Ok(EvaluationRound {
+                    id: r.get(0)?,
+                    fingerprint: r.get(1)?,
+                    kind: r.get(2)?,
+                    engine: r.get(3)?,
+                    started: r.get(4)?,
+                    status: r.get(5)?,
+                    criteria: list(r, 6)?,
+                    defects: list(r, 7)?,
+                    judge_fp: r.get(8)?,
+                    judge_name: r.get(9)?,
+                    runs: vec![],
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let mut locations = std::collections::HashMap::new();
+        let runs = "FROM repetition_rounds r JOIN repetition_runs x ON x.round_id = r.id \
+                    AND x.result = 'ok'";
+        {
+            let sql = format!(
+                "SELECT x.id, coalesce(x.blind_label,''), x.output_dir, x.variant_id, v.name, \
+                        x.tokens, x.quota_used, r.id \
+                 {runs} LEFT JOIN variants v ON v.id = x.variant_id WHERE {filter} \
+                 ORDER BY r.id, length(x.blind_label), x.blind_label, x.id"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query(args)?;
+            while let Some(r) = rows.next()? {
+                let ri = rounds
+                    .binary_search_by_key(&r.get::<_, i64>(7)?, |round| round.id)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let outputs = &mut rounds[ri].runs;
+                let id = r.get(0)?;
+                locations.insert(id, (ri, outputs.len()));
+                outputs.push(EvaluationRun {
+                    id,
+                    label: r.get(1)?,
+                    dir: r.get(2)?,
+                    variant: r.get(3)?,
+                    name: r.get(4)?,
+                    tokens: r.get(5)?,
+                    pp: r.get(6)?,
+                    analyst: vec![],
+                    judge: vec![],
+                });
+            }
+        }
+        {
+            let sql = format!(
+                "SELECT m.source, m.item, m.number, m.mark, m.defect, m.reason, m.run_id \
+                 {runs} JOIN repetition_marks m ON m.run_id = x.id WHERE {filter} \
+                 ORDER BY m.run_id, m.item, m.number"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query(args)?;
+            while let Some(row) = rows.next()? {
+                let (ri, xi) = locations[&row.get::<_, i64>(6)?];
+                let run = &mut rounds[ri].runs[xi];
+                let key = |i, values: &[&'static str]| -> Result<&'static str> {
+                    let s: String = row.get(i)?;
+                    values
+                        .iter()
+                        .copied()
+                        .find(|v| *v == s)
+                        .ok_or(rusqlite::Error::InvalidQuery)
+                };
+                let mark = Mark {
+                    item: key(1, &["criterion", "finding"])?,
+                    number: row.get::<_, u32>(2)? as usize,
+                    value: key(
+                        3,
+                        &[
+                            "met",
+                            "unmet",
+                            "known",
+                            "unmatched",
+                            "false_alarm",
+                            "real_unlisted",
+                        ],
+                    )?,
+                    defect: row.get::<_, Option<u32>>(4)?.map(|n| n as usize),
+                    reason: row.get(5)?,
+                };
+                if row.get::<_, String>(0)? == "judge" {
+                    run.judge.push(mark);
+                } else {
+                    run.analyst.push(mark);
+                }
+            }
+        }
+        rounds.retain(include);
+        tx.commit()?;
+        Ok(rounds)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_running_round_without_outputs_cannot_be_assessed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        db.repetition_start_round(&round("c", "t")).unwrap();
+        let pending = db.repetition_pending("/p", "c").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].status, "running");
+    }
+    #[test]
+    fn both_orders_are_possible_for_two_blind_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        for draw in [0, 1] {
+            let r = db.repetition_start_round(&round("c", "t")).unwrap();
+            let ids = [0, 1].map(|_| {
+                let (id, _) = db.repetition_start_run(&run(r, None, "t")).unwrap();
+                db.repetition_finish_run(id, &ok("now", 1., 99)).unwrap();
+                id
+            });
+            db.repetition_finish_round(r, "done", "now").unwrap();
+            db.repetition_assign_labels(r, |_| draw).unwrap();
+            db.repetition_assign_labels(r, |_| panic!()).unwrap();
+            let rounds = db.repetition_pending("/p", "c").unwrap();
+            assert_eq!(rounds[draw].runs[0].id, ids[1 - draw]);
+            for expected in &rounds {
+                let one = db
+                    .repetition_pending_round("/p", "c", expected.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(one.runs[0].id, expected.runs[0].id);
+                assert!(
+                    db.repetition_pending_round("/p", "other", expected.id)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blind_labels_are_unique_and_decisions_keep_the_counts() {
+        assert_eq!(
+            [label(0), label(25), label(26), label(27)],
+            ["A", "Z", "AA", "AB"]
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let r = db.repetition_start_round(&round("c", "t")).unwrap();
+        let v = db.repetition_variant("/p", &variant()).unwrap();
+        let (a, _) = db.repetition_start_run(&run(r, None, "t")).unwrap();
+        let (b, _) = db.repetition_start_run(&run(r, Some(v), "t")).unwrap();
+        for id in [a, b] {
+            db.repetition_finish_run(id, &ok("now", 1., 99)).unwrap();
+        }
+        db.repetition_finish_round(r, "done", "now").unwrap();
+        db.repetition_assign_labels(r, |_| 0).unwrap();
+        let pending = db.repetition_pending("/p", "c").unwrap();
+        assert_eq!(pending[0].runs[0].id, b);
+        assert!(
+            db.conn
+                .execute("UPDATE repetition_runs SET blind_label='A' WHERE id=?", [a])
+                .is_err()
+        );
+        db.repetition_decide(
+            r,
+            &Decision {
+                variant: v,
+                decision: "reject",
+                suggestion: "more",
+                reason: "small",
+                note: "note",
+                runs: 1,
+                defaults: 1,
+                at: "now",
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            db.repetition_last_decision("/p", "c").unwrap().as_deref(),
+            Some("reject")
+        );
+        assert_eq!(
+            db.conn
+                .query_row(
+                    "SELECT runs_variant+runs_default FROM repetition_decisions",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+    }
+    #[test]
+    fn blind_round_records_both_sources_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let judge = crate::repetition::judge::parse(
+            b"ENGINE=\"codex\"\nMODEL=\"abc\"\nEFFORT=\"medium\"",
+            "template",
+        )
+        .unwrap();
+        let j = db.repetition_judge("/p", &judge).unwrap();
+        assert_eq!(j, db.repetition_judge("/p", &judge).unwrap());
+        let r = db
+            .repetition_start_snapshot(
+                &round("c", "t"),
+                Some(j),
+                &["one".into()],
+                &["defect".into()],
+            )
+            .unwrap();
+        let (a, _) = db.repetition_start_run(&run(r, None, "t")).unwrap();
+        db.repetition_finish_run(a, &ok("now", 1., 99)).unwrap();
+        db.repetition_start_judgment(a, j, "dir", "t").unwrap();
+        let mark = Mark {
+            item: "criterion",
+            number: 1,
+            value: "met",
+            defect: None,
+            reason: None,
+        };
+        db.repetition_finish_judgment(a, &ok("now", 1., 99), std::slice::from_ref(&mark))
+            .unwrap();
+        assert!(db.repetition_assign_labels(r, |_| 0).is_err());
+        db.repetition_finish_round(r, "done", "now").unwrap();
+        db.repetition_assign_labels(r, |_| 0).unwrap();
+        db.repetition_assign_labels(r, |_| panic!()).unwrap();
+        let rounds = db.repetition_pending("/p", "c").unwrap();
+        assert_eq!(rounds[0].runs[0].label, "A");
+        assert_eq!(rounds[0].criteria.as_ref().unwrap(), &["one"]);
+        assert!(
+            db.repetition_results("/p", "c").unwrap()[0].runs[0]
+                .analyst
+                .is_empty()
+        );
+        let bad = Mark {
+            item: "finding",
+            value: "unmatched",
+            ..mark.clone()
+        };
+        assert!(
+            db.repetition_save_evaluation(a, &[mark.clone(), bad], "t", "")
+                .is_err()
+        );
+        db.repetition_save_evaluation(a, &[mark], "t", "").unwrap();
+        assert!(db.repetition_pending("/p", "c").unwrap().is_empty());
+        let rounds = db.repetition_results("/p", "c").unwrap();
+        assert_eq!(rounds[0].runs[0].judge, rounds[0].runs[0].analyst);
+        assert_eq!(rounds[0].runs[0].judge.len(), 1);
+    }
     use super::*;
     use crate::agents::{Engine, Stage};
     use crate::db::Owner;

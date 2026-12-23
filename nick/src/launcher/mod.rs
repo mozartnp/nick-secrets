@@ -214,6 +214,15 @@ struct Checked {
 /// stderr (the warnings before it included).
 fn load_and_check(dir: &Path, host: &Host, stderr: &mut Vec<u8>) -> Result<Checked, String> {
     let values = load_config(dir, stderr)?;
+    check_values(dir, host, stderr, values)
+}
+
+fn check_values(
+    dir: &Path,
+    host: &Host,
+    stderr: &mut Vec<u8>,
+    values: Values,
+) -> Result<Checked, String> {
     let mut hosts = jail::mcp_hosts(values.get("JIRA_ENABLED"), values.get("SENTRY_ENABLED"));
     hosts.push(b' ');
     hosts.extend_from_slice(values.get("JAIL_ALLOW_HOSTS"));
@@ -1192,27 +1201,82 @@ pub fn prepare_headless(
     host: &Host,
     reads: &[jail::ReadLink],
 ) -> Result<AgentCommand, String> {
+    prepare_batch(dir, engine, prompt, variant, session_id, host, reads, None)
+}
+
+pub fn prepare_judge(
+    dir: &Path,
+    judge: &crate::repetition::judge::Judge,
+    prompt: &[u8],
+    session_id: &str,
+    host: &Host,
+    conf: &[u8],
+) -> Result<AgentCommand, String> {
+    let variant = crate::variants::Applied {
+        model: judge.model.clone(),
+        effort: judge.effort.clone(),
+    };
+    prepare_batch(
+        dir,
+        judge.engine,
+        prompt,
+        Some(&variant),
+        session_id,
+        host,
+        &[],
+        Some(conf),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_batch(
+    dir: &Path,
+    engine: Engine,
+    prompt: &[u8],
+    variant: Option<&crate::variants::Applied>,
+    session_id: &str,
+    host: &Host,
+    reads: &[jail::ReadLink],
+    judge_conf: Option<&[u8]>,
+) -> Result<AgentCommand, String> {
     if prompt.is_empty() {
         return Err("Erro: o prompt da execução sem interação está vazio.".to_string());
     }
     let dir = physical(dir)?;
     let mut stderr = Vec::new();
-    let checked = load_and_check(&dir, host, &mut stderr)?;
+    let checked = if let Some(bytes) = judge_conf {
+        let loaded = config::load(config_file(&dir).as_os_str().as_bytes(), bytes);
+        check_values(&dir, host, &mut stderr, Values(loaded.values))?
+    } else {
+        load_and_check(&dir, host, &mut stderr)?
+    };
     let jail_on = checked.values.is_true("JAIL_ENABLED");
     let reads = Reads::validated(jail_on, &dir, reads, host);
-    docs::prepare_nick_dir(&dir).map_err(|message| {
-        stderr.extend_from_slice(message.as_bytes());
-        failure(&stderr)
-    })?;
+    if judge_conf.is_none() {
+        docs::prepare_nick_dir(&dir).map_err(|message| {
+            stderr.extend_from_slice(message.as_bytes());
+            failure(&stderr)
+        })?;
+    }
     match engine {
         Engine::Claude => {
             let notice = claude_notice(&checked, host, jail_on, &reads.mounts);
-            let args = claude::headless_args(
-                OsStr::from_bytes(&notice),
-                session_id,
-                OsString::from_vec(prompt.to_vec()),
-                variant,
-            );
+            let args = if let (Some(_), Some(v)) = (judge_conf, variant) {
+                claude::judge_args(
+                    OsStr::from_bytes(&notice),
+                    session_id,
+                    OsString::from_vec(prompt.to_vec()),
+                    v,
+                    crate::repetition::judge::SCHEMA,
+                )
+            } else {
+                claude::headless_args(
+                    OsStr::from_bytes(&notice),
+                    session_id,
+                    OsString::from_vec(prompt.to_vec()),
+                    variant,
+                )
+            };
             Ok(agent_command(
                 &checked,
                 host,
@@ -1232,13 +1296,17 @@ pub fn prepare_headless(
                 codex_jail_notice(&checked, host, jail_on, &reads.mounts),
                 jail_on,
             );
-            let args = crate::codex::exec_args(
-                jail_on,
-                &notice,
-                prompt,
-                variant,
-                crate::codex::Mcp::default(),
-            );
+            let args = if let (Some(_), Some(v)) = (judge_conf, variant) {
+                crate::codex::judge_args(&notice, prompt, v)
+            } else {
+                crate::codex::exec_args(
+                    jail_on,
+                    &notice,
+                    prompt,
+                    variant,
+                    crate::codex::Mcp::default(),
+                )
+            };
             Ok(agent_command(
                 &checked,
                 host,

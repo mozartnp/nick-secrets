@@ -14,8 +14,8 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::agents::{self, Agent, AgentState, Engine, Holder, Owner};
 use crate::app::{
-    App, Button, ConfigForm, ConfigMode, Dialog, EpicDetail, NewItem, Row, RunningAgent, Screen,
-    TicketDetail, TicketField,
+    App, Button, ConfigForm, ConfigMode, Dialog, EpicDetail, InstructionsButton, InstructionsView,
+    NewItem, Row, RunningAgent, Screen, TicketDetail, TicketField,
 };
 /// `Place` lives in bindings.rs since the NS-59 (the place of a key and of its help).
 pub(crate) use crate::bindings::Place;
@@ -537,6 +537,78 @@ fn help_text(app: &App) -> String {
     )
 }
 
+/// The body of the dialog "Instruções do projeto" (NS-92): the state, one line per item (marked
+/// in text, `✓`/`✗`/`–`, not only by color), the last cleanup, the ticket of migration open and
+/// the buttons of the state.
+fn instructions_lines(view: &InstructionsView, width: u16, budget: usize) -> Vec<Line<'static>> {
+    let report = &view.report;
+    let mut texts = vec![
+        format!("Projeto: {}", printable(&view.project.name)),
+        crate::instructions::state_line(report),
+        String::new(),
+    ];
+    texts.extend(crate::instructions::item_lines(report));
+    texts.push(String::new());
+    texts.push(crate::instructions::cleanup_line(view.last.as_ref()));
+    if let Some(key) = &view.open_ticket {
+        texts.push(format!("Ticket de migração aberto: {}", printable(key)));
+    }
+    // Review of the NS-92, 5: the rows broken here at the width of the box, so the buttons below
+    // them always fit: the rows that do not are cut, with one that says how many.
+    let mut rows: Vec<String> = texts
+        .iter()
+        .flat_map(|text| {
+            let wrapped = wrap_words(text, width);
+            if wrapped.is_empty() {
+                vec![String::new()]
+            } else {
+                wrapped
+            }
+        })
+        .collect();
+    let buttons = instructions_buttons(view);
+    let button_rows = buttons.width().div_ceil(usize::from(width.max(1))).max(1);
+    let room = budget.saturating_sub(button_rows + 1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if rows.len() > room {
+        let kept = room.saturating_sub(1);
+        let cut = rows.len() - kept;
+        rows.truncate(kept);
+        lines.extend(rows.into_iter().map(Line::from));
+        lines.push(Line::styled(
+            format!("… mais {cut} linhas que não cabem: aumente o terminal para ver tudo"),
+            Style::new().add_modifier(Modifier::DIM),
+        ));
+    } else {
+        lines.extend(rows.into_iter().map(Line::from));
+    }
+    lines.push(Line::from(""));
+    lines.push(buttons);
+    lines
+}
+
+/// The buttons of the dialog "Instruções do projeto", the one in focus reversed.
+fn instructions_buttons(view: &InstructionsView) -> Line<'static> {
+    let mut buttons = Vec::new();
+    for button in view.buttons() {
+        if !buttons.is_empty() {
+            buttons.push(Span::raw("   "));
+        }
+        let label = match button {
+            InstructionsButton::CreateMissing => "[ Criar o que falta ]",
+            InstructionsButton::CreateTicket => "[ Criar ticket de migração ]",
+            InstructionsButton::Close => "[ Fechar ]",
+        };
+        let style = if button == view.focus {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        buttons.push(Span::styled(label, style));
+    }
+    Line::from(buttons)
+}
+
 /// The keys of an open dialog.
 fn dialog_keys(dialog: &Dialog) -> &'static str {
     match dialog {
@@ -556,6 +628,9 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::ConfirmEditEpicId { .. } => "s trocar · qualquer outra tecla cancela",
         Dialog::ProjectReads { .. } => "↑/↓ escolher · Enter/Espaço alternar · Esc fechar",
         Dialog::ConfirmProjectRead { .. } => "s ligar · qualquer outra tecla cancela",
+        Dialog::ProjectInstructions(_) => "←/→/Tab escolher · Enter acionar · Esc fechar",
+        Dialog::ConfirmAdoptInstructions { .. } => "s criar · qualquer outra tecla volta",
+        Dialog::ConfirmMigrationTicket { .. } => "s criar · qualquer outra tecla volta",
         Dialog::MoveTicket { .. } => "↑/↓ escolher · Enter mover · Esc cancelar",
         Dialog::ChooseRole { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
         Dialog::ChooseType { back: Some(_), .. } => "↑/↓ escolher · Enter abrir · Esc voltar",
@@ -1410,7 +1485,7 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
 
 /// The last line of the panel of an agent not live (NS-39): what can be done with it by its
 /// `state`. It cites keys of the tree out of the help line, an exception of the table of the
-/// NS-59 (ABOUT.md): a test checks each key it cites against `bindings::BINDINGS`.
+/// NS-59 (docs/regras/tui.md): a test checks each key it cites against `bindings::BINDINGS`.
 fn agent_panel_hint(state: Option<AgentState>) -> &'static str {
     match state {
         Some(AgentState::Active) => "Ativo em outro nick: feche-o lá para retomar aqui.",
@@ -2030,6 +2105,41 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 None,
             )
         }
+        Dialog::ProjectInstructions(view) => {
+            // The rows inside the box, as in the config form.
+            let budget = usize::from(area.height.saturating_sub(4));
+            (
+                " Instruções do projeto ",
+                instructions_lines(view, inner_width, budget),
+                None,
+            )
+        }
+        Dialog::ConfirmAdoptInstructions {
+            project, labels, ..
+        } => {
+            let mut lines = vec![Line::from(format!(
+                "Criar no projeto {}:",
+                printable(&project.name)
+            ))];
+            lines.extend(labels.iter().map(|label| Line::from(format!("- {label}"))));
+            lines.push(Line::from(""));
+            lines.push(Line::from(
+                "Nenhum arquivo existente é sobrescrito. Criar? (s/N)",
+            ));
+            (" Instruções do projeto ", lines, None)
+        }
+        Dialog::ConfirmMigrationTicket { project } => (
+            " Instruções do projeto ",
+            vec![Line::from(format!(
+                "Criar o ticket de migração das instruções de {}? É um ticket comum (Tech Leader → \
+                 Dev → Review) marcado: a IA migra o texto pelo padrão do nick, gravado na \
+                 pasta do ticket, e gasta tokens; aprove o regras-revisao.md antes de o texto \
+                 antigo ser apagado. No Concluído, o nick confere as instruções e registra a \
+                 limpeza só se a conferência passar. (s/N)",
+                printable(&project.name)
+            ))],
+            None,
+        ),
         Dialog::MoveTicket {
             ticket,
             choices,
@@ -7305,7 +7415,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · l leitura na jail · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
+             r remover · c configuração · l leitura na jail · i instruções · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
         );
         f.app.screen = Screen::Settings;
         assert_eq!(
@@ -8405,7 +8515,7 @@ mod tests {
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · l leitura na jail · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             r remover · c configuração · l leitura na jail · i instruções · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // NS-57: 89 (the 3 places of the `l`); 65 before.
         assert_eq!(HELP_STATES.len(), 89);
@@ -8455,6 +8565,121 @@ mod tests {
         ] {
             assert_has(&buf, s);
         }
+    }
+
+    /// NS-92: the dialog "Instruções do projeto": the state, the items marked in text, the last
+    /// cleanup, the ticket open and only the buttons of the state; its two confirmations.
+    #[test]
+    fn the_dialog_of_the_instructions_of_the_project() {
+        use crate::instructions::{Item, inspect};
+        let (mut f, _, _) = with_epic_tree();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("siga");
+        std::fs::create_dir_all(dir.join(".nick")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "regra\n".repeat(11_000)).unwrap();
+        let siga = project(1, "siga", dir.to_str().unwrap());
+        let view = |open: Option<&str>, focus| InstructionsView {
+            project: siga.clone(),
+            report: inspect(&dir),
+            open_ticket: open.map(str::to_string),
+            last: None,
+            focus,
+        };
+        f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(view(
+            None,
+            InstructionsButton::CreateMissing,
+        ))));
+        let buf = render_at(&f.app, 160, 40, None);
+        for s in [
+            " Instruções do projeto ",
+            "Projeto: siga",
+            "Migração pendente: Falta o AGENTS.md na raiz do projeto.",
+            "✗ AGENTS.md: falta",
+            "✗ CLAUDE.md: 64,5 KiB, não é só a linha @AGENTS.md",
+            "✗ Carregado em toda sessão (AGENTS.md + CLAUDE.md): 64,5 KiB de 16 KiB",
+            "Nenhuma limpeza registrada.",
+            "[ Criar o que falta ]   [ Criar ticket de migração ]   [ Fechar ]",
+            "←/→/Tab escolher · Enter acionar · Esc fechar",
+        ] {
+            assert_has(&buf, s);
+        }
+        // With a ticket of migration open: its ID, and no button to create another.
+        f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(view(
+            Some("abcd1234"),
+            InstructionsButton::Close,
+        ))));
+        let buf = render_at(&f.app, 160, 40, None);
+        assert_has(&buf, "Ticket de migração aberto: abcd1234");
+        assert_has(&buf, "[ Criar o que falta ]   [ Fechar ]");
+        assert!(!text(&buf).contains("Criar ticket de migração"));
+        let report = inspect(&dir);
+        f.app.dialog = Some(Dialog::ConfirmAdoptInstructions {
+            project: siga.clone(),
+            items: vec![Item::History, Item::HistoryLine],
+            labels: vec![
+                Item::History.label(&report),
+                Item::HistoryLine.label(&report),
+            ],
+        });
+        let buf = render_at(&f.app, 160, 40, None);
+        for s in [
+            "Criar no projeto siga:",
+            "- criar .nick/HISTORY.md",
+            "- criar .nick/.gitignore com a linha !HISTORY.md",
+            "Nenhum arquivo existente é sobrescrito. Criar? (s/N)",
+            "s criar · qualquer outra tecla volta",
+        ] {
+            assert_has(&buf, s);
+        }
+        f.app.dialog = Some(Dialog::ConfirmMigrationTicket {
+            project: siga.clone(),
+        });
+        let buf = render_at(&f.app, 160, 40, None);
+        assert_has(&buf, "Criar o ticket de migração das instruções de siga?");
+        assert_has(&buf, "s criar · qualquer outra tecla volta");
+    }
+
+    /// Review of the NS-92, 5: many warnings in a small terminal never push the buttons out of
+    /// the box; the rows that do not fit are cut, with a row that says how many.
+    #[test]
+    fn many_warnings_keep_the_buttons_of_the_instructions_on_the_screen() {
+        let (mut f, _, _) = with_epic_tree();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("siga");
+        std::fs::create_dir_all(dir.join("docs/regras")).unwrap();
+        for n in 0..25 {
+            std::fs::write(
+                dir.join(format!("docs/regras/r{n:02}.md")),
+                "a".repeat(9_000),
+            )
+            .unwrap();
+        }
+        let siga = project(1, "siga", dir.to_str().unwrap());
+        f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(InstructionsView {
+            project: siga,
+            report: crate::instructions::inspect(&dir),
+            open_ticket: None,
+            last: None,
+            focus: InstructionsButton::CreateTicket,
+        })));
+        let buf = render_at(&f.app, 80, 24, None);
+        assert_has(&buf, " Instruções do projeto ");
+        assert_has(&buf, "[ Fechar ]");
+        let (y, x) = find(&buf, "[ Criar ticket de migração ]")
+            .unwrap_or_else(|| panic!("the button in focus is not on the screen:\n{}", text(&buf)));
+        assert!(
+            buf[(x, y)].modifier.contains(Modifier::REVERSED),
+            "in focus"
+        );
+        assert!(
+            text(&buf).contains("linhas que não cabem: aumente o terminal para ver tudo"),
+            "{}",
+            text(&buf)
+        );
+        // In a large one, every warning shows and nothing is cut.
+        let buf = render_at(&f.app, 160, 60, None);
+        assert_has(&buf, "! docs/regras/r24.md tem 8,8 KiB (9000 bytes)");
+        assert!(!text(&buf).contains("aumente o terminal"));
     }
 
     #[test]
@@ -10108,7 +10333,7 @@ mod tests {
     }
 
     /// NS-59: the hint of the panel of an agent not live cites keys of the tree out of the help
-    /// (an exception of the table, ABOUT.md). Each key it cites does, on the places of that
+    /// (an exception of the table, docs/regras/tui.md). Each key it cites does, on the places of that
     /// state, the command its text says, by `bindings::BINDINGS`: a key changed in the table
     /// breaks this test, and the panel can't say an old key. The hints without a key cite none.
     #[test]

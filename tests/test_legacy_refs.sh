@@ -3,9 +3,9 @@
 # test_legacy_refs: guarda de referências mortas (NS-75). O auto_scrum.sh e o modo
 # --requisitos-jail dele saíram do repositório; nenhum documento ou código que continua valendo
 # pode citá-los. A varredura cobre README.md, FAQ.md, docs/ai-jail.md, docs/motores.md, docs/repeticao.md
-# (NS-105), Makefile, bin/, install/ e nick/src/,
+# (NS-105), docs/instrucoes.md (NS-92), Makefile, bin/, install/ e nick/src/,
 # com as subpastas de teste (bin/tests/, install/tests/; até o NS-83 também a lib/). Ficam de fora o
-# ABOUT.md (histórico), a .nick/ (configuração e docs dos tickets) e o nick/target/ (build). Esta
+# arquivo de apresentação da raiz (histórico), a .nick/ (configuração e docs dos tickets) e o nick/target/ (build). Esta
 # suíte mora em tests/ da raiz, a única pasta de suíte fora da varredura, então pode citar as
 # strings proibidas sem acusar a si mesma. A varredura recebe a raiz por parâmetro
 # (legacy_refs_scan), e o controle positivo a roda contra uma cópia montada num mktemp -d, com
@@ -15,7 +15,7 @@
 # histórico ("no lugar do antigo prompt.sh"), na doc técnica da substituição (nick/src/prompt.rs
 # repete o envsubst) e em testes que precisam do nome (a reinstalação por cima de uma instalação
 # antiga, as guardas estruturais), e o código já é guardado pelas guardas estruturais (decisão do
-# analista, ABOUT.md).
+# analista, .nick/HISTORY.md, NS-83).
 # NS-79: a lib/claude/ (claude.sh e permissions.json) saiu, com o mesmo critério do NS-78: as regras
 # moram em nick/src/claude/, e os documentos e o Makefile não podem mais citar a lib/claude nem o
 # claude.sh. No código e nos testes o nome aparece como histórico e nas guardas.
@@ -46,7 +46,7 @@ source "$ROOT_DIR/tests/assert.sh"
 # As strings proibidas.
 LEGACY_REFS=(auto_scrum.sh --requisitos-jail INSTALL.md)
 # O escopo, relativo à raiz: arquivos e pastas (as pastas com tudo o que há dentro).
-DOC_SCOPE=(README.md FAQ.md docs/ai-jail.md docs/motores.md docs/repeticao.md Makefile)
+DOC_SCOPE=(README.md FAQ.md docs/ai-jail.md docs/motores.md docs/repeticao.md docs/instrucoes.md Makefile)
 LEGACY_SCOPE=("${DOC_SCOPE[@]}" bin install nick/src)
 
 # As strings proibidas só nos documentos (NS-78, NS-79 com a lib/claude, NS-80 com a lib/jail,

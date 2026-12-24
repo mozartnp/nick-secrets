@@ -442,11 +442,22 @@ fn the_form_creates_the_config_and_registers_the_project() {
     );
     assert_eq!(
         fs::read_to_string(bare.join(".nick/.gitignore")).unwrap(),
-        "*\n!.gitignore\n!nick.conf\n"
+        "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n"
     );
     assert!(bare.join(".nick/troca").is_dir());
     assert!(bare.join(".nick/docs").is_dir());
-    assert_eq!(world.stored(), [bare]);
+    assert_eq!(world.stored(), std::slice::from_ref(&bare));
+    // NS-92, D1: the standard of the instructions is offered to the new project; Esc writes
+    // nothing.
+    nick.wait_for(" Instruções do projeto ");
+    nick.wait_for("[ Criar o que falta ]");
+    nick.keep_screen("NS-92: o diálogo das instruções logo depois de criar a configuração");
+    nick.send(ESC);
+    nick.wait_screen("the dialog closed", |screen| {
+        !screen.contents().contains("Instruções do projeto")
+    });
+    assert!(!bare.join("AGENTS.md").exists());
+    assert!(!bare.join(".nick/HISTORY.md").exists());
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
     assert_restored_at_the_end(&nick.raw());
@@ -478,6 +489,84 @@ fn c_on_a_project_edits_one_key() {
             false
         )
     );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// NS-92: `i` on a project with only a CLAUDE.md of its own (the case of the siga): the state,
+/// "Criar o que falta" (the CLAUDE.md untouched, no AGENTS.md) and "Criar ticket de migração",
+/// whose ID the dialog shows afterwards in place of the button.
+#[test]
+fn i_on_a_project_offers_the_standard_of_the_instructions() {
+    let world = World::new();
+    let proj = world.dir("siga", false);
+    fs::create_dir_all(proj.join(".nick")).unwrap();
+    fs::write(proj.join(".nick/nick.conf"), nick::config::skeleton(&[])).unwrap();
+    fs::write(
+        proj.join(".nick/.gitignore"),
+        "*\n!.gitignore\n!nick.conf\n",
+    )
+    .unwrap();
+    let claude = "regra própria\n".repeat(5_000);
+    fs::write(proj.join("CLAUDE.md"), &claude).unwrap();
+    world.register(&proj);
+    let mut nick = world.spawn(&world.root, &[]);
+    open_projects(&mut nick);
+    nick.select("siga");
+    nick.wait_for_flat("i instruções");
+    nick.send("i");
+    nick.wait_for(" Instruções do projeto ");
+    nick.wait_for_flat("Migração pendente: Falta o AGENTS.md na raiz do projeto.");
+    nick.wait_for_flat("✗ CLAUDE.md: 73,2 KiB, não é só a linha @AGENTS.md");
+    nick.wait_for("[ Criar o que falta ]   [ Criar ticket de migração ]   [ Fechar ]");
+    nick.keep_screen("NS-92: tecla i num projeto só com CLAUDE.md próprio");
+    // Criar o que falta: the confirmation lists exactly what is created.
+    nick.send(ENTER);
+    nick.wait_for("Criar no projeto siga:");
+    nick.wait_for("- criar QUALITY.md (o modelo do padrão)");
+    nick.wait_for("- criar .nick/HISTORY.md");
+    nick.wait_for("- acrescentar a linha !HISTORY.md ao .nick/.gitignore");
+    nick.keep_screen("NS-92: confirmação de Criar o que falta");
+    nick.send("s");
+    nick.wait_for_flat("Instruções do projeto: QUALITY.md criado; .nick/HISTORY.md criado;");
+    nick.wait_for("[ Criar ticket de migração ]   [ Fechar ]");
+    assert_eq!(fs::read_to_string(proj.join("CLAUDE.md")).unwrap(), claude);
+    assert!(!proj.join("AGENTS.md").exists());
+    assert!(proj.join(".nick/HISTORY.md").is_file());
+    assert!(proj.join("QUALITY.md").is_file());
+    assert!(
+        !proj.join("docs").exists(),
+        "the standard goes to the folder of the ticket"
+    );
+    assert_eq!(
+        fs::read_to_string(proj.join(".nick/.gitignore")).unwrap(),
+        "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n"
+    );
+    nick.keep_screen("NS-92: depois de Criar o que falta");
+    // Criar ticket de migração (focused now: the first button).
+    nick.send(ENTER);
+    nick.wait_for_flat("Criar o ticket de migração das instruções de siga?");
+    nick.keep_screen("NS-92: confirmação do ticket de migração");
+    nick.send("s");
+    nick.wait_for_flat("Ticket criado com o ID provisório");
+    nick.wait_for_flat("Migrar as instruções do projeto para o padrão AGENTS.md");
+    nick.keep_screen("NS-92: ticket de migração criado e selecionado");
+    // Back on the project: the ID of the ticket open, no button to create another.
+    nick.select("siga");
+    nick.wait_for_flat("i instruções");
+    nick.send("i");
+    nick.wait_for("Ticket de migração aberto:");
+    nick.wait_for("[ Fechar ]");
+    assert!(
+        !nick.flat_screen().contains("[ Criar ticket de migração ]"),
+        "{}",
+        nick.screen()
+    );
+    nick.keep_screen("NS-92: diálogo com o ticket de migração aberto");
+    nick.send(ESC);
+    nick.wait_screen("the dialog closed", |screen| {
+        !screen.contents().contains("Ticket de migração aberto")
+    });
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }

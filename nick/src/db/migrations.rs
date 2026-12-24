@@ -1,5 +1,5 @@
-//! The ordered list of schema migrations (ABOUT.md, "Rust no projeto: a casca `nick`
-//! (NS-31)"). Migration N (the item at index N-1) takes the database from version N-1 to N;
+//! The ordered list of schema migrations (docs/regras/banco.md;
+//! .nick/HISTORY.md, NS-31). Migration N (the item at index N-1) takes the database from version N-1 to N;
 //! the version is `PRAGMA user_version`. A published migration is never edited: a mistake is
 //! fixed by a new migration at the end of the list. A test pins the text of each published
 //! migration, so editing one makes it fail.
@@ -636,6 +636,18 @@ CREATE TABLE repetition_decisions (
     decided_at TEXT NOT NULL);
 ";
 
+/// NS-92: the tickets of migration of the instructions of a project (marked by the dialog
+/// "Instruções do projeto"), with the measure of their files when created and when a Done passed
+/// the check.
+pub const MIGRATION_22: &str = "CREATE TABLE instruction_cleanups (
+    ticket_id   INTEGER PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL,
+    before      TEXT NOT NULL,      -- Snapshot do \"antes\" (JSON: arquivo -> bytes, id)
+    finished_at TEXT,               -- NULL até um Feito com conferência aprovada
+    after       TEXT                -- Snapshot do \"depois\", junto com finished_at
+);";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -659,4 +671,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_19,
     MIGRATION_20,
     MIGRATION_21,
+    MIGRATION_22,
 ];

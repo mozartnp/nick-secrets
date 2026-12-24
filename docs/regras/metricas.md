@@ -1,0 +1,53 @@
+# Consumo, qualidade e variantes
+
+Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.rs`, `quality.rs`,
+`variants.rs` e as tabelas de consumo, qualidade e variantes do banco.
+
+## Consumo (coleta)
+
+- A coleta em segundo plano é serial e agrupa pedidos pendentes. Só a thread principal grava no
+  banco.
+- Tamanho, mtime e versão do leitor evitam reimportar arquivos inalterados; uma releitura
+  preserva chamadas antigas e os maiores valores conhecidos.
+- Chave da chamada: o ID da mensagem no Claude (repetido inclusive entre arquivos); a sessão e o
+  acumulado no Codex. O primeiro `session_meta` identifica o subagente.
+- Subagentes contam no consumo do agente, mas ficam fora do pico de contexto. Os motores têm
+  totais separados. ID e data são obrigatórios; uma métrica ausente fica NULL e deixa parciais os
+  cálculos que dependem dela.
+- O retrato do agente (`usage_agents`) sobrevive à exclusão; os vínculos com os registros vivos
+  viram NULL. Uma migração que recriar agentes, tickets ou épicos também recria os gatilhos.
+- A aprovação usa a última transição para Concluído; correções e novos Reviews seguem a
+  cronologia do ticket mesmo quando os motores se alternam.
+- Para cada percentual na mesma janela de cota, vale a observação mais recente.
+
+## Qualidade e alertas
+
+- O Review mantém no topo do `review.md` o comentário HTML `nick-review` acumulado (`rodada`,
+  `gravada_em` em UTC, `resultado`, `alta`, `média`, `baixa`); o leitor limita o bloco aos
+  primeiros 4 KiB. O texto das conversas e dos problemas não entra nas tabelas.
+- O alerta exige valor estritamente acima de `ALERT_FACTOR` (padrão 2, maior que 1) vezes a
+  mediana de pelo menos `ALERT_MIN_TICKETS` (padrão 8, mínimo 3) outros tickets concluídos do
+  projeto, por etapa e motor (retrabalho: motor de Review e pelo menos duas rodadas). Mediana
+  zero e dados parciais ou ausentes não alertam.
+- No formulário da configuração, um campo de texto vazio cuja chave tem nota mostra a nota,
+  apagada, na linha do valor. Só as chaves de alerta têm nota entre as de texto (as outras notas
+  são de liga/desliga).
+
+## Variantes
+
+- Cada pasta `.nick/variants/<nome>/` (ignorada pelo git) tem um `variant.conf` com `ENGINE`,
+  `STAGES`, `MODEL`, `EFFORT` e `ALTERNATE` obrigatórios, lido pelo leitor do `nick.conf`; os
+  `<tipo>.md` opcionais substituem o template do tipo. Nome e fingerprint FNV-1a de motor,
+  modelo, esforço e templates (campos delimitados pelo comprimento em u64 little-endian)
+  identificam a versão.
+- Uma variante inválida fica fora do sorteio, com aviso uma vez por sessão do nick e texto próprio
+  (a chave ausente de uma variante não vale o padrão).
+- O nick só valida o formato do esforço; um nível que o modelo não aceita é recusado pelo motor.
+  Esforço e modelo vazios usam os padrões do motor.
+- O sorteio vem depois da escolha de sessão nova, é uniforme entre o padrão e as definições
+  ativas da etapa e do motor, ordenadas por nome. A recusa executa o padrão e conta como recusa.
+  Retomar ou trocar a jail usa os parâmetros gravados, mesmo sem a pasta.
+- A comparação é por etapa e motor; recusas, mistos e agentes fora do teste não entram na
+  amostra; só contam tickets concluídos com consumo completo. Menos de oito tickets por grupo:
+  testar mais. O intervalo de 90% usa 2.000 reamostragens com semente fixa. A sugestão nunca
+  altera a configuração.

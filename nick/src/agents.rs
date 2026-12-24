@@ -1,7 +1,7 @@
 //! The rules of the agents of a ticket, with no screen (in the mold of tickets.rs): the stages,
 //! naming, opening, linking and ending the record of an agent, the lock that
-//! proves its nick is alive, and the cleanup when the nick opens (ABOUT.md, "Rust no projeto:
-//! agentes na casca `nick` (NS-33)").
+//! proves its nick is alive, and the cleanup when the nick opens (docs/regras/tui.md;
+//! .nick/HISTORY.md, NS-33).
 //!
 //! While an agent runs, its nick holds an exclusive lock (`flock`, through `File::lock`) on
 //! `<state dir>/agents/<session_id>.lock`; the kernel releases it when the process dies, even

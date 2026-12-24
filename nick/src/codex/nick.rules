@@ -7,7 +7,7 @@
 # regra (ou as regras) do permissions.json que ela traduz, literalmente: o teste de cobertura
 # (nick/tests/codex.rs) confere isso nos dois sentidos. Uma regra do Claude pode virar mais de uma
 # aqui (as variantes de opção são tokens exatos) ou nenhuma (o Codex não tem regra de leitura por
-# caminho nem curinga de posição): ver o relatório do NS-69 (passo 4) e o ABOUT.md.
+# caminho nem curinga de posição): ver o relatório do NS-69 (passo 4) e o docs/regras/codex.md.
 #
 # O match/not_match de cada regra é validado pelo próprio Codex ao carregar o arquivo.
 

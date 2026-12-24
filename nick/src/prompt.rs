@@ -41,8 +41,8 @@ pub struct Blocks {
 
 /// Every block of the prompt from `flags`, in the order of the old `build_prompt_blocks`:
 /// PO_VALIDATION_BLOCK after the Sentry, permission and production blocks it embeds, and
-/// TECH_LEADER_PLAN_RULES_BLOCK after the TDD blocks it embeds (ABOUT.md, "DRY entre templates
-/// do mesmo papel"). Sentry, permission and production turn on only with `true` exactly; TDD
+/// TECH_LEADER_PLAN_RULES_BLOCK after the TDD blocks it embeds (docs/regras/prompts.md).
+/// Sentry, permission and production turn on only with `true` exactly; TDD
 /// turns off only with `false` exactly (any other value, empty included, keeps it on, so a typo
 /// never takes TDD away from a project that has tests).
 pub fn blocks(flags: &Flags) -> Blocks {
@@ -1664,6 +1664,15 @@ forçar uma abstração comum. Adaptar código existente não pode mudar o compo
 já funciona: confira que as adaptações feitas em código existente mantiveram o
 comportamento anterior.";
 
+    const PROJECT_RULES_REVIEW: &str =
+        "Confira também as regras de código do `QUALITY.md` da raiz do projeto, se existir, e as
+que valem sempre nas instruções do projeto (o `AGENTS.md` ou, se ele não existir, o
+`CLAUDE.md`): trate como problema o código novo que quebra uma delas e cite a regra na
+sugestão de correção.";
+    const QUALITY_DEV: &str =
+        "Antes de escrever código, leia o `QUALITY.md` da raiz do projeto, se existir, e siga as
+regras dele.";
+
     /// The whole prompt of `kind` (without the exchange block) with the answers of
     /// `answers_of`, an empty stack and TDD on or off: the references of the old test_prompt.sh.
     fn tdd_reference(kind: StageType, on: bool) -> String {
@@ -1737,6 +1746,8 @@ ambiguidade ou faltar informação técnica pra implementar, pergunte antes de p
 
 {REUSE_DEV}
 
+{QUALITY_DEV}
+
 Confirme que está na branch SC-20 antes de começar; se não estiver, avise antes de
 prosseguir.
 {dev}
@@ -1760,6 +1771,8 @@ Faça um review de código completo, com o mesmo rigor que um(a) senior aplicari
 estilo, performance (ex.: N+1), legibilidade, segurança, o que mais for relevante. {review}
 
 {REUSE_REVIEW}
+
+{PROJECT_RULES_REVIEW}
 
 Liste claramente os problemas encontrados (se houver), com sugestão de correção — não
 corrija o código você mesmo, quem aplica a correção é o(a) desenvolvedor(a) numa
@@ -1821,6 +1834,44 @@ Baixa indica questão de estilo, manutenção ou oportunidade de melhoria.
                     assert!(!prompt.contains("TDD"));
                 }
             }
+        }
+    }
+
+    /// The Review checks the rules of the project by citing the file, without copying them
+    /// (piloto do NS-92): the rules live only in the `AGENTS.md` and in the `QUALITY.md`.
+    #[test]
+    fn only_dev_and_review_point_to_the_rules_of_code_of_the_project() {
+        let flags = flags_of("STACK_DESCRIPTION=\"\"\nTDD_ENABLED=\"true\"\n");
+        for kind in [
+            StageType::Po,
+            StageType::TechLeader,
+            StageType::TechLeaderJira,
+            StageType::Development,
+            StageType::Review,
+        ] {
+            let rendered = render(kind, &answers_of(kind), &flags);
+            let prompt = text(&rendered);
+            assert_eq!(
+                prompt.contains(PROJECT_RULES_REVIEW),
+                kind == StageType::Review,
+                "{}",
+                kind.key()
+            );
+            // QUALITY.md (piloto do siga): the rules of code, read only by who writes or
+            // reviews code; the PO never gets them.
+            assert_eq!(
+                prompt.contains(QUALITY_DEV),
+                kind == StageType::Development,
+                "{}",
+                kind.key()
+            );
+            assert_eq!(
+                prompt.contains("QUALITY.md"),
+                matches!(kind, StageType::Development | StageType::Review),
+                "{}",
+                kind.key()
+            );
+            assert!(!prompt.contains("valores mágicos"), "{}", kind.key());
         }
     }
 

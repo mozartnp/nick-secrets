@@ -18,6 +18,7 @@ use crate::db::{
 use crate::docs::{self, Renamed};
 use crate::epics;
 use crate::projects::db_error_message;
+use crate::stages::StageType;
 
 /// How many provisional IDs are tried before giving up (plan D2).
 pub const MAX_ID_ATTEMPTS: usize = 5;
@@ -37,7 +38,7 @@ pub const NO_UNIQUE_ID_MESSAGE: &str =
 /// whitespace and any control character, by the Unicode classes (a no-break space or a C1
 /// control is refused in any locale). The one copy of the rule: the TUI and the launcher call it
 /// (NS-81; from the NS-78, bin/nick-agent through the bridge), which took the place of the mirror
-/// in auto_scrum/prompt.sh (ABOUT.md).
+/// in auto_scrum/prompt.sh (.nick/HISTORY.md, NS-78).
 pub fn jira_id_valid(id: &str) -> bool {
     !(id.is_empty()
         || id == "."
@@ -134,6 +135,148 @@ fn create_in_with(
             db.insert_ticket_reopening(project_id, key, provisional, title, epic_id)
         },
     )
+}
+
+/// The fixed title of a ticket of migration of the instructions (NS-92).
+pub const INSTRUCTION_TICKET_TITLE: &str =
+    "Migrar as instruções do projeto para o padrão AGENTS.md";
+
+/// The template of the brief of the migration (NS-92); `${QUALITY_RULES}` marks where the
+/// quality rules of the standard go.
+const MIGRATION_BRIEF: &str = include_str!("instructions/migracao_tech_leader.md");
+const QUALITY_RULES_MARK: &str = "${QUALITY_RULES}\n";
+/// Where the brief carries the rules of every migration of the standard.
+const MIGRATION_RULES_MARK: &str = "${MIGRATION_RULES}\n";
+
+/// The brief of the migration (NS-92): the description the form of the Tech Leader of a ticket of
+/// migration starts with, editable, so the agent knows what the ticket is and its rules (the
+/// plan carries them on to the Dev and the Review). It names the ID of the ticket generically,
+/// as the ID of the form can still be changed. The quality rules come from the standard inside
+/// this nick (`instructions::quality_rules`), not from the copy in the project, which may be
+/// older (piloto do siga).
+pub fn migration_brief() -> String {
+    MIGRATION_BRIEF
+        .replace(QUALITY_RULES_MARK, &crate::instructions::quality_rules())
+        .replace(
+            MIGRATION_RULES_MARK,
+            &crate::instructions::migration_rules(),
+        )
+}
+
+/// Fills the form of `kind` of a ticket of migration (NS-92): in the Tech Leader forms
+/// (`TechLeader`, `TechLeaderJira`), the title with `title` and the description with
+/// `migration_brief`; any other stage, and every other field, as it is. Whether it filled (a
+/// form of the Tech Leader), so the caller writes the standard the brief points to.
+pub fn fill_migration_form(kind: StageType, values: &mut [String], title: &str) -> bool {
+    if !matches!(kind, StageType::TechLeader | StageType::TechLeaderJira) {
+        return false;
+    }
+    for (field, value) in kind.fields().iter().zip(values.iter_mut()) {
+        match field.flag {
+            "--title" => *value = title.to_string(),
+            "--description" => *value = migration_brief(),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Creates the ticket of migration of the instructions of the project (NS-92, the button "Criar
+/// ticket de migração"): a common ticket right under the project, with a provisional ID and
+/// `INSTRUCTION_TICKET_TITLE`, marked with `before` (`instructions::Snapshot` as JSON) in the same
+/// transaction (`Db::insert_instruction_ticket`), through the loop of every creation.
+pub fn create_instruction_ticket(db: &Db, project_id: i64, before: &str) -> Result<Ticket, String> {
+    let inserted = create_key_with(
+        db,
+        project_id,
+        "",
+        NO_UNIQUE_ID_MESSAGE,
+        &mut || db.random_short_id(),
+        &mut |key, provisional| {
+            db.insert_instruction_ticket(
+                project_id,
+                key,
+                provisional,
+                INSTRUCTION_TICKET_TITLE,
+                before,
+            )
+        },
+    )?;
+    match inserted {
+        crate::db::InstructionInsert::Created(ticket, _) => Ok(ticket),
+        // Review of the NS-92, 4: one open per project, read inside the transaction.
+        crate::db::InstructionInsert::AlreadyOpen(open) => Err(format!(
+            "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+            open.key
+        )),
+    }
+}
+
+/// What a change of stage by the operator does to a ticket of migration of the instructions
+/// (NS-92, D3), after `change_stage` stored it: to `Done`, the check of the instructions of
+/// `project` now and, when it passes, the cleanup recorded with the "after"; out of `Done`, the
+/// record annulled. The sentence the bar adds to the message of the change; `None` for a common
+/// ticket (its message stays the one of today), for `Rejected` and for the other changes.
+pub fn instructions_after_stage(
+    db: &Db,
+    project: &std::path::Path,
+    ticket: &Ticket,
+    to: TicketStage,
+) -> Option<String> {
+    use crate::instructions as ins;
+    let not_recorded = |why: String| Some(format!("Limpeza das instruções não registrada: {why}"));
+    match db.is_instruction_ticket(ticket.id) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(err) => return not_recorded(db_error_message(&err)),
+    }
+    if to == TicketStage::Done {
+        let report = ins::inspect(project);
+        let failures = ins::check(&report);
+        if let Some(first) = failures.first() {
+            let first = first.message();
+            let first = first.strip_suffix('.').unwrap_or(&first);
+            let more = match failures.len() - 1 {
+                0 => String::new(),
+                n => format!(" (e mais {n})"),
+            };
+            return not_recorded(format!("{first}{more}."));
+        }
+        let after = ins::fingerprint(&report);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let at = crate::usage::utc_text(i64::try_from(now).unwrap_or(i64::MAX));
+        return match db.finish_instruction_cleanup(ticket.id, &after.to_json(), &at) {
+            Ok(before) => {
+                let before = before
+                    .as_deref()
+                    .and_then(ins::Snapshot::from_json)
+                    .unwrap_or_default();
+                Some(format!(
+                    "Limpeza das instruções registrada: {} → {}.",
+                    ins::kib(before.total()),
+                    ins::kib(after.total())
+                ))
+            }
+            Err(err) => not_recorded(db_error_message(&err)),
+        };
+    }
+    if ticket.stage != TicketStage::Done.key() {
+        return None;
+    }
+    match db.annul_instruction_cleanup(ticket.id) {
+        Ok(true) => Some(format!(
+            "Limpeza das instruções anulada: o ticket saiu de {}.",
+            TicketStage::Done.label()
+        )),
+        Ok(false) => None,
+        Err(err) => Some(format!(
+            "A limpeza das instruções não foi anulada: {}",
+            db_error_message(&err)
+        )),
+    }
 }
 
 /// The loop of a creation of a ticket or of an epic (NS-40, extracted from `create_with`):
@@ -780,6 +923,111 @@ mod tests {
         fn all(&self) -> Vec<Ticket> {
             self.db.list_tickets(self.project, true).unwrap()
         }
+    }
+
+    /// NS-92: a common ticket of the project, provisional, with the fixed title, marked.
+    /// NS-92: the brief of the migration fills the title and the description of the Tech Leader
+    /// forms only; the ID stays as given; the other stages are not touched.
+    #[test]
+    fn the_brief_fills_only_the_forms_of_the_tech_leader() {
+        let mut values = StageType::TechLeader.initial_values("abcd1234", None);
+        fill_migration_form(StageType::TechLeader, &mut values, "Título");
+        let brief = migration_brief();
+        assert_eq!(values, ["abcd1234", "Título", brief.as_str()]);
+        let mut values = vec!["https://j/1".to_string(), String::new()];
+        fill_migration_form(StageType::TechLeaderJira, &mut values, "Título");
+        assert_eq!(values, ["https://j/1", brief.as_str()]);
+        for kind in [StageType::Po, StageType::Development, StageType::Review] {
+            let mut values = kind.initial_values("abcd1234", None);
+            let before = values.clone();
+            fill_migration_form(kind, &mut values, "Título");
+            assert_eq!(values, before, "{kind:?}");
+        }
+        for needle in [
+            ".nick/docs/<ID do ticket>/instrucoes.md",
+            "mudar estas instruções\" do padrão",
+            "`QUALITY.md`",
+            "bloco \"Qualidade do",
+            "transcreva as regras de código que o projeto já escreveu",
+            ".nick/docs/<ID do ticket>/qualidade.md",
+            "Cobertura: N frases com regra, 0 sem destino",
+            "antes das seções finais",
+            "a memória do Claude do projeto",
+            "Stacks do projeto",
+            "trocar um comentário que cita o texto antigo pode",
+            "os scripts de conferência",
+            "o operador faz a prova",
+            "nenhuma regra aparece duas vezes",
+            "`QUALITY.md` com no máximo 16 KiB",
+            "faça você mesmo o inventário",
+            "lado a lado",
+            "termos próprios do projeto",
+            "Stacks sem modelo no nick",
+            "Como migrar",
+            ".nick/docs/<ID do ticket>/regras-revisao.md",
+            "espera o operador aprovar **antes**",
+            "`@AGENTS.md`",
+            "Fim das instruções: <ID do ticket>.",
+            "Regras gerais que todo QUALITY.md traz",
+            "16 KiB",
+            "8 KiB",
+            "4 KiB",
+            "6 linhas",
+            "nos dois motores",
+            "achar uma palavra-chave não basta",
+            "regra equivalente",
+        ] {
+            assert!(brief.contains(needle), "{needle}");
+        }
+        // Piloto do NS-92: o Claude Code tira os comentários HTML antes do contexto, então a
+        // sentinela é texto visível.
+        assert!(!brief.contains("<!--"));
+        // The quality rules come from the standard inside the nick, whole and filled in when
+        // the ticket is made: the copy in the project may be older than the nick (piloto do
+        // siga, NS-92).
+        assert!(
+            brief.contains(&crate::instructions::quality_rules()),
+            "{brief}"
+        );
+        // So do the rules of every migration, in the brief itself (the Tech Leader of the siga
+        // planned without them, NS-92).
+        assert!(
+            brief.contains(&crate::instructions::migration_rules()),
+            "{brief}"
+        );
+        assert!(!brief.contains("${"), "{brief}");
+        // No copy of the standard in the project anymore: the one of the ticket is always
+        // written by this nick, so there is no stale copy to warn about.
+        assert!(!brief.contains("docs/regras/instrucoes.md"), "{brief}");
+        assert!(!brief.contains("desatualizada"), "{brief}");
+    }
+
+    #[test]
+    fn a_ticket_of_migration_is_common_provisional_and_marked() {
+        let f = fixture();
+        let ticket = create_instruction_ticket(&f.db, f.project, "{}").unwrap();
+        assert!(ticket.is_provisional);
+        assert_eq!(ticket.title, INSTRUCTION_TICKET_TITLE);
+        assert_eq!(
+            INSTRUCTION_TICKET_TITLE,
+            "Migrar as instruções do projeto para o padrão AGENTS.md"
+        );
+        assert_eq!((ticket.epic_id, ticket.stage.as_str()), (None, "open"));
+        assert!(f.db.is_instruction_ticket(ticket.id).unwrap());
+        assert_eq!(f.all(), std::slice::from_ref(&ticket));
+        assert_eq!(
+            f.db.open_instruction_ticket(f.project).unwrap(),
+            Some(ticket.clone())
+        );
+        // Review of the NS-92, 4: a second one, while it is open, is refused with its ID.
+        assert_eq!(
+            create_instruction_ticket(&f.db, f.project, "{}"),
+            Err(format!(
+                "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+                ticket.key
+            ))
+        );
+        assert_eq!(f.all(), std::slice::from_ref(&ticket));
     }
 
     #[test]

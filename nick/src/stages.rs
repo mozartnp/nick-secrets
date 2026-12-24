@@ -2,7 +2,7 @@
 //! menu label, a `Stage` (the database keeps the stage, not the type) and a list of questions.
 //! For the types from the old script, the menu follows `choose_type` and the questions keep
 //! the order, labels and rules of `ask_questions_<type>`. The script was
-//! removed in the NS-75 (ABOUT.md): the labels live only here, and the tests hold them literally
+//! removed in the NS-75 (.nick/HISTORY.md, NS-75): the labels live only here, and the tests hold them literally
 //! (the menu as it was captured before the removal). The form only collects the answers: the prompt
 //! is built by `launcher::render` (by prompt.rs; through bin/nick-agent and its bridge from the
 //! NS-78 to the NS-81, by bash before), and nothing here reads a template or the project config.

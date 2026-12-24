@@ -8,8 +8,8 @@
 //!
 //! A template changed on purpose changes these files: `write_prompt_fixtures` (ignored) writes them
 //! again from `prompt::render`. Running it is a conscious decision of whoever changed the text, and
-//! the diff of git shows what changed (ABOUT.md, "Migração para Rust: renderização do prompt
-//! (NS-78)"):
+//! the diff of git shows what changed (.nick/HISTORY.md,
+//! NS-78):
 //!   cargo test --test prompt_fixtures -- --ignored write_prompt_fixtures
 
 use std::collections::BTreeSet;

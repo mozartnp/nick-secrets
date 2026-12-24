@@ -4,7 +4,7 @@
 //! with an exec), a vt100 parser that emulates its screen, a reader thread that drains the PTY all
 //! the time (an unread PTY fills up and blocks the child on write) and a waiter thread that reaps
 //! the child. Written from the findings of the panel prototype (NS-29, removed in the NS-75; see
-//! ABOUT.md), whose cases are the source of the tests.
+//! .nick/HISTORY.md, NS-75), whose cases are the source of the tests.
 //!
 //! The API takes the command of the launcher only: no other place of the crate builds a command
 //! for a PTY (tests/agent.rs checks the sources for that).

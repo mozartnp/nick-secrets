@@ -10,8 +10,8 @@
 //! requirements list that ends a check error, covered by requirements/).
 //!
 //! The bash oracle is gone: a text changed on purpose (an option, a notice, a message) is changed
-//! in these files by hand, and the diff of git shows the change (ABOUT.md, "Migração para Rust: a
-//! jail (NS-80)"). Adding a host to src/jail/allow_hosts.txt changes no file here (the marker).
+//! in these files by hand, and the diff of git shows the change (.nick/HISTORY.md,
+//! NS-80). Adding a host to src/jail/allow_hosts.txt changes no file here (the marker).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

@@ -6,7 +6,7 @@
 //! key on the help (`label`) and its text (`text`), what the man page of the NS-58 reads. Out of
 //! the table, on purpose: the dialogs (answers to an open question), the keys the terminal of an
 //! agent sends to the program (`keys::encode_key`) and the two notes of its help
-//! (`TERMINAL_NOTES`). See ABOUT.md, "Rust no projeto: tabela única de teclas (NS-59)".
+//! (`TERMINAL_NOTES`). See docs/regras/tui.md and .nick/HISTORY.md, NS-59.
 //! Pure: no I/O, the data `const`; `keys.rs` (the reserved shortcut, the Ctrl+Z) is only used.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -252,6 +252,8 @@ pub enum Command {
     ProjectConfig,
     /// NS-107, D10: manage read-only links on a project node.
     ProjectReads,
+    /// NS-92: the dialog "Instruções do projeto" (the standard of the instructions).
+    ProjectInstructions,
     NewTicketInEpic,
     EditEpicTitle,
     HideOrRestoreEpic,
@@ -301,6 +303,7 @@ impl Command {
         Command::RemoveProject,
         Command::ProjectConfig,
         Command::ProjectReads,
+        Command::ProjectInstructions,
         Command::NewTicketInEpic,
         Command::EditEpicTitle,
         Command::HideOrRestoreEpic,
@@ -513,6 +516,12 @@ pub const BINDINGS: &[Binding] = &[
         "l",
         "leitura na jail",
         letter!('l', Command::ProjectReads),
+    ),
+    shown(
+        &[Place::Project],
+        "i",
+        "instruções",
+        letter!('i', Command::ProjectInstructions),
     ),
     shown(
         &[Place::Epic],
@@ -932,11 +941,12 @@ mod tests {
             Command::AutomaticEngines => 41,
             Command::Usage => 42,
             Command::ProjectReads => 43,
+            Command::ProjectInstructions => 44,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 44;
+    const COMMANDS: usize = 45;
 
     #[test]
     fn all_has_every_command_once() {
@@ -1057,6 +1067,8 @@ mod tests {
                     // NS-82: the config of the project.
                     ('c', C::ProjectConfig),
                     ('l', C::ProjectReads),
+                    // NS-92: the instructions of the project.
+                    ('i', C::ProjectInstructions),
                 ],
             ),
             (

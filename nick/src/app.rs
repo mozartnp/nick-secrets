@@ -1734,9 +1734,16 @@ impl App {
             Some(Dialog::ProjectInstructions(view)) => self.key_project_instructions(key, *view),
             Some(Dialog::ConfirmAdoptInstructions { project, items, .. }) => {
                 if is_yes(key) {
-                    self.status = Some(match docs::adopt_instructions(&project.path, &items) {
+                    let mut message = match docs::adopt_instructions(&project.path, &items) {
                         Ok(message) | Err(message) => message,
-                    });
+                    };
+                    // Piloto do NS-92: read again right away, so a rule out of `.nick/` that
+                    // still ignores the history shows in the same action, not on the next `i`.
+                    let report = crate::instructions::inspect(&project.path);
+                    if let Some(warning) = crate::instructions::history_warning(&report) {
+                        message = format!("{message} {warning}");
+                    }
+                    self.status = Some(message);
                 } else {
                     self.status = None;
                 }
@@ -4481,6 +4488,43 @@ impl App {
     /// exactly as the Enter on the type opened it before (the same values, `plan_missing` and
     /// link of the check of this `g`); `Vincular sessão existente` (1) opens the empty field of the
     /// id; Esc closes it writing nothing.
+    /// NS-92: writes the standard and the templates of quality of the stacks of the project
+    /// (its STACK_DESCRIPTION, by the reader, and its files) to the folder of the ticket of
+    /// migration `key`: the line of the bar, with the stacks chosen and the warnings of the
+    /// choice, or the error.
+    fn write_migration_files(&mut self, project: &Path, key: &str) -> String {
+        let description = (self.config_reader)(project)
+            .ok()
+            .and_then(|config| {
+                config
+                    .values
+                    .into_iter()
+                    .find(|(name, _)| *name == "STACK_DESCRIPTION")
+            })
+            .map(|(_, value)| String::from_utf8_lossy(&value).into_owned())
+            .unwrap_or_default();
+        let selection = crate::stacks::select(project, &description);
+        if let Err(err) =
+            docs::write_migration_standard(project, key, &crate::stacks::document(&selection))
+        {
+            return err;
+        }
+        let names = if selection.stacks.is_empty() {
+            "nenhuma".to_string()
+        } else {
+            selection.stacks.join(", ")
+        };
+        let mut line = format!(
+            "Modelos de qualidade em {}: {names}.",
+            docs::migration_quality_path(key)
+        );
+        for warning in crate::stacks::warnings(&selection) {
+            line.push(' ');
+            line.push_str(&warning);
+        }
+        line
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn key_choose_session(
         &mut self,
@@ -4510,7 +4554,13 @@ impl App {
                 // NS-92: the ticket of migration comes with its brief for the Tech Leader.
                 if let Owner::Ticket(id) = holder.owner {
                     match self.db.is_instruction_ticket(id) {
-                        Ok(true) => tickets::fill_migration_form(kind, &mut values, &holder.title),
+                        // The standard the brief points to, from this nick (piloto do siga).
+                        Ok(true) => {
+                            if tickets::fill_migration_form(kind, &mut values, &holder.title) {
+                                self.status =
+                                    Some(self.write_migration_files(&project, &holder.key));
+                            }
+                        }
                         Ok(false) => {}
                         Err(err) => self.status = Some(projects::db_error_message(&err)),
                     }
@@ -16242,6 +16292,40 @@ pub(crate) mod tests {
         assert_eq!(f.key(KeyCode::Enter), Action::None);
     }
 
+    /// Piloto do NS-92: right after "Criar o que falta", the instructions are read again; when a
+    /// rule out of `.nick/` (here, `.nick/` in the `.gitignore` of the root) still ignores the
+    /// history, the same action says so, with the rule, to fix by hand.
+    #[test]
+    fn create_missing_warns_at_once_when_git_still_ignores_the_history() {
+        let (mut f, p) = with_tickets("proj");
+        docs::test_support::git(&p, &["init", "-q"]);
+        fs::write(p.join(".gitignore"), ".nick/\n").unwrap();
+        open_instructions(&mut f);
+        press_instructions(&mut f, InstructionsButton::CreateMissing);
+        f.ch('s');
+        let status = f.status().unwrap().to_string();
+        assert!(status.starts_with("Instruções do projeto: "), "{status}");
+        assert!(
+            status.ends_with(
+                "O .nick/.gitignore tem a linha !HISTORY.md, mas o git ainda ignora o histórico \
+                 pela regra .gitignore:1:.nick/: ajuste à mão."
+            ),
+            "{status}"
+        );
+        assert!(matches!(f.app.dialog, Some(Dialog::ProjectInstructions(_))));
+        // Without the conflict, the message of before, nothing added.
+        let (mut f, p) = with_tickets("proj");
+        docs::test_support::git(&p, &["init", "-q"]);
+        open_instructions(&mut f);
+        press_instructions(&mut f, InstructionsButton::CreateMissing);
+        f.ch('s');
+        assert!(
+            !f.status().unwrap().contains("ajuste à mão"),
+            "{:?}",
+            f.status()
+        );
+    }
+
     #[test]
     fn i_on_the_project_opens_the_instructions_and_esc_writes_nothing() {
         let (mut f, p) = with_tickets("proj");
@@ -16323,9 +16407,8 @@ pub(crate) mod tests {
         assert_eq!(
             f.status(),
             Some(
-                "Instruções do projeto: AGENTS.md criado; .nick/HISTORY.md criado; \
-                 docs/regras/instrucoes.md criado; .nick/.gitignore criado com a linha \
-                 !HISTORY.md."
+                "Instruções do projeto: AGENTS.md criado; QUALITY.md criado; .nick/HISTORY.md \
+                 criado; .nick/.gitignore criado com a linha !HISTORY.md."
             )
         );
         assert_eq!(
@@ -16352,8 +16435,8 @@ pub(crate) mod tests {
         assert_eq!(
             crate::instructions::missing(&view.report),
             [
+                crate::instructions::Item::Quality,
                 crate::instructions::Item::History,
-                crate::instructions::Item::Standard,
                 crate::instructions::Item::HistoryLine
             ]
         );
@@ -16477,8 +16560,8 @@ pub(crate) mod tests {
             &[
                 Item::Agents,
                 Item::Claude,
+                Item::Quality,
                 Item::History,
-                Item::Standard,
                 Item::HistoryLine,
             ],
         )
@@ -16527,7 +16610,7 @@ pub(crate) mod tests {
             f.status().unwrap(),
             format!(
                 "Etapa do ticket {key}: Aberto → Concluído. Limpeza das instruções não \
-                 registrada: Falta o AGENTS.md na raiz do projeto (e mais 2)."
+                 registrada: Falta o AGENTS.md na raiz do projeto (e mais 3)."
             )
         );
         assert_eq!(f.stage_of(&key), "done", "the operator decides: it is done");
@@ -16896,7 +16979,7 @@ pub(crate) mod tests {
             StageType::Development,
         ] {
             for marked in [true, false] {
-                let (mut f, _p) = with_agents();
+                let (mut f, p) = with_agents();
                 let ticket = f.ticket_of("NS-1");
                 if marked {
                     f.app
@@ -16909,6 +16992,15 @@ pub(crate) mod tests {
                         )
                         .unwrap();
                 }
+                fs::write(p.join("run.sh"), "").unwrap();
+                f.app.config_reader = Box::new(|_| {
+                    Ok(ProjectConfig {
+                        bytes: Vec::new(),
+                        values: vec![("STACK_DESCRIPTION", b"Django e PostgreSQL".to_vec())],
+                        missing: Vec::new(),
+                        jira_url: None,
+                    })
+                });
                 let mut launcher = FakeLauncher::new(false);
                 launcher.check = Ok(Precheck {
                     jail: false,
@@ -16929,15 +17021,45 @@ pub(crate) mod tests {
                     match kind {
                         StageType::TechLeader => {
                             expected[1] = ticket.title.clone();
-                            expected[2] = tickets::MIGRATION_BRIEF.to_string();
+                            expected[2] = tickets::migration_brief();
                         }
                         StageType::TechLeaderJira => {
-                            expected[1] = tickets::MIGRATION_BRIEF.to_string();
+                            expected[1] = tickets::migration_brief();
                         }
                         _ => {}
                     }
                 }
                 assert_eq!(values, &expected, "{kind:?} marked={marked}");
+                // The standard goes to the folder of the ticket with the brief of the Tech
+                // Leader, from this nick (piloto do siga): only for a marked ticket.
+                let standard = p.join(".nick/docs/NS-1/instrucoes.md");
+                let tech_leader = matches!(kind, StageType::TechLeader | StageType::TechLeaderJira);
+                assert_eq!(
+                    fs::read_to_string(&standard).ok().as_deref(),
+                    (marked && tech_leader).then_some(crate::instructions::STANDARD_TEMPLATE),
+                    "{kind:?} marked={marked}"
+                );
+                // With it, the templates of quality of the stacks of the project (STACK_DESCRIPTION
+                // and files), and the warnings of the choice on the bar.
+                let quality = fs::read_to_string(p.join(".nick/docs/NS-1/qualidade.md")).ok();
+                let selection = crate::stacks::select(&p, "Django e PostgreSQL");
+                assert_eq!(
+                    quality,
+                    (marked && tech_leader).then(|| crate::stacks::document(&selection)),
+                    "{kind:?} marked={marked}"
+                );
+                if marked && tech_leader {
+                    assert!(quality.unwrap().contains("## Django"));
+                    assert_eq!(
+                        f.status(),
+                        Some(
+                            "Modelos de qualidade em .nick/docs/NS-1/qualidade.md: python, \
+                             django, bash, sql, postgresql. A STACK_DESCRIPTION não cita bash, \
+                             achada nos arquivos do projeto."
+                        ),
+                        "{kind:?}"
+                    );
+                }
             }
         }
     }
@@ -19163,7 +19285,7 @@ pub(crate) mod tests {
     /// `NICK_KEYS_SNAPSHOT`, one line per case: the place, the key, the action and the state
     /// after it (`Fixture::outcome`), the filter of the done ones and the whole database
     /// (`snapshot_db`), all `scrub`bed. Run before and after a change of the keys, the two files
-    /// must be the same (ABOUT.md, "Rust no projeto: tabela única de teclas (NS-59)").
+    /// must be the same (docs/regras/tui.md; .nick/HISTORY.md, NS-59).
     #[test]
     #[ignore = "NS-59: retrato das teclas; rode com --ignored"]
     fn snapshot_of_every_key_on_every_place() {

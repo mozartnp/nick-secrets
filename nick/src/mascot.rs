@@ -2,8 +2,8 @@
 //! left. Pure: no I/O, no database, no screen. Her art is data (`PALETTE`, `REST`, `BLINK`),
 //! each cell of the terminal shows two pixels of it stacked (`cells`), and when she blinks and
 //! meows is a state machine (`Mascot`) whose clock (an `Instant` by parameter) and dice (`Dice`)
-//! come from outside, so the tests drive both. ABOUT.md, "Rust no projeto: a gata Nick no painel
-//! (NS-51)".
+//! come from outside, so the tests drive both. docs/regras/tui.md;
+//! .nick/HISTORY.md, NS-51.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;

@@ -191,7 +191,7 @@ fn handle_args(args: &[OsString]) -> Option<ExitCode> {
 
 /// `nick repeticao <projeto> [<caso> [avaliar|resultado]]`
 /// (NS-105, the exception to the "no command line" of the
-/// NS-82, ABOUT.md): only the dispatch here, with the database of the state dir and the `Host`
+/// NS-82, docs/regras/rust.md): only the dispatch here, with the database of the state dir and the `Host`
 /// of the TUI; the list and the round are in nick::repetition::round.
 fn repetition(args: &[OsString]) -> ExitCode {
     use nick::repetition::{self, round};
@@ -982,7 +982,7 @@ impl Shell {
     }
 }
 
-/// Test hook (ABOUT.md, tests/tui.rs), only for the tests: NICK_TEST_PANIC=main panics in the
+/// Test hook (tests/tui.rs), only for the tests: NICK_TEST_PANIC=main panics in the
 /// main thread, =thread panics in a secondary thread while the main one is blocked on the
 /// channel, and =error makes `run` return an error, all after entering the TUI.
 fn test_hook() -> io::Result<()> {
@@ -1000,7 +1000,7 @@ fn test_hook() -> io::Result<()> {
     }
 }
 
-/// Test hook (ABOUT.md, tests/common/mod.rs), only for the tests: NICK_TEST_MASCOT=still draws
+/// Test hook (tests/common/mod.rs), only for the tests: NICK_TEST_MASCOT=still draws
 /// the cat Nick still (she never blinks nor meows, and the idle loop blocks with no deadline, as
 /// before the NS-51), =fast makes her blink and meow on short fixed intervals. Any other value,
 /// or none, is the cat of production. It never hides her: the ticket forbids a way to turn her
@@ -1013,7 +1013,7 @@ fn mascot_hook(app: &mut App) {
     }
 }
 
-/// Test hook (ABOUT.md, tests/common/mod.rs), only for the tests: NICK_TEST_MARQUEE=still keeps
+/// Test hook (tests/common/mod.rs), only for the tests: NICK_TEST_MARQUEE=still keeps
 /// the marquee of the selected node at its start (it never wakes the loop), =fast scrolls it on
 /// short fixed times (NS-55). Any other value, or none, is the marquee of production. The `…` of
 /// the rows not selected does not depend on it.

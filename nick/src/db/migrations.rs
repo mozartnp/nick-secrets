@@ -1,5 +1,5 @@
-//! The ordered list of schema migrations (ABOUT.md, "Rust no projeto: a casca `nick`
-//! (NS-31)"). Migration N (the item at index N-1) takes the database from version N-1 to N;
+//! The ordered list of schema migrations (docs/regras/banco.md;
+//! .nick/HISTORY.md, NS-31). Migration N (the item at index N-1) takes the database from version N-1 to N;
 //! the version is `PRAGMA user_version`. A published migration is never edited: a mistake is
 //! fixed by a new migration at the end of the list. A test pins the text of each published
 //! migration, so editing one makes it fail.

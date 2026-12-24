@@ -1,4 +1,4 @@
-.nick/
+.nick/*
 # Legado (antes do ticket 24): a configuração era .nick.conf. Mantido para que esse arquivo
 # local, que pode ter dado de cliente, não apareça como "untracked" num clone já usado. Pode
 # sair num ticket futuro.

@@ -3,8 +3,8 @@
 //! writes are in docs.rs, `adopt_instructions`), the read of the state of a project (`inspect`,
 //! from the disk at each call), the check (`check`, pure: what the NS-94 will reuse) and the
 //! fingerprint of the files loaded in every session (`fingerprint`, the "before" and the "after"
-//! of a cleanup in the database). See `docs/regras/instrucoes.md`, the standard itself, which is
-//! the template `STANDARD_TEMPLATE`.
+//! of a cleanup in the database). The standard itself is `STANDARD_TEMPLATE`, written to the
+//! folder of the ticket of migration (`docs::write_migration_standard`), never to the project.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,14 +15,14 @@ use crate::docs::NICK_DIR_NAME;
 pub const AGENTS_FILE: &str = "AGENTS.md";
 /// When there, only the import of `AGENTS_FILE` (`@AGENTS.md`).
 pub const CLAUDE_FILE: &str = "CLAUDE.md";
+/// The rules of code (piloto do siga, NS-92): read by who writes, changes or reviews code.
+pub const QUALITY_FILE: &str = "QUALITY.md";
 /// Keeps no rule: removed, or a short presentation.
 pub const ABOUT_FILE: &str = "ABOUT.md";
 /// The history of the decisions, inside `NICK_DIR_NAME` (versioned).
 pub const HISTORY_FILE: &str = "HISTORY.md";
 /// The rules of one subject each, read on demand.
 pub const RULES_DIR: &str = "docs/regras";
-/// The standard itself, inside `RULES_DIR`.
-pub const STANDARD_FILE: &str = "docs/regras/instrucoes.md";
 /// The line of `.nick/.gitignore` that versions the history.
 pub const HISTORY_LINE: &str = "!HISTORY.md";
 /// The import of `AGENTS_FILE` by Claude Code.
@@ -33,15 +33,21 @@ pub const IMPORT_LINE: &str = "@AGENTS.md";
 pub const ALWAYS_MAX_BYTES: u64 = 16 * 1024;
 /// Each `docs/regras/*.md` (a warning, not a failure: not read in every session).
 pub const RULE_MAX_BYTES: u64 = 8 * 1024;
+/// The standard (`STANDARD_TEMPLATE`): read once, by the Tech Leader of a migration, from the
+/// folder of the ticket, never in every session.
+pub const STANDARD_MAX_BYTES: u64 = 12 * 1024;
 /// Each record of the history (the NS-94 checks it).
 pub const RECORD_MAX_LINES: usize = 6;
 /// `ABOUT.md`, when there.
 pub const ABOUT_MAX_BYTES: u64 = 4 * 1024;
+/// The `QUALITY.md`: read whole by the Dev and the Review in every session (piloto do siga).
+pub const QUALITY_MAX_BYTES: u64 = 16 * 1024;
 
 pub const AGENTS_TEMPLATE: &str = include_str!("instructions/AGENTS.md");
 pub const CLAUDE_TEMPLATE: &str = include_str!("instructions/CLAUDE.md");
 pub const HISTORY_TEMPLATE: &str = include_str!("instructions/HISTORY.md");
 pub const STANDARD_TEMPLATE: &str = include_str!("instructions/instrucoes.md");
+pub const QUALITY_TEMPLATE: &str = include_str!("instructions/QUALITY.md");
 
 /// `.nick/HISTORY.md`, relative to the project.
 pub fn history_path() -> String {
@@ -92,7 +98,7 @@ pub struct Report {
     /// The size of each other file, when it is there.
     pub about: Option<u64>,
     pub history: Option<u64>,
-    pub standard: Option<u64>,
+    pub quality: Option<u64>,
     pub gitignore: Gitignore,
     /// The `docs/regras/*.md` over `RULE_MAX_BYTES`, by name.
     pub large_rules: Vec<(String, u64)>,
@@ -115,6 +121,8 @@ pub enum Failure {
     NoAgents,
     ClaudeNotImport,
     AlwaysTooLarge(u64),
+    NoQuality,
+    QualityTooLarge(u64),
     NoHistory,
     NoHistoryLine,
     /// The line is there, but git still ignores the history, by this rule.
@@ -137,6 +145,12 @@ impl Failure {
                 "{AGENTS_FILE} + {CLAUDE_FILE} têm {}; o limite é {}.",
                 sized(*bytes),
                 sized(ALWAYS_MAX_BYTES)
+            ),
+            Failure::NoQuality => format!("Falta o {QUALITY_FILE} na raiz do projeto."),
+            Failure::QualityTooLarge(bytes) => format!(
+                "O {QUALITY_FILE} tem {}; o limite é {}.",
+                sized(*bytes),
+                sized(QUALITY_MAX_BYTES)
             ),
             Failure::NoHistory => format!("Falta o {}.", history_path()),
             Failure::NoHistoryLine => format!(
@@ -163,7 +177,14 @@ impl Failure {
 
 /// `41,2 KiB (42189 bytes)`; a limit, a whole number of KiB, as `16 KiB (16384 bytes)`.
 fn sized(bytes: u64) -> String {
-    if [ALWAYS_MAX_BYTES, RULE_MAX_BYTES, ABOUT_MAX_BYTES].contains(&bytes) {
+    if [
+        ALWAYS_MAX_BYTES,
+        RULE_MAX_BYTES,
+        ABOUT_MAX_BYTES,
+        QUALITY_MAX_BYTES,
+    ]
+    .contains(&bytes)
+    {
         format!("{} KiB ({bytes} bytes)", bytes / 1024)
     } else {
         format!("{} ({bytes} bytes)", kib(bytes))
@@ -255,6 +276,55 @@ fn git_history_state(project: &Path) -> Gitignore {
     }
 }
 
+/// What git still says about the history in `report`, for the bar right after "Criar o que
+/// falta" (piloto do NS-92): the message of the conflict (the rule, to fix by hand) or of the
+/// failure of git; `None` when it is versioned or the line is still missing.
+pub fn history_warning(report: &Report) -> Option<String> {
+    match &report.gitignore {
+        Gitignore::Ignored(rule) => Some(Failure::HistoryIgnored(rule.clone()).message()),
+        Gitignore::Unchecked(error) => Some(Failure::HistoryUnchecked(error.clone()).message()),
+        Gitignore::Missing | Gitignore::NoLine | Gitignore::Versioned => None,
+    }
+}
+
+/// The items of the list of the section `heading` of the standard (lines from the first "- " on,
+/// with their indented continuations): the one source of a text the `AGENTS.md` repeats.
+/// The rules of every migration (piloto do siga, NS-92): what counts as a rule, fidelity before
+/// size, the risk before the subject, merges side by side and the coverage line by line. The
+/// brief of the Tech Leader carries them whole.
+pub fn migration_rules() -> String {
+    standard_list("Regras de toda migração")
+}
+
+fn standard_list(heading: &str) -> String {
+    let section = STANDARD_TEMPLATE
+        .split(&format!("## {heading}\n"))
+        .nth(1)
+        .unwrap_or_default();
+    let mut list = String::new();
+    for line in section
+        .lines()
+        .skip_while(|line| !line.starts_with("- "))
+        .take_while(|line| line.starts_with("- ") || line.starts_with("  "))
+    {
+        list.push_str(line);
+        list.push('\n');
+    }
+    list
+}
+
+/// The general rules of code every `QUALITY.md` brings (piloto do NS-92), under "Regras
+/// gerais"; the template of the `QUALITY.md` carries the same lines (a test keeps them equal).
+pub fn quality_rules() -> String {
+    standard_list("Regras gerais que todo QUALITY.md traz")
+}
+
+/// The section "Como mudar estas instruções" every `AGENTS.md` brings (piloto do siga, NS-92):
+/// what a later change of the rules needs, as the standard is not copied to the project.
+pub fn change_rules_section() -> String {
+    standard_list("Seção \"Como mudar estas instruções\" que todo AGENTS.md traz")
+}
+
 /// Reads the state of the instructions of `project` from the disk now (nothing written).
 pub fn inspect(project: &Path) -> Report {
     let loaded = |name: &str| {
@@ -302,7 +372,7 @@ pub fn inspect(project: &Path) -> Report {
         claude: claude.map(|(file, _)| file),
         about: size(ABOUT_FILE),
         history: size(&history_path()),
-        standard: size(STANDARD_FILE),
+        quality: size(QUALITY_FILE),
         gitignore,
         large_rules,
     }
@@ -319,6 +389,11 @@ pub fn check(report: &Report) -> Vec<Failure> {
     }
     if report.always_bytes() > ALWAYS_MAX_BYTES {
         failures.push(Failure::AlwaysTooLarge(report.always_bytes()));
+    }
+    match report.quality {
+        None => failures.push(Failure::NoQuality),
+        Some(bytes) if bytes > QUALITY_MAX_BYTES => failures.push(Failure::QualityTooLarge(bytes)),
+        Some(_) => {}
     }
     if report.history.is_none() {
         failures.push(Failure::NoHistory);
@@ -352,8 +427,8 @@ pub fn warnings(report: &Report) -> Vec<Warning> {
 pub enum Item {
     Agents,
     Claude,
+    Quality,
     History,
-    Standard,
     /// The line `!HISTORY.md` at the end of `.nick/.gitignore` (or the file, when missing).
     HistoryLine,
 }
@@ -364,8 +439,8 @@ impl Item {
         match self {
             Item::Agents => format!("criar {AGENTS_FILE} (o modelo do padrão)"),
             Item::Claude => format!("criar {CLAUDE_FILE} (só a linha {IMPORT_LINE})"),
+            Item::Quality => format!("criar {QUALITY_FILE} (o modelo do padrão)"),
             Item::History => format!("criar {}", history_path()),
-            Item::Standard => format!("criar {STANDARD_FILE} (o padrão)"),
             Item::HistoryLine if report.gitignore == Gitignore::Missing => {
                 format!("criar {} com a linha {HISTORY_LINE}", gitignore_path())
             }
@@ -387,8 +462,8 @@ pub fn missing(report: &Report) -> Vec<Item> {
             report.agents.is_none() && !report.claude_has_rules,
         ),
         (Item::Claude, report.claude.is_none()),
+        (Item::Quality, report.quality.is_none()),
         (Item::History, report.history.is_none()),
-        (Item::Standard, report.standard.is_none()),
         // With the line there, a conflict with git is fixed by hand.
         (
             Item::HistoryLine,
@@ -503,9 +578,14 @@ pub fn item_lines(report: &Report) -> Vec<String> {
             ),
             Gitignore::Missing => format!("✗ {}: falta", gitignore_path()),
         },
-        match report.standard {
-            Some(_) => format!("✓ {STANDARD_FILE}"),
-            None => format!("– {STANDARD_FILE}: falta"),
+        match report.quality {
+            Some(bytes) => format!(
+                "{} {QUALITY_FILE}: {} de {} KiB",
+                mark(bytes <= QUALITY_MAX_BYTES),
+                kib(bytes),
+                QUALITY_MAX_BYTES / 1024
+            ),
+            None => format!("✗ {QUALITY_FILE}: falta"),
         },
         match report.about {
             None => format!("✓ {ABOUT_FILE}: não há"),
@@ -562,8 +642,7 @@ mod tests {
         fs::write(root.join(AGENTS_FILE), AGENTS_TEMPLATE).unwrap();
         fs::write(root.join(CLAUDE_FILE), CLAUDE_TEMPLATE).unwrap();
         fs::write(root.join(history_path()), HISTORY_TEMPLATE).unwrap();
-        fs::create_dir_all(root.join(RULES_DIR)).unwrap();
-        fs::write(root.join(STANDARD_FILE), STANDARD_TEMPLATE).unwrap();
+        fs::write(root.join(QUALITY_FILE), QUALITY_TEMPLATE).unwrap();
         fs::write(
             root.join(gitignore_path()),
             "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n",
@@ -576,9 +655,9 @@ mod tests {
     fn the_names_and_the_limits_of_the_standard() {
         assert_eq!(history_path(), ".nick/HISTORY.md");
         assert_eq!(gitignore_path(), ".nick/.gitignore");
-        assert_eq!(STANDARD_FILE, format!("{RULES_DIR}/instrucoes.md"));
         assert_eq!(HISTORY_LINE, format!("!{HISTORY_FILE}"));
         assert_eq!(IMPORT_LINE, format!("@{AGENTS_FILE}"));
+        assert_eq!(QUALITY_FILE, "QUALITY.md");
         assert_eq!(
             (
                 ALWAYS_MAX_BYTES,
@@ -599,7 +678,8 @@ mod tests {
             "## Regras que valem sempre",
             "## Índice de regras por assunto",
             "## Histórico",
-            "`docs/regras/instrucoes.md`",
+            "## Como mudar estas instruções",
+            "leia o `QUALITY.md`",
             "grep -n -A5 'NS-41' .nick/HISTORY.md",
             "Nunca carregue o arquivo inteiro.",
         ] {
@@ -625,8 +705,84 @@ mod tests {
             assert!(STANDARD_TEMPLATE.contains(part), "{part}");
         }
         assert!(HISTORY_TEMPLATE.contains("- Onde vale hoje:"));
-        assert!((STANDARD_TEMPLATE.len() as u64) <= RULE_MAX_BYTES);
+        // Read once, by the Tech Leader of a migration, from the folder of the ticket.
+        assert_eq!(STANDARD_MAX_BYTES, 12 * 1024);
+        assert!((STANDARD_TEMPLATE.len() as u64) <= STANDARD_MAX_BYTES);
         assert!(((AGENTS_TEMPLATE.len() + CLAUDE_TEMPLATE.len()) as u64) <= ALWAYS_MAX_BYTES);
+    }
+
+    /// The standard is no longer copied to the project (piloto do siga, NS-92): what a later
+    /// change of the rules needs travels in the `AGENTS.md`, in a section the standard carries
+    /// word for word and the template repeats.
+    /// The rules of every migration (piloto do siga, NS-92): what counts as a rule, a rule mixed
+    /// with an old decision split in two, fidelity before size, and the risk before the subject.
+    #[test]
+    fn the_standard_carries_the_rules_of_every_migration() {
+        let rules = migration_rules();
+        for needle in [
+            "nunca, sempre, só, deve ou não",
+            "vira dois itens",
+            "Fidelidade vem antes do tamanho",
+            "um revert não desfaz",
+            "um teste ou linter barra antes do push",
+            "frase a frase",
+            "memória do Claude do projeto",
+            "Memória do agente",
+            "confira cada regra do modelo com o código",
+            "A migração não traduz",
+            "Mudar de lugar não é cortar",
+        ] {
+            assert!(rules.contains(needle), "{needle}");
+        }
+        assert!(
+            rules
+                .lines()
+                .all(|line| line.starts_with("- ") || line.starts_with("  "))
+        );
+        let how = &STANDARD_TEMPLATE[STANDARD_TEMPLATE.find("## Como migrar").unwrap()..];
+        assert!(how.contains("seguindo as \"Regras de toda migração\""));
+        // The risk also decides where a rule lives after the migration.
+        let place = &STANDARD_TEMPLATE[STANDARD_TEMPLATE
+            .find("## O que entra em cada lugar")
+            .unwrap()..];
+        assert!(place.contains("um revert não desfaz"));
+        assert!(change_rules_section().contains("um revert não desfaz"));
+        // The index points by the paths of the files, so the agent finds its subject.
+        assert!(place.contains("cita os caminhos"));
+        assert!(place.contains("nem lista de comandos"));
+        assert!(AGENTS_TEMPLATE.contains("Ao mexer em `caminho/`"));
+    }
+
+    /// Every cleanup goes through the stacks again (NS-92): new ones come in, old ones go out.
+    #[test]
+    fn the_standard_migrates_the_rules_of_code_and_reviews_the_stacks() {
+        let how = &STANDARD_TEMPLATE[STANDARD_TEMPLATE.find("## Como migrar").unwrap()..];
+        for needle in [
+            "*movida para o QUALITY.md*",
+            "Reavalie as stacks do projeto",
+            "`.nick/docs/<ID>/qualidade.md`",
+            "Stacks sem modelo no nick",
+            "Stacks do projeto",
+            "nenhum agente escreve no",
+        ] {
+            assert!(how.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn the_agents_template_carries_how_to_change_the_instructions() {
+        let section = change_rules_section();
+        for needle in [
+            "`docs/regras/<assunto>.md`",
+            "`.nick/HISTORY.md`",
+            "16 KiB",
+            "8 KiB",
+            "nunca só para a memória do agente",
+        ] {
+            assert!(section.contains(needle), "{needle}: {section}");
+        }
+        assert!(AGENTS_TEMPLATE.contains(&format!("## Como mudar estas instruções\n\n{section}")));
+        assert!(!AGENTS_TEMPLATE.contains("docs/regras/instrucoes.md"));
     }
 
     #[test]
@@ -747,6 +903,89 @@ mod tests {
             Failure::AlwaysTooLarge(42_189).message(),
             "AGENTS.md + CLAUDE.md têm 41,2 KiB (42189 bytes); o limite é 16 KiB (16384 bytes)."
         );
+    }
+
+    /// Piloto do NS-92: o Claude Code tira os comentários HTML (`<!-- … -->`) do `CLAUDE.md` e
+    /// do que ele importa antes de pôr no contexto, então a sentinela da prova de sessão é uma
+    /// linha de texto visível.
+    #[test]
+    fn the_sentinel_of_the_standard_is_visible_text() {
+        assert!(STANDARD_TEMPLATE.contains("`Fim das instruções: <ID>.`"));
+        assert!(!STANDARD_TEMPLATE.contains("<!-- fim"));
+    }
+
+    /// The general rules of code every `QUALITY.md` brings (pedido do analista no piloto do
+    /// NS-92): one text, in the standard; the template of the `QUALITY.md` carries the same
+    /// lines, under "Regras gerais". They left the `AGENTS.md` (piloto do siga): the PO does not
+    /// write code, and the `AGENTS.md` is loaded in every session.
+    #[test]
+    fn the_quality_template_carries_the_general_rules_of_the_standard() {
+        let rules = quality_rules();
+        // DRY and Clean Code (piloto do NS-92); reuse before creating, no magic values and
+        // readable before clever (vindas do siga, aprovadas no mesmo piloto).
+        for needle in [
+            "DRY",
+            "Clean Code",
+            "procure o que já existe",
+            "é escrito do jeito do código",
+            "mágicos",
+            "escolha a legível",
+        ] {
+            assert!(rules.contains(needle), "{needle}: {rules}");
+        }
+        assert!(
+            rules
+                .lines()
+                .all(|l| l.starts_with("- ") || l.starts_with("  ")),
+            "{rules}"
+        );
+        let general = QUALITY_TEMPLATE
+            .split("## Regras gerais\n\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .unwrap();
+        // The rules first; after them, the guide for the rules of the project.
+        assert!(general.starts_with(&rules), "{general}");
+        assert!(!AGENTS_TEMPLATE.contains("DRY"));
+    }
+
+    /// The `QUALITY.md` is required like the history: the `AGENTS.md` points to it.
+    #[test]
+    fn the_quality_file_is_required() {
+        let (_tmp, root) = adopted();
+        fs::remove_file(root.join(QUALITY_FILE)).unwrap();
+        let report = inspect(&root);
+        assert_eq!(check(&report), [Failure::NoQuality]);
+        assert_eq!(
+            Failure::NoQuality.message(),
+            "Falta o QUALITY.md na raiz do projeto."
+        );
+        assert_eq!(missing(&report), [Item::Quality]);
+        assert_eq!(
+            Item::Quality.label(&report),
+            "criar QUALITY.md (o modelo do padrão)"
+        );
+        assert_eq!(item_lines(&report)[5], "✗ QUALITY.md: falta");
+    }
+
+    /// The Dev and the Review read the `QUALITY.md` whole in every session (piloto do siga, a
+    /// first migration of 24 KiB): over 16 KiB it fails like the `AGENTS.md`.
+    #[test]
+    fn a_quality_file_over_16_kib_is_a_failure() {
+        assert_eq!(QUALITY_MAX_BYTES, 16_384);
+        let (_tmp, root) = adopted();
+        fs::write(root.join(QUALITY_FILE), "x".repeat(16_384)).unwrap();
+        assert!(check(&inspect(&root)).is_empty());
+        fs::write(root.join(QUALITY_FILE), "x".repeat(16_385)).unwrap();
+        let report = inspect(&root);
+        assert_eq!(check(&report), [Failure::QualityTooLarge(16_385)]);
+        assert_eq!(
+            Failure::QualityTooLarge(16_385).message(),
+            "O QUALITY.md tem 16,0 KiB (16385 bytes); o limite é 16 KiB (16384 bytes)."
+        );
+        assert_eq!(item_lines(&report)[5], "✗ QUALITY.md: 16,0 KiB de 16 KiB");
+        let limits = &STANDARD_TEMPLATE[STANDARD_TEMPLATE.find("## Limites de tamanho").unwrap()..];
+        assert!(limits.contains("`QUALITY.md`: no máximo **16 KiB**"));
     }
 
     #[test]
@@ -881,6 +1120,7 @@ mod tests {
     #[test]
     fn a_rule_over_8_kib_is_a_warning() {
         let (_tmp, root) = adopted();
+        fs::create_dir_all(root.join(RULES_DIR)).unwrap();
         fs::write(root.join(RULES_DIR).join("x.md"), "a".repeat(9_216)).unwrap();
         fs::write(root.join(RULES_DIR).join("y.md"), "a".repeat(8_192)).unwrap();
         fs::write(root.join(RULES_DIR).join("z.txt"), "a".repeat(9_216)).unwrap();
@@ -913,6 +1153,7 @@ mod tests {
                 Failure::NoAgents,
                 Failure::ClaudeNotImport,
                 Failure::AlwaysTooLarge(66_000),
+                Failure::NoQuality,
                 Failure::NoHistory,
                 Failure::NoHistoryLine,
             ]
@@ -920,7 +1161,7 @@ mod tests {
         // The AGENTS.md is not offered beside a CLAUDE.md of its own (decision of 2026-12-22).
         assert_eq!(
             missing(&report),
-            [Item::History, Item::Standard, Item::HistoryLine]
+            [Item::Quality, Item::History, Item::HistoryLine]
         );
     }
 
@@ -942,8 +1183,8 @@ mod tests {
             [
                 Item::Agents,
                 Item::Claude,
+                Item::Quality,
                 Item::History,
-                Item::Standard,
                 Item::HistoryLine
             ]
         );
@@ -953,8 +1194,8 @@ mod tests {
             [
                 "criar AGENTS.md (o modelo do padrão)",
                 "criar CLAUDE.md (só a linha @AGENTS.md)",
+                "criar QUALITY.md (o modelo do padrão)",
                 "criar .nick/HISTORY.md",
-                "criar docs/regras/instrucoes.md (o padrão)",
                 "criar .nick/.gitignore com a linha !HISTORY.md",
             ]
         );
@@ -1038,7 +1279,10 @@ mod tests {
                 format!("✓ Carregado em toda sessão (AGENTS.md + CLAUDE.md): {always} de 16 KiB"),
                 "✓ .nick/HISTORY.md".to_string(),
                 "✓ .nick/.gitignore versiona o HISTORY.md".to_string(),
-                "✓ docs/regras/instrucoes.md".to_string(),
+                format!(
+                    "✓ QUALITY.md: {} de 16 KiB",
+                    kib(QUALITY_TEMPLATE.len() as u64)
+                ),
                 "✓ ABOUT.md: não há".to_string(),
             ]
         );
@@ -1058,7 +1302,7 @@ mod tests {
             "Migração pendente: Falta o AGENTS.md na raiz do projeto. O CLAUDE.md \
              deve ter só a linha @AGENTS.md (além de linhas em branco e comentários): cada regra \
              fica só no AGENTS.md. AGENTS.md + CLAUDE.md têm 64,5 KiB (66000 bytes); o limite é 16 KiB (16384 bytes). Falta o \
-             .nick/HISTORY.md. O .nick/.gitignore não tem a linha !HISTORY.md: o histórico \
+             QUALITY.md na raiz do projeto. Falta o .nick/HISTORY.md. O .nick/.gitignore não tem a linha !HISTORY.md: o histórico \
              ficaria fora do git. O ABOUT.md tem 5,0 KiB (5120 bytes); o limite é 4 KiB (4096 \
              bytes)."
         );
@@ -1070,7 +1314,7 @@ mod tests {
                 "✗ Carregado em toda sessão (AGENTS.md + CLAUDE.md): 64,5 KiB de 16 KiB",
                 "✗ .nick/HISTORY.md: falta",
                 "✗ .nick/.gitignore sem a linha !HISTORY.md",
-                "– docs/regras/instrucoes.md: falta",
+                "✗ QUALITY.md: falta",
                 "✗ ABOUT.md: 5,0 KiB de 4 KiB",
                 "! docs/regras/x.md tem 9,0 KiB (9216 bytes); o limite é 8 KiB (aviso).",
             ]

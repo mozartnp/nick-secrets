@@ -10,8 +10,7 @@
 //! rule are checked by tests/claude.rs). It is embedded with `include_str!`, so changing a rule
 //! means building again (`make install`), and a missing, empty or blank file breaks the build
 //! (decision A1 of the plan of the NS-79): the binary never runs without the rules. The launcher
-//! passes them inline, as `claude --settings "<content>"` (ABOUT.md, "Regras de deny/ask do Claude
-//! Code").
+//! passes them inline, as `claude --settings "<content>"` (docs/regras/claude.md).
 
 pub mod usage;
 
@@ -95,7 +94,7 @@ pub const NAME_FLAG: &str = "--name";
 /// The arguments of claude for an agent of `stage` (NS-81: the `exec_claude` of the old
 /// bin/nick-agent; the launcher module puts them after `claude`, alone or behind ai-jail), in this
 /// order: `--settings <rules>` (`settings_arg`), `--permission-mode auto` only in the Development
-/// stage (ABOUT.md, "Modo auto só na etapa de Desenvolvimento"), the single
+/// stage (docs/regras/claude.md), the single
 /// `--append-system-prompt <notice>` (NS-41: it always exists, and the launcher builds it), then
 /// `--session-id <id> --name <name> <prompt>` in a launch, `--resume <id> --name <name>` in a
 /// resume. The only place of the crate with the flags of claude (a structural test,

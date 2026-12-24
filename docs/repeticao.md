@@ -1,7 +1,7 @@
 # Repetição controlada
 
 A repetição controlada roda o mesmo caso várias vezes sem interação, com o prompt padrão e com
-as [variantes](../ABOUT.md#variantes-por-agente-ns-91) que você escolher. Cada execução parte do
+as [variantes](motores.md#testar-uma-variante) que você escolher. Cada execução parte do
 mesmo estado do código e recebe as mesmas respostas. Assim, a diferença entre as saídas vem do
 motor e da variante, e não da conversa.
 

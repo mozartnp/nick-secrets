@@ -7,7 +7,7 @@
 //! gives the argv of claude of before (a
 //! literal skeleton), but for `--session-id <uuid> --name <name>`. Until the NS-75 the oracle was
 //! the old command-line script of the auto_scrum, run side by side, and until the NS-78 the
-//! prompt.sh through bin/tests/fixtures/render_oracle.sh; both left the repository (ABOUT.md), and
+//! prompt.sh through bin/tests/fixtures/render_oracle.sh; both left the repository (.nick/HISTORY.md, NS-78), and
 //! the captured prompts are in bin/tests/fixtures/prompts/stages_<scenario>/<type>.md (by a capture
 //! script removed with the bash, NS-78). It covers the mapping field → argument that the
 //! differential of the launcher (tests/launcher.rs; before the NS-81, bin/tests/test_nick_agent.sh)

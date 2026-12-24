@@ -1,10 +1,9 @@
 //! The nick shell: the `nick` program, a TUI that lists the nick modules, the projects of
 //! each module and the tickets of each project, kept in an SQLite database in the user's state
 //! directory, and opens the agent of a ticket in an embedded terminal through its launcher
-//! (launcher/, NS-81: the old bin/nick-agent) (ABOUT.md, "Rust no projeto: a casca `nick`
-//! (NS-31)", "Rust no projeto: tickets na casca `nick` (NS-32)" and "Rust no projeto: agentes na
-//! casca `nick` (NS-33)"). Since the NS-38 the
-//! navigation is a tree (tree.rs, "Rust no projeto: navegação em árvore (NS-38)"). The modules are
+//! (launcher/, NS-81: the old bin/nick-agent) (docs/regras/rust.md;
+//! .nick/HISTORY.md, NS-31, NS-32 and NS-33). Since the NS-38 the
+//! navigation is a tree (tree.rs; .nick/HISTORY.md, NS-38). The modules are
 //! public so the integration tests in tests/ can use them; the binary (main.rs) only wires them
 //! together.
 pub mod agent_session;
@@ -36,6 +35,7 @@ pub mod prompt;
 pub mod quality;
 pub mod repetition;
 pub mod snapshot;
+pub mod stacks;
 pub mod stages;
 pub mod suggestion;
 pub mod terminal;

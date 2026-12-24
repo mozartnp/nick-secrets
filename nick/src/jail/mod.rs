@@ -1,7 +1,7 @@
 //! The jail of the agents (NS-80, the R4 of the epic NS-76, in the place of the old lib/jail/ of
 //! bash): the ai-jail sandbox (akitaonrails/ai-jail: bubblewrap + Landlock on Linux, sandbox-exec
-//! on macOS) that `JAIL_ENABLED="true"` puts every agent of a project in (ABOUT.md, "Sandbox do
-//! agente com ai-jail (`JAIL_ENABLED`)", the specification of the rules here).
+//! on macOS) that `JAIL_ENABLED="true"` puts every agent of a project in (docs/regras/jail.md,
+//! the specification of the rules here).
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -12,7 +12,7 @@ use crate::agents::Engine;
 /// The nick's own list of hosts always released in the jail's network (`nick_hosts`):
 /// `allow_hosts.txt`, next to this file, one host per line, embedded in the binary. Changing the
 /// list means building again (`make install`); a project's own hosts go in its `JAIL_ALLOW_HOSTS`,
-/// read at every opening, with no build (ABOUT.md, "Migração para Rust: a jail (NS-80)").
+/// read at every opening, with no build (docs/regras/jail.md; .nick/HISTORY.md, NS-80).
 pub const NICK_HOSTS_TEXT: &str = include_str!("allow_hosts.txt");
 
 // An invalid host in the list breaks the build (decision B1 of the plan of the NS-80): the error
@@ -640,7 +640,7 @@ pub fn landlock_state(output: &[u8]) -> &'static str {
 /// The oldest ai-jail the nick supports; the newest is any later one of the same major series
 /// (3.x: >= 3.2.0 and < 4.0.0). The options were checked against 3.2.0 only, and the approval
 /// screen that made the nick adopt them came with a major release, so a new major needs a new
-/// check (ABOUT.md). The single source of the number: the check, the messages, the requirements
+/// check (docs/regras/jail.md). The single source of the number: the check, the messages, the requirements
 /// and the documentation test read it from here.
 pub const VERSION_MIN: &str = "3.2.0";
 

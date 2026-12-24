@@ -1485,7 +1485,7 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
 
 /// The last line of the panel of an agent not live (NS-39): what can be done with it by its
 /// `state`. It cites keys of the tree out of the help line, an exception of the table of the
-/// NS-59 (ABOUT.md): a test checks each key it cites against `bindings::BINDINGS`.
+/// NS-59 (docs/regras/tui.md): a test checks each key it cites against `bindings::BINDINGS`.
 fn agent_panel_hint(state: Option<AgentState>) -> &'static str {
     match state {
         Some(AgentState::Active) => "Ativo em outro nick: feche-o lá para retomar aqui.",
@@ -2132,11 +2132,11 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             " Instruções do projeto ",
             vec![Line::from(format!(
                 "Criar o ticket de migração das instruções de {}? É um ticket comum (Tech Leader → \
-                 Dev → Review) marcado: a IA migra o texto pelo {} e gasta tokens; aprove o \
-                 regras-revisao.md antes de o texto antigo ser apagado. No Concluído, o nick \
-                 confere as instruções e registra a limpeza só se a conferência passar. (s/N)",
-                printable(&project.name),
-                crate::instructions::STANDARD_FILE
+                 Dev → Review) marcado: a IA migra o texto pelo padrão do nick, gravado na \
+                 pasta do ticket, e gasta tokens; aprove o regras-revisao.md antes de o texto \
+                 antigo ser apagado. No Concluído, o nick confere as instruções e registra a \
+                 limpeza só se a conferência passar. (s/N)",
+                printable(&project.name)
             ))],
             None,
         ),
@@ -8597,7 +8597,6 @@ mod tests {
             "✗ AGENTS.md: falta",
             "✗ CLAUDE.md: 64,5 KiB, não é só a linha @AGENTS.md",
             "✗ Carregado em toda sessão (AGENTS.md + CLAUDE.md): 64,5 KiB de 16 KiB",
-            "– docs/regras/instrucoes.md: falta",
             "Nenhuma limpeza registrada.",
             "[ Criar o que falta ]   [ Criar ticket de migração ]   [ Fechar ]",
             "←/→/Tab escolher · Enter acionar · Esc fechar",
@@ -10334,7 +10333,7 @@ mod tests {
     }
 
     /// NS-59: the hint of the panel of an agent not live cites keys of the tree out of the help
-    /// (an exception of the table, ABOUT.md). Each key it cites does, on the places of that
+    /// (an exception of the table, docs/regras/tui.md). Each key it cites does, on the places of that
     /// state, the command its text says, by `bindings::BINDINGS`: a key changed in the table
     /// breaks this test, and the panel can't say an old key. The hints without a key cite none.
     #[test]

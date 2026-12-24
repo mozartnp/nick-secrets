@@ -5,8 +5,7 @@
 //! position is a function of the time since the node was selected (`offset`, `next_change`),
 //! the state that follows the selection is `Marquee`, whose clock comes by parameter as in
 //! mascot.rs, and the cut goes grapheme by grapheme with the display width of ratatui (no
-//! dependency of its own). ABOUT.md, "Rust no projeto: letreiro do nó selecionado na árvore
-//! (NS-55)".
+//! dependency of its own). .nick/HISTORY.md, NS-55.
 
 use std::time::{Duration, Instant};
 

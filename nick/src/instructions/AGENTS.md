@@ -1,19 +1,34 @@
 # Instruções do projeto
 
 Este arquivo é lido em toda sessão, pelo Claude e pelo Codex. Ele guarda só as regras que
-valem em toda tarefa e o índice das regras por assunto. O padrão destes arquivos está em
-`docs/regras/instrucoes.md`: siga-o ao mudar qualquer regra.
+valem em toda tarefa e o índice das regras por assunto.
 
 ## Regras que valem sempre
 
-<!-- Idioma, commit, permissões, qualidade e testes: uma regra por item, no imperativo. -->
+- Antes de escrever, mudar ou revisar código, leia o `QUALITY.md`: as regras de código do
+  projeto ficam lá.
+
+<!-- Idioma, commit, permissões e testes: uma regra por item, no imperativo. -->
+
+## Como mudar estas instruções
+
+- Regra que vale em toda tarefa, ou cuja violação causa um dano que um revert não desfaz, fica
+  neste arquivo; regra de código fica no `QUALITY.md`; regra de um assunto fica em
+  `docs/regras/<assunto>.md` (no máximo 8 KiB), com uma linha no índice abaixo. Cada regra
+  mora num lugar só: ao mover uma, apague a origem.
+- Uma regra do projeto vai para estas instruções, nunca só para a memória do agente: o outro
+  motor não a vê.
+- Uma regra que mudou é substituída no lugar. A decisão antiga, ou a regra que deixou de
+  valer, vira um registro em `.nick/HISTORY.md`, no formato do cabeçalho dele; registre só o
+  que explica uma regra de hoje ou evita repetir um erro.
+- Este arquivo e o `CLAUDE.md` (só a linha `@AGENTS.md`) somam no máximo 16 KiB.
 
 ## Índice de regras por assunto
 
 Leia o arquivo do assunto só quando a tarefa tocar nele.
 
-- Ao mexer nas instruções do projeto (este arquivo, `docs/regras/` ou o histórico), leia
-  `docs/regras/instrucoes.md`.
+<!-- Uma linha por arquivo, pelos caminhos: "Ao mexer em `caminho/`, leia `docs/regras/x.md`."
+Só o assunto quando não há caminho: "Ao escrever um teste, leia `docs/regras/testes.md`." -->
 
 ## Histórico
 

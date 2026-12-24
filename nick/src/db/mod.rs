@@ -1968,7 +1968,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
         );
     }
 
-    /// A published migration is never edited (ABOUT.md): a mistake is fixed by a new one.
+    /// A published migration is never edited (docs/regras/banco.md): a mistake is fixed by a new one.
     /// This pins the text of migration 1; if this test fails, revert the edit and add a
     /// migration 2 instead.
     #[test]

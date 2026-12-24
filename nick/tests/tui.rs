@@ -523,16 +523,21 @@ fn i_on_a_project_offers_the_standard_of_the_instructions() {
     // Criar o que falta: the confirmation lists exactly what is created.
     nick.send(ENTER);
     nick.wait_for("Criar no projeto siga:");
+    nick.wait_for("- criar QUALITY.md (o modelo do padrão)");
     nick.wait_for("- criar .nick/HISTORY.md");
     nick.wait_for("- acrescentar a linha !HISTORY.md ao .nick/.gitignore");
     nick.keep_screen("NS-92: confirmação de Criar o que falta");
     nick.send("s");
-    nick.wait_for_flat("Instruções do projeto: .nick/HISTORY.md criado;");
+    nick.wait_for_flat("Instruções do projeto: QUALITY.md criado; .nick/HISTORY.md criado;");
     nick.wait_for("[ Criar ticket de migração ]   [ Fechar ]");
     assert_eq!(fs::read_to_string(proj.join("CLAUDE.md")).unwrap(), claude);
     assert!(!proj.join("AGENTS.md").exists());
     assert!(proj.join(".nick/HISTORY.md").is_file());
-    assert!(proj.join("docs/regras/instrucoes.md").is_file());
+    assert!(proj.join("QUALITY.md").is_file());
+    assert!(
+        !proj.join("docs").exists(),
+        "the standard goes to the folder of the ticket"
+    );
     assert_eq!(
         fs::read_to_string(proj.join(".nick/.gitignore")).unwrap(),
         "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n"

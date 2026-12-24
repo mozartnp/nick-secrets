@@ -29,20 +29,26 @@ developers.google.com
 drive.google.com
 drive.usercontent.google.com
 
-# Python
+# Python (a documentação e as PEPs)
 docs.python.org
+peps.python.org
 
 # Rust (linguagem, std e crates)
 doc.rust-lang.org
 docs.rs
+# As Rust API Guidelines e o Clippy (só o site da organização rust-lang no GitHub Pages)
+rust-lang.github.io
+ratatui.rs
 
-# PostgreSQL (a documentação fica em www.postgresql.org/docs)
+# PostgreSQL (a documentação fica em www.postgresql.org/docs) e SQLite
 postgresql.org
+sqlite.org
 
 # Django e Django REST Framework (o site do DRF fica em www., coberto pelo subdomínio)
 docs.djangoproject.com
 django-rest-framework.org
 drf-spectacular.readthedocs.io
+django-tenants.readthedocs.io
 
 # Bibliotecas Python
 docs.pytest.org
@@ -66,6 +72,18 @@ storybook.js.org
 playwright.dev
 eslint.org
 prettier.io
+typescript-eslint.io
+testing-library.com
+
+# Shell: o guia de estilo do Google (só o site da organização google no GitHub Pages), o
+# ShellCheck e o manual do Bash (só o www.; o gnu.org inteiro abriria o Savannah, onde qualquer um
+# publica)
+google.github.io
+shellcheck.net
+www.gnu.org
+
+# Segurança: as folhas de referência da OWASP
+cheatsheetseries.owasp.org
 
 # Infra e ferramentas
 opentofu.org

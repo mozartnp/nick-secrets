@@ -38,7 +38,7 @@ pub const NO_UNIQUE_ID_MESSAGE: &str =
 /// whitespace and any control character, by the Unicode classes (a no-break space or a C1
 /// control is refused in any locale). The one copy of the rule: the TUI and the launcher call it
 /// (NS-81; from the NS-78, bin/nick-agent through the bridge), which took the place of the mirror
-/// in auto_scrum/prompt.sh (ABOUT.md).
+/// in auto_scrum/prompt.sh (.nick/HISTORY.md, NS-78).
 pub fn jira_id_valid(id: &str) -> bool {
     !(id.is_empty()
         || id == "."
@@ -139,28 +139,46 @@ fn create_in_with(
 
 /// The fixed title of a ticket of migration of the instructions (NS-92).
 pub const INSTRUCTION_TICKET_TITLE: &str =
-    "Migrar as instruções do projeto para o padrão AGENTS.md (ver docs/regras/instrucoes.md)";
+    "Migrar as instruções do projeto para o padrão AGENTS.md";
+
+/// The template of the brief of the migration (NS-92); `${QUALITY_RULES}` marks where the
+/// quality rules of the standard go.
+const MIGRATION_BRIEF: &str = include_str!("instructions/migracao_tech_leader.md");
+const QUALITY_RULES_MARK: &str = "${QUALITY_RULES}\n";
+/// Where the brief carries the rules of every migration of the standard.
+const MIGRATION_RULES_MARK: &str = "${MIGRATION_RULES}\n";
 
 /// The brief of the migration (NS-92): the description the form of the Tech Leader of a ticket of
 /// migration starts with, editable, so the agent knows what the ticket is and its rules (the
 /// plan carries them on to the Dev and the Review). It names the ID of the ticket generically,
-/// as the ID of the form can still be changed.
-pub const MIGRATION_BRIEF: &str = include_str!("instructions/migracao_tech_leader.md");
+/// as the ID of the form can still be changed. The quality rules come from the standard inside
+/// this nick (`instructions::quality_rules`), not from the copy in the project, which may be
+/// older (piloto do siga).
+pub fn migration_brief() -> String {
+    MIGRATION_BRIEF
+        .replace(QUALITY_RULES_MARK, &crate::instructions::quality_rules())
+        .replace(
+            MIGRATION_RULES_MARK,
+            &crate::instructions::migration_rules(),
+        )
+}
 
 /// Fills the form of `kind` of a ticket of migration (NS-92): in the Tech Leader forms
 /// (`TechLeader`, `TechLeaderJira`), the title with `title` and the description with
-/// `MIGRATION_BRIEF`; any other stage, and every other field, as it is.
-pub fn fill_migration_form(kind: StageType, values: &mut [String], title: &str) {
+/// `migration_brief`; any other stage, and every other field, as it is. Whether it filled (a
+/// form of the Tech Leader), so the caller writes the standard the brief points to.
+pub fn fill_migration_form(kind: StageType, values: &mut [String], title: &str) -> bool {
     if !matches!(kind, StageType::TechLeader | StageType::TechLeaderJira) {
-        return;
+        return false;
     }
     for (field, value) in kind.fields().iter().zip(values.iter_mut()) {
         match field.flag {
             "--title" => *value = title.to_string(),
-            "--description" => *value = MIGRATION_BRIEF.to_string(),
+            "--description" => *value = migration_brief(),
             _ => {}
         }
     }
+    true
 }
 
 /// Creates the ticket of migration of the instructions of the project (NS-92, the button "Criar
@@ -914,10 +932,11 @@ mod tests {
     fn the_brief_fills_only_the_forms_of_the_tech_leader() {
         let mut values = StageType::TechLeader.initial_values("abcd1234", None);
         fill_migration_form(StageType::TechLeader, &mut values, "Título");
-        assert_eq!(values, ["abcd1234", "Título", MIGRATION_BRIEF]);
+        let brief = migration_brief();
+        assert_eq!(values, ["abcd1234", "Título", brief.as_str()]);
         let mut values = vec!["https://j/1".to_string(), String::new()];
         fill_migration_form(StageType::TechLeaderJira, &mut values, "Título");
-        assert_eq!(values, ["https://j/1", MIGRATION_BRIEF]);
+        assert_eq!(values, ["https://j/1", brief.as_str()]);
         for kind in [StageType::Po, StageType::Development, StageType::Review] {
             let mut values = kind.initial_values("abcd1234", None);
             let before = values.clone();
@@ -925,21 +944,62 @@ mod tests {
             assert_eq!(values, before, "{kind:?}");
         }
         for needle in [
-            "docs/regras/instrucoes.md",
+            ".nick/docs/<ID do ticket>/instrucoes.md",
+            "mudar estas instruções\" do padrão",
+            "`QUALITY.md`",
+            "bloco \"Qualidade do",
+            "transcreva as regras de código que o projeto já escreveu",
+            ".nick/docs/<ID do ticket>/qualidade.md",
+            "Cobertura: N frases com regra, 0 sem destino",
+            "antes das seções finais",
+            "a memória do Claude do projeto",
+            "Stacks do projeto",
+            "trocar um comentário que cita o texto antigo pode",
+            "os scripts de conferência",
+            "o operador faz a prova",
+            "nenhuma regra aparece duas vezes",
+            "`QUALITY.md` com no máximo 16 KiB",
+            "faça você mesmo o inventário",
+            "lado a lado",
+            "termos próprios do projeto",
+            "Stacks sem modelo no nick",
             "Como migrar",
             ".nick/docs/<ID do ticket>/regras-revisao.md",
             "espera o operador aprovar **antes**",
             "`@AGENTS.md`",
-            "<!-- fim das instruções: <ID do ticket> -->",
+            "Fim das instruções: <ID do ticket>.",
+            "Regras gerais que todo QUALITY.md traz",
             "16 KiB",
             "8 KiB",
             "4 KiB",
             "6 linhas",
             "nos dois motores",
-            "nenhuma regra se",
+            "achar uma palavra-chave não basta",
+            "regra equivalente",
         ] {
-            assert!(MIGRATION_BRIEF.contains(needle), "{needle}");
+            assert!(brief.contains(needle), "{needle}");
         }
+        // Piloto do NS-92: o Claude Code tira os comentários HTML antes do contexto, então a
+        // sentinela é texto visível.
+        assert!(!brief.contains("<!--"));
+        // The quality rules come from the standard inside the nick, whole and filled in when
+        // the ticket is made: the copy in the project may be older than the nick (piloto do
+        // siga, NS-92).
+        assert!(
+            brief.contains(&crate::instructions::quality_rules()),
+            "{brief}"
+        );
+        // So do the rules of every migration, in the brief itself (the Tech Leader of the siga
+        // planned without them, NS-92).
+        assert!(
+            brief.contains(&crate::instructions::migration_rules()),
+            "{brief}"
+        );
+        assert!(!brief.contains("${"), "{brief}");
+        // No copy of the standard in the project anymore: the one of the ticket is always
+        // written by this nick, so there is no stale copy to warn about.
+        assert!(!brief.contains("docs/regras/instrucoes.md"), "{brief}");
+        assert!(!brief.contains("desatualizada"), "{brief}");
     }
 
     #[test]
@@ -950,7 +1010,7 @@ mod tests {
         assert_eq!(ticket.title, INSTRUCTION_TICKET_TITLE);
         assert_eq!(
             INSTRUCTION_TICKET_TITLE,
-            "Migrar as instruções do projeto para o padrão AGENTS.md (ver docs/regras/instrucoes.md)"
+            "Migrar as instruções do projeto para o padrão AGENTS.md"
         );
         assert_eq!((ticket.epic_id, ticket.stage.as_str()), (None, "open"));
         assert!(f.db.is_instruction_ticket(ticket.id).unwrap());

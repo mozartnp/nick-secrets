@@ -27,6 +27,10 @@ pub const EXCHANGE_DIR_NAME: &str = "troca";
 pub const PLAN_FILE_NAME: &str = "plan.md";
 /// The review of a ticket (the Review writes it).
 pub const REVIEW_FILE_NAME: &str = "review.md";
+/// The standard of the instructions, in the folder of a ticket of migration (the nick writes it).
+pub const STANDARD_FILE_NAME: &str = "instrucoes.md";
+/// The templates of quality of the stacks of the project, next to the standard (NS-92).
+pub const QUALITY_FILE_NAME: &str = "qualidade.md";
 
 /// `<project>/.nick/docs/<key>`.
 pub fn docs_dir(project: &Path, key: &str) -> PathBuf {
@@ -36,6 +40,52 @@ pub fn docs_dir(project: &Path, key: &str) -> PathBuf {
 /// `.nick/docs/<key>/`, relative to the project: how the messages name the dir.
 pub fn dir_text(key: &str) -> String {
     format!("{NICK_DIR_NAME}/{DOCS_DIR_NAME}/{key}/")
+}
+
+/// `.nick/docs/<key>/instrucoes.md`, relative to the project.
+pub fn migration_standard_path(key: &str) -> String {
+    format!("{}{STANDARD_FILE_NAME}", dir_text(key))
+}
+
+/// `.nick/docs/<key>/qualidade.md`, relative to the project.
+pub fn migration_quality_path(key: &str) -> String {
+    format!("{}{QUALITY_FILE_NAME}", dir_text(key))
+}
+
+/// Writes the standard of the instructions of this nick (`instructions::STANDARD_TEMPLATE`) and
+/// `quality`, the templates of the stacks of the project (`stacks::document`), to the folder of
+/// the ticket of migration `key` (piloto do siga, NS-92), replacing what is there: the agent
+/// always reads the standard and the library of the nick that opened it, never a stale copy.
+/// Folders and files are opened without following links. The message of the failure, in PT-BR.
+pub fn write_migration_standard(project: &Path, key: &str, quality: &str) -> Result<(), String> {
+    write_ticket_file(
+        project,
+        &migration_standard_path(key),
+        crate::instructions::STANDARD_TEMPLATE,
+    )?;
+    write_ticket_file(project, &migration_quality_path(key), quality)
+}
+
+/// Writes `text` over the file `rel` of the project, without following links: the message of the
+/// failure, in PT-BR.
+fn write_ticket_file(project: &Path, rel: &str, text: &str) -> Result<(), String> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::io::Write;
+    let write = || -> io::Result<()> {
+        let (dir, name) = open_parent_beneath(project, rel)?;
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW;
+        let fd = openat(
+            &dir,
+            name,
+            flags | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o666),
+        )?;
+        std::fs::File::from(fd).write_all(text.as_bytes())
+    };
+    write().map_err(|err| {
+        format!("Erro: não foi possível gravar {rel}: {err}. O agente da migração precisa dele.")
+    })
 }
 
 /// `.nick/docs/<key>/plan.md`, relative to the project.
@@ -455,8 +505,8 @@ pub fn adopt_instructions(
         let (name, content) = match item {
             Item::Agents => (ins::AGENTS_FILE.to_string(), ins::AGENTS_TEMPLATE),
             Item::Claude => (ins::CLAUDE_FILE.to_string(), ins::CLAUDE_TEMPLATE),
+            Item::Quality => (ins::QUALITY_FILE.to_string(), ins::QUALITY_TEMPLATE),
             Item::History => (ins::history_path(), ins::HISTORY_TEMPLATE),
-            Item::Standard => (ins::STANDARD_FILE.to_string(), ins::STANDARD_TEMPLATE),
             Item::HistoryLine => match append_history_line(project) {
                 Ok(note) => {
                     done.push(note);
@@ -1635,8 +1685,8 @@ mod instructions_tests {
     const ALL: [Item; 5] = [
         Item::Agents,
         Item::Claude,
+        Item::Quality,
         Item::History,
-        Item::Standard,
         Item::HistoryLine,
     ];
 
@@ -1677,19 +1727,17 @@ mod instructions_tests {
         assert_eq!(
             adopt_instructions(&root, &ALL),
             Ok(
-                "Instruções do projeto: AGENTS.md criado; CLAUDE.md criado; \
-                .nick/HISTORY.md criado; docs/regras/instrucoes.md criado; linha !HISTORY.md \
-                acrescentada ao .nick/.gitignore."
+                "Instruções do projeto: AGENTS.md criado; CLAUDE.md criado; QUALITY.md criado; \
+                .nick/HISTORY.md criado; linha !HISTORY.md acrescentada ao .nick/.gitignore."
                     .into()
             )
         );
         assert_eq!(read(&root, "AGENTS.md"), ins::AGENTS_TEMPLATE);
         assert_eq!(read(&root, "CLAUDE.md"), ins::CLAUDE_TEMPLATE);
         assert_eq!(read(&root, ".nick/HISTORY.md"), ins::HISTORY_TEMPLATE);
-        assert_eq!(
-            read(&root, "docs/regras/instrucoes.md"),
-            ins::STANDARD_TEMPLATE
-        );
+        assert_eq!(read(&root, "QUALITY.md"), ins::QUALITY_TEMPLATE);
+        // The standard goes to the folder of the ticket of migration, never to the project.
+        assert!(!root.join("docs").exists());
         assert_eq!(
             read(&root, ".nick/.gitignore"),
             "*\n!.gitignore\n!nick.conf\n!HISTORY.md\n"
@@ -1699,6 +1747,39 @@ mod instructions_tests {
         assert_eq!(ins::missing(&report), []);
     }
 
+    /// The standard of the ticket of migration (piloto do siga, NS-92): written to the folder of
+    /// the ticket from the template inside this nick, and written again (never a stale copy).
+    #[test]
+    fn the_standard_of_a_ticket_of_migration_is_always_the_one_of_this_nick() {
+        let (_tmp, root) = configured();
+        assert_eq!(
+            migration_standard_path("abcd1234"),
+            ".nick/docs/abcd1234/instrucoes.md"
+        );
+        assert_eq!(
+            migration_quality_path("abcd1234"),
+            ".nick/docs/abcd1234/qualidade.md"
+        );
+        assert_eq!(
+            write_migration_standard(&root, "abcd1234", "# Modelos\n"),
+            Ok(())
+        );
+        let path = ".nick/docs/abcd1234/instrucoes.md";
+        let quality = ".nick/docs/abcd1234/qualidade.md";
+        assert_eq!(read(&root, path), ins::STANDARD_TEMPLATE);
+        assert_eq!(read(&root, quality), "# Modelos\n");
+        for file in [path, quality] {
+            fs::write(
+                root.join(file),
+                "velho e mais comprido que o novo".repeat(200),
+            )
+            .unwrap();
+        }
+        write_migration_standard(&root, "abcd1234", "# Outros\n").unwrap();
+        assert_eq!(read(&root, path), ins::STANDARD_TEMPLATE);
+        assert_eq!(read(&root, quality), "# Outros\n");
+    }
+
     /// The `AGENTS.md` and the `CLAUDE.md` there stay byte by byte, even when the plan asked for
     /// them (they appeared after the dialog read the state).
     #[test]
@@ -1706,16 +1787,15 @@ mod instructions_tests {
         let (_tmp, root) = configured();
         fs::write(root.join("AGENTS.md"), "minhas regras\n").unwrap();
         fs::write(root.join("CLAUDE.md"), "regras do claude\n").unwrap();
-        fs::create_dir_all(root.join("docs/regras")).unwrap();
-        fs::write(root.join("docs/regras/instrucoes.md"), "meu padrão\n").unwrap();
         fs::write(root.join(".nick/HISTORY.md"), "meu histórico\n").unwrap();
+        fs::write(root.join("QUALITY.md"), "minha qualidade\n").unwrap();
         let before = snapshot(&root);
         assert_eq!(
             adopt_instructions(&root, &ALL[..4]),
             Ok(
                 "Instruções do projeto: AGENTS.md já existia (não foi tocado); CLAUDE.md já \
-                existia (não foi tocado); .nick/HISTORY.md já existia (não foi tocado); \
-                docs/regras/instrucoes.md já existia (não foi tocado)."
+                existia (não foi tocado); QUALITY.md já existia (não foi tocado); \
+                .nick/HISTORY.md já existia (não foi tocado)."
                     .into()
             )
         );
@@ -1729,7 +1809,7 @@ mod instructions_tests {
         fs::write(root.join("CLAUDE.md"), "regra\n".repeat(100)).unwrap();
         let claude = fs::read(root.join("CLAUDE.md")).unwrap();
         let items = ins::missing(&ins::inspect(&root));
-        assert_eq!(items, [Item::History, Item::Standard]);
+        assert_eq!(items, [Item::Quality, Item::History]);
         assert!(adopt_instructions(&root, &items).is_ok());
         assert_eq!(fs::read(root.join("CLAUDE.md")).unwrap(), claude);
         assert!(!root.join("AGENTS.md").exists());
@@ -1798,16 +1878,7 @@ mod instructions_tests {
         for text in ["", "# local\n"] {
             let (_tmp, root) = configured();
             fs::write(root.join(".nick/.gitignore"), text).unwrap();
-            assert_eq!(
-                ins::missing(&ins::inspect(&root)),
-                [
-                    Item::Agents,
-                    Item::Claude,
-                    Item::History,
-                    Item::Standard,
-                    Item::HistoryLine
-                ]
-            );
+            assert_eq!(ins::missing(&ins::inspect(&root)), ALL);
             assert_eq!(
                 adopt_instructions(&root, &[Item::HistoryLine]),
                 Ok(
@@ -1873,22 +1944,35 @@ mod instructions_tests {
         );
         assert_eq!(read(&outside, "gitignore"), "*\n");
 
-        // A folder of the path (docs/regras, or docs) that is a link.
-        for link in ["docs/regras", "docs"] {
+        // A folder of the path of the standard of a ticket (.nick/docs, or the folder of the
+        // ticket) that is a link.
+        for link in [".nick/docs", ".nick/docs/abcd1234"] {
             let (tmp, root) = configured();
             let outside = tmp.path().join("fora");
             fs::create_dir_all(&outside).unwrap();
-            if link == "docs/regras" {
-                fs::create_dir_all(root.join("docs")).unwrap();
+            fs::create_dir_all(root.join(".nick/docs")).unwrap();
+            if link == ".nick/docs" {
+                fs::remove_dir(root.join(link)).unwrap();
             }
             symlink(&outside, root.join(link)).unwrap();
-            let result = adopt_instructions(&root, &[Item::History, Item::Standard]).unwrap_err();
             assert!(
-                result.starts_with("Erro: não foi possível criar docs/regras/instrucoes.md: ")
-                    && result.ends_with("Já feito: .nick/HISTORY.md criado."),
-                "{link}: {result}"
+                write_migration_standard(&root, "abcd1234", "x").is_err(),
+                "{link}"
             );
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{link}");
+        }
+        // The file itself a link: not followed.
+        for file in ["instrucoes.md", "qualidade.md"] {
+            let (tmp, root) = configured();
+            let target = tmp.path().join("alvo.md");
+            fs::write(&target, "fora\n").unwrap();
+            fs::create_dir_all(root.join(".nick/docs/abcd1234")).unwrap();
+            symlink(&target, root.join(".nick/docs/abcd1234").join(file)).unwrap();
+            assert!(
+                write_migration_standard(&root, "abcd1234", "x").is_err(),
+                "{file}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "fora\n", "{file}");
         }
 
         // A link with nothing behind it, in the place of a file: taken as there, nothing
@@ -1958,7 +2042,7 @@ mod instructions_tests {
         assert_eq!(
             status,
             "?? .nick/.gitignore\n?? .nick/HISTORY.md\n?? .nick/nick.conf\n?? AGENTS.md\n\
-             ?? CLAUDE.md\n?? docs/regras/instrucoes.md\n"
+             ?? CLAUDE.md\n?? QUALITY.md\n"
         );
     }
 

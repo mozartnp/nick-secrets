@@ -1,5 +1,5 @@
-//! The reviewed code saved when the Review rejects (NS-104, ABOUT.md "Código revisado guardado
-//! quando o Review reprova (NS-104)").
+//! The reviewed code saved when the Review rejects (docs/regras/snapshot.md;
+//! .nick/HISTORY.md, NS-104).
 
 use std::ffi::OsString;
 use std::path::Path;

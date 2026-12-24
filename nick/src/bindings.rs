@@ -6,7 +6,7 @@
 //! key on the help (`label`) and its text (`text`), what the man page of the NS-58 reads. Out of
 //! the table, on purpose: the dialogs (answers to an open question), the keys the terminal of an
 //! agent sends to the program (`keys::encode_key`) and the two notes of its help
-//! (`TERMINAL_NOTES`). See ABOUT.md, "Rust no projeto: tabela única de teclas (NS-59)".
+//! (`TERMINAL_NOTES`). See docs/regras/tui.md and .nick/HISTORY.md, NS-59.
 //! Pure: no I/O, the data `const`; `keys.rs` (the reserved shortcut, the Ctrl+Z) is only used.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

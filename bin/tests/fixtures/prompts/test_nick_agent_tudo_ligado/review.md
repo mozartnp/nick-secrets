@@ -18,6 +18,11 @@ forçar uma abstração comum. Adaptar código existente não pode mudar o compo
 já funciona: confira que as adaptações feitas em código existente mantiveram o
 comportamento anterior.
 
+Confira também as regras de código do `QUALITY.md` da raiz do projeto, se existir, e as
+que valem sempre nas instruções do projeto (o `AGENTS.md` ou, se ele não existir, o
+`CLAUDE.md`): trate como problema o código novo que quebra uma delas e cite a regra na
+sugestão de correção.
+
 Liste claramente os problemas encontrados (se houver), com sugestão de correção — não
 corrija o código você mesmo, quem aplica a correção é o(a) desenvolvedor(a) numa
 próxima rodada. Se estiver tudo certo, diga explicitamente que está aprovado.

@@ -14,6 +14,9 @@ não pode mudar o comportamento do que já funciona. Se o reaproveitamento exigi
 código existente de um jeito que o plano não previu, avise o analista antes de fazer a
 adaptação.
 
+Antes de escrever código, leia o `QUALITY.md` da raiz do projeto, se existir, e siga as
+regras dele.
+
 Confirme que está na branch SC-1 antes de começar; se não estiver, avise antes de
 prosseguir.
 Garanta que todos os critérios de aceite do plano sejam atendidos, verificando cada um

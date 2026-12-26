@@ -4,9 +4,9 @@ Vale para `nick/src/main.rs`, `lib.rs`, `exec.rs`, `deps.rs`, `version.rs`, `nic
 estrutura do crate. As regras de código Rust estão no `QUALITY.md` (seção "Rust").
 
 - O Rust fica só na casca `nick`, em `nick/` (pacote e binário `nick`), com `Cargo.lock`
-  versionado (é binário) e `nick/target/` no `.gitignore`. Desde o NS-83 não há ferramenta em
-  bash que o nick execute em uso real: o bash fica no instalador, no `tests/run_all.sh`, nas
-  suítes e nos falsos dos testes.
+  versionado (é binário) e `nick/target/` no `.gitignore`. Não há ferramenta em bash que o nick
+  execute em uso real: o bash fica no instalador, no `tests/run_all.sh`, nas suítes e nos falsos
+  dos testes.
 - Só o `main.rs` lê o ambiente (`HOME`, `XDG_STATE_HOME`, `PATH`, cores...); as funções recebem os
   valores por parâmetro (`paths::state_dir(xdg, home)`, `Host::from_process`), e nenhum teste
   toca no `~/.local/state` real: os de integração rodam o binário com `env_clear` e um `HOME` e

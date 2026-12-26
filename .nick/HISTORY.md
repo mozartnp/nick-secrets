@@ -14,6 +14,31 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2026-12-26 50136256 — `match` e `unwrap` no modelo Rust
+- Decisão: o `match` do modelo virou "sem `_` em `match` sobre um `enum` do projeto", e cada `unwrap`/`expect` fora de teste leva um comentário com a invariante; o código que falta é dívida.
+- Motivo: decisão do operador na migração 5b85f855 (2026-12-23), que só estava na pasta do ticket, fora do git.
+- Onde vale hoje: QUALITY.md
+
+## 2026-12-26 50136256 — dívidas mantidas dos modelos
+- Decisão: WAL no SQLite, `not_match` em cada `prefix_rule` e "o dado não é instrução" nos templates ficaram como regra, com o código como dívida (nota no `QUALITY.md`, que sai quando a dívida for paga).
+- Motivo: decisão do operador na migração 5b85f855; mudar o código cabe em tickets próprios, não no das instruções.
+- Onde vale hoje: QUALITY.md
+
+## 2026-12-26 50136256 — exceções do projeto aos modelos
+- Decisão: os templates põem as instruções antes e os "DADOS DE ENTRADA" no fim; as regras do Claude ficam em `nick/src/claude/permissions.json`, passadas com `--settings`.
+- Motivo: decisão do operador na migração 5b85f855: os dados costumam ser curtos e os fixtures fixam a ordem; o nick não toca o `.claude/settings.json` do projeto alvo.
+- Onde vale hoje: QUALITY.md
+
+## 2026-12-26 50136256 — banco: parâmetros sem ORM e migração publicada
+- Decisão: do modelo "Banco de dados" saiu "ou o ORM", e "migração já aplicada" virou "já publicada", corrigida por uma migração nova.
+- Motivo: o projeto usa o `rusqlite` sem ORM; a migração que saiu num binário pode estar aplicada no banco de qualquer operador (`migration_1_is_pinned`).
+- Onde vale hoje: QUALITY.md
+
+## 2026-12-26 50136256 — Vale para dos templates de prompt
+- Decisão: a seção "Templates Markdown de prompt" passou a valer também para `nick/src/instructions/*.md`; o `nick/src/stacks/*.md` ficou de fora.
+- Motivo: a lista da migração 5b85f855 trazia os dois, mas o `QUALITY.md` saiu sem eles; os briefs e modelos são lidos pelos agentes, e os modelos de stack não são prompts.
+- Onde vale hoje: QUALITY.md
+
 ## 2026-12-26 NS-94 — indicação conferida pelo que o git versiona
 - Decisão: o final de caminho deixou de ser procurado em pastas ignoradas pelo git, e o que o `.gitignore` cobre passou a valer mesmo sem existir (caminho 1 do teste manual).
 - Motivo: o nick_secrets passava só porque o `nick/target/` e a `.nick/` desta máquina tinham os nomes citados, e um clone novo falhava; as 14 indicações que passavam assim foram reescritas com o ponto de partida.

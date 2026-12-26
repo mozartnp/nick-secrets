@@ -88,4 +88,4 @@ Consulte `.nick/HISTORY.md` só em caso de dúvida sobre o motivo de uma regra o
 antiga; busque pelo ID do ticket ou pelo assunto (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`)
 e leia só o trecho. Nunca carregue o arquivo inteiro.
 
-Fim das instruções: 5b85f855.
+Fim das instruções: 50136256.

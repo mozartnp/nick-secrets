@@ -142,7 +142,8 @@ Fonte: SQLite docs: "Foreign Key Support", "Write-Ahead Logging", "PRAGMA Statem
 
 ## Templates Markdown de prompt
 
-Vale para: `auto_scrum/templates/*.md` e os blocos de `nick/src/prompt.rs`.
+Vale para: `auto_scrum/templates/*.md`, os blocos de `nick/src/prompt.rs` e
+`nick/src/instructions/*.md`.
 
 - Seja claro e direto: diga a tarefa, o contexto e o formato da saída; prefira "faça X" a uma
   lista só de proibições.

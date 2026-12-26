@@ -9,7 +9,7 @@ do `i` na TUI. As regras do padrão em si ficam em `padrao-instrucoes.md`.
   (passou), 1 (falhou) ou 2 (erro de uso). O comando, o diálogo `i` e os `validacao-*.txt` usam o
   mesmo texto (`validation_text`); não há script copiado para o projeto.
 - Três níveis: falha (código 1; o Concluído não registra), aviso (não falha) e alerta (o
-  vermelho). Uma falha nova endurece o gate do Concluído do NS-92 de propósito.
+  vermelho). Uma falha nova endurece o gate do Concluído de propósito.
 - Limite de leitura de cada motor, sobre o que aquele motor carrega sozinho no início da sessão
   (o `QUALITY.md` e os `docs/regras/` ficam de fora): Codex, `CODEX_READ_MAX_BYTES` (32 KiB, o
   `project_doc_max_bytes` padrão) do `AGENTS.md`, ou do `CLAUDE.md` sem `AGENTS.md`; Claude,
@@ -30,7 +30,7 @@ do `i` na TUI. As regras do padrão em si ficam em `padrao-instrucoes.md`.
   (sem `.git` e sem seguir link); se o git falhar, nada conta como coberto.
   Para citar um arquivo de fora do projeto, escreva o ponto de partida (`~/`, `<projeto>/`). Um
   destino que, com os `..` resolvidos sem o disco, sai da raiz é quebrado: a validação nunca lê
-  fora do projeto (D15). Um trecho entre crases que quebra de linha continua na seguinte, até
+  fora do projeto. Um trecho entre crases que quebra de linha continua na seguinte, até
   uma linha em branco ou uma cerca.
 - Texto do padrão que falta (falha, uma por item, na ordem do padrão): cada item de
   `quality_rules()` no `QUALITY.md` e de `change_rules_section()` no `AGENTS.md`, só quando o
@@ -47,7 +47,8 @@ do `i` na TUI. As regras do padrão em si ficam em `padrao-instrucoes.md`.
   pendente)` na ajuda (só o item em vermelho) e a linha abaixo do estado no diálogo. Sem alerta,
   painel e ajuda ficam como antes. O cálculo fica em `Row::instructions_alert`, refeito ao ler a
   configuração (com os limites da mesma leitura), ao abrir o diálogo, depois das escritas dele e
-  depois de um Concluído (ou da saída de um) do ticket marcado; nunca a cada tecla (NS-53).
+  depois de um Concluído (ou da saída de um) do ticket marcado; nunca a cada tecla (como o
+  `Row::jira_url`).
 - Ticket de limpeza: o tipo (`migration` ou `cleanup`) fica na coluna `kind` de
   `instruction_cleanups`, e só ele escolhe o brief (o título é editável). Botão da migração quando
   a conferência falha e não há limpeza registrada; nos outros casos, sem ticket marcado aberto, o

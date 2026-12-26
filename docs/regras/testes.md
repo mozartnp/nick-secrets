@@ -67,6 +67,9 @@ com `git status --short --ignored`) está no `AGENTS.md`. Aqui, o que a cópia l
 - Reveja a regra da cópia quando o ai-jail mudar de versão (subir o `VERSION_MIN` ou sair da
   série 3.x, em `nick/src/jail/mod.rs`): ela conta com o `tmpfs` privado em `/tmp` da jail, que
   some com a sessão; sem ele, as cópias se acumulam no host sem ninguém notar.
+
+## Testes no PTY
+
 - Nos testes no PTY, depois de um `ESC` (ou de uma tecla que troca de tela), espere um texto que
   só exista no estado seguinte (o rodapé da tela nova, `wait_for_flat`), e não um que as duas
   telas mostrem: senão o teste segue antes da troca e falha por acaso.

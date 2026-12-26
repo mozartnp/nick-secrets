@@ -25,4 +25,4 @@ Vale para `nick/src/launcher/` (`mod.rs`, `prompt_log.rs`).
 - O `launcher/mod.rs`, que recebe o projeto em toda função, não escreve nada. O
   `launcher/prompt_log.rs` só recebe a pasta dos logs (na pasta de estado, fora do projeto) e é
   a exceção de escrita (`PROJECT_WRITE_EXCEPTIONS`). O nome do log do prompt usa a hora local de
-  propósito (decisão do NS-81; `.nick/HISTORY.md, NS-81`).
+  propósito.

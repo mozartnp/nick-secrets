@@ -68,8 +68,9 @@ Fica em todo `AGENTS.md`, igual, depois de "Regras que valem sempre":
 
 - Carregado em toda sessão (`AGENTS.md` + `CLAUDE.md` da raiz): no máximo **16 KiB (16 384
   bytes)**, a metade do menor limite de leitura dos dois motores. O Codex lê no máximo 32 KiB
-  das instruções do projeto (`project_doc_max_bytes`, padrão); o Claude Code recomenda
-  arquivos curtos. Conferido na documentação oficial em 2026-12-22.
+  das instruções do projeto (`project_doc_max_bytes`, padrão); o Claude Code avisa acima de
+  40 000 caracteres por arquivo carregado no início da sessão
+  (code.claude.com/docs/en/memory). Conferido na documentação oficial em 2026-12-23.
 - `QUALITY.md`: no máximo **16 KiB**, porque o Dev e o Review o leem inteiro em toda sessão; o
   detalhe longo de uma stack vai para um `docs/regras/` do assunto, com uma linha na seção.
 - Cada `docs/regras/*.md`: no máximo **8 KiB** (aviso; não é lido em toda sessão).

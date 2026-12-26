@@ -173,6 +173,7 @@ fn handle_args(args: &[OsString]) -> Option<ExitCode> {
             Some(ExitCode::SUCCESS)
         }
         [first, rest @ ..] if first == "repeticao" => Some(repetition(rest)),
+        [first, rest @ ..] if first == "instructions" => Some(instructions_command(rest)),
         _ => {
             let unknown = args
                 .iter()
@@ -182,9 +183,67 @@ fn handle_args(args: &[OsString]) -> Option<ExitCode> {
                 "Erro: argumento desconhecido: '{}'",
                 unknown.to_string_lossy()
             );
-            eprintln!("Uso: nick");
-            eprintln!("{}", nick::repetition::round::USAGE);
+            print_usage(&[]);
             Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// The usage on stderr: `Uso: nick`, the usage of the `repeticao` and the `extra` lines (review
+/// of the NS-94, 6: the same lines for every error of usage).
+fn print_usage(extra: &[&str]) {
+    eprintln!("Uso: nick");
+    eprintln!("{}", nick::repetition::round::USAGE);
+    for line in extra {
+        eprintln!("{line}");
+    }
+}
+
+/// The exit code of an error of usage of `nick instructions` (NS-94, D1): 1 is "failed".
+const USAGE_ERROR: u8 = 2;
+
+/// `nick instructions validate [<projeto>]` (NS-94, D1, the second exception to the "no command
+/// line", docs/regras/rust.md): the check of the instructions of the project (the cwd without
+/// one), with no database, no state dir and no write; the text of `validation_text` on stdout
+/// and its code, or the error of usage on stderr with `USAGE_ERROR`.
+fn instructions_command(args: &[OsString]) -> ExitCode {
+    use nick::instructions;
+    let usage = |error: String| {
+        eprintln!("{error}");
+        print_usage(&[instructions::USAGE]);
+        ExitCode::from(USAGE_ERROR)
+    };
+    let (action, rest) = match args {
+        [] => return usage("Erro: falta a ação do comando instructions (validate).".into()),
+        [action, rest @ ..] => (action, rest),
+    };
+    let unknown = |arg: &OsString| {
+        usage(format!(
+            "Erro: argumento desconhecido: '{}'",
+            arg.to_string_lossy()
+        ))
+    };
+    if action != "validate" {
+        return unknown(action);
+    }
+    let project = match rest {
+        [] => match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(err) => return usage(format!("Erro: não consegui ler a pasta atual: {err}.")),
+        },
+        [project] => PathBuf::from(project),
+        [_, extra, ..] => return unknown(extra),
+    };
+    match std::fs::metadata(&project) {
+        Err(_) => usage(format!("Erro: o projeto {} não existe.", project.display())),
+        Ok(meta) if !meta.is_dir() => usage(format!(
+            "Erro: o projeto {} não é uma pasta.",
+            project.display()
+        )),
+        Ok(_) => {
+            let (text, code) = instructions::validation_text(&instructions::inspect(&project));
+            print!("{text}");
+            ExitCode::from(code)
         }
     }
 }

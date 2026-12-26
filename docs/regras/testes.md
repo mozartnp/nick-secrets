@@ -16,7 +16,7 @@ escreve ou roda um teste.
   nesse lugar. O `tests/assert.sh` fica de fora por não casar com o padrão.
 - O runner usa `find -prune` para os ocultos e, dentro de cada `tests/`, um glob `test_*.sh` com
   `[ -f ]`. Não use `find -path '*/tests/test_*.sh'`: o `*` do `-path` casa `/`, e
-  `tests/test_dir/x.sh` entraria. A ordem é a do `LC_ALL=C sort -z`, e os caminhos aparecem
+  um `tests/<pasta>/x.sh` entraria. A ordem é a do `LC_ALL=C sort -z`, e os caminhos aparecem
   relativos à raiz.
 - As suítes rodam uma de cada vez, com o cwd na raiz (achada pelo `BASH_SOURCE`), cada uma com
   `bash <suíte>` (não `./`, que exigiria bit de execução), herdando o stdin.

@@ -72,7 +72,7 @@ fn the_skeleton_is_read_with_no_warning() {
     // The skeleton has the defaults the bash tests asserted.
     assert!(skeleton.contains("\nTDD_ENABLED=\"true\"\n"));
     assert!(skeleton.contains("\nJAIL_ENABLED=\"false\"\n"));
-    assert!(skeleton.ends_with("ALERT_MIN_TICKETS=\"\"\n"));
+    assert!(skeleton.ends_with("INSTRUCTIONS_CLEANUP_GROWTH=\"\"\n"));
 }
 
 /// Every toggle key of the skeleton (`"true"`/`"false"`) is checked by the reader, and no text
@@ -198,6 +198,17 @@ fn the_keys_of_the_jail_and_the_jira_url_in_the_reader() {
         (
             "ALERT_MIN_TICKETS",
             "vazio usa o padrão 8: só alerta com pelo menos 8 tickets concluídos no histórico.",
+        ),
+        // NS-94, D7.
+        (
+            "INSTRUCTIONS_CLEANUP_DAYS",
+            "vazio usa o padrão 90: a limpeza das instruções fica pendente 90 dias depois da \
+             última.",
+        ),
+        (
+            "INSTRUCTIONS_CLEANUP_GROWTH",
+            "vazio usa o padrão 25: a limpeza das instruções fica pendente quando elas crescem \
+             25% desde a última.",
         ),
     ] {
         let (_, warnings) = read(&without(key));

@@ -25,8 +25,8 @@ Vale para `nick/src/snapshot.rs` e para as refs `refs/nick/review/<ID>/<rodada>`
 - Falhas (projeto sem git, git ausente, erro, prazo estourado) nunca impedem a coleta nem a
   abertura do agente; o aviso aparece uma vez por projeto, ticket e rodada em cada execução.
 - Nada sai da máquina: o nick nunca roda `push`, `fetch`, `pull`, `clone`, `gc` nem `remote`
-  (estrutural `snapshot_git_violations` em `tests/agent.rs`). As refs ficam em `refs/nick/`, fora
-  de `refs/heads` e `refs/tags`; o nick avisa quando há um remoto espelho configurado.
+  (estrutural `snapshot_git_violations` em `tests/agent.rs`). As refs ficam em `refs/nick/*`, fora
+  de `refs/heads/*` e `refs/tags/*`; o nick avisa quando há um remoto espelho configurado.
 - Configuração do git: vale a do usuário (`core.excludesFile` decide o ignorado), com
   `core.hooksPath=/dev/null`, `gc.auto=0`, `maintenance.auto=false`, `core.fsmonitor=false`,
   `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, stdin nulo, `LC_ALL=C` e `commit-tree

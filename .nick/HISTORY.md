@@ -14,6 +14,26 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2026-12-26 NS-94 — indicação conferida pelo que o git versiona
+- Decisão: o final de caminho deixou de ser procurado em pastas ignoradas pelo git, e o que o `.gitignore` cobre passou a valer mesmo sem existir (caminho 1 do teste manual).
+- Motivo: o nick_secrets passava só porque o `nick/target/` e a `.nick/` desta máquina tinham os nomes citados, e um clone novo falhava; as 14 indicações que passavam assim foram reescritas com o ponto de partida.
+- Onde vale hoje: `docs/regras/padrao-instrucoes-validacao.md`.
+
+## 2026-12-24 NS-94 — duas exceções de linha de comando
+- Decisão: a regra "o `repeticao` é a única exceção à regra 'tudo pela TUI'" saiu do `repeticao.md` e virou, no `rust.md`, a regra das duas exceções (`repeticao` e `instructions validate`).
+- Motivo: a validação das instruções precisa rodar sem IA e fora da TUI; a regra mora no arquivo do `main.rs`, que despacha as duas.
+- Onde vale hoje: `docs/regras/rust.md`.
+
+## 2026-12-24 NS-94 — indicação quebrada bloqueia
+- Decisão: indicação quebrada é falha (não aviso), com a busca refinada (comentários e blocos ignorados, `!`/`@`/`(`/`)`/`=` fora, achado também como final de caminho do projeto).
+- Motivo: pela regra literal, o nick_secrets tinha 187 indicações quebradas; o usuário preferiu bloquear e corrigir à mão o que sobrou (citar o ponto de partida: `~/`, `<projeto>/`).
+- Onde vale hoje: `docs/regras/padrao-instrucoes-validacao.md`.
+
+## 2026-12-24 NS-94 — limite de leitura do Claude
+- Decisão: o padrão trocou "o Claude Code recomenda arquivos curtos" (conferido em 2026-12-22) pelo aviso de 40 000 caracteres por arquivo, conferido em 2026-12-23.
+- Motivo: a validação precisa de um número; a documentação do Claude Code dá esse aviso no `/status`.
+- Onde vale hoje: `docs/regras/padrao-instrucoes-validacao.md`.
+
 ## 2026-12-23 NS-92 — A regra do TDD voltou ao AGENTS.md
 - Decisão: "Siga TDD neste repositório" voltou a "Regras que valem sempre" do `AGENTS.md`.
 - Motivo: ela só existia no `AGENTS.md` do piloto; ao desfazer o piloto para rodar a migração de novo, não foi para o `ABOUT.md`, e a migração não tinha como achá-la. Ao desfazer uma migração, confira cada regra dos arquivos novos contra o texto que volta.

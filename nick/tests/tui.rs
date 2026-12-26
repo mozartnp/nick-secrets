@@ -493,6 +493,64 @@ fn c_on_a_project_edits_one_key() {
     assert_eq!(nick.wait_exit(), Some(0));
 }
 
+/// NS-94: a project that follows the standard and was never cleaned: the alert in red with its
+/// reason on the panel, the help and the dialog; "Criar ticket de limpeza" creates the ticket of
+/// cleanup with the check before in its folder.
+#[test]
+fn a_project_never_cleaned_offers_the_ticket_of_cleanup() {
+    use nick::instructions::Item;
+    let world = World::new();
+    let proj = world.dir("siga", false);
+    fs::create_dir_all(proj.join(".nick")).unwrap();
+    fs::write(proj.join(".nick/nick.conf"), nick::config::skeleton(&[])).unwrap();
+    nick::docs::adopt_instructions(
+        &proj,
+        &[
+            Item::Agents,
+            Item::Claude,
+            Item::Quality,
+            Item::History,
+            Item::HistoryLine,
+        ],
+    )
+    .unwrap();
+    world.register(&proj);
+    let mut nick = world.spawn(&world.root, &[]);
+    open_projects(&mut nick);
+    nick.select("siga");
+    nick.wait_for_flat(
+        "Limpeza das instruções pendente: Limpeza das instruções nunca foi feita. Tecla i.",
+    );
+    nick.wait_for_flat("i instruções (limpeza pendente)");
+    nick.keep_screen("NS-94: projeto nunca limpo, alerta no painel e na ajuda");
+    nick.send("i");
+    nick.wait_for(" Instruções do projeto ");
+    nick.wait_for_flat("Padrão em dia.");
+    nick.wait_for_flat("Limpeza das instruções pendente: Limpeza das instruções nunca foi feita.");
+    nick.wait_for_flat("Validação: 0 falhas, 0 avisos.");
+    nick.wait_for("[ Criar ticket de limpeza ]   [ Fechar ]");
+    nick.keep_screen("NS-94: diálogo com o alerta e o botão da limpeza");
+    nick.send(ENTER);
+    nick.wait_for_flat("Criar o ticket de limpeza das instruções de siga?");
+    nick.keep_screen("NS-94: confirmação do ticket de limpeza");
+    nick.send("s");
+    nick.wait_for_flat("Validação antes: 0 falhas, 0 avisos.");
+    nick.wait_for_flat("Limpar as instruções do projeto");
+    nick.keep_screen("NS-94: ticket de limpeza criado");
+    let checks: Vec<_> = fs::read_dir(proj.join(".nick/docs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("validacao-antes.txt"))
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(
+        fs::read_to_string(&checks[0]).unwrap(),
+        "Resultado: passou (0 avisos).\n"
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
 /// NS-92: `i` on a project with only a CLAUDE.md of its own (the case of the siga): the state,
 /// "Criar o que falta" (the CLAUDE.md untouched, no AGENTS.md) and "Criar ticket de migração",
 /// whose ID the dialog shows afterwards in place of the button.

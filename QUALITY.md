@@ -183,8 +183,9 @@ Vale para: `nick/src/claude/permissions.json`, `nick/src/codex/nick.rules`.
   `prefix_rule` tem `not_match`).
 - As regras ficam versionadas. Exceção do projeto: as do Claude ficam em
   `nick/src/claude/permissions.json`, embutidas no binário e passadas com
-  `claude --settings "<conteúdo>"`; o nick nunca cria nem altera o `.claude/settings.json` do
-  projeto alvo (`docs/regras/claude.md`). O `settings.local.json` é pessoal e fica fora do git.
+  `claude --settings "<conteúdo>"`; o nick nunca cria nem altera o
+  `<projeto>/.claude/settings.json` do projeto alvo (`docs/regras/claude.md`). O
+  `<projeto>/.claude/settings.local.json` é pessoal e fica fora do git.
 - Mudança nas permissões é mudança de segurança: passa pelo review.
 
 Fonte: Claude Code docs, "Settings" e "Identity and Access Management" (code.claude.com);

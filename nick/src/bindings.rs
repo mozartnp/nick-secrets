@@ -172,6 +172,8 @@ pub enum Text {
     Static(&'static str),
     /// A text by a filter of the tree: (on, off).
     Filter(Filter, &'static str, &'static str),
+    /// The `i` of a project (NS-94, D14): (without, with the alert of the cleanup).
+    Instructions(&'static str, &'static str),
     /// The reserved shortcut, whose label is configurable: "{shortcut} {suffix}" (the `label`
     /// of the row only names it).
     Shortcut(&'static str),
@@ -517,12 +519,13 @@ pub const BINDINGS: &[Binding] = &[
         "leitura na jail",
         letter!('l', Command::ProjectReads),
     ),
-    shown(
-        &[Place::Project],
-        "i",
-        "instruções",
-        letter!('i', Command::ProjectInstructions),
-    ),
+    // NS-94, D14: "(limpeza pendente)" when the cleanup of the instructions is due.
+    Binding {
+        context: Context::Places(&[Place::Project]),
+        label: "i",
+        text: Text::Instructions("instruções", "instruções (limpeza pendente)"),
+        keys: letter!('i', Command::ProjectInstructions),
+    },
     shown(
         &[Place::Epic],
         "a",

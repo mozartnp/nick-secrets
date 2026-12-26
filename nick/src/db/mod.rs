@@ -17,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::agents::{AgentState, Engine};
 use crate::suggestion::Suggestion;
-use crate::tickets::TicketStage;
+use crate::tickets::{InstructionKind, TicketStage};
 
 /// How long a statement waits for another nick that is writing to the same database before
 /// giving up with "database is locked" (the only transient error of SQLite).
@@ -119,6 +119,11 @@ pub struct InstructionCleanup {
     pub before: String,
     pub finished_at: String,
     pub after: String,
+    /// NS-94: a migration or a cleanup, and the text of the check before and after (`None` in
+    /// the rows of before the migration 23).
+    pub kind: InstructionKind,
+    pub before_check: Option<String>,
+    pub after_check: Option<String>,
 }
 
 /// What `Db::insert_instruction_ticket` did: the ticket created (with the key of the done epic it
@@ -767,6 +772,7 @@ impl Db {
     /// migração"): the ticket as `insert_ticket_reopening` stores it (right under the project) and
     /// its mark with the "before" (`instructions::Snapshot` as JSON) in the same transaction, so a
     /// ticket of migration never exists unmarked, nor a mark without its ticket.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_instruction_ticket(
         &self,
         project_id: i64,
@@ -774,6 +780,8 @@ impl Db {
         is_provisional: bool,
         title: &str,
         before: &str,
+        kind: InstructionKind,
+        before_check: &str,
     ) -> rusqlite::Result<InstructionInsert> {
         // Review of the NS-92, 4: `BEGIN IMMEDIATE` takes the write lock before the read of the
         // open one, so another nick waits (busy_timeout) and then sees the ticket created here.
@@ -788,9 +796,10 @@ impl Db {
         let (ticket, reopened) =
             insert_ticket_in(&tx, project_id, key, is_provisional, title, None)?;
         tx.execute(
-            "INSERT INTO instruction_cleanups (ticket_id, project_id, created_at, before) \
-             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?3)",
-            params![ticket.id, project_id, before],
+            "INSERT INTO instruction_cleanups \
+             (ticket_id, project_id, created_at, before, kind, before_check) \
+             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?3, ?4, ?5)",
+            params![ticket.id, project_id, before, kind.key(), before_check],
         )?;
         tx.commit()?;
         Ok(InstructionInsert::Created(ticket, reopened))
@@ -803,6 +812,20 @@ impl Db {
             [ticket_id],
             |row| row.get(0),
         )
+    }
+
+    /// The kind of the ticket of the instructions (NS-94); `None` for a common ticket (or a kind
+    /// this nick does not know).
+    pub fn instruction_kind(&self, ticket_id: i64) -> rusqlite::Result<Option<InstructionKind>> {
+        let key: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT kind FROM instruction_cleanups WHERE ticket_id = ?1",
+                [ticket_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(key.as_deref().and_then(InstructionKind::from_key))
     }
 
     /// The open ticket of migration of the project (NS-92: marked, neither done nor rejected),
@@ -819,12 +842,13 @@ impl Db {
         ticket_id: i64,
         after: &str,
         at: &str,
+        after_check: &str,
     ) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row(
-                "UPDATE instruction_cleanups SET finished_at = ?2, after = ?3 WHERE ticket_id = ?1 \
-                 RETURNING before",
-                params![ticket_id, at, after],
+                "UPDATE instruction_cleanups SET finished_at = ?2, after = ?3, after_check = ?4 \
+                 WHERE ticket_id = ?1 RETURNING before",
+                params![ticket_id, at, after, after_check],
                 |row| row.get(0),
             )
             .optional()
@@ -835,8 +859,8 @@ impl Db {
     /// pass the check).
     pub fn annul_instruction_cleanup(&self, ticket_id: i64) -> rusqlite::Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE instruction_cleanups SET finished_at = NULL, after = NULL \
-             WHERE ticket_id = ?1 AND finished_at IS NOT NULL",
+            "UPDATE instruction_cleanups SET finished_at = NULL, after = NULL, \
+             after_check = NULL WHERE ticket_id = ?1 AND finished_at IS NOT NULL",
             [ticket_id],
         )?;
         Ok(changed > 0)
@@ -849,7 +873,8 @@ impl Db {
     ) -> rusqlite::Result<Option<InstructionCleanup>> {
         self.conn
             .query_row(
-                "SELECT c.ticket_id, t.key, c.before, c.finished_at, c.after \
+                "SELECT c.ticket_id, t.key, c.before, c.finished_at, c.after, c.kind, \
+                 c.before_check, c.after_check \
                  FROM instruction_cleanups c JOIN tickets t ON t.id = c.ticket_id \
                  WHERE c.project_id = ?1 AND c.finished_at IS NOT NULL \
                  ORDER BY c.finished_at DESC, c.ticket_id DESC LIMIT 1",
@@ -861,6 +886,10 @@ impl Db {
                         before: row.get(2)?,
                         finished_at: row.get(3)?,
                         after: row.get(4)?,
+                        kind: InstructionKind::from_key(&row.get::<_, String>(5)?)
+                            .unwrap_or(InstructionKind::Migration),
+                        before_check: row.get(6)?,
+                        after_check: row.get(7)?,
                     })
                 },
             )
@@ -1688,7 +1717,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 22);
+        assert_eq!(user_version(db.connection()), 23);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1739,7 +1768,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 22);
+        assert_eq!(user_version(db.connection()), 23);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1777,7 +1806,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 23;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 24;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1786,7 +1815,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 23, mais nova que a deste nick (22). \
+                "Erro: o banco {} está na versão 24, mais nova que a deste nick (23). \
                  Atualize o nick.",
                 path.display()
             )
@@ -1975,7 +2004,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            22,
+            23,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2431,13 +2460,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 23;")
+            .execute_batch("PRAGMA user_version = 24;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 23, mais nova que a deste nick (22). \
+                "Erro: o banco {} está na versão 24, mais nova que a deste nick (23). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2880,11 +2909,138 @@ CREATE TABLE repetition_decisions (
             .unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 22);
+        assert_eq!(user_version(db.connection()), 23);
         assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
         assert!(!db.is_instruction_ticket(ticket.id).unwrap());
         assert_eq!(db.open_instruction_ticket(project.id).unwrap(), None);
         assert_eq!(db.last_instruction_cleanup(project.id).unwrap(), None);
+    }
+
+    /// NS-94: the migration 23, pinned and additive, over a database with the data of the 22:
+    /// the old rows are of migration, with no check, and nothing else changes.
+    #[test]
+    fn migration_23_adds_the_kind_and_the_checks_over_existing_data() {
+        assert_eq!(
+            MIGRATIONS[22],
+            "ALTER TABLE instruction_cleanups ADD COLUMN kind TEXT NOT NULL DEFAULT 'migration' \
+CHECK (kind IN ('migration', 'cleanup'));
+ALTER TABLE instruction_cleanups ADD COLUMN before_check TEXT;
+ALTER TABLE instruction_cleanups ADD COLUMN after_check TEXT;"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let db = Db::open_with(&path, &MIGRATIONS[..22]).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let (ticket, _) = db
+            .insert_ticket_reopening(project.id, "NS-1", false, "t", None)
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO instruction_cleanups (ticket_id, project_id, created_at, before, \
+                 finished_at, after) VALUES (?1, ?2, 'c', 'b', 'f', 'a')",
+                params![ticket.id, project.id],
+            )
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(user_version(db.connection()), 23);
+        assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
+        assert_eq!(
+            db.instruction_kind(ticket.id).unwrap(),
+            Some(InstructionKind::Migration)
+        );
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = db
+            .connection()
+            .query_row(
+                "SELECT created_at, before, finished_at, after, before_check, after_check \
+                 FROM instruction_cleanups",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            ("c".into(), "b".into(), "f".into(), "a".into(), None, None)
+        );
+        let empty = Db::open(&tmp.path().join("empty")).unwrap();
+        assert_eq!(user_version(empty.connection()), 23);
+        assert!(
+            empty
+                .connection()
+                .execute(
+                    "INSERT INTO instruction_cleanups (ticket_id, project_id, created_at, before, \
+                     kind) VALUES (1, 1, 'c', 'b', 'outro')",
+                    [],
+                )
+                .is_err(),
+            "the CHECK of the kind"
+        );
+    }
+
+    /// NS-94: marked with its kind and the check before; finished with the check after; the
+    /// annul clears the check after.
+    #[test]
+    fn an_instruction_ticket_keeps_its_kind_and_its_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("nick.db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let InstructionInsert::Created(ticket, _) = db
+            .insert_instruction_ticket(
+                project.id,
+                "NS-1",
+                false,
+                "Limpar",
+                "{}",
+                InstructionKind::Cleanup,
+                "Resultado: passou (0 avisos).\n",
+            )
+            .unwrap()
+        else {
+            panic!("created")
+        };
+        assert_eq!(
+            db.instruction_kind(ticket.id).unwrap(),
+            Some(InstructionKind::Cleanup)
+        );
+        let (common, _) = db
+            .insert_ticket_reopening(project.id, "NS-2", false, "c", None)
+            .unwrap();
+        assert_eq!(db.instruction_kind(common.id).unwrap(), None);
+        db.finish_instruction_cleanup(ticket.id, "{\"a\":1}", "2026-12-23T10:00:00Z", "depois\n")
+            .unwrap();
+        let last = db.last_instruction_cleanup(project.id).unwrap().unwrap();
+        assert_eq!(last.kind, InstructionKind::Cleanup);
+        assert_eq!(
+            last.before_check.as_deref(),
+            Some("Resultado: passou (0 avisos).\n")
+        );
+        assert_eq!(last.after_check.as_deref(), Some("depois\n"));
+        assert!(db.annul_instruction_cleanup(ticket.id).unwrap());
+        let after_check: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT after_check FROM instruction_cleanups WHERE ticket_id = ?1",
+                [ticket.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_check, None);
     }
 
     /// NS-92: the ticket and its mark in one transaction; open while not done nor rejected.
@@ -2898,7 +3054,15 @@ CREATE TABLE repetition_decisions (
             .insert_ticket_reopening(project.id, "NS-1", false, "comum", None)
             .unwrap();
         let InstructionInsert::Created(marked, reopened) = db
-            .insert_instruction_ticket(project.id, "abcd1234", true, "Migrar", "{\"a\":1}")
+            .insert_instruction_ticket(
+                project.id,
+                "abcd1234",
+                true,
+                "Migrar",
+                "{\"a\":1}",
+                InstructionKind::Migration,
+                "",
+            )
             .unwrap()
         else {
             panic!("created")
@@ -2932,8 +3096,16 @@ CREATE TABLE repetition_decisions (
             .insert_ticket_reopening(other.id, "NS-9", false, "comum", None)
             .unwrap();
         assert!(
-            db.insert_instruction_ticket(other.id, "NS-9", false, "Migrar", "{}")
-                .is_err()
+            db.insert_instruction_ticket(
+                other.id,
+                "NS-9",
+                false,
+                "Migrar",
+                "{}",
+                InstructionKind::Migration,
+                ""
+            )
+            .is_err()
         );
         assert_eq!(db.list_tickets(other.id, true).unwrap().len(), 1);
         assert_eq!(db.list_tickets(project.id, true).unwrap().len(), 2);
@@ -2965,14 +3137,30 @@ CREATE TABLE repetition_decisions (
         let other_nick = Db::open(&path).unwrap();
         let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
         let InstructionInsert::Created(open, _) = db
-            .insert_instruction_ticket(project.id, "NS-1", false, "a", "{}")
+            .insert_instruction_ticket(
+                project.id,
+                "NS-1",
+                false,
+                "a",
+                "{}",
+                InstructionKind::Migration,
+                "",
+            )
             .unwrap()
         else {
             panic!("created")
         };
         assert_eq!(
             other_nick
-                .insert_instruction_ticket(project.id, "NS-2", false, "b", "{}")
+                .insert_instruction_ticket(
+                    project.id,
+                    "NS-2",
+                    false,
+                    "b",
+                    "{}",
+                    InstructionKind::Migration,
+                    ""
+                )
                 .unwrap(),
             InstructionInsert::AlreadyOpen(open.clone())
         );
@@ -2991,7 +3179,15 @@ CREATE TABLE repetition_decisions (
         db.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
         let waiting = std::thread::spawn(move || {
             other_nick
-                .insert_instruction_ticket(project.id, "NS-3", false, "c", "{}")
+                .insert_instruction_ticket(
+                    project.id,
+                    "NS-3",
+                    false,
+                    "c",
+                    "{}",
+                    InstructionKind::Migration,
+                    "",
+                )
                 .unwrap()
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -3010,7 +3206,7 @@ CREATE TABLE repetition_decisions (
             let key = format!("NS-{stage}");
             assert!(
                 matches!(
-                    db.insert_instruction_ticket(project.id, &key, false, "d", "{}").unwrap(),
+                    db.insert_instruction_ticket(project.id, &key, false, "d", "{}", InstructionKind::Migration, "").unwrap(),
                     InstructionInsert::Created(ticket, _) if ticket.key == key
                 ),
                 "{stage}"
@@ -3026,7 +3222,15 @@ CREATE TABLE repetition_decisions (
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
         let created = |key: &str, before: &str| match db
-            .insert_instruction_ticket(project.id, key, false, "a", before)
+            .insert_instruction_ticket(
+                project.id,
+                key,
+                false,
+                "a",
+                before,
+                InstructionKind::Migration,
+                "",
+            )
             .unwrap()
         {
             InstructionInsert::Created(ticket, _) => ticket,
@@ -3045,13 +3249,13 @@ CREATE TABLE repetition_decisions (
             .insert_ticket_reopening(project.id, "NS-3", false, "c", None)
             .unwrap();
         assert_eq!(
-            db.finish_instruction_cleanup(first.id, "{\"a\":1}", "2026-12-20T10:00:00Z")
+            db.finish_instruction_cleanup(first.id, "{\"a\":1}", "2026-12-20T10:00:00Z", "")
                 .unwrap(),
             Some("{\"b\":1}".into()),
             "the before comes back"
         );
         assert_eq!(
-            db.finish_instruction_cleanup(common.id, "{}", "2026-12-20T10:00:00Z")
+            db.finish_instruction_cleanup(common.id, "{}", "2026-12-20T10:00:00Z", "")
                 .unwrap(),
             None,
             "a common ticket has no mark"
@@ -3064,9 +3268,12 @@ CREATE TABLE repetition_decisions (
                 before: "{\"b\":1}".into(),
                 finished_at: "2026-12-20T10:00:00Z".into(),
                 after: "{\"a\":1}".into(),
+                kind: InstructionKind::Migration,
+                before_check: Some(String::new()),
+                after_check: Some(String::new()),
             })
         );
-        db.finish_instruction_cleanup(second.id, "{\"a\":2}", "2026-12-21T10:00:00Z")
+        db.finish_instruction_cleanup(second.id, "{\"a\":2}", "2026-12-21T10:00:00Z", "")
             .unwrap();
         assert_eq!(
             db.last_instruction_cleanup(project.id)
@@ -3107,7 +3314,15 @@ CREATE TABLE repetition_decisions (
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
         let created = |key: &str| match db
-            .insert_instruction_ticket(project.id, key, false, "a", "{}")
+            .insert_instruction_ticket(
+                project.id,
+                key,
+                false,
+                "a",
+                "{}",
+                InstructionKind::Migration,
+                "",
+            )
             .unwrap()
         {
             InstructionInsert::Created(ticket, _) => ticket,
@@ -7182,7 +7397,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 22);
+        assert_eq!(user_version(db.connection()), 23);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -7207,7 +7422,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 22);
+        assert_eq!(user_version(conn), 23);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

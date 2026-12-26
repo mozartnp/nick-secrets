@@ -648,6 +648,15 @@ pub const MIGRATION_22: &str = "CREATE TABLE instruction_cleanups (
     after       TEXT                -- Snapshot do \"depois\", junto com finished_at
 );";
 
+/// NS-94: the kind of a ticket of the instructions (a migration of the NS-92, or a cleanup),
+/// the only thing that says which brief goes in its form (the title is editable), and the text
+/// of the check of the instructions when it was created and when its Done passed.
+pub const MIGRATION_23: &str =
+    "ALTER TABLE instruction_cleanups ADD COLUMN kind TEXT NOT NULL DEFAULT 'migration' \
+CHECK (kind IN ('migration', 'cleanup'));
+ALTER TABLE instruction_cleanups ADD COLUMN before_check TEXT;
+ALTER TABLE instruction_cleanups ADD COLUMN after_check TEXT;";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -672,4 +681,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_20,
     MIGRATION_21,
     MIGRATION_22,
+    MIGRATION_23,
 ];

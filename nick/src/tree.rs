@@ -538,6 +538,7 @@ mod tests {
             jira_url: None,
             jail: None,
             missing: Vec::new(),
+            instructions_alert: None,
         }
     }
 

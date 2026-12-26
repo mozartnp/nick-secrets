@@ -58,34 +58,65 @@ pub fn migration_quality_path(key: &str) -> String {
 /// always reads the standard and the library of the nick that opened it, never a stale copy.
 /// Folders and files are opened without following links. The message of the failure, in PT-BR.
 pub fn write_migration_standard(project: &Path, key: &str, quality: &str) -> Result<(), String> {
-    write_ticket_file(
-        project,
-        &migration_standard_path(key),
+    let write = |rel: String, text: &str| {
+        write_ticket_file(project, &rel, text).map_err(|err| {
+            format!(
+                "Erro: não foi possível gravar {rel}: {err}. O agente da migração precisa dele."
+            )
+        })
+    };
+    write(
+        migration_standard_path(key),
         crate::instructions::STANDARD_TEMPLATE,
     )?;
-    write_ticket_file(project, &migration_quality_path(key), quality)
+    write(migration_quality_path(key), quality)
 }
 
-/// Writes `text` over the file `rel` of the project, without following links: the message of the
-/// failure, in PT-BR.
-fn write_ticket_file(project: &Path, rel: &str, text: &str) -> Result<(), String> {
+/// The validation of the instructions kept in the folder of a ticket of the instructions
+/// (NS-94, D12): when it was created, and when its Done passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Validation {
+    Before,
+    After,
+}
+
+/// `.nick/docs/<key>/validacao-antes.txt` or `validacao-depois.txt`, relative to the project.
+pub fn validation_path(key: &str, validation: Validation) -> String {
+    let name = match validation {
+        Validation::Before => "validacao-antes.txt",
+        Validation::After => "validacao-depois.txt",
+    };
+    format!("{}{name}", dir_text(key))
+}
+
+/// Writes `text` (`instructions::validation_text`) over the file of `validation` of the ticket
+/// `key` (NS-94, D12), without following links: only a record, so the failure is a note for the
+/// bar, never a stop.
+pub fn write_validation(
+    project: &Path,
+    key: &str,
+    validation: Validation,
+    text: &str,
+) -> Result<(), String> {
+    let rel = validation_path(key, validation);
+    write_ticket_file(project, &rel, text)
+        .map_err(|err| format!("Não consegui gravar {rel}: {err}."))
+}
+
+/// Writes `text` over the file `rel` of the project, without following links.
+fn write_ticket_file(project: &Path, rel: &str, text: &str) -> io::Result<()> {
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
     use std::io::Write;
-    let write = || -> io::Result<()> {
-        let (dir, name) = open_parent_beneath(project, rel)?;
-        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW;
-        let fd = openat(
-            &dir,
-            name,
-            flags | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o666),
-        )?;
-        std::fs::File::from(fd).write_all(text.as_bytes())
-    };
-    write().map_err(|err| {
-        format!("Erro: não foi possível gravar {rel}: {err}. O agente da migração precisa dele.")
-    })
+    let (dir, name) = open_parent_beneath(project, rel)?;
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_NOFOLLOW;
+    let fd = openat(
+        &dir,
+        name,
+        flags | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o666),
+    )?;
+    std::fs::File::from(fd).write_all(text.as_bytes())
 }
 
 /// `.nick/docs/<key>/plan.md`, relative to the project.
@@ -1778,6 +1809,47 @@ mod instructions_tests {
         write_migration_standard(&root, "abcd1234", "# Outros\n").unwrap();
         assert_eq!(read(&root, path), ins::STANDARD_TEMPLATE);
         assert_eq!(read(&root, quality), "# Outros\n");
+    }
+
+    /// NS-94, D12: the validation before and after, in the folder of the ticket, written over
+    /// what is there, never through a link; a failure is the message for the bar.
+    #[test]
+    fn the_validation_goes_to_the_folder_of_the_ticket() {
+        let (_tmp, root) = configured();
+        assert_eq!(
+            validation_path("abcd1234", Validation::Before),
+            ".nick/docs/abcd1234/validacao-antes.txt"
+        );
+        assert_eq!(
+            validation_path("NS-1", Validation::After),
+            ".nick/docs/NS-1/validacao-depois.txt"
+        );
+        let before = ".nick/docs/abcd1234/validacao-antes.txt";
+        fs::create_dir_all(root.join(".nick/docs/abcd1234")).unwrap();
+        fs::write(root.join(before), "velho e mais comprido".repeat(50)).unwrap();
+        assert_eq!(
+            write_validation(
+                &root,
+                "abcd1234",
+                Validation::Before,
+                "Resultado: passou.\n"
+            ),
+            Ok(())
+        );
+        assert_eq!(read(&root, before), "Resultado: passou.\n");
+        let target = root.join("fora.txt");
+        fs::write(&target, "intacto").unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            root.join(".nick/docs/abcd1234/validacao-depois.txt"),
+        )
+        .unwrap();
+        let err = write_validation(&root, "abcd1234", Validation::After, "x").unwrap_err();
+        assert!(
+            err.starts_with("Não consegui gravar .nick/docs/abcd1234/validacao-depois.txt: "),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "intacto");
     }
 
     /// The `AGENTS.md` and the `CLAUDE.md` there stay byte by byte, even when the plan asked for

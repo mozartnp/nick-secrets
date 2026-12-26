@@ -5,6 +5,7 @@
 //! goes is computed once, by `layout`, which the loop also uses for the size of each PTY and
 //! for the mouse (NS-34): two copies of the count would drift apart.
 
+use crate::usage::{compact_usage, metric};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -426,11 +427,12 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
         let lines: Vec<Line> = status_lines.into_iter().map(Line::from).collect();
         frame.render_widget(Paragraph::new(lines), status);
     }
-    let help_lines: Vec<Line> = help_lines.into_iter().map(Line::from).collect();
-    frame.render_widget(
-        Paragraph::new(help_lines).style(Style::new().add_modifier(Modifier::DIM)),
-        help,
-    );
+    let alert = !app.on_terminal() && app.dialog.is_none() && instructions_alert(app).is_some();
+    let help_lines: Vec<Line> = help_lines
+        .into_iter()
+        .map(|row| help_line(row, alert))
+        .collect();
+    frame.render_widget(Paragraph::new(help_lines), help);
     match &app.dialog {
         // The preview of the prompt takes almost the whole screen (NS-35).
         Some(
@@ -534,7 +536,77 @@ fn help_text(app: &App) -> String {
         app.on_terminal(),
         app.dialog.as_ref(),
         count,
+        instructions_alert(app).is_some(),
     )
+}
+
+/// The alert of the instructions of the project selected (NS-94, D14), from its row.
+fn instructions_alert(app: &App) -> Option<&str> {
+    let NodeId::Project(id) = app.selected() else {
+        return None;
+    };
+    app.project_row(id)?.instructions_alert.as_deref()
+}
+
+/// The item of the `i` with the alert (D14), in red on the help.
+const INSTRUCTIONS_ALERT_ITEM: &str = "i instruções (limpeza pendente)";
+
+/// The columns (start, width, in chars) of `row` that show `item`: whole, or broken by the
+/// width at a space (its start at the end of the row, its end at the start of the row).
+fn red_ranges(row: &str, item: &str) -> Vec<(usize, usize)> {
+    let chars = |text: &str| text.chars().count();
+    if let Some(at) = row.find(item) {
+        return vec![(chars(&row[..at]), chars(item))];
+    }
+    let mut ranges = Vec::new();
+    let cuts: Vec<usize> = item.match_indices(' ').map(|(at, _)| at).collect();
+    // The end of the item at the start of the row (the longest that fits).
+    if let Some(tail) = cuts
+        .iter()
+        .map(|at| &item[at + 1..])
+        .find(|tail| row == *tail || row.starts_with(&format!("{tail} ")))
+    {
+        ranges.push((0, chars(tail)));
+    }
+    // The start of the item at the end of the row.
+    if let Some(head) = cuts
+        .iter()
+        .rev()
+        .map(|at| &item[..*at])
+        .find(|head| row == *head || row.ends_with(&format!(" {head}")))
+    {
+        ranges.push((chars(row) - chars(head), chars(head)));
+    }
+    ranges
+}
+
+/// A row of the help, dim, with the item of the alert in red (D14).
+fn help_line(row: String, alert: bool) -> Line<'static> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let ranges = if alert {
+        red_ranges(&row, INSTRUCTIONS_ALERT_ITEM)
+    } else {
+        Vec::new()
+    };
+    if ranges.is_empty() {
+        return Line::styled(row, dim);
+    }
+    let chars: Vec<char> = row.chars().collect();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (start, width) in ranges {
+        spans.push(Span::styled(
+            chars[at..start].iter().collect::<String>(),
+            dim,
+        ));
+        spans.push(Span::styled(
+            chars[start..start + width].iter().collect::<String>(),
+            Style::new().fg(Color::Red),
+        ));
+        at = start + width;
+    }
+    spans.push(Span::styled(chars[at..].iter().collect::<String>(), dim));
+    Line::from(spans)
 }
 
 /// The body of the dialog "Instruções do projeto" (NS-92): the state, one line per item (marked
@@ -545,13 +617,46 @@ fn instructions_lines(view: &InstructionsView, width: u16, budget: usize) -> Vec
     let mut texts = vec![
         format!("Projeto: {}", printable(&view.project.name)),
         crate::instructions::state_line(report),
-        String::new(),
     ];
+    // NS-94, D14: the reasons of the alert below the state, in red (`alert_rows`).
+    let above: usize = texts
+        .iter()
+        .map(|text| wrap_words(text, width).len().max(1))
+        .sum();
+    let alert_rows = match &view.alert {
+        Some(alert) => {
+            let text = format!("Limpeza das instruções pendente: {alert}");
+            let rows = wrap_words(&text, width).len().max(1);
+            texts.push(text);
+            above..above + rows
+        }
+        None => 0..0,
+    };
+    // NS-94: the ticket open right below, so the cut of a small screen never hides it.
+    if let Some(key) = &view.open_ticket {
+        // Review of the NS-94, 2: by its kind.
+        let kind = match view.open_kind {
+            crate::tickets::InstructionKind::Migration => "migração",
+            crate::tickets::InstructionKind::Cleanup => "limpeza",
+        };
+        texts.push(format!("Ticket de {kind} aberto: {}", printable(key)));
+    }
+    texts.push(String::new());
     texts.extend(crate::instructions::item_lines(report));
+    texts.push(format!(
+        "Validação: {}.",
+        crate::instructions::validation_counts(report)
+    ));
     texts.push(String::new());
     texts.push(crate::instructions::cleanup_line(view.last.as_ref()));
-    if let Some(key) = &view.open_ticket {
-        texts.push(format!("Ticket de migração aberto: {}", printable(key)));
+    if let Some(last) = &view.last {
+        if let Some(growth) = crate::instructions::growth(report, last) {
+            texts.push(format!("Crescimento desde a última limpeza: {growth}%."));
+        }
+        texts.push(format!(
+            "Consumo da última limpeza: {}.",
+            view.consumption.as_deref().unwrap_or("sem dados")
+        ));
     }
     // Review of the NS-92, 5: the rows broken here at the width of the box, so the buttons below
     // them always fit: the rows that do not are cut, with one that says how many.
@@ -570,17 +675,24 @@ fn instructions_lines(view: &InstructionsView, width: u16, budget: usize) -> Vec
     let button_rows = buttons.width().div_ceil(usize::from(width.max(1))).max(1);
     let room = budget.saturating_sub(button_rows + 1);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let red = |(at, row): (usize, String)| {
+        if alert_rows.contains(&at) {
+            Line::styled(row, Style::new().fg(Color::Red))
+        } else {
+            Line::from(row)
+        }
+    };
     if rows.len() > room {
         let kept = room.saturating_sub(1);
         let cut = rows.len() - kept;
         rows.truncate(kept);
-        lines.extend(rows.into_iter().map(Line::from));
+        lines.extend(rows.into_iter().enumerate().map(red));
         lines.push(Line::styled(
             format!("… mais {cut} linhas que não cabem: aumente o terminal para ver tudo"),
             Style::new().add_modifier(Modifier::DIM),
         ));
     } else {
-        lines.extend(rows.into_iter().map(Line::from));
+        lines.extend(rows.into_iter().enumerate().map(red));
     }
     lines.push(Line::from(""));
     lines.push(buttons);
@@ -596,7 +708,11 @@ fn instructions_buttons(view: &InstructionsView) -> Line<'static> {
         }
         let label = match button {
             InstructionsButton::CreateMissing => "[ Criar o que falta ]",
-            InstructionsButton::CreateTicket => "[ Criar ticket de migração ]",
+            // NS-94, D10: the ticket by its kind.
+            InstructionsButton::CreateTicket => match view.ticket_kind() {
+                crate::tickets::InstructionKind::Migration => "[ Criar ticket de migração ]",
+                crate::tickets::InstructionKind::Cleanup => "[ Criar ticket de limpeza ]",
+            },
             InstructionsButton::Close => "[ Fechar ]",
         };
         let style = if button == view.focus {
@@ -685,6 +801,7 @@ fn help_text_for(
     on_terminal: bool,
     dialog: Option<&Dialog>,
     count: Option<String>,
+    alert: bool,
 ) -> String {
     let shortcut = app.shortcut().label();
     if on_terminal {
@@ -697,7 +814,7 @@ fn help_text_for(
     let items: Vec<String> = BINDINGS
         .iter()
         .filter(|binding| binding.context.covers(Query::Place(place)))
-        .filter_map(|binding| help_item(binding, filters, &shortcut, count.as_deref()))
+        .filter_map(|binding| help_item(binding, filters, &shortcut, count.as_deref(), alert))
         .collect();
     items.join(" · ")
 }
@@ -710,11 +827,14 @@ fn help_item(
     (show_hidden, hide_done, only_active): (bool, bool, bool),
     shortcut: &str,
     count: Option<&str>,
+    alert: bool,
 ) -> Option<String> {
     let label = binding.label;
     Some(match binding.text {
         Text::Hidden => return None,
         Text::Static(text) => format!("{label} {text}"),
+        // NS-94, D14: the `i` of a project whose cleanup is due.
+        Text::Instructions(normal, due) => format!("{label} {}", if alert { due } else { normal }),
         Text::Filter(filter, on, off) => {
             let now = match filter {
                 Filter::ShowHidden => show_hidden,
@@ -743,7 +863,7 @@ fn terminal_help_items(shortcut: &str) -> [String; 3] {
     let back = BINDINGS
         .iter()
         .filter(|binding| binding.context == Context::Terminal)
-        .find_map(|binding| help_item(binding, (false, false, false), shortcut, None))
+        .find_map(|binding| help_item(binding, (false, false, false), shortcut, None, false))
         .unwrap_or_default();
     let [newline, mouse] = TERMINAL_NOTES;
     [back, newline.to_string(), mouse.to_string()]
@@ -810,7 +930,8 @@ fn help_rows(app: &App, width: u16, running: usize, rows: usize) -> usize {
     HELP_STATES
         .into_iter()
         .map(|state| {
-            let text = help_text_for(app, state, false, None, Some(count.clone()));
+            // NS-94: with the alert, the longest `i`.
+            let text = help_text_for(app, state, false, None, Some(count.clone()), true);
             wrap_words(&text, width.max(1)).len()
         })
         .fold(rows, usize::max)
@@ -1389,6 +1510,13 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                         "Configuração desatualizada: faltam {}. Tecla c: atualizar.",
                         row.missing.join(", ")
                     ),
+                    Style::new().fg(Color::Red),
+                ));
+            }
+            // NS-94, D14: the cleanup of the instructions due, in red, and the key.
+            if let Some(alert) = &row.instructions_alert {
+                lines.push(Line::styled(
+                    format!("Limpeza das instruções pendente: {alert} Tecla i."),
                     Style::new().fg(Color::Red),
                 ));
             }
@@ -2128,7 +2256,10 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             ));
             (" Instruções do projeto ", lines, None)
         }
-        Dialog::ConfirmMigrationTicket { project } => (
+        Dialog::ConfirmMigrationTicket {
+            project,
+            kind: crate::tickets::InstructionKind::Migration,
+        } => (
             " Instruções do projeto ",
             vec![Line::from(format!(
                 "Criar o ticket de migração das instruções de {}? É um ticket comum (Tech Leader → \
@@ -2136,6 +2267,21 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                  pasta do ticket, e gasta tokens; aprove o regras-revisao.md antes de o texto \
                  antigo ser apagado. No Concluído, o nick confere as instruções e registra a \
                  limpeza só se a conferência passar. (s/N)",
+                printable(&project.name)
+            ))],
+            None,
+        ),
+        Dialog::ConfirmMigrationTicket {
+            project,
+            kind: crate::tickets::InstructionKind::Cleanup,
+        } => (
+            " Instruções do projeto ",
+            vec![Line::from(format!(
+                "Criar o ticket de limpeza das instruções de {}? É um ticket comum (Tech Leader → \
+                 Dev → Review) marcado: a IA revê as instruções pelo padrão do nick e pela \
+                 validação de agora, gravada na pasta do ticket, e gasta tokens; aprove o \
+                 regras-revisao.md antes de qualquer arquivo mudar. No Concluído, o nick valida \
+                 de novo e registra a limpeza só se a conferência passar. (s/N)",
                 printable(&project.name)
             ))],
             None,
@@ -3099,28 +3245,8 @@ pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
     Some((rows, layout.prompt.len().saturating_sub(rows)))
 }
 
-fn metric(n: Option<i64>) -> String {
-    n.map_or_else(|| "sem dados".into(), |v| v.to_string())
-}
 fn motor_label(key: &str) -> &'static str {
     crate::agents::Engine::from_key(key).map_or("?", |e| e.label())
-}
-fn compact_usage(t: &crate::usage::Totals) -> String {
-    if t.calls == 0 {
-        return if t.has_reading && !t.partial {
-            "nenhuma chamada"
-        } else {
-            "sem dados"
-        }
-        .into();
-    }
-    format!(
-        "↑{}  cache {}  ↓{}{}",
-        metric(t.input),
-        metric(t.cache),
-        metric(t.output),
-        if t.partial { " (parcial)" } else { "" }
-    )
 }
 fn severity_text(values: Option<[i64; 3]>) -> String {
     values.map_or_else(
@@ -3627,7 +3753,8 @@ mod tests {
                 HELP_STATES
                     .iter()
                     .map(|&state| {
-                        let mut line = help_text_for(&f.app, state, false, None, count.clone());
+                        let mut line =
+                            help_text_for(&f.app, state, false, None, count.clone(), false);
                         if before {
                             line = line.replace("u uso · ", "");
                         }
@@ -4375,6 +4502,7 @@ mod tests {
             jira_url: None,
             jail: None,
             missing: vec!["JIRA_URL", "TDD_ENABLED"],
+            instructions_alert: None,
         }];
         f.app.tree.open(MODULE);
         f.app.relayout();
@@ -4653,6 +4781,7 @@ mod tests {
             jira_url: None,
             jail: None,
             missing: Vec::new(),
+            instructions_alert: None,
         }];
         f.app.tree.open(MODULE);
         f.app.relayout();
@@ -7412,10 +7541,11 @@ mod tests {
         );
         let project = NodeId::Project(f.app.agents[0].project_id);
         f.app.select(project);
+        // NS-94, D14: a project never cleaned has the alert on the `i`.
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · l leitura na jail · i instruções · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
+             r remover · c configuração · l leitura na jail · i instruções (limpeza pendente) · u uso · f esconder ocultos · d esconder concluídos · v mostrar tudo (1) · q sair"
         );
         f.app.screen = Screen::Settings;
         assert_eq!(
@@ -7664,11 +7794,18 @@ mod tests {
         let f = fixture();
         let shortcut = f.app.shortcut().label();
         let keys = |place| {
-            help_text_for(&f.app, (place, false, false, false), false, None, None)
-                .split(" · f ")
-                .next()
-                .unwrap()
-                .to_string()
+            help_text_for(
+                &f.app,
+                (place, false, false, false),
+                false,
+                None,
+                None,
+                false,
+            )
+            .split(" · f ")
+            .next()
+            .unwrap()
+            .to_string()
         };
         for (place, expected) in [
             (
@@ -7802,7 +7939,7 @@ mod tests {
                     .into_iter()
                     .filter(|state| all || before.contains(&state.0))
                     .map(|state| {
-                        let text = help_text_for(&f.app, state, false, None, count.clone());
+                        let text = help_text_for(&f.app, state, false, None, count.clone(), false);
                         wrap_words(&text, width).len()
                     })
                     .max()
@@ -8512,10 +8649,11 @@ mod tests {
         let (mut f, _, _) = with_epic_tree();
         let p = f.app.project_rows()[0].project.id;
         f.app.select(NodeId::Project(p));
+        // NS-94, D14: a project never cleaned has the alert on the `i`.
         assert_eq!(
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · a novo ticket · n novo épico · \
-             r remover · c configuração · l leitura na jail · i instruções · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             r remover · c configuração · l leitura na jail · i instruções (limpeza pendente) · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // NS-57: 89 (the 3 places of the `l`); 65 before.
         assert_eq!(HELP_STATES.len(), 89);
@@ -8582,7 +8720,10 @@ mod tests {
             project: siga.clone(),
             report: inspect(&dir),
             open_ticket: open.map(str::to_string),
+            open_kind: crate::tickets::InstructionKind::Migration,
             last: None,
+            alert: None,
+            consumption: None,
             focus,
         };
         f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(view(
@@ -8633,10 +8774,190 @@ mod tests {
         }
         f.app.dialog = Some(Dialog::ConfirmMigrationTicket {
             project: siga.clone(),
+            kind: crate::tickets::InstructionKind::Migration,
         });
         let buf = render_at(&f.app, 160, 40, None);
         assert_has(&buf, "Criar o ticket de migração das instruções de siga?");
         assert_has(&buf, "s criar · qualquer outra tecla volta");
+    }
+
+    /// Review of the NS-94, 2: the ticket open is named by its kind.
+    #[test]
+    fn the_ticket_open_is_named_by_its_kind() {
+        let (mut f, _, _) = with_epic_tree();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("siga");
+        std::fs::create_dir_all(dir.join(".nick")).unwrap();
+        let siga = project(1, "siga", dir.to_str().unwrap());
+        for (kind, expected) in [
+            (
+                crate::tickets::InstructionKind::Migration,
+                "Ticket de migração aberto: NS-9",
+            ),
+            (
+                crate::tickets::InstructionKind::Cleanup,
+                "Ticket de limpeza aberto: NS-9",
+            ),
+        ] {
+            f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(InstructionsView {
+                project: siga.clone(),
+                report: crate::instructions::inspect(&dir),
+                open_ticket: Some("NS-9".into()),
+                open_kind: kind,
+                last: None,
+                alert: None,
+                consumption: None,
+                focus: InstructionsButton::Close,
+            })));
+            let flat = flat(&render_at(&f.app, 160, 40, None));
+            assert!(flat.contains(expected), "{expected}\n{flat}");
+        }
+    }
+
+    // ---- NS-94, passo 7: o alerta da limpeza (D14) ----
+
+    /// The alert of a project: a red line on its panel and the `i` of the help in red, with
+    /// "(limpeza pendente)"; nothing of it without the alert.
+    #[test]
+    fn the_alert_of_the_instructions_is_red_on_the_panel_and_the_help() {
+        let mut f = fixture();
+        f.app.rows = vec![Row {
+            project: project(1, "alfa", "/w/alfa"),
+            availability: Availability::Available,
+            jira_url: None,
+            jail: None,
+            missing: Vec::new(),
+            instructions_alert: Some("Limpeza das instruções nunca foi feita.".into()),
+        }];
+        f.app.tree.open(MODULE);
+        f.app.relayout();
+        f.app.select(NodeId::Project(1));
+        let buffer = render_at(&f.app, 160, 40, None);
+        let (y, x) = find(&buffer, "Limpeza das instruções pendente").unwrap();
+        assert_eq!(buffer[(x, y)].fg, Color::Red);
+        let flat: String = text(&buffer)
+            .lines()
+            .map(|l| {
+                l.replace(['│', '┃'], " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            flat.contains(
+                "Limpeza das instruções pendente: Limpeza das instruções nunca foi feita. Tecla i."
+            ),
+            "{}",
+            text(&buffer)
+        );
+        assert!(help_text(&f.app).contains(" · i instruções (limpeza pendente) · "));
+        let (y, x) = find(&buffer, "i instruções (limpeza pendente)").unwrap();
+        for dx in 0..31 {
+            assert_eq!(buffer[(x + dx, y)].fg, Color::Red, "column {dx}");
+        }
+        let (y, x) = find(&buffer, "c configuração").unwrap();
+        assert_ne!(buffer[(x, y)].fg, Color::Red, "only the i");
+        f.app.rows[0].instructions_alert = None;
+        let buffer = render_at(&f.app, 160, 40, None);
+        assert!(find(&buffer, "pendente").is_none(), "{}", text(&buffer));
+        assert!(help_text(&f.app).contains(" · i instruções · "));
+    }
+
+    /// Broken by the width, the red item stays red on both rows of the help.
+    #[test]
+    fn the_red_item_of_the_help_stays_red_when_broken() {
+        let item = "i instruções (limpeza pendente)";
+        for (row, expected) in [
+            ("c configuração · i instruções", vec![(17, 12)]),
+            ("(limpeza pendente) · u uso", vec![(0, 18)]),
+            ("a · i instruções (limpeza pendente) · u", vec![(4, 31)]),
+            ("u uso · q sair", vec![]),
+        ] {
+            assert_eq!(red_ranges(row, item), expected, "{row}");
+        }
+    }
+
+    /// The dialog with the alert: the reasons in red, the validation, the growth since the last
+    /// cleanup, its date and reduction, its consumption and the button of a cleanup; the
+    /// buttons always on a screen of 80×24.
+    #[test]
+    fn the_dialog_shows_the_alert_the_validation_the_growth_and_the_consumption() {
+        let (mut f, _, _) = with_epic_tree();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("siga");
+        std::fs::create_dir_all(dir.join(".nick")).unwrap();
+        crate::docs::adopt_instructions(
+            &dir,
+            &[
+                crate::instructions::Item::Agents,
+                crate::instructions::Item::Claude,
+                crate::instructions::Item::Quality,
+                crate::instructions::Item::History,
+                crate::instructions::Item::HistoryLine,
+            ],
+        )
+        .unwrap();
+        let report = crate::instructions::inspect(&dir);
+        let last = crate::db::InstructionCleanup {
+            ticket_id: 1,
+            ticket_key: "NS-9".into(),
+            before: "{\"AGENTS.md\":{\"bytes\":9216,\"id\":\"a\"}}".into(),
+            finished_at: "2026-12-01T10:00:00Z".into(),
+            after: "{\"AGENTS.md\":{\"bytes\":1024,\"id\":\"b\"}}".into(),
+            kind: crate::tickets::InstructionKind::Cleanup,
+            before_check: None,
+            after_check: None,
+        };
+        let growth = crate::instructions::growth(&report, &last).unwrap();
+        let alert =
+            format!("As instruções cresceram {growth}% desde a última limpeza (limite: 25%).");
+        let siga = project(1, "siga", dir.to_str().unwrap());
+        let view = |consumption: Option<&str>| InstructionsView {
+            project: siga.clone(),
+            report: crate::instructions::inspect(&dir),
+            open_ticket: None,
+            open_kind: crate::tickets::InstructionKind::Migration,
+            last: Some(last.clone()),
+            alert: Some(alert.clone()),
+            consumption: consumption.map(str::to_string),
+            focus: InstructionsButton::CreateTicket,
+        };
+        f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(view(Some(
+            "Claude ↑10  cache 20  ↓3",
+        )))));
+        let buf = render_at(&f.app, 160, 40, None);
+        let (y, x) = find(&buf, "Limpeza das instruções pendente:").unwrap();
+        assert_eq!(buf[(x, y)].fg, Color::Red);
+        let (state, _) = find(&buf, "Padrão em dia.").unwrap();
+        assert_eq!(y, state + 1, "right below the state");
+        let flat = flat(&buf);
+        for s in [
+            format!("Limpeza das instruções pendente: {alert}"),
+            "Validação: 0 falhas, 0 avisos.".to_string(),
+            format!("Crescimento desde a última limpeza: {growth}%."),
+            "Última limpeza registrada: 2026-12-01, ticket NS-9: 9,0 KiB → 1,0 KiB (−89%)."
+                .to_string(),
+            "Consumo da última limpeza: Claude ↑10  cache 20  ↓3.".to_string(),
+            "[ Criar ticket de limpeza ]   [ Fechar ]".to_string(),
+        ] {
+            assert!(flat.contains(&s), "{s}\n{flat}");
+        }
+        f.app.dialog = Some(Dialog::ProjectInstructions(Box::new(view(None))));
+        let buf = render_at(&f.app, 80, 24, None);
+        let flat_small = super::tests::flat(&buf);
+        assert!(
+            flat_small.contains("[ Criar ticket de limpeza ]"),
+            "the buttons on 80×24:\n{}",
+            text(&buf)
+        );
+        let buf = render_at(&f.app, 160, 40, None);
+        assert!(
+            super::tests::flat(&buf).contains("Consumo da última limpeza: sem dados."),
+            "{}",
+            text(&buf)
+        );
     }
 
     /// Review of the NS-92, 5: many warnings in a small terminal never push the buttons out of
@@ -8650,7 +8971,8 @@ mod tests {
         for n in 0..25 {
             std::fs::write(
                 dir.join(format!("docs/regras/r{n:02}.md")),
-                "a".repeat(9_000),
+                // NS-94: a content of its own, so no repetition between them (D4).
+                format!("{n:02}{}", "a".repeat(8_998)),
             )
             .unwrap();
         }
@@ -8659,7 +8981,10 @@ mod tests {
             project: siga,
             report: crate::instructions::inspect(&dir),
             open_ticket: None,
+            open_kind: crate::tickets::InstructionKind::Migration,
             last: None,
+            alert: None,
+            consumption: None,
             focus: InstructionsButton::CreateTicket,
         })));
         let buf = render_at(&f.app, 80, 24, None);

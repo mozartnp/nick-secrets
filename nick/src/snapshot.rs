@@ -188,10 +188,66 @@ pub fn check_ignore(git: &Git, project: &Path, path: &str) -> Ignore {
                 Ignore::Ignored(rule.to_string())
             }
         }
-        _ if String::from_utf8_lossy(&run.stderr).contains("not a git repository") => {
-            Ignore::NotGit
-        }
+        _ if run.not_git() => Ignore::NotGit,
         _ => Ignore::Failed(run.error()),
+    }
+}
+
+/// What git gives of the paths of a project for the check of its references (NS-94).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paths {
+    /// The project is not in a repository.
+    NotGit,
+    /// The paths, relative to the project.
+    Found(Vec<String>),
+    /// git failed (its error) or passed its time limit.
+    Failed(String),
+}
+
+/// The files of `project` that git does not ignore, the tracked and the untracked ones, relative
+/// to it: `git ls-files -z --cached --others --exclude-standard`, read only, through the same
+/// runner as the capture. Added by the manual test of the NS-94, so that a short name is never
+/// found in an ignored folder; nothing of the capture changed.
+pub fn project_files(git: &Git, project: &Path) -> Paths {
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    paths_of(git, project, &args, None, &[0])
+}
+
+/// Which of `paths` (relative to `project`) git ignores, by every source of rules, whether they
+/// exist or not: `git check-ignore -z --stdin`, read only. Without `-v`, a path whose last rule
+/// is a `!` one, or a tracked one, is not given back; git exits 1 when none is ignored.
+pub fn ignored_paths(git: &Git, project: &Path, paths: &[String]) -> Paths {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let args = ["check-ignore", "-z", "--stdin"];
+    paths_of(git, project, &args, Some(input), &[0, 1])
+}
+
+/// The `-z` list of paths of git with `args` in `project`, when it exits with one of `codes`.
+fn paths_of(
+    git: &Git,
+    project: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    codes: &[i32],
+) -> Paths {
+    let mut runner = Runner::new(git, None);
+    match runner.run(project, args, input) {
+        Err(failure) => Paths::Failed(failure.text()),
+        Ok(run) if run.code.is_some_and(|code| codes.contains(&code)) => {
+            Paths::Found(Runner::paths(&run))
+        }
+        Ok(run) if run.not_git() => Paths::NotGit,
+        Ok(run) => Paths::Failed(run.error()),
     }
 }
 
@@ -259,6 +315,11 @@ struct Run {
 impl Run {
     fn ok(&self) -> bool {
         self.code == Some(0)
+    }
+
+    /// Whether git failed because the folder is not in a repository.
+    fn not_git(&self) -> bool {
+        String::from_utf8_lossy(&self.stderr).contains("not a git repository")
     }
 
     /// The stdout as one line of text (a path, a sha).
@@ -406,7 +467,7 @@ impl<'a> Runner<'a> {
             }
             return Ok(OsString::from_vec(bytes).into());
         }
-        if String::from_utf8_lossy(&run.stderr).contains("not a git repository") {
+        if run.not_git() {
             Err(Failure::NotGit)
         } else {
             Err(Failure::Message(run.error()))

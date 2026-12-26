@@ -6,19 +6,19 @@ Vale para `nick/src/stages.rs`, `tickets.rs`, `suggestion.rs`, `complexity.rs`,
 ## Plano e docs do ticket
 
 - Tudo o que é de um ticket fica em `.nick/docs/<ID>/` no projeto alvo, com nome fixo:
-  `plan.md` (o plano do Tech Leader, o padrão do caminho do plano no Dev e no Review),
-  `review.md` (o resultado do Review, sempre no mesmo caminho, não perguntado) e os prints de
-  validação e outros artefatos que comprovem o trabalho. O PO pode gravar o plano geral do
-  épico em `.nick/docs/<ID do épico>/po_plan.md`.
+  `.nick/docs/<ID>/plan.md` (o plano do Tech Leader, o padrão do caminho do plano no Dev e no
+  Review), `.nick/docs/<ID>/review.md` (o resultado do Review, sempre no mesmo caminho, não
+  perguntado) e os prints de validação e outros artefatos que comprovem o trabalho. O PO pode
+  gravar o plano geral do épico em `.nick/docs/<ID do épico>/po_plan.md`.
 - O plano termina com três seções fixas, nesta ordem: `## Critérios de aceite` (herdada do
   ticket ou definida pelo Tech Leader), `## Habilidades necessárias` e `## Complexidade`.
 - O ID vira nome de pasta, então é validado antes de virar caminho (`tickets::jira_id_valid`,
   a única cópia da regra): recusa vazio, exatamente `.`, qualquer `/`, qualquer `..`, qualquer
   espaço e qualquer caractere de controle. A mensagem não ecoa o valor digitado.
-- Os planos antigos em `docs/plans/` não são migrados: no Dev e no Review, se
-  `.nick/docs/<ID>/plan.md` não existe, cada `docs/plans/<ID>_*.md` (fora o `_review.md`) gera
-  uma linha de aviso com o caminho (`prompt::legacy_plan_warnings`). Nenhum template cita
-  `docs/plans/`.
+- Os planos antigos em `<projeto>/docs/plans/` não são migrados: no Dev e no Review, se
+  `.nick/docs/<ID>/plan.md` não existe, cada `docs/plans/<ID>_*.md` (fora o
+  `docs/plans/<ID>_review.md`) gera uma linha de aviso com o caminho
+  (`prompt::legacy_plan_warnings`). Nenhum template cita `<projeto>/docs/plans/`.
 
 ## Pontos de entrada
 
@@ -37,7 +37,7 @@ Vale para `nick/src/stages.rs`, `tickets.rs`, `suggestion.rs`, `complexity.rs`,
   encerra e orienta a recomeçar pela opção manual do papel ("PO - Criar ticket" ou "Tech Leader
   - Criar plano"), sem coletar a descrição na mesma sessão nem presumir que a descrição extra
   basta.
-- O nick não configura nem anexa os MCP (Jira, Sentry): eles vivem no `.mcp.json` do projeto
+- O nick não configura nem anexa os MCP (Jira, Sentry): eles vivem no `<projeto>/.mcp.json`
   alvo, carregado pelo agente a partir do cwd.
 - `JIRA_ENABLED` decide se as opções "PO - Criar ticket a partir do Jira" e "Tech Leader - Criar
   plano a partir do Jira" aparecem; cada uma fica logo depois do par manual do seu papel.

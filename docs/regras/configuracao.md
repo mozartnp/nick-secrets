@@ -23,13 +23,15 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   arquivo, nunca de um texto à parte.
 - `docs::prepare_nick_dir` monta a árvore, menos o `nick.conf` e as pastas `docs/<ID>/` (o
   agente as cria ao gravar). Ele só grava o `.gitignore` se ele não existir: um `.gitignore`
-  existente, editado ou não, nunca é sobrescrito; `troca/` e `docs/` existentes ficam como
-  estão. Não cria `.gitignore` em `troca/` nem em `docs/`.
+  existente, editado ou não, nunca é sobrescrito; `.nick/troca/` e `.nick/docs/` existentes
+  ficam como estão. Não cria `.gitignore` em `.nick/troca/` nem em `.nick/docs/`.
 - Se não der para criar a árvore, a mensagem é a de erro da estrutura `.nick/`, sem o erro cru
   do sistema, e nada segue (o prompt promete a pasta).
-- Ninguém pré-cria `.nick/docs/<ID>/`: quem grava é o agente. A exceção é o ticket de migração
-  das instruções: ao abrir o Tech Leader dele, o nick grava ali o padrão (`instrucoes.md`) e os
-  modelos (`qualidade.md`), sempre por cima.
+- Ninguém pré-cria `.nick/docs/<ID>/`: quem grava é o agente. A exceção é o ticket marcado das
+  instruções (migração ou limpeza): na criação, o nick grava `.nick/docs/<ID>/validacao-antes.txt`;
+  ao abrir o Tech Leader, o padrão (`.nick/docs/<ID>/instrucoes.md`) e os modelos
+  (`.nick/docs/<ID>/qualidade.md`), sempre por cima; no Concluído aprovado,
+  `.nick/docs/<ID>/validacao-depois.txt`.
 - Para versionar os docs (decisão do time do projeto alvo), acrescenta-se `!docs/` e
   `!docs/**` ao `.nick/.gitignore`. Quem não quer versionar o `.nick/` põe `.nick/` no
   `.git/info/exclude` do repositório dele.
@@ -51,14 +53,14 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   <arquivo>. Crie-a pelo nick, na configuração do projeto.`, sem criar nada.
 - A configuração é criada, editada e atualizada pelo formulário da TUI (tecla `c` no projeto ou
   botão "Criar configuração"), nunca sobrescrita na criação (`docs::create_config`).
-- O nome fica dentro de uma pasta oculta, sem `.sh`, sem shebang, sem `.env` e sem
-  `.yml`/`.json`/`.toml`/`.ini`, para não ser apanhado pelo lint, pre-commit ou CI do time
+- O nome fica dentro de uma pasta oculta, sem `*.sh`, sem shebang, sem `.env` e sem
+  `*.yml`/`*.json`/`*.toml`/`*.ini`, para não ser apanhado pelo lint, pre-commit ou CI do time
   alvo. O esqueleto sai sem espaço no fim de linha, com LF e terminando em `\n` (coberto por
   teste).
 - O valor de `STACK_DESCRIPTION` entra literal no prompt, inclusive no Desenvolvimento em modo
   auto: o leitor protege o shell, não o prompt. Mudanças num `.nick/nick.conf` passam pelo
   mesmo review de PR que as instruções do projeto.
-- O `.nick.conf` antigo (na raiz) nunca é lido, movido nem apagado (`config::legacy_check`): só
+- O `<projeto>/.nick.conf` antigo nunca é lido, movido nem apagado (`config::legacy_check`): só
   ele existe → erro com o comando de migração (`mkdir -p .nick && mv .nick.conf
   .nick/nick.conf`); os dois existem → vale o novo, com aviso de que o antigo é ignorado.
 

@@ -78,7 +78,9 @@ Leia o arquivo do assunto só quando a tarefa tocar nele.
 - Ao mexer em `nick/src/usage.rs`, `quality.rs`, `variants.rs` ou nas tabelas de consumo, leia
   `docs/regras/metricas.md`.
 - Ao mexer em `nick/src/instructions.rs`, `nick/src/instructions/`, `nick/src/stacks.rs`,
-  `nick/src/stacks/` ou `docs/instrucoes.md`, leia `docs/regras/padrao-instrucoes.md`.
+  `nick/src/stacks/` ou `docs/instrucoes.md`, leia `docs/regras/padrao-instrucoes.md`; na
+  validação, no alerta ou no ticket de limpeza, leia também
+  `docs/regras/padrao-instrucoes-validacao.md`.
 
 ## Histórico
 

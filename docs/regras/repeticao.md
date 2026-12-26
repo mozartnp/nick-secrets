@@ -6,18 +6,18 @@ que já saiu do repositório).
 
 ## Rodada
 
-- `nick repeticao <projeto> [<caso>]` é a única exceção à regra "tudo pela TUI": o `main.rs` só
-  despacha, e a lógica fica na lib. A confirmação exige um terminal (`std::io::IsTerminal`), sem
-  flag para pulá-la. TUI e subcomando podem rodar juntos (o banco tem `busy_timeout`); o
-  subcomando grava só nas tabelas da repetição e, por upserts em transações curtas, em
-  `variants` e `usage_quotas`.
+- `nick repeticao <projeto> [<caso>]` é uma das exceções à regra "tudo pela TUI" (`rust.md`).
+  A confirmação exige um terminal (`std::io::IsTerminal`), sem flag para pulá-la. TUI e
+  subcomando podem rodar juntos (o banco tem `busy_timeout`); o subcomando grava só nas tabelas
+  da repetição e, por upserts em transações curtas, em `variants` e `usage_quotas`.
 - Sem interação: `claude -p --output-format json --permission-mode auto --strict-mcp-config` ou
   `codex exec --json --sandbox <…> -c approval_policy="never" --disable apps`
   (`claude::headless_args`, `codex::exec_args`, por `launcher::prepare_headless`, que reaproveita
   o aviso, as regras e a jail de uma abertura). Sem MCP: os tipos que precisam de MCP
   (`po_jira`, `po_sentry`, `tech_leader_jira`, `po_discussion`, `po_epic_plan`) ficam fora.
-- O prompt é o renderizado seguido de `prompt::NO_QUESTIONS_BLOCK` e de `respostas.md`
-  (`prompt::without_questions`): os blocos de prompt só existem no `prompt.rs`.
+- O prompt é o renderizado seguido de `prompt::NO_QUESTIONS_BLOCK` e de
+  `.nick/repeticao/<caso>/respostas.md` (`prompt::without_questions`): os blocos de prompt só
+  existem no `prompt.rs`.
 - Isolamento num repositório temporário raso, nunca numa worktree: `git init` numa pasta de
   `<estado>/repeticao/tmp/` e `fetch --depth=1 file://<projeto> <STATE> <BASE>`, apagada ao fim de
   cada execução. O `nick.conf` é lido uma vez pela rodada (`launcher::config_bytes`) e passado a

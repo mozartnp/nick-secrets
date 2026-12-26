@@ -8,12 +8,12 @@ Vale para `install/` (`install.sh`, `dev_deps.sh`, `dev_deps.txt`) e os alvos `i
   no binário). O prefixo padrão é `$HOME/.local`: sem `sudo`, sem senha. Um prefixo relativo é
   recusado, para nunca gravar num caminho relativo ao cwd.
 - A ordem da cópia deixa o binário por último: um binário nunca existe sem os arquivos dele.
-- `make uninstall` remove só o que o manifesto lista (nunca `rm -r`): confere todas as linhas
-  antes de remover qualquer coisa (só `bin/nick` ou `share/nick/...` sem `..`; um manifesto
-  alterado nunca remove arquivo fora do prefixo), faz `rm -f` de cada arquivo (o binário
-  primeiro, o manifesto por último) e `rmdir` dos diretórios das entradas, do mais fundo para
-  cima, até `share/nick` (nunca `share/` nem `bin/`). Sem manifesto, diz que nada foi feito e
-  sai com 0 (nunca apaga um `$PREFIX/bin/nick` que não instalou).
+- `make uninstall` remove só o que o manifesto lista (nunca `rm -r`): confere todas as linhas antes
+  de remover qualquer coisa (só `<prefixo>/bin/nick` ou `<prefixo>/share/nick/...` sem `..`; um
+  manifesto alterado nunca remove arquivo fora do prefixo), faz `rm -f` de cada arquivo (o binário
+  primeiro, o manifesto por último) e `rmdir` dos diretórios das entradas, do mais fundo para cima,
+  até `<prefixo>/share/nick` (nunca `<prefixo>/share/` nem `<prefixo>/bin/`). Sem manifesto,
+  diz que nada foi feito e sai com 0 (nunca apaga um `$PREFIX/bin/nick` que não instalou).
 - O desinstalador nunca toca no state dir (o banco, os agentes e os logs): a mensagem final diz
   onde ele está, calculado como no Rust (`nick/src/paths.rs`).
 - Uma reinstalação por cima de uma instalação antiga remove o que o manifesto antigo lista.

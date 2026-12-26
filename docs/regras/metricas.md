@@ -35,7 +35,8 @@ Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.r
 
 ## Variantes
 
-- Cada pasta `.nick/variants/<nome>/` (ignorada pelo git) tem um `variant.conf` com `ENGINE`,
+- Cada pasta `.nick/variants/<nome>/` (ignorada pelo git) tem um
+  `.nick/variants/<nome>/variant.conf` com `ENGINE`,
   `STAGES`, `MODEL`, `EFFORT` e `ALTERNATE` obrigatórios, lido pelo leitor do `nick.conf`; os
   `<tipo>.md` opcionais substituem o template do tipo. Nome e fingerprint FNV-1a de motor,
   modelo, esforço e templates (campos delimitados pelo comprimento em u64 little-endian)

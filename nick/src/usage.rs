@@ -286,6 +286,63 @@ pub struct Report {
     pub quotas: Vec<(String, QuotaSample)>,
 }
 
+/// A measure of the panel, or "sem dados".
+pub(crate) fn metric(n: Option<i64>) -> String {
+    n.map_or_else(|| "sem dados".into(), |v| v.to_string())
+}
+
+/// The totals of one engine as the panel shows them (out of `ui.rs` since the NS-94, the text
+/// unchanged, for the result of a cleanup of the instructions).
+pub fn compact_usage(t: &Totals) -> String {
+    if t.calls == 0 {
+        return if t.has_reading && !t.partial {
+            "nenhuma chamada"
+        } else {
+            "sem dados"
+        }
+        .into();
+    }
+    format!(
+        "↑{}  cache {}  ↓{}{}",
+        metric(t.input),
+        metric(t.cache),
+        metric(t.output),
+        if t.partial { " (parcial)" } else { "" }
+    )
+}
+
+/// The consumption of a selection read from the database (review 2 of the NS-94): its
+/// `consumption_text`, or `não lido (<error>)`, so an error is never taken as "sem dados".
+pub fn consumption_of(report: rusqlite::Result<Report>) -> Option<String> {
+    match report {
+        Ok(report) => consumption_text(&report),
+        Err(err) => Some(unread(&err)),
+    }
+}
+
+/// `não lido (<error>)`: the consumption that the database could not give.
+pub fn unread(err: &rusqlite::Error) -> String {
+    format!(
+        "não lido ({})",
+        crate::projects::db_error_message(err).trim_end_matches('.')
+    )
+}
+
+/// The consumption of a selection by engine with calls (NS-94, D13: of a ticket of the
+/// instructions), `Claude ↑…  cache …  ↓…`; `None` while the collection has none.
+pub fn consumption_text(report: &Report) -> Option<String> {
+    let engines: Vec<String> = report
+        .motors
+        .iter()
+        .filter(|(_, motor)| motor.total.calls > 0)
+        .map(|(key, motor)| {
+            let label = crate::agents::Engine::from_key(key).map_or("?", |e| e.label());
+            format!("{label} {}", compact_usage(&motor.total))
+        })
+        .collect();
+    (!engines.is_empty()).then(|| engines.join("; "))
+}
+
 pub(crate) fn parse_name(name: &str) -> Option<(String, Stage, String)> {
     let (rest, key) = name.rsplit_once(" · ")?;
     let (project, label) = rest.rsplit_once(" · ")?;
@@ -662,4 +719,37 @@ fn linked_owner(
         id = links.get(id)?;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NS-94, D13: the consumption of a ticket, by engine, as the panel says it; `None` while
+    /// the collection has no call of it.
+    #[test]
+    fn the_consumption_of_a_report_by_engine() {
+        let mut report = Report::default();
+        assert_eq!(consumption_text(&report), None);
+        report.motors.insert("codex".into(), MotorReport::default());
+        assert_eq!(consumption_text(&report), None);
+        report.motors.insert(
+            "claude".into(),
+            MotorReport {
+                total: Totals {
+                    input: Some(10),
+                    cache: Some(20),
+                    output: Some(3),
+                    calls: 2,
+                    ..Totals::default()
+                },
+                ..MotorReport::default()
+            },
+        );
+        assert_eq!(
+            consumption_text(&report).as_deref(),
+            Some("Claude ↑10  cache 20  ↓3")
+        );
+        assert_eq!(compact_usage(&Totals::default()), "sem dados");
+    }
 }

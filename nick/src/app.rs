@@ -85,7 +85,8 @@ pub enum Button {
 pub enum InstructionsButton {
     /// Some file of the skeleton, or the line of the `.gitignore`, is missing.
     CreateMissing,
-    /// The check fails and the project has no ticket of migration open.
+    /// No ticket of the instructions open: "Criar ticket de migração" or, NS-94, "Criar ticket de
+    /// limpeza", by `InstructionsView::ticket_kind`.
     CreateTicket,
     Close,
 }
@@ -97,24 +98,41 @@ pub struct InstructionsView {
     pub report: crate::instructions::Report,
     /// The key of the ticket of migration open in the project.
     pub open_ticket: Option<String>,
+    /// The kind of `open_ticket` (review of the NS-94, 2: its line says it); `Migration` when
+    /// there is none.
+    pub open_kind: crate::tickets::InstructionKind,
     pub last: Option<crate::db::InstructionCleanup>,
+    /// NS-94, D14: why the cleanup is due (`Row::instructions_alert`), read when it opened.
+    pub alert: Option<String>,
+    /// NS-94, D13: the consumption of the ticket of the last cleanup, as the panel says it.
+    pub consumption: Option<String>,
     pub focus: InstructionsButton,
 }
 
 impl InstructionsView {
     /// Only the buttons that make sense in the state (D1, D2): "Criar o que falta" when something
-    /// is missing, "Criar ticket de migração" when the check fails and no ticket of migration is
-    /// open (with one, the dialog shows its ID), and Fechar.
+    /// is missing, the button of the ticket when no ticket of the instructions is open (with one,
+    /// the dialog shows its ID; NS-94, D10: of migration or of cleanup), and Fechar.
     pub fn buttons(&self) -> Vec<InstructionsButton> {
         let mut buttons = Vec::new();
         if !crate::instructions::missing(&self.report).is_empty() {
             buttons.push(InstructionsButton::CreateMissing);
         }
-        if self.open_ticket.is_none() && !crate::instructions::check(&self.report).is_empty() {
+        if self.open_ticket.is_none() {
             buttons.push(InstructionsButton::CreateTicket);
         }
         buttons.push(InstructionsButton::Close);
         buttons
+    }
+
+    /// The kind of the ticket of the button (NS-94, D10): of migration while the check fails and
+    /// no cleanup was ever recorded; of cleanup otherwise.
+    pub fn ticket_kind(&self) -> crate::tickets::InstructionKind {
+        if self.last.is_none() && !crate::instructions::check(&self.report).is_empty() {
+            crate::tickets::InstructionKind::Migration
+        } else {
+            crate::tickets::InstructionKind::Cleanup
+        }
     }
 }
 
@@ -245,7 +263,10 @@ pub enum Dialog {
         labels: Vec<String>,
     },
     /// NS-92, D2: the `(s/N)` of "Criar ticket de migração".
-    ConfirmMigrationTicket { project: Project },
+    ConfirmMigrationTicket {
+        project: Project,
+        kind: crate::tickets::InstructionKind,
+    },
     /// Consumption of the selected node, scrolled by wrapped lines.
     Usage { scroll: usize },
     /// The text field of a new project's path.
@@ -959,6 +980,11 @@ pub struct Row {
     /// the `jira_url`, at the same moments; empty when unknown or when the project is not
     /// available.
     pub missing: Vec<&'static str>,
+    /// NS-94, D14: why the cleanup of its instructions is due (`instructions::alert_text`), shown
+    /// in red; None when it is not, or when the project is not available. Computed when the
+    /// config is read, after a Done (or a way out of Done) of a ticket of the instructions, after
+    /// the writes of the dialog and when it opens; never at each key (decision of the NS-53).
+    pub instructions_alert: Option<String>,
 }
 
 /// Reads the config of a project (NS-53, NS-82): the project dir, as `launcher::project_config`.
@@ -972,6 +998,12 @@ pub struct App {
     limits_warned: bool,
     /// NS-91: the warnings of invalid variants already shown, so each one shows once.
     variants_warned: HashSet<String>,
+    /// NS-94: the day of the alert of the instructions (`YYYY-MM-DD`, UTC) given by a test;
+    /// None in real use, the clock of the machine.
+    today: Option<String>,
+    /// NS-94, D7: the limits of the alert of each project, by its path, from the last reading
+    /// of its config (`read_config`): the config is never read again for the alert.
+    limits: HashMap<PathBuf, crate::instructions::Limits>,
     /// NS-104: the failed captures (project, ticket, round) already on the bar, so each one
     /// shows once in a run of the nick (the collection runs every 60 s).
     snapshot_warned: HashSet<(PathBuf, String, usize)>,
@@ -1055,6 +1087,8 @@ impl App {
             usage_failed: false,
             limits_warned: false,
             variants_warned: HashSet::new(),
+            today: None,
+            limits: HashMap::new(),
             snapshot_warned: HashSet::new(),
             usage_warning_pending: false,
             usage_node: None,
@@ -1403,8 +1437,16 @@ impl App {
     /// of the `g`).
     fn read_config(&mut self, path: &Path) -> (Option<String>, Vec<&'static str>) {
         match (self.config_reader)(path) {
-            Ok(config) => (config.jira_url, config.missing),
-            Err(_) => (None, Vec::new()),
+            Ok(config) => {
+                // NS-94, D7: the limits of the alert come in the same reading.
+                let limits = crate::instructions::Limits::parse(&config.bytes);
+                self.limits.insert(path.to_path_buf(), limits);
+                (config.jira_url, config.missing)
+            }
+            Err(_) => {
+                self.limits.remove(path);
+                (None, Vec::new())
+            }
         }
     }
 
@@ -1418,7 +1460,8 @@ impl App {
         self.read_epic_detail();
     }
 
-    /// Reads again the config of the row `index` (none when the project is not available).
+    /// Reads again the config of the row `index` (none when the project is not available), and
+    /// the alert of its instructions (NS-94, D14).
     fn read_row_config(&mut self, index: usize) {
         let row = &self.rows[index];
         let (url, missing) = if row.availability == Availability::Available {
@@ -1429,6 +1472,73 @@ impl App {
         };
         self.rows[index].jira_url = url;
         self.rows[index].missing = missing;
+        let project = self.rows[index].project.clone();
+        self.rows[index].instructions_alert = self.instructions_alert(&project);
+    }
+
+    /// NS-94: the day of the alert of the instructions given (`YYYY-MM-DD`), for the tests.
+    #[cfg(test)]
+    pub fn with_today(mut self, today: &str) -> App {
+        self.today = Some(today.to_string());
+        self
+    }
+
+    /// The day of the alert of the instructions: the one given, or today by the clock (UTC).
+    fn today(&self) -> String {
+        self.today.clone().unwrap_or_else(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let text = crate::usage::utc_text(i64::try_from(now).unwrap_or(i64::MAX));
+            text.get(..10).unwrap_or(&text).to_string()
+        })
+    }
+
+    /// The alert of the instructions of `project` now (NS-94, D8, D14): read without the
+    /// references (no walk of the project); None when the project is not available.
+    fn instructions_alert(&mut self, project: &Project) -> Option<String> {
+        if projects::availability(&project.path) != Availability::Available {
+            return None;
+        }
+        let report = crate::instructions::inspect_with(
+            &project.path,
+            crate::instructions::Scope::WithoutReferences,
+        );
+        // Review 2 of the NS-94: an error of the database is said, never "nunca foi feita".
+        match self.db.last_instruction_cleanup(project.id) {
+            Ok(last) => self.alert_of(project, &report, last.as_ref()),
+            Err(err) => {
+                self.status = Some(projects::db_error_message(&err));
+                None
+            }
+        }
+    }
+
+    /// The alert of `project` from a `report` and its `last` cleanup already read (`alert` is
+    /// pure), with the limits of the last reading of its config.
+    fn alert_of(
+        &self,
+        project: &Project,
+        report: &crate::instructions::Report,
+        last: Option<&crate::db::InstructionCleanup>,
+    ) -> Option<String> {
+        // NS-94, D7: the limits of the last reading of its config, the defaults without one.
+        let limits = self.limits.get(&project.path).copied().unwrap_or_default();
+        crate::instructions::alert(report, last, &self.today(), &limits)
+            .map(|reasons| crate::instructions::alert_text(&reasons, &limits))
+    }
+
+    /// Computes again the alert of the instructions of the project `project_id` (NS-94, D14).
+    fn refresh_instructions_alert(&mut self, project_id: i64) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.project.id == project_id)
+        {
+            let project = self.rows[index].project.clone();
+            self.rows[index].instructions_alert = self.instructions_alert(&project);
+        }
     }
 
     /// Reads again the config of the project `project_id` (after a Salvar of its form, NS-82),
@@ -1750,9 +1860,9 @@ impl App {
                 self.show_instructions(project);
                 Action::None
             }
-            Some(Dialog::ConfirmMigrationTicket { project }) => {
+            Some(Dialog::ConfirmMigrationTicket { project, kind }) => {
                 if is_yes(key) {
-                    self.create_migration_ticket(&project);
+                    self.create_instruction_ticket(&project, kind);
                 } else {
                     self.status = None;
                     self.show_instructions(project);
@@ -2035,7 +2145,11 @@ impl App {
                                 to,
                             )
                         }) {
-                            Some(extra) => format!("{message} {extra}"),
+                            Some(extra) => {
+                                // NS-94, D14: recorded or annulled, the alert is read again.
+                                self.refresh_instructions_alert(ticket.project_id);
+                                format!("{message} {extra}")
+                            }
                             None => message,
                         };
                         self.stage_changed(&ticket, to, message)
@@ -3169,22 +3283,52 @@ impl App {
     /// NS-92, D1: opens the dialog "Instruções do projeto" of `project`, its state read now (the
     /// disk and the database), the focus on its first button. The bar keeps what it says.
     fn show_instructions(&mut self, project: Project) {
+        // Review 2 of the NS-94, 1: the kind of the ticket open in the same reading, its error
+        // said as the others (`None`: a kind this nick does not know, shown as a migration).
         let read = self
             .db
             .open_instruction_ticket(project.id)
-            .and_then(|open| Ok((open, self.db.last_instruction_cleanup(project.id)?)));
-        let (open, last) = match read {
+            .and_then(|open| {
+                let kind = match &open {
+                    Some(ticket) => self.db.instruction_kind(ticket.id)?,
+                    None => None,
+                };
+                Ok((open, kind, self.db.last_instruction_cleanup(project.id)?))
+            });
+        let (open, open_kind, last) = match read {
             Ok(read) => read,
             Err(err) => {
                 self.status = Some(projects::db_error_message(&err));
                 return;
             }
         };
+        // NS-94, D14: the dialog opened (also after its writes) reads the alert again, from the
+        // same reading (review of the NS-94, 5: one `inspect`).
+        let report = crate::instructions::inspect(&project.path);
+        let alert = if projects::availability(&project.path) == Availability::Available {
+            self.alert_of(&project, &report, last.as_ref())
+        } else {
+            None
+        };
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.project.id == project.id)
+        {
+            row.instructions_alert = alert.clone();
+        }
+        let open_kind = open_kind.unwrap_or(crate::tickets::InstructionKind::Migration);
+        let consumption = last.as_ref().and_then(|last| {
+            crate::usage::consumption_of(self.db.usage_report(NodeId::Ticket(last.ticket_id), None))
+        });
         let mut view = InstructionsView {
-            report: crate::instructions::inspect(&project.path),
+            report,
             project,
             open_ticket: open.map(|ticket| ticket.key),
+            open_kind,
             last,
+            alert,
+            consumption,
             focus: InstructionsButton::Close,
         };
         view.focus = view.buttons()[0];
@@ -3222,6 +3366,7 @@ impl App {
                 }
                 InstructionsButton::CreateTicket => {
                     self.dialog = Some(Dialog::ConfirmMigrationTicket {
+                        kind: view.ticket_kind(),
                         project: view.project,
                     });
                     return Action::None;
@@ -3233,16 +3378,40 @@ impl App {
         Action::None
     }
 
-    /// NS-92, D2: the `s` of "Criar ticket de migração": refused when the project has one open
-    /// now (another nick may have created it after the dialog opened); otherwise the ticket,
-    /// marked with the "before" measured now, selected on the tree as a new ticket is.
-    /// The refusal when the project already has an open one is read inside the transaction of
-    /// the insert (`Db::insert_instruction_ticket`), so two nicks never create two.
-    fn create_migration_ticket(&mut self, project: &Project) {
-        let before = crate::instructions::fingerprint(&crate::instructions::inspect(&project.path));
-        match tickets::create_instruction_ticket(&self.db, project.id, &before.to_json()) {
+    /// NS-92, D2: the `s` of "Criar ticket de migração" (NS-94: or "de limpeza", by `kind`):
+    /// refused when the project has one open now (another nick may have created it after the
+    /// dialog opened); otherwise the ticket, marked with the "before" and the validation measured
+    /// now (NS-94, D12: also in `validacao-antes.txt`, a failure to write it only a note),
+    /// selected on the tree as a new ticket is. The refusal when the project already has an open
+    /// one is read inside the transaction of the insert (`Db::insert_instruction_ticket`), so two
+    /// nicks never create two.
+    fn create_instruction_ticket(&mut self, project: &Project, kind: tickets::InstructionKind) {
+        let report = crate::instructions::inspect(&project.path);
+        let before = crate::instructions::fingerprint(&report);
+        let (check, _) = crate::instructions::validation_text(&report);
+        match tickets::create_instruction_ticket(
+            &self.db,
+            project.id,
+            kind,
+            &before.to_json(),
+            &check,
+        ) {
             Ok(ticket) => {
-                self.status = Some(tickets::created_message(&ticket));
+                let mut status = format!(
+                    "{} Validação antes: {}.",
+                    tickets::created_message(&ticket),
+                    crate::instructions::validation_counts(&report)
+                );
+                if let Err(note) = docs::write_validation(
+                    &project.path,
+                    &ticket.key,
+                    docs::Validation::Before,
+                    &check,
+                ) {
+                    status.push(' ');
+                    status.push_str(&note);
+                }
+                self.status = Some(status);
                 self.tree.open(NodeId::Module(self.module()));
                 self.tree.open(NodeId::Project(project.id));
                 self.selected = NodeId::Ticket(ticket.id);
@@ -4551,17 +4720,23 @@ impl App {
                     holder.provisional,
                 );
                 let mut values = kind.initial_values(&holder.key, link.as_deref());
-                // NS-92: the ticket of migration comes with its brief for the Tech Leader.
+                // NS-92: the ticket of migration comes with its brief for the Tech Leader (NS-94:
+                // the brief of its kind, migration or cleanup).
                 if let Owner::Ticket(id) = holder.owner {
-                    match self.db.is_instruction_ticket(id) {
+                    match self.db.instruction_kind(id) {
                         // The standard the brief points to, from this nick (piloto do siga).
-                        Ok(true) => {
-                            if tickets::fill_migration_form(kind, &mut values, &holder.title) {
+                        Ok(Some(instruction)) => {
+                            if tickets::fill_migration_form(
+                                kind,
+                                &mut values,
+                                &holder.title,
+                                &instruction.brief(),
+                            ) {
                                 self.status =
                                     Some(self.write_migration_files(&project, &holder.key));
                             }
                         }
-                        Ok(false) => {}
+                        Ok(None) => {}
                         Err(err) => self.status = Some(projects::db_error_message(&err)),
                     }
                 }
@@ -5849,20 +6024,28 @@ impl App {
                             && row.project.path == project.path
                             && row.availability == Availability::Available
                     });
-                    let (jira_url, jail, missing) = if availability != Availability::Available {
-                        (None, None, Vec::new())
-                    } else if let Some(old) = old {
-                        (old.jira_url.clone(), old.jail, old.missing.clone())
-                    } else {
-                        // NS-57: the jail has no reader; it waits for a check.
-                        let (jira_url, missing) = self.read_config(&project.path);
-                        (jira_url, None, missing)
-                    };
+                    let (jira_url, jail, missing, instructions_alert) =
+                        if availability != Availability::Available {
+                            (None, None, Vec::new(), None)
+                        } else if let Some(old) = old {
+                            (
+                                old.jira_url.clone(),
+                                old.jail,
+                                old.missing.clone(),
+                                old.instructions_alert.clone(),
+                            )
+                        } else {
+                            // NS-57: the jail has no reader; it waits for a check.
+                            let (jira_url, missing) = self.read_config(&project.path);
+                            let alert = self.instructions_alert(&project);
+                            (jira_url, None, missing, alert)
+                        };
                     rows.push(Row {
                         availability,
                         jira_url,
                         jail,
                         missing,
+                        instructions_alert,
                         project,
                     });
                 }
@@ -14377,7 +14560,10 @@ pub(crate) mod tests {
                 project: project.clone(),
                 report: crate::instructions::inspect(&path),
                 open_ticket: None,
+                open_kind: crate::tickets::InstructionKind::Migration,
                 last: None,
+                alert: None,
+                consumption: None,
                 focus: InstructionsButton::CreateMissing,
             })),
             Dialog::ConfirmAdoptInstructions {
@@ -14387,6 +14573,7 @@ pub(crate) mod tests {
             },
             Dialog::ConfirmMigrationTicket {
                 project: project.clone(),
+                kind: crate::tickets::InstructionKind::Migration,
             },
             Dialog::ConfirmRemove {
                 project,
@@ -16415,10 +16602,13 @@ pub(crate) mod tests {
             fs::read_to_string(p.join("CLAUDE.md")).unwrap(),
             "@AGENTS.md\n"
         );
-        // The dialog again, read now: in day, only Fechar.
+        // The dialog again, read now: in day, the ticket of cleanup and Fechar (NS-94, D10).
         let view = instructions_view(&f);
         assert_eq!(view.report, crate::instructions::inspect(&p));
-        assert_eq!(view.buttons(), [InstructionsButton::Close]);
+        assert_eq!(
+            view.buttons(),
+            [InstructionsButton::CreateTicket, InstructionsButton::Close]
+        );
     }
 
     /// The project of the dialog of the confirmation (or of the instructions).
@@ -16445,7 +16635,8 @@ pub(crate) mod tests {
         assert_eq!(
             f.app.dialog,
             Some(Dialog::ConfirmMigrationTicket {
-                project: project.clone()
+                project: project.clone(),
+                kind: crate::tickets::InstructionKind::Migration,
             })
         );
         // n creates nothing, back to the dialog.
@@ -16463,7 +16654,14 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ticket.title, tickets::INSTRUCTION_TICKET_TITLE);
-        assert_eq!(f.status(), Some(tickets::created_message(&ticket).as_str()));
+        // NS-94, D12: the bar has the counts of the validation before.
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "{} Validação antes: 5 falhas, 0 avisos.",
+                tickets::created_message(&ticket)
+            )
+        );
         assert_eq!(f.app.selected, NodeId::Ticket(ticket.id), "focused");
         let stored: String = f
             .app
@@ -16486,6 +16684,7 @@ pub(crate) mod tests {
         // A confirmation open when another nick created one: refused, nothing created.
         f.app.dialog = Some(Dialog::ConfirmMigrationTicket {
             project: project.clone(),
+            kind: crate::tickets::InstructionKind::Migration,
         });
         f.ch('s');
         assert_eq!(
@@ -16514,7 +16713,12 @@ pub(crate) mod tests {
             view.last.as_ref().map(|c| c.ticket_key.as_str()),
             Some(key.as_str())
         );
-        assert_eq!(view.buttons(), [InstructionsButton::Close]);
+        // NS-94, D10: the next one is a ticket of cleanup.
+        assert_eq!(
+            view.buttons(),
+            [InstructionsButton::CreateTicket, InstructionsButton::Close]
+        );
+        assert_eq!(view.ticket_kind(), tickets::InstructionKind::Cleanup);
         f.key(KeyCode::Esc);
         fs::write(p.join("CLAUDE.md"), "regra nova\n").unwrap();
         let view = open_instructions(&mut f);
@@ -16522,6 +16726,143 @@ pub(crate) mod tests {
             view.buttons(),
             [InstructionsButton::CreateTicket, InstructionsButton::Close]
         );
+    }
+
+    // ---- NS-94: the ticket of cleanup ----
+
+    /// A project that follows the standard and has no cleanup: the button is of cleanup (D10);
+    /// the ticket is created with its kind, the check before goes to the database and to
+    /// `validacao-antes.txt`, and the bar has the counts (D12).
+    #[test]
+    fn the_ticket_of_cleanup_is_created_with_the_check_before() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        let view = open_instructions(&mut f);
+        assert!(crate::instructions::check(&view.report).is_empty());
+        assert_eq!(view.ticket_kind(), tickets::InstructionKind::Cleanup);
+        assert_eq!(
+            view.buttons(),
+            [InstructionsButton::CreateTicket, InstructionsButton::Close]
+        );
+        press_instructions(&mut f, InstructionsButton::CreateTicket);
+        let project = instructions_view_project(&f);
+        assert_eq!(
+            f.app.dialog,
+            Some(Dialog::ConfirmMigrationTicket {
+                project: project.clone(),
+                kind: tickets::InstructionKind::Cleanup,
+            })
+        );
+        let (text, _) = crate::instructions::validation_text(&crate::instructions::inspect(&p));
+        assert_eq!(f.ch('s'), Action::None);
+        let ticket = f
+            .app
+            .db
+            .open_instruction_ticket(project.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.title, tickets::CLEANUP_TICKET_TITLE);
+        assert_eq!(
+            f.app.db.instruction_kind(ticket.id).unwrap(),
+            Some(tickets::InstructionKind::Cleanup)
+        );
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "{} Validação antes: 0 falhas, 0 avisos.",
+                tickets::created_message(&ticket)
+            )
+        );
+        let stored: Option<String> = f
+            .app
+            .db
+            .connection()
+            .query_row(
+                "SELECT before_check FROM instruction_cleanups WHERE ticket_id = ?1",
+                [ticket.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(text.as_str()));
+        let file = p.join(format!(".nick/docs/{}/validacao-antes.txt", ticket.key));
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        // With it open, no second ticket of any kind.
+        let view = open_instructions(&mut f);
+        assert_eq!(view.buttons(), [InstructionsButton::Close]);
+        // Its ID edited: the folder goes with the validation.
+        f.key(KeyCode::Esc);
+        f.select(f.tnode(&ticket.key));
+        f.ch('i');
+        for _ in 0..ticket.key.len() {
+            f.key(KeyCode::Backspace);
+        }
+        for c in "NS-7".chars() {
+            f.ch(c);
+        }
+        f.key(KeyCode::Enter);
+        f.ch('s');
+        assert!(!file.exists());
+        assert_eq!(
+            fs::read_to_string(p.join(".nick/docs/NS-7/validacao-antes.txt")).unwrap(),
+            text
+        );
+    }
+
+    /// A failure to write the `.txt` is a note on the bar: the ticket is created all the same.
+    #[test]
+    fn a_failure_to_write_the_check_before_is_a_note() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        fs::write(p.join(".nick/docs"), "não é pasta").unwrap();
+        open_instructions(&mut f);
+        press_instructions(&mut f, InstructionsButton::CreateTicket);
+        f.ch('s');
+        let project = instructions_view_project(&f);
+        let ticket = f
+            .app
+            .db
+            .open_instruction_ticket(project.id)
+            .unwrap()
+            .unwrap();
+        let status = f.status().unwrap().to_string();
+        let expected = format!(
+            "{} Validação antes: 0 falhas, 0 avisos. Não consegui gravar \
+             .nick/docs/{}/validacao-antes.txt: ",
+            tickets::created_message(&ticket),
+            ticket.key
+        );
+        assert!(status.starts_with(&expected), "{status}");
+    }
+
+    /// The Tech Leader of a ticket of cleanup opens with the brief of the cleanup, and the nick
+    /// writes the standard and the templates of quality to the folder of the ticket.
+    #[test]
+    fn the_form_of_the_tech_leader_of_a_cleanup_comes_with_its_brief() {
+        let (mut f, p) = with_agents();
+        let ticket = f.ticket_of("NS-1");
+        f.app
+            .db
+            .connection()
+            .execute(
+                "INSERT INTO instruction_cleanups (ticket_id, project_id, created_at, before, \
+                 kind) VALUES (?1, ?2, '2026-12-23T00:00:00Z', '{}', 'cleanup')",
+                [ticket.id, ticket.project_id],
+            )
+            .unwrap();
+        let mut launcher = FakeLauncher::new(false);
+        f.g(&mut launcher);
+        f.open_session_choice(StageType::TechLeader);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        let Some(Dialog::StageForm { values, .. }) = &f.app.dialog else {
+            panic!("{:?}", f.app.dialog)
+        };
+        assert_eq!(values[1], ticket.title);
+        assert_eq!(values[2], tickets::InstructionKind::Cleanup.brief());
+        assert_eq!(
+            fs::read_to_string(p.join(".nick/docs/NS-1/instrucoes.md")).unwrap(),
+            crate::instructions::STANDARD_TEMPLATE
+        );
+        assert!(p.join(".nick/docs/NS-1/qualidade.md").is_file());
     }
 
     /// After the config of a new project is created, the dialog opens (D1); Esc writes nothing.
@@ -16546,7 +16887,14 @@ pub(crate) mod tests {
         let (mut f, p) = with_tickets("proj");
         f.new_ticket("Comum", "NS-1");
         let project = f.app.selected_project().unwrap().id;
-        let ticket = tickets::create_instruction_ticket(&f.app.db, project, "{}").unwrap();
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project,
+            tickets::InstructionKind::Migration,
+            "{}",
+            "",
+        )
+        .unwrap();
         f.app.refresh_tree();
         f.select(f.tnode(&ticket.key));
         (f, p, ticket.key)
@@ -16585,11 +16933,12 @@ pub(crate) mod tests {
         adopt_all(&p);
         move_to(&mut f, &key, TicketStage::Done);
         let after = crate::instructions::fingerprint(&crate::instructions::inspect(&p));
+        // NS-94, D13: the reduction and the consumption (none collected in the test).
         assert_eq!(
             f.status().unwrap(),
             format!(
                 "Etapa do ticket {key}: Aberto → Concluído. Limpeza das instruções registrada: \
-                 0,0 KiB → {}.",
+                 0,0 KiB → {}; consumo ainda sem dados.",
                 crate::instructions::kib(after.total())
             )
         );
@@ -16655,6 +17004,314 @@ pub(crate) mod tests {
         assert_eq!(
             f.status().unwrap(),
             format!("Etapa do ticket {key}: Concluído → Review.")
+        );
+    }
+
+    /// NS-94: a ticket of cleanup with no change in the files and the validation passing: the
+    /// cleanup is recorded with the check after, in the database and in `validacao-depois.txt`,
+    /// and the alert "never done" goes away.
+    #[test]
+    fn the_done_of_a_cleanup_with_no_change_records_it_with_the_check_after() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        let project = f.app.selected_project().unwrap().clone();
+        let report = crate::instructions::inspect(&p);
+        let limits = crate::instructions::Limits::default();
+        assert_eq!(
+            crate::instructions::alert(&report, None, "2026-12-24", &limits),
+            Some(vec![crate::instructions::Reason::Never])
+        );
+        let before = crate::instructions::fingerprint(&report);
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project.id,
+            tickets::InstructionKind::Cleanup,
+            &before.to_json(),
+            "",
+        )
+        .unwrap();
+        f.app.refresh_tree();
+        move_to(&mut f, &ticket.key, TicketStage::Done);
+        let (text, _) = crate::instructions::validation_text(&report);
+        let total = crate::instructions::kib(before.total());
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "Etapa do ticket {}: Aberto → Concluído. Limpeza das instruções registrada: \
+                 {total} → {total} (0%); consumo ainda sem dados.",
+                ticket.key
+            )
+        );
+        let record = f
+            .app
+            .db
+            .last_instruction_cleanup(project.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.after_check.as_deref(), Some(text.as_str()));
+        assert_eq!(
+            fs::read_to_string(p.join(format!(".nick/docs/{}/validacao-depois.txt", ticket.key)))
+                .unwrap(),
+            text
+        );
+        assert_eq!(
+            crate::instructions::alert(&report, Some(&record), "2026-12-24", &limits),
+            None
+        );
+    }
+
+    /// NS-94: the validation failing, nothing recorded and the message of the NS-92 stays; no
+    /// `validacao-depois.txt`.
+    #[test]
+    fn the_done_of_a_cleanup_that_fails_records_nothing() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        let project = f.app.selected_project().unwrap().clone();
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project.id,
+            tickets::InstructionKind::Cleanup,
+            "{}",
+            "",
+        )
+        .unwrap();
+        f.app.refresh_tree();
+        fs::remove_file(p.join("QUALITY.md")).unwrap();
+        move_to(&mut f, &ticket.key, TicketStage::Done);
+        assert_eq!(
+            f.status().unwrap(),
+            format!(
+                "Etapa do ticket {}: Aberto → Concluído. Limpeza das instruções não \
+                 registrada: Falta o QUALITY.md na raiz do projeto.",
+                ticket.key
+            )
+        );
+        assert_eq!(f.app.db.last_instruction_cleanup(project.id).unwrap(), None);
+        assert!(
+            !p.join(format!(".nick/docs/{}/validacao-depois.txt", ticket.key))
+                .exists()
+        );
+    }
+
+    // ---- NS-94, passo 7: o alerta no painel, na ajuda e no diálogo ----
+
+    fn instructions_alert_of(f: &Fixture) -> Option<String> {
+        let id = f.app.selected_project().unwrap().id;
+        f.app.project_row(id).unwrap().instructions_alert.clone()
+    }
+
+    /// Adopts the standard and finishes a ticket of cleanup on it (the cleanup recorded today).
+    fn clean_once(f: &mut Fixture, p: &Path) -> Ticket {
+        adopt_all(p);
+        let project = f.app.selected_project().unwrap().clone();
+        let before = crate::instructions::fingerprint(&crate::instructions::inspect(p));
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project.id,
+            tickets::InstructionKind::Cleanup,
+            &before.to_json(),
+            "",
+        )
+        .unwrap();
+        f.app.refresh_tree();
+        move_to(f, &ticket.key, TicketStage::Done);
+        assert!(
+            f.status()
+                .unwrap()
+                .contains("Limpeza das instruções registrada"),
+            "{:?}",
+            f.status()
+        );
+        ticket
+    }
+
+    /// Review of the NS-94, 2: the dialog knows the kind of the ticket open, from the database.
+    #[test]
+    fn the_dialog_knows_the_kind_of_the_ticket_open() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        let project = f.app.selected_project().unwrap().clone();
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project.id,
+            tickets::InstructionKind::Cleanup,
+            "{}",
+            "",
+        )
+        .unwrap();
+        f.app.refresh_tree();
+        let view = open_instructions(&mut f);
+        assert_eq!(view.open_ticket.as_deref(), Some(ticket.key.as_str()));
+        assert_eq!(view.open_kind, tickets::InstructionKind::Cleanup);
+    }
+
+    /// Review 2 of the NS-94, 1: an error of the database reading the kind of the ticket open is
+    /// said on the bar, as the other readings of the dialog; never a guessed kind.
+    #[test]
+    fn an_error_reading_the_kind_of_the_ticket_open_is_said() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        let project = f.app.selected_project().unwrap().clone();
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project.id,
+            tickets::InstructionKind::Cleanup,
+            "{}",
+            "",
+        )
+        .unwrap();
+        f.app.refresh_tree();
+        f.app
+            .db
+            .connection()
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; \
+                 UPDATE instruction_cleanups SET kind = X'00' WHERE ticket_id = {}; \
+                 PRAGMA ignore_check_constraints = OFF;",
+                ticket.id
+            ))
+            .unwrap();
+        let err = f.app.db.instruction_kind(ticket.id).unwrap_err();
+        f.on_project();
+        assert_eq!(f.ch('i'), Action::None);
+        assert!(
+            !matches!(f.app.dialog, Some(Dialog::ProjectInstructions(_))),
+            "{:?}",
+            f.app.dialog
+        );
+        assert_eq!(f.status(), Some(projects::db_error_message(&err).as_str()));
+    }
+
+    /// Review 2 of the NS-94: an error reading the last cleanup for the alert is said on the bar,
+    /// never taken as "nunca foi feita".
+    #[test]
+    fn an_error_reading_the_last_cleanup_for_the_alert_is_said() {
+        let (mut f, p) = with_tickets("proj");
+        let ticket = clean_once(&mut f, &p);
+        f.app
+            .db
+            .connection()
+            .execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; \
+                 UPDATE instruction_cleanups SET kind = X'00' WHERE ticket_id = {}; \
+                 PRAGMA ignore_check_constraints = OFF;",
+                ticket.id
+            ))
+            .unwrap();
+        let project = f.app.selected_project().unwrap().id;
+        let err = f.app.db.last_instruction_cleanup(project).unwrap_err();
+        f.app.read_all_configs();
+        assert_eq!(instructions_alert_of(&f), None);
+        assert_eq!(f.status(), Some(projects::db_error_message(&err).as_str()));
+    }
+
+    /// Review 2 of the NS-94: an error reading the consumption is said at the Done and in the
+    /// dialog, never taken as "sem dados".
+    #[test]
+    fn an_error_reading_the_consumption_is_said() {
+        let (mut f, p) = with_tickets("proj");
+        adopt_all(&p);
+        let project = f.app.selected_project().unwrap().clone();
+        let ticket = tickets::create_instruction_ticket(
+            &f.app.db,
+            project.id,
+            tickets::InstructionKind::Cleanup,
+            "{}",
+            "",
+        )
+        .unwrap();
+        f.app.refresh_tree();
+        f.app
+            .db
+            .connection()
+            .execute_batch("DROP TABLE usage_calls;")
+            .unwrap();
+        let err = f
+            .app
+            .db
+            .usage_report(NodeId::Ticket(ticket.id), None)
+            .unwrap_err();
+        let read = format!(
+            "não lido ({})",
+            projects::db_error_message(&err).trim_end_matches('.')
+        );
+        move_to(&mut f, &ticket.key, TicketStage::Done);
+        let status = f.status().unwrap().to_string();
+        assert!(status.ends_with(&format!("; consumo {read}.")), "{status}");
+        let view = open_instructions(&mut f);
+        assert_eq!(view.consumption, Some(read));
+    }
+
+    /// A project that never had a cleanup has the alert on its row (D8), read with its config.
+    #[test]
+    fn a_project_never_cleaned_has_the_alert_on_its_row() {
+        let (f, _p) = with_tickets("proj");
+        assert_eq!(
+            instructions_alert_of(&f).as_deref(),
+            Some("Limpeza das instruções nunca foi feita.")
+        );
+    }
+
+    /// The Done of a cleanup puts the alert out; it is never read at each key (NS-53): the days
+    /// passing show only when the dialog opens.
+    #[test]
+    fn the_alert_is_read_at_the_done_and_at_the_dialog_never_at_each_key() {
+        let (mut f, p) = with_tickets("proj");
+        f.app.today = Some("2026-12-24".into());
+        clean_once(&mut f, &p);
+        assert_eq!(instructions_alert_of(&f), None);
+        let today = &crate::usage::utc_text(
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap(),
+        )[..10];
+        let later = crate::usage::utc_text(
+            crate::instructions::days_between("1970-01-01", today).unwrap() * 86_400 + 100 * 86_400,
+        );
+        f.app.today = Some(later[..10].to_string());
+        f.on_project();
+        f.key(KeyCode::Down);
+        f.key(KeyCode::Up);
+        assert_eq!(instructions_alert_of(&f), None, "never at each key");
+        let view = open_instructions(&mut f);
+        let alert = Some("Faz 100 dias desde a última limpeza (limite: 90).".to_string());
+        assert_eq!(view.alert, alert);
+        assert_eq!(instructions_alert_of(&f), alert);
+        assert_eq!(view.consumption, None);
+    }
+
+    /// The limits come from the same reading of the config (D7): the reader runs once.
+    #[test]
+    fn the_limits_of_the_alert_come_from_the_reading_of_the_config() {
+        let (mut f, p) = with_tickets("proj");
+        clean_once(&mut f, &p);
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = reads.clone();
+        f.app.config_reader = Box::new(move |_| {
+            counter.set(counter.get() + 1);
+            Ok(ProjectConfig {
+                bytes: b"INSTRUCTIONS_CLEANUP_GROWTH=\"1\"\nINSTRUCTIONS_CLEANUP_DAYS=\"x\"\n"
+                    .to_vec(),
+                values: Vec::new(),
+                missing: Vec::new(),
+                jira_url: None,
+            })
+        });
+        fs::write(p.join("ABOUT.md"), "a".repeat(9_000)).unwrap();
+        f.app.read_all_configs();
+        assert_eq!(reads.get(), 1);
+        let alert = instructions_alert_of(&f).unwrap();
+        assert!(
+            alert.starts_with("As instruções cresceram ")
+                && alert.ends_with(
+                    "% desde a última limpeza (limite: 1%). Limite inválido no nick.conf; usando \
+                     o padrão."
+                ),
+            "{alert}"
         );
     }
 
@@ -17821,7 +18478,10 @@ pub(crate) mod tests {
                 project: project.clone(),
                 report: crate::instructions::inspect(p),
                 open_ticket: Some("NS-9".into()),
+                open_kind: crate::tickets::InstructionKind::Migration,
                 last: None,
+                alert: None,
+                consumption: None,
                 focus: InstructionsButton::Close,
             })),
             Dialog::ConfirmAdoptInstructions {
@@ -17831,6 +18491,7 @@ pub(crate) mod tests {
             },
             Dialog::ConfirmMigrationTicket {
                 project: project.clone(),
+                kind: crate::tickets::InstructionKind::Migration,
             },
             Dialog::ConfirmRemove {
                 project,

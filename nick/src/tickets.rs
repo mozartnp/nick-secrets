@@ -137,13 +137,61 @@ fn create_in_with(
     )
 }
 
+/// The kind of a ticket of the instructions (NS-94, D10), kept in the database
+/// (`instruction_cleanups.kind`): it says which title and which brief the ticket gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionKind {
+    /// The migration to the standard (NS-92, "Criar ticket de migração").
+    Migration,
+    /// A cleanup of a project already in the standard (NS-94, "Criar ticket de limpeza").
+    Cleanup,
+}
+
+impl InstructionKind {
+    /// The value of the column `kind`.
+    pub fn key(self) -> &'static str {
+        match self {
+            InstructionKind::Migration => "migration",
+            InstructionKind::Cleanup => "cleanup",
+        }
+    }
+
+    /// The fixed title of a ticket of this kind (editable afterwards).
+    pub fn title(self) -> &'static str {
+        match self {
+            InstructionKind::Migration => INSTRUCTION_TICKET_TITLE,
+            InstructionKind::Cleanup => CLEANUP_TICKET_TITLE,
+        }
+    }
+
+    /// The brief the form of the Tech Leader of a ticket of this kind starts with.
+    pub fn brief(self) -> String {
+        match self {
+            InstructionKind::Migration => migration_brief(),
+            InstructionKind::Cleanup => instruction_brief(CLEANUP_BRIEF),
+        }
+    }
+
+    /// The kind of a value of the column; `None` for an unknown one.
+    pub fn from_key(key: &str) -> Option<InstructionKind> {
+        [InstructionKind::Migration, InstructionKind::Cleanup]
+            .into_iter()
+            .find(|kind| kind.key() == key)
+    }
+}
+
 /// The fixed title of a ticket of migration of the instructions (NS-92).
 pub const INSTRUCTION_TICKET_TITLE: &str =
     "Migrar as instruções do projeto para o padrão AGENTS.md";
 
+/// The fixed title of a ticket of cleanup of the instructions (NS-94, D10).
+pub const CLEANUP_TICKET_TITLE: &str = "Limpar as instruções do projeto";
+
 /// The template of the brief of the migration (NS-92); `${QUALITY_RULES}` marks where the
 /// quality rules of the standard go.
 const MIGRATION_BRIEF: &str = include_str!("instructions/migracao_tech_leader.md");
+/// The template of the brief of the cleanup (NS-94, D10), with the same marks.
+const CLEANUP_BRIEF: &str = include_str!("instructions/limpeza_tech_leader.md");
 const QUALITY_RULES_MARK: &str = "${QUALITY_RULES}\n";
 /// Where the brief carries the rules of every migration of the standard.
 const MIGRATION_RULES_MARK: &str = "${MIGRATION_RULES}\n";
@@ -155,7 +203,13 @@ const MIGRATION_RULES_MARK: &str = "${MIGRATION_RULES}\n";
 /// this nick (`instructions::quality_rules`), not from the copy in the project, which may be
 /// older (piloto do siga).
 pub fn migration_brief() -> String {
-    MIGRATION_BRIEF
+    instruction_brief(MIGRATION_BRIEF)
+}
+
+/// A brief of a ticket of the instructions (NS-94: common to the migration and the cleanup), its
+/// marks filled with the rules of the standard inside this nick.
+fn instruction_brief(template: &str) -> String {
+    template
         .replace(QUALITY_RULES_MARK, &crate::instructions::quality_rules())
         .replace(
             MIGRATION_RULES_MARK,
@@ -163,29 +217,42 @@ pub fn migration_brief() -> String {
         )
 }
 
-/// Fills the form of `kind` of a ticket of migration (NS-92): in the Tech Leader forms
-/// (`TechLeader`, `TechLeaderJira`), the title with `title` and the description with
-/// `migration_brief`; any other stage, and every other field, as it is. Whether it filled (a
-/// form of the Tech Leader), so the caller writes the standard the brief points to.
-pub fn fill_migration_form(kind: StageType, values: &mut [String], title: &str) -> bool {
+/// Fills the form of `kind` of a ticket of the instructions (NS-92): in the Tech Leader forms
+/// (`TechLeader`, `TechLeaderJira`), the title with `title` and the description with `brief`
+/// (NS-94: the one of the kind of the ticket); any other stage, and every other field, as it
+/// is. Whether it filled (a form of the Tech Leader), so the caller writes the standard the
+/// brief points to.
+pub fn fill_migration_form(
+    kind: StageType,
+    values: &mut [String],
+    title: &str,
+    brief: &str,
+) -> bool {
     if !matches!(kind, StageType::TechLeader | StageType::TechLeaderJira) {
         return false;
     }
     for (field, value) in kind.fields().iter().zip(values.iter_mut()) {
         match field.flag {
             "--title" => *value = title.to_string(),
-            "--description" => *value = migration_brief(),
+            "--description" => *value = brief.to_string(),
             _ => {}
         }
     }
     true
 }
 
-/// Creates the ticket of migration of the instructions of the project (NS-92, the button "Criar
-/// ticket de migração"): a common ticket right under the project, with a provisional ID and
-/// `INSTRUCTION_TICKET_TITLE`, marked with `before` (`instructions::Snapshot` as JSON) in the same
-/// transaction (`Db::insert_instruction_ticket`), through the loop of every creation.
-pub fn create_instruction_ticket(db: &Db, project_id: i64, before: &str) -> Result<Ticket, String> {
+/// Creates the ticket of the instructions of the project of `kind` (NS-92, "Criar ticket de
+/// migração"; NS-94, "Criar ticket de limpeza"): a common ticket right under the project, with a
+/// provisional ID and the title of the kind, marked with `before` (`instructions::Snapshot` as
+/// JSON), the kind and `before_check` (the text of the validation) in the same transaction
+/// (`Db::insert_instruction_ticket`), through the loop of every creation.
+pub fn create_instruction_ticket(
+    db: &Db,
+    project_id: i64,
+    kind: InstructionKind,
+    before: &str,
+    before_check: &str,
+) -> Result<Ticket, String> {
     let inserted = create_key_with(
         db,
         project_id,
@@ -197,18 +264,26 @@ pub fn create_instruction_ticket(db: &Db, project_id: i64, before: &str) -> Resu
                 project_id,
                 key,
                 provisional,
-                INSTRUCTION_TICKET_TITLE,
+                kind.title(),
                 before,
+                kind,
+                before_check,
             )
         },
     )?;
     match inserted {
         crate::db::InstructionInsert::Created(ticket, _) => Ok(ticket),
         // Review of the NS-92, 4: one open per project, read inside the transaction.
-        crate::db::InstructionInsert::AlreadyOpen(open) => Err(format!(
-            "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
-            open.key
-        )),
+        crate::db::InstructionInsert::AlreadyOpen(open) => Err(match kind {
+            InstructionKind::Migration => format!(
+                "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+                open.key
+            ),
+            InstructionKind::Cleanup => format!(
+                "O projeto já tem o ticket das instruções {} aberto. Nada foi criado.",
+                open.key
+            ),
+        }),
     }
 }
 
@@ -243,22 +318,44 @@ pub fn instructions_after_stage(
             return not_recorded(format!("{first}{more}."));
         }
         let after = ins::fingerprint(&report);
+        let (check, _) = ins::validation_text(&report);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let at = crate::usage::utc_text(i64::try_from(now).unwrap_or(i64::MAX));
-        return match db.finish_instruction_cleanup(ticket.id, &after.to_json(), &at) {
+        return match db.finish_instruction_cleanup(ticket.id, &after.to_json(), &at, &check) {
             Ok(before) => {
-                let before = before
-                    .as_deref()
-                    .and_then(ins::Snapshot::from_json)
-                    .unwrap_or_default();
-                Some(format!(
-                    "Limpeza das instruções registrada: {} → {}.",
-                    ins::kib(before.total()),
-                    ins::kib(after.total())
-                ))
+                let before = before.as_deref().map_or(0, ins::snapshot_total);
+                let mut message = format!(
+                    "Limpeza das instruções registrada: {}",
+                    ins::reduction(before, after.total())
+                );
+                // NS-94, D13: the consumption of the ticket itself, as the panel says it.
+                let consumption = db.usage_report(crate::tree::NodeId::Ticket(ticket.id), None);
+                match consumption {
+                    Ok(report) => match crate::usage::consumption_text(&report) {
+                        Some(totals) => {
+                            message.push_str(&format!(". Consumo da limpeza: {totals}."));
+                        }
+                        None => message.push_str("; consumo ainda sem dados."),
+                    },
+                    // Review 2 of the NS-94: an error is said, never taken as "sem dados".
+                    Err(err) => {
+                        message.push_str(&format!("; consumo {}.", crate::usage::unread(&err)));
+                    }
+                }
+                // NS-94, D12: the check after, kept with the ticket; a failure only a note.
+                if let Err(note) = crate::docs::write_validation(
+                    project,
+                    &ticket.key,
+                    crate::docs::Validation::After,
+                    &check,
+                ) {
+                    message.push(' ');
+                    message.push_str(&note);
+                }
+                Some(message)
             }
             Err(err) => not_recorded(db_error_message(&err)),
         };
@@ -931,16 +1028,26 @@ mod tests {
     #[test]
     fn the_brief_fills_only_the_forms_of_the_tech_leader() {
         let mut values = StageType::TechLeader.initial_values("abcd1234", None);
-        fill_migration_form(StageType::TechLeader, &mut values, "Título");
+        fill_migration_form(
+            StageType::TechLeader,
+            &mut values,
+            "Título",
+            &migration_brief(),
+        );
         let brief = migration_brief();
         assert_eq!(values, ["abcd1234", "Título", brief.as_str()]);
         let mut values = vec!["https://j/1".to_string(), String::new()];
-        fill_migration_form(StageType::TechLeaderJira, &mut values, "Título");
+        fill_migration_form(
+            StageType::TechLeaderJira,
+            &mut values,
+            "Título",
+            &migration_brief(),
+        );
         assert_eq!(values, ["https://j/1", brief.as_str()]);
         for kind in [StageType::Po, StageType::Development, StageType::Review] {
             let mut values = kind.initial_values("abcd1234", None);
             let before = values.clone();
-            fill_migration_form(kind, &mut values, "Título");
+            fill_migration_form(kind, &mut values, "Título", &migration_brief());
             assert_eq!(values, before, "{kind:?}");
         }
         for needle in [
@@ -1005,7 +1112,9 @@ mod tests {
     #[test]
     fn a_ticket_of_migration_is_common_provisional_and_marked() {
         let f = fixture();
-        let ticket = create_instruction_ticket(&f.db, f.project, "{}").unwrap();
+        let ticket =
+            create_instruction_ticket(&f.db, f.project, InstructionKind::Migration, "{}", "")
+                .unwrap();
         assert!(ticket.is_provisional);
         assert_eq!(ticket.title, INSTRUCTION_TICKET_TITLE);
         assert_eq!(
@@ -1021,12 +1130,96 @@ mod tests {
         );
         // Review of the NS-92, 4: a second one, while it is open, is refused with its ID.
         assert_eq!(
-            create_instruction_ticket(&f.db, f.project, "{}"),
+            create_instruction_ticket(&f.db, f.project, InstructionKind::Migration, "{}", ""),
             Err(format!(
                 "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
                 ticket.key
             ))
         );
+        assert_eq!(f.all(), std::slice::from_ref(&ticket));
+    }
+
+    /// NS-94: the brief of the migration is byte for byte the one of the NS-92 (pinned by its
+    /// size and its identity, measured before the change).
+    #[test]
+    fn the_brief_of_the_migration_is_the_one_of_the_ns_92() {
+        let brief = InstructionKind::Migration.brief();
+        assert_eq!(brief, migration_brief());
+        assert_eq!(
+            (brief.len(), crate::variants::fnv1a([brief.as_bytes()])),
+            (7934, "4d2cfac30037c46b".to_string())
+        );
+        assert_eq!(InstructionKind::Migration.title(), INSTRUCTION_TICKET_TITLE);
+    }
+
+    /// NS-94, D10: the brief of the cleanup, with the rules of the standard filled in and no
+    /// mark left.
+    #[test]
+    fn the_brief_of_the_cleanup_says_what_the_cleanup_does() {
+        assert_eq!(CLEANUP_TICKET_TITLE, "Limpar as instruções do projeto");
+        assert_eq!(InstructionKind::Cleanup.title(), CLEANUP_TICKET_TITLE);
+        let brief = InstructionKind::Cleanup.brief();
+        for needle in [
+            ".nick/docs/<ID do ticket>/validacao-antes.txt",
+            ".nick/docs/<ID do ticket>/instrucoes.md",
+            "\"Como migrar\"",
+            ".nick/docs/<ID do ticket>/qualidade.md",
+            ".nick/docs/<ID do ticket>/regras-revisao.md",
+            "movida para o `QUALITY.md`",
+            "movida para `docs/regras/<assunto>.md`",
+            "movida para o\n   `.nick/HISTORY.md`",
+            "removida",
+            "\"nada a mudar\"",
+            "espera o operador aprovar **antes**",
+            "nick instructions validate",
+            "`~/.claude/CLAUDE.md` e `~/.codex/AGENTS.md`",
+            "Não mude código de produção",
+        ] {
+            assert!(brief.contains(needle), "{needle}");
+        }
+        assert!(brief.contains(&crate::instructions::quality_rules()));
+        assert!(brief.contains(&crate::instructions::migration_rules()));
+        assert!(!brief.contains("${"), "{brief}");
+        let mut values = StageType::TechLeader.initial_values("abcd1234", None);
+        assert!(fill_migration_form(
+            StageType::TechLeader,
+            &mut values,
+            "Limpar",
+            &brief
+        ));
+        assert_eq!(values, ["abcd1234", "Limpar", brief.as_str()]);
+    }
+
+    /// NS-94: the ticket of cleanup, with its kind and the check before; one ticket of the
+    /// instructions open at a time, whatever its kind.
+    #[test]
+    fn a_ticket_of_cleanup_is_marked_with_its_kind_and_its_check() {
+        let f = fixture();
+        let ticket =
+            create_instruction_ticket(&f.db, f.project, InstructionKind::Cleanup, "{}", "antes\n")
+                .unwrap();
+        assert_eq!(ticket.title, CLEANUP_TICKET_TITLE);
+        assert!(ticket.is_provisional);
+        assert_eq!(
+            f.db.instruction_kind(ticket.id).unwrap(),
+            Some(InstructionKind::Cleanup)
+        );
+        for kind in [InstructionKind::Cleanup, InstructionKind::Migration] {
+            assert_eq!(
+                create_instruction_ticket(&f.db, f.project, kind, "{}", ""),
+                Err(match kind {
+                    // The message of the NS-92 stays.
+                    InstructionKind::Migration => format!(
+                        "O projeto já tem o ticket de migração {} aberto. Nada foi criado.",
+                        ticket.key
+                    ),
+                    InstructionKind::Cleanup => format!(
+                        "O projeto já tem o ticket das instruções {} aberto. Nada foi criado.",
+                        ticket.key
+                    ),
+                })
+            );
+        }
         assert_eq!(f.all(), std::slice::from_ref(&ticket));
     }
 

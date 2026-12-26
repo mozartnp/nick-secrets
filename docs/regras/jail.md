@@ -72,5 +72,5 @@ agente e leitura de outro projeto: `docs/regras/jail-ambiente.md`.
   `--gcloud`, `--docker-config`, `--docker`, `--inherit-env`, `--no-agent-state` e
   `--no-network`. A busca é por opção inteira (o `--github` não casa com o `--no-github`).
 - O nick não grava `.ai-jail`, e o `nick/src/jail/` não muda de grupo de processo. O nick não
-  lê, gera, valida nem apaga o `.ai-jail`, o perfil do projeto nem o `config.toml` global do
+  lê, gera, valida nem apaga o `.ai-jail`, o perfil do projeto nem a configuração global do
   ai-jail; personalização (ex: `ro_maps`, `mask`) é só pela configuração global de cada pessoa.

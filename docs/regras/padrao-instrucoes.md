@@ -44,9 +44,9 @@ modelo `nick/src/instructions/instrucoes.md`; este arquivo é sobre o código qu
   é pela `STACK_DESCRIPTION` e pelos arquivos do projeto; o Tech Leader a propõe e o operador a
   aplica.
 - Os templates Markdown de prompt (pasta `templates/` com `${VAR}`) e as regras de permissão dos
-  agentes (`.claude/settings.json` com "permissions", `.rules` do Codex com `prefix_rule(`) também
-  são stacks da biblioteca (`prompts.md`, `agent-permissions.md`): o que vale para qualquer
-  projeto fica nelas, e as regras próprias do nick sobre esses arquivos continuam em
+  agentes (`<projeto>/.claude/settings.json` com "permissions", `.rules` do Codex com
+  `prefix_rule(`) também são stacks da biblioteca (`prompts.md`, `agent-permissions.md`): o que vale
+  para qualquer projeto fica nelas, e as regras próprias do nick sobre esses arquivos continuam em
   `docs/regras/prompts.md`, `claude.md` e `codex.md`.
 - O diálogo de adoção abre depois de um `create_config` com sucesso (não quando a configuração já
   existia); `Esc` não grava nada.

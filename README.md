@@ -74,7 +74,8 @@ prints de cada ticket. Por padrão, o `.gitignore` gerado permite versionar apen
 `nick.conf` e o histórico de decisões (`HISTORY.md`).
 
 Pressione `i` no projeto para ver e adotar o padrão curto de instruções dos agentes
-(`AGENTS.md`). Veja [Instruções do projeto](docs/instrucoes.md).
+(`AGENTS.md`). Para conferir as instruções fora da TUI, rode `nick instructions validate` na
+pasta do projeto. Veja [Instruções do projeto](docs/instrucoes.md).
 
 ## Onde ficam seus dados
 

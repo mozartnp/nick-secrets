@@ -14,7 +14,7 @@ permissão dos agentes").
   qualquer motor e em qualquer estado) começa do zero, dos arquivos do ticket (o plano e o
   review). O passo Motor avisa.
 - O passo Motor avisa da pasta `<projeto>/.codex/` com o Codex selecionado. O nick nunca grava
-  confiança na pasta (no `config.toml`).
+  confiança na pasta (no `$CODEX_HOME/config.toml`).
 - Escolher o Codex sem o `codex` no PATH é recusado na barra, com o passo aberto.
 
 ## Argv e módulo

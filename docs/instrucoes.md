@@ -82,7 +82,13 @@ configuração de um projeto novo. Ele mostra:
 - se o projeto segue o padrão (**Padrão em dia**) ou o que falta (**Migração pendente**);
 - uma linha por arquivo, marcada com `✓` (segue o padrão), `✗` (falha na conferência) ou `–`
   (falta, mas não é obrigatório), com o tamanho e o limite;
-- a última limpeza registrada e o ticket de migração aberto, se houver.
+- em vermelho, logo abaixo do estado, o motivo da limpeza pendente, se houver (veja
+  [O alerta de limpeza](#o-alerta-de-limpeza));
+- o ticket de migração ou de limpeza aberto, se houver;
+- as falhas e os avisos da validação e a contagem deles (**Validação: N falhas, M avisos.**);
+- a última limpeza registrada, com a data e a redução (antes → depois, em KiB e %), o
+  crescimento desde ela e o consumo do ticket dela (ou "sem dados", enquanto a coleta não
+  importou as chamadas).
 
 Os botões aparecem só quando fazem sentido. `Esc` fecha o diálogo sem gravar nada.
 
@@ -105,22 +111,36 @@ Os botões aparecem só quando fazem sentido. `Esc` fecha o diálogo sem gravar 
   As regras gerais de código vão escritas na descrição, e o padrão inteiro é gravado na pasta do
   ticket, os dois tirados do nick instalado. Você pode editar o texto antes de enviar. O Dev e o
   Review recebem essas regras pelo plano.
-  Cada projeto tem no máximo um ticket de migração aberto,
-  mesmo com dois nicks abertos ao mesmo tempo. Com um aberto, o diálogo mostra o ID dele em vez
-  do botão.
+  Cada projeto tem no máximo um ticket de migração ou de limpeza aberto, mesmo com dois nicks
+  abertos ao mesmo tempo. Com um aberto, o diálogo mostra o ID dele em vez do botão.
+- **Criar ticket de limpeza** aparece no lugar do botão da migração quando o projeto já teve uma
+  limpeza registrada, ou quando a validação passa. Ele cria, com confirmação, o ticket "Limpar as
+  instruções do projeto", pelo mesmo caminho da migração. A descrição do Tech Leader manda ler a
+  validação de antes, reler as instruções atrás de conteúdo vencido, repetido ou no lugar errado,
+  gravar a proposta em `regras-revisao.md` (cada item mantido, movido para o `QUALITY.md`, para
+  `docs/regras/` ou para o histórico, ou removido, com o motivo; ou "nada a mudar") e parar até
+  você aprovar. Os arquivos globais ficam de fora, e o código de produção não muda.
 
 Se forem muitos avisos para a altura do terminal, o diálogo corta as linhas que não cabem e diz
 quantas são; os botões continuam visíveis.
 
-## Como o ticket de migração é contado
+## Como o ticket de migração ou de limpeza é contado
 
-O ticket de migração nasce marcado, e o nick mede os arquivos lidos em toda sessão nesse momento
-(o "antes"). Quando você move o ticket para **Concluído**, o nick confere as instruções do
-projeto naquele momento:
+O ticket nasce marcado, e o nick mede nesse momento o `AGENTS.md`, o `CLAUDE.md`, o
+`QUALITY.md` e o `ABOUT.md` (o "antes"). Na criação, ele também roda a validação, guarda o
+resultado no banco e em `.nick/docs/<ID>/validacao-antes.txt`, e a barra diz "Validação antes:
+N falhas, M avisos.". Quando você move o ticket para **Concluído**, o nick confere as instruções
+do projeto naquele momento:
 
-- se a conferência passa, a limpeza é registrada com a data e o "depois", e a barra de status
-  mostra o tamanho de antes e de depois;
+- se a validação passa, a limpeza é registrada com a data, o "depois" e a validação, que vai
+  também para `.nick/docs/<ID>/validacao-depois.txt`. A barra mostra a redução e o consumo do
+  próprio ticket: "Limpeza das instruções registrada: 41,2 KiB → 12,0 KiB (−71%). Consumo da
+  limpeza: …", ou "consumo ainda sem dados" enquanto a coleta não importou as chamadas (um erro
+  do banco aparece como "consumo não lido", com o erro);
 - se falha, o ticket vai para Concluído mesmo assim, nada é registrado e a barra diz o motivo.
+
+Se o nick não conseguir gravar um `validacao-*.txt`, a barra avisa, e a criação e o registro
+seguem.
 
 Rejeitar ou apagar o ticket não registra nada. Tirar o ticket de Concluído anula o registro. Um
 ticket concluído com a branch ainda sem merge lê os arquivos antigos: a conferência falha, e
@@ -129,6 +149,69 @@ nada é registrado.
 O ticket gasta tokens e pode remover regras, por isso só você o cria. No ticket, a IA lista cada
 regra do texto antigo em `.nick/docs/<ID>/regras-revisao.md`, como mantida, movida, que virou
 histórico ou removida. Aprove essa lista antes de o texto antigo ser apagado.
+
+## A validação: `nick instructions validate`
+
+```
+nick instructions validate [<projeto>]
+```
+
+Sem `<projeto>`, vale a pasta atual. O comando roda fora da TUI e sem IA, não abre o banco e não
+escreve nada. A saída é uma linha por falha (`FALHA: …`) e por aviso (`AVISO: …`), depois
+`Resultado: passou (M avisos).` ou `Resultado: falhou (N falhas, M avisos).`. É o mesmo texto do
+diálogo e dos arquivos `validacao-*.txt`. O código de saída é 0 quando passa, 1 quando falha e
+2 num erro de uso (ação que falta ou desconhecida, projeto que não existe ou não é pasta).
+
+Falham, além das conferências do diálogo:
+
+- o que um motor carrega no início da sessão passar do limite dele: o Codex lê no máximo 32 KiB
+  do `AGENTS.md` (ou do `CLAUDE.md`, sem `AGENTS.md`) e corta o resto; o Claude Code avisa acima
+  de 40 000 caracteres por arquivo (code.claude.com/docs/en/memory, conferido em 2026-12-23);
+- texto repetido entre o `AGENTS.md` e o `CLAUDE.md` (linhas de 30 caracteres ou mais);
+- uma indicação quebrada no `AGENTS.md`, no `CLAUDE.md`, no `QUALITY.md` ou num
+  `docs/regras/*.md`: um caminho entre crases, num link ou num `@` que não existe nem a partir
+  da raiz, nem da pasta do arquivo, nem como final do caminho de algum arquivo do projeto. Os
+  comentários HTML e os blocos de código ficam de fora, e não conta como caminho o texto com
+  espaço, `<`, `*`, `~`, `$`, `(`, `)`, `=` ou que começa com `-`, `/`, `!` ou `@`. Para citar
+  um arquivo de outro lugar, escreva o caminho com o ponto de partida (ex:
+  `~/.codex/config.toml`, `<projeto>/.mcp.json`). A validação vê o disco, não o git: um caminho
+  ignorado pelo git que não existe neste checkout também conta como quebrado. Um caminho que, com
+  os `..`, sai da pasta do projeto também conta como quebrado, porque a validação nunca lê fora
+  dela;
+- uma regra geral do padrão que falta no `QUALITY.md`, ou um item da seção "Como mudar estas
+  instruções" que falta no `AGENTS.md`. O item vale com um detalhe do projeto antes ou depois
+  do texto do padrão, nunca reescrito com outras palavras. O nick só aponta: quem corrige é um
+  ticket de migração ou de limpeza, ou você à mão.
+
+São avisos, sem falhar: um `docs/regras/*.md` acima de 8 KiB, um registro do histórico acima de
+6 linhas e texto repetido entre o `AGENTS.md`, o `QUALITY.md` e os `docs/regras/*.md`.
+
+## O alerta de limpeza
+
+O `i` fica vermelho (no painel do projeto, na ajuda, como `i instruções (limpeza pendente)`, e
+no diálogo), sempre com o motivo em texto, quando:
+
+- o que um motor carrega passou do limite dele;
+- o projeto nunca teve uma limpeza registrada ("Limpeza das instruções nunca foi feita.");
+- passaram os dias do limite desde a última limpeza, contados pela data UTC;
+- as instruções cresceram o limite desde a última limpeza. Contam o `AGENTS.md`, o
+  `CLAUDE.md`, o `QUALITY.md` e o `ABOUT.md`; o histórico e os `docs/regras/*.md` não. Uma
+  limpeza registrada antes do NS-94 só mediu o `AGENTS.md` e o `CLAUDE.md`, e o crescimento
+  compara só esses dois até a próxima.
+
+As outras falhas da validação não acendem o vermelho: aparecem como `✗` no diálogo. O vermelho
+sai quando uma limpeza é registrada, mesmo sem mudança nos arquivos, desde que a validação
+passe no Concluído. O nick refaz a conta ao ler a configuração do projeto, ao abrir o diálogo,
+depois das escritas dele e depois de um Concluído (ou da saída de um) do ticket marcado; nunca a
+cada tecla.
+
+Os limites são do `.nick/nick.conf` de cada projeto:
+
+- `INSTRUCTIONS_CLEANUP_DAYS`: os dias entre limpezas, inteiro de 1 em diante; vazio usa 90;
+- `INSTRUCTIONS_CLEANUP_GROWTH`: o crescimento, em %, inteiro de 1 a 1000; vazio usa 25.
+
+Um valor inválido vale o padrão, e o motivo do alerta acrescenta "Limite inválido no nick.conf;
+usando o padrão.".
 
 ## Arquivos globais
 

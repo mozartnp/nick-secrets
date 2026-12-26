@@ -23,7 +23,7 @@ Markdown de prompt estão no `QUALITY.md` (seção "Templates Markdown de prompt
 - O texto compartilhado por mais de um template do mesmo papel (pontos de entrada diferentes,
   ex: `tech_leader`/`tech_leader_jira`, `po`/`po_discussion`/`po_jira`/`po_sentry`) mora num
   bloco de `prompt::Blocks` (`PO_VALIDATION_BLOCK`, `PO_TICKET_FORMAT_BLOCK`,
-  `TECH_LEADER_PLAN_RULES_BLOCK`), nunca repetido em mais de um `.md`
+  `TECH_LEADER_PLAN_RULES_BLOCK`), nunca repetido em mais de um `*.md`
   (`the_shared_texts_live_only_in_the_blocks`).
 - Não entra num bloco compartilhado o que depende do dado de entrada daquele ponto de entrada,
   mesmo que pareça igual: a seção "DADOS DE ENTRADA" de cada template, ou a frase com o nome do

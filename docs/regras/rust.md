@@ -11,6 +11,10 @@ estrutura do crate. As regras de código Rust estão no `QUALITY.md` (seção "R
   valores por parâmetro (`paths::state_dir(xdg, home)`, `Host::from_process`), e nenhum teste
   toca no `~/.local/state` real: os de integração rodam o binário com `env_clear` e um `HOME` e
   um `XDG_STATE_HOME` temporários. O `main.rs` só despacha.
+- Tudo pela TUI, com duas exceções de linha de comando, despachadas em `handle_args` com a lógica
+  na lib: `nick repeticao <projeto> [<caso>]` (`repeticao.md`) e `nick instructions validate
+  [<projeto>]` (`padrao-instrucoes-validacao.md`). Uma exceção nova não muda o `--help`, o
+  `--version` nem a mensagem de argumento desconhecido.
 - Local do banco: `$XDG_STATE_HOME/nick/nick.db`, ou `$HOME/.local/state/nick/nick.db` quando
   `XDG_STATE_HOME` não está definida, está vazia ou é relativa (pela especificação XDG, um valor
   relativo é ignorado). Sem `HOME` e sem um `XDG_STATE_HOME` válido, o `nick` não abre a TUI:

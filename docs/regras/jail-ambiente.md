@@ -5,12 +5,12 @@ Vale para `nick/src/jail/` (`toolchain_dirs`, `playwright_browsers`, `status_lin
 
 ## Home da jail
 
-- Toolchains do home: lista fixa no nick, somente leitura (`jail::toolchain_dirs`): dos
-  diretórios `.pyenv`, `.nvm`, `.rbenv`, `.asdf`, `.local/share/mise`, `.local/share/uv/python`,
-  `.sdkman` e `.volta` do `$HOME`, os que existem, cada um num `--map`. Só gerenciadores de
-  versão: nunca diretório de configuração ou credencial. Do uv, só os interpretadores, nunca o
-  `~/.local/share/uv` inteiro (lá ficam credenciais de índice em texto puro). Um gerenciador
-  novo entra editando a lista, o teste e o README. Os testes usam um home falso por caso.
+- Toolchains do home: lista fixa no nick, somente leitura (`jail::toolchain_dirs`): dos diretórios
+  `~/.pyenv`, `~/.nvm`, `~/.rbenv`, `~/.asdf`, `~/.local/share/mise`, `~/.local/share/uv/python`,
+  `~/.sdkman` e `~/.volta`, os que existem, cada um num `--map`. Só gerenciadores de versão: nunca
+  diretório de configuração ou credencial. Do uv, só os interpretadores, nunca o `~/.local/share/uv`
+  inteiro (lá ficam credenciais de índice em texto puro). Um gerenciador novo entra editando a
+  lista, o teste e o README. Os testes usam um home falso por caso.
 - Não use `--no-private-home` (expõe o home quase inteiro, com escrita), nem uma chave de
   `ro_maps` no `.nick/nick.conf`.
 - Navegadores do Playwright (`jail::playwright_browsers`): o diretório é o

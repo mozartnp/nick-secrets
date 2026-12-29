@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 crossterm = "0.29.0"
-nix = { version = "0.31", features = ["signal", "process", "fs", "feature"] }
+nix = { version = "0.31", features = ["signal", "process", "fs", "dir", "feature"] }
 portable-pty = "0.9"
 ratatui = "0.30.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -15,3 +15,7 @@ signal-hook = "0.3.18"
 tempfile = "3.27.0"
 tui-term = "0.3.4"
 vt100 = "0.16.2"
+
+[dev-dependencies]
+# `trace`: the tests that count the queries (NS-96).
+rusqlite = { version = "0.43.0", features = ["bundled", "trace"] }

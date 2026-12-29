@@ -103,6 +103,19 @@ pub(crate) fn field(v: &Value) -> Option<&str> {
 pub(crate) fn timestamp(v: &Value) -> Option<&str> {
     utc_timestamp(field(&v["timestamp"])?)
 }
+/// `AAAA-MM-DD HH:MM UTC` from the RFC 3339 of the database, by string slicing (no date
+/// crate); anything else shows raw.
+pub(crate) fn short_date(date: &str) -> String {
+    let b = date.as_bytes();
+    let shaped = b.len() == 20
+        && date.is_ascii()
+        && (b[4], b[7], b[10], b[13], b[16], b[19]) == (b'-', b'-', b'T', b':', b':', b'Z');
+    if shaped || utc_timestamp(date).is_some() {
+        format!("{} {} UTC", &date[..10], &date[11..16])
+    } else {
+        crate::paths::printable(date)
+    }
+}
 pub(crate) fn utc_timestamp(s: &str) -> Option<&str> {
     let utc = s.strip_suffix('Z')?;
     let (base, fraction) = utc.split_once('.').unwrap_or((utc, "0"));

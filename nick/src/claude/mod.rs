@@ -75,11 +75,17 @@ pub fn permission_notice() -> &'static str {
 }
 
 /// The session of claude an agent opens (NS-39): a new one, with its id and the prompt, or the
-/// resume of a stopped one, by its id.
+/// resume of a stopped one, by its id, with its first message, when it has one (NS-96).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Session<'a> {
-    New { id: &'a str, prompt: OsString },
-    Resume { id: &'a str },
+    New {
+        id: &'a str,
+        prompt: OsString,
+    },
+    Resume {
+        id: &'a str,
+        message: Option<OsString>,
+    },
 }
 
 /// The flag of the session: `--resume` in a resume, `--session-id` in a launch (also named by the
@@ -97,8 +103,8 @@ pub const NAME_FLAG: &str = "--name";
 /// stage (docs/regras/claude.md), the single
 /// `--append-system-prompt <notice>` (NS-41: it always exists, and the launcher builds it), then
 /// `--session-id <id> --name <name> <prompt>` in a launch, `--resume <id> --name <name>` in a
-/// resume. The only place of the crate with the flags of claude (a structural test,
-/// tests/agent.rs).
+/// resume, and then its first message, when it has one (NS-96). The only place of the crate with the
+/// flags of claude (a structural test, tests/agent.rs).
 pub fn args(
     stage: Stage,
     notice: &OsStr,
@@ -120,12 +126,12 @@ pub fn args(
     }
     argv.extend(["--append-system-prompt".into(), notice.to_os_string()]);
     append_variant(&mut argv, variant);
-    let (id, prompt) = match session {
-        Session::New { id, prompt } => (id, Some(prompt)),
-        Session::Resume { id } => (id, None),
+    let (resume, id, prompt) = match session {
+        Session::New { id, prompt } => (false, id, Some(prompt)),
+        Session::Resume { id, message } => (true, id, message),
     };
     argv.extend([
-        session_flag(prompt.is_none()).into(),
+        session_flag(resume).into(),
         id.into(),
         NAME_FLAG.into(),
         name.into(),
@@ -566,6 +572,28 @@ mod tests {
         );
     }
 
+    /// NS-96: the message of a resume is its last argument, after the flags of the session.
+    #[test]
+    fn a_resume_with_a_message_ends_with_it() {
+        let resume = |message: Option<OsString>| {
+            args(
+                Stage::Review,
+                OsStr::new("n"),
+                Session::Resume { id: "s-1", message },
+                "nome",
+                None,
+                None,
+            )
+        };
+        let mut expected = resume(None);
+        assert_eq!(
+            expected[expected.len() - 4..],
+            ["--resume", "s-1", "--name", "nome"]
+        );
+        expected.push("[nick] rodada".into());
+        assert_eq!(resume(Some("[nick] rodada".into())), expected);
+    }
+
     /// A resume: the session goes with --resume, after it the name, and no prompt; the notice is
     /// one argument, bytes included, and an empty one is still there.
     #[test]
@@ -576,7 +604,10 @@ mod tests {
         let argv = args(
             Stage::Review,
             notice,
-            Session::Resume { id: "s-1" },
+            Session::Resume {
+                id: "s-1",
+                message: None,
+            },
             "n",
             None,
             None,
@@ -596,7 +627,10 @@ mod tests {
             args(
                 Stage::Po,
                 OsStr::new(""),
-                Session::Resume { id: "s" },
+                Session::Resume {
+                    id: "s",
+                    message: None
+                },
                 "n",
                 None,
                 None

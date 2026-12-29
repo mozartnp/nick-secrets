@@ -5,7 +5,7 @@
 //! goes is computed once, by `layout`, which the loop also uses for the size of each PTY and
 //! for the mouse (NS-34): two copies of the count would drift apart.
 
-use crate::usage::{compact_usage, metric};
+use crate::usage::{compact_usage, metric, short_date};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -38,6 +38,8 @@ use crate::suggestion::{self, Reason};
 use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{NodeId, Visible};
 use crate::version;
+
+mod suite;
 
 /// The widest the list gets beside an agent (NS-34); never more than half the window.
 pub const LIST_WIDTH: u16 = 40;
@@ -399,24 +401,29 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
             focused(app) == Focused::Terminal,
             terminal,
         );
-        // Reuse the bottom border. A new sample must never resize the PTY.
-        if let Some(m) = app.usage.motors.values().next()
-            && m.total.calls > 0
+        // Reuse the bottom border. A new sample, or a round of the suite (NS-96), must never
+        // resize the PTY.
+        let usage = app.usage.motors.values().next();
+        let caption = suite::caption(app, agent.id).or_else(|| {
+            usage.filter(|m| m.total.calls > 0).map(|m| {
+                Line::from(format!(
+                    " {} · contexto {} ",
+                    compact_usage(&m.total),
+                    metric(m.total.peak)
+                ))
+            })
+        });
+        if let Some(caption) = caption
             && areas.panel.height > 1
             && areas.panel.width > 4
         {
-            let caption = format!(
-                " {} · contexto {} ",
-                compact_usage(&m.total),
-                metric(m.total.peak)
-            );
             let footer = Rect::new(
                 areas.panel.x + 2,
                 areas.panel.bottom() - 1,
                 areas.panel.width - 4,
                 1,
             );
-            frame.render_widget(Line::from(caption), footer);
+            frame.render_widget(caption, footer);
         }
     } else {
         draw_node_panel(frame, app, areas.panel);
@@ -461,6 +468,7 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
                 NodeId::Epic(_) => "Épico",
                 NodeId::Ticket(_) => "Ticket",
                 NodeId::Agent(_) => "Agente",
+                NodeId::ReviewChecks(_) => "Suíte",
                 NodeId::Module(_) => "",
             };
             let block = dialog_block(dialog).title(format!(" Consumo · {scope} "));
@@ -536,8 +544,20 @@ fn help_text(app: &App) -> String {
         app.on_terminal(),
         app.dialog.as_ref(),
         count,
-        instructions_alert(app).is_some(),
+        Marks {
+            alert: instructions_alert(app).is_some(),
+            review: app.on_review_agent(),
+        },
     )
+}
+
+/// What changes the help of a node besides its place.
+#[derive(Debug, Clone, Copy, Default)]
+struct Marks {
+    /// The cleanup of the instructions of the project is due (NS-94).
+    alert: bool,
+    /// The agent is a Review of a ticket, which can have a new round of the suite (NS-96).
+    review: bool,
 }
 
 /// The alert of the instructions of the project selected (NS-94, D14), from its row.
@@ -762,6 +782,14 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         }
         Dialog::Usage { .. } => "↑/↓/PgUp/PgDn/Home/End rolar · Esc fechar",
         Dialog::ConfirmPrompt { .. } => PROMPT_KEYS,
+        Dialog::AskChecks { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
+        Dialog::ConfirmResumeChecks { .. } => "s retomar · qualquer outra tecla cancela",
+        Dialog::ConfirmDropChecks { running: true, .. } => {
+            "s cancelar a suíte · qualquer outra tecla volta"
+        }
+        Dialog::ConfirmDropChecks { running: false, .. } => {
+            "s descartar · qualquer outra tecla volta"
+        }
         Dialog::AgentError { .. } => "Enter/Esc fechar",
         Dialog::ConfirmEndAgent { .. } => "s encerrar · qualquer outra tecla cancela",
         Dialog::ConfirmJailToggle { release: true, .. } => {
@@ -801,7 +829,7 @@ fn help_text_for(
     on_terminal: bool,
     dialog: Option<&Dialog>,
     count: Option<String>,
-    alert: bool,
+    marks: Marks,
 ) -> String {
     let shortcut = app.shortcut().label();
     if on_terminal {
@@ -814,7 +842,7 @@ fn help_text_for(
     let items: Vec<String> = BINDINGS
         .iter()
         .filter(|binding| binding.context.covers(Query::Place(place)))
-        .filter_map(|binding| help_item(binding, filters, &shortcut, count.as_deref(), alert))
+        .filter_map(|binding| help_item(binding, filters, &shortcut, count.as_deref(), marks))
         .collect();
     items.join(" · ")
 }
@@ -827,14 +855,16 @@ fn help_item(
     (show_hidden, hide_done, only_active): (bool, bool, bool),
     shortcut: &str,
     count: Option<&str>,
-    alert: bool,
+    marks: Marks,
 ) -> Option<String> {
     let label = binding.label;
     Some(match binding.text {
         Text::Hidden => return None,
         Text::Static(text) => format!("{label} {text}"),
         // NS-94, D14: the `i` of a project whose cleanup is due.
-        Text::Instructions(normal, due) => format!("{label} {}", if alert { due } else { normal }),
+        Text::Instructions(normal, due) => {
+            format!("{label} {}", if marks.alert { due } else { normal })
+        }
         Text::Filter(filter, on, off) => {
             let now = match filter {
                 Filter::ShowHidden => show_hidden,
@@ -847,6 +877,8 @@ fn help_item(
                 _ => format!("{label} {text}"),
             }
         }
+        Text::Round(text) if marks.review => format!("{label} {text}"),
+        Text::Round(_) => return None,
         Text::Shortcut(suffix) => format!("{shortcut} {suffix}"),
     })
 }
@@ -863,7 +895,15 @@ fn terminal_help_items(shortcut: &str) -> [String; 3] {
     let back = BINDINGS
         .iter()
         .filter(|binding| binding.context == Context::Terminal)
-        .find_map(|binding| help_item(binding, (false, false, false), shortcut, None, false))
+        .find_map(|binding| {
+            help_item(
+                binding,
+                (false, false, false),
+                shortcut,
+                None,
+                Marks::default(),
+            )
+        })
         .unwrap_or_default();
     let [newline, mouse] = TERMINAL_NOTES;
     [back, newline.to_string(), mouse.to_string()]
@@ -896,14 +936,14 @@ fn terminal_help_line(items: &[String], width: u16) -> String {
 }
 
 /// Every state of the help without a dialog: each kind of node with the 8 combinations of the
-/// three filters (NS-54: 8 × 8; NS-57: 11 kinds), and the settings. `help_rows` reserves rows
-/// for the longest of them.
-const HELP_STATES: [HelpState; 89] = help_states();
+/// three filters (NS-54: 8 × 8; NS-57: 11 kinds; NS-96: 20), and the settings. `help_rows`
+/// reserves rows for the longest of them.
+const HELP_STATES: [HelpState; 161] = help_states();
 
-const fn help_states() -> [HelpState; 89] {
-    let mut states = [(Place::Settings, false, false, false); 89];
+const fn help_states() -> [HelpState; 161] {
+    let mut states = [(Place::Settings, false, false, false); 161];
     let mut at = 0;
-    while at < 88 {
+    while at < 160 {
         let filters = at % 8;
         states[at] = (
             TREE_PLACES[at / 8],
@@ -926,15 +966,39 @@ fn help_rows(app: &App, width: u16, running: usize, rows: usize) -> usize {
     if running == 0 {
         return rows;
     }
+    let key = (width, running, app.shortcut());
+    let reserve = match app.help_reserve {
+        Some((of, reserve)) if of == key => reserve,
+        Some(_) | None => longest_help(app, width, running),
+    };
+    rows.max(reserve)
+}
+
+/// Counts the rows of `help_rows` for the screen of `width` columns, when the width, the number of
+/// agents or the shortcut changed: on the update of the state, never on the drawing.
+pub fn keep_help_rows(app: &mut App, width: u16) {
+    let running = app.agents().len();
+    let key = (width, running, app.shortcut());
+    if running > 0 && app.help_reserve.is_none_or(|(of, _)| of != key) {
+        app.help_reserve = Some((key, longest_help(app, width, running)));
+    }
+}
+
+/// The rows of the longest help of the tree in `width` columns with `running` agents.
+fn longest_help(app: &App, width: u16, running: usize) -> usize {
     let count = format!("{running}, {running} com saída nova");
     HELP_STATES
         .into_iter()
         .map(|state| {
-            // NS-94: with the alert, the longest `i`.
-            let text = help_text_for(app, state, false, None, Some(count.clone()), true);
+            // The longest one: with the alert of the `i` (NS-94) and the round (NS-96).
+            let marks = Marks {
+                alert: true,
+                review: true,
+            };
+            let text = help_text_for(app, state, false, None, Some(count.clone()), marks);
             wrap_words(&text, width.max(1)).len()
         })
-        .fold(rows, usize::max)
+        .fold(0, usize::max)
 }
 
 /// `3` or `3, 1 com saída nova`: the running agents and the marked ones.
@@ -1161,20 +1225,6 @@ fn stage_span(key: &str, brackets: bool) -> Span<'static> {
     Span::styled(text, Style::new().fg(stage_color(stage)))
 }
 
-/// `AAAA-MM-DD HH:MM UTC` from the RFC 3339 of the database, by string slicing (no date
-/// crate); anything else shows raw.
-fn short_date(date: &str) -> String {
-    let b = date.as_bytes();
-    let shaped = b.len() == 20
-        && date.is_ascii()
-        && (b[4], b[7], b[10], b[13], b[16], b[19]) == (b'-', b'-', b'T', b':', b':', b'Z');
-    if shaped || crate::usage::utc_timestamp(date).is_some() {
-        format!("{} {} UTC", &date[..10], &date[11..16])
-    } else {
-        printable(date)
-    }
-}
-
 /// The label of a project on the tree: its name in bold (NS-73) and, unavailable, the mark, not
 /// bold (the path goes to the panel, to fit in 40 columns); dimmed when unavailable (the name
 /// bold and dimmed).
@@ -1302,6 +1352,8 @@ fn agent_spans(app: &App, agent: &Agent) -> (Vec<Span<'static>>, Style) {
         Some(_) => {}
         None => style = style.add_modifier(Modifier::DIM),
     }
+    // NS-96: before the engine: the end of a row is the first to be cut.
+    spans.extend(suite::agent_suffix(app, agent.id));
     // NS-70: the engine, of every agent, after the state and the mark of the jail (which must
     // never be cut) and before the date.
     spans.push(Span::raw(format!("  {}", agent.engine().label())));
@@ -1417,7 +1469,7 @@ fn node_icon(id: NodeId) -> Option<&'static str> {
     match id {
         NodeId::Module(_) => Some(MODULE_ICON),
         NodeId::Project(_) => Some(PROJECT_ICON),
-        NodeId::Epic(_) | NodeId::Ticket(_) | NodeId::Agent(_) => None,
+        NodeId::Epic(_) | NodeId::Ticket(_) | NodeId::Agent(_) | NodeId::ReviewChecks(_) => None,
     }
 }
 
@@ -1439,6 +1491,9 @@ fn node_spans(app: &App, row: &Visible) -> (Vec<Span<'static>>, Style) {
         NodeId::Agent(id) => app
             .agent_record(id)
             .map_or_else(none, |agent| agent_spans(app, agent)),
+        NodeId::ReviewChecks(run) => app
+            .check_node(run)
+            .map_or_else(none, |node| suite::check_spans(app, node)),
     }
 }
 
@@ -1544,10 +1599,17 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
         NodeId::Ticket(_) => match app.ticket_detail.as_ref() {
             Some(detail) => {
                 let epic = detail.ticket.epic_id.and_then(|id| app.epic(id));
-                draw_ticket_detail(frame, detail, epic, block, area, &app.usage);
+                let suite = suite::ticket_line(app, detail);
+                draw_ticket_detail(frame, detail, epic, block, area, &app.usage, suite);
             }
             None => frame.render_widget(block, area),
         },
+        // NS-96: the round of a Review, in the place of its terminal or of its data.
+        NodeId::Agent(id) if let Some(node) = app.round_panel(id) => {
+            let inner = block.inner(area);
+            let lines = suite::check_lines(app, node, inner.width, inner.height);
+            paragraph(frame, " Suíte da nova rodada ".to_string(), lines);
+        }
         NodeId::Agent(id) => {
             let Some(agent) = app.agent_record(id) else {
                 frame.render_widget(block, area);
@@ -1595,6 +1657,10 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 }
                 Some(_) => {}
             }
+            // Archived, or active in another nick: its keys are not of the suite.
+            if let Some(node) = app.agent_checks(id) {
+                lines.push(suite::agent_line(app, node));
+            }
             lines.push(Line::from(""));
             if let Some(m) = app.usage.motors.get(&agent.engine) {
                 lines.push(Line::from(compact_usage(&m.total)));
@@ -1607,6 +1673,15 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 &agent.state,
             ))));
             paragraph(frame, " Agente ".to_string(), lines);
+        }
+        NodeId::ReviewChecks(run) => {
+            let Some(node) = app.check_node(run) else {
+                frame.render_widget(block, area);
+                return;
+            };
+            let inner = block.inner(area);
+            let lines = suite::check_lines(app, node, inner.width, inner.height);
+            paragraph(frame, " Suíte antes do Review ".to_string(), lines);
         }
     }
 }
@@ -1694,6 +1769,7 @@ fn draw_ticket_detail(
     block: Block<'static>,
     area: Rect,
     usage: &crate::usage::Report,
+    suite: Option<Line<'static>>,
 ) {
     let ticket = &detail.ticket;
     let block = block.title(format!(" Ticket {} ", printable(&ticket.key)));
@@ -1739,6 +1815,7 @@ fn draw_ticket_detail(
             printable(&docs::review_path(&ticket.key))
         )),
     ]);
+    top.extend(suite);
     for (key, m) in &usage.motors {
         top.push(Line::from(format!(
             "{} · {}",
@@ -2660,6 +2737,57 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             }
             (" Conversa não encontrada ", vec![Line::from(message)], None)
         }
+        Dialog::AskChecks { suite, index, .. } => {
+            let (commands, jail) = (&suite.checks, suite.jail.enabled);
+            let mut lines = vec![Line::from(format!(
+                "Rodar a suíte antes da IA? {}, {}:",
+                count_of(commands.len(), "comando", "comandos"),
+                if jail { "na jail" } else { "FORA DA JAIL" }
+            ))];
+            lines.extend(
+                commands
+                    .iter()
+                    .map(|command| Line::from(format!("  {}", printable(&command.text)))),
+            );
+            lines.push(Line::from(""));
+            lines.push(choice_line("Rodar a suíte (recomendado)", *index == 0));
+            lines.push(choice_line("Abrir sem a suíte", *index == 1));
+            (" Suíte antes do Review ", lines, None)
+        }
+        Dialog::ConfirmResumeChecks { name, .. } => (
+            " Nova rodada do Review ",
+            vec![Line::from(format!(
+                "O agente {} está parado. Retomar com o resultado da suíte? (s/N)",
+                printable(name)
+            ))],
+            None,
+        ),
+        Dialog::ConfirmDropChecks {
+            key,
+            running,
+            round,
+            ..
+        } => {
+            let what = if *running {
+                format!("Cancelar a suíte do {}?", printable(key))
+            } else {
+                format!("Descartar o resultado da suíte do {}?", printable(key))
+            };
+            let then = if *round {
+                "O agente de Review continua como está."
+            } else {
+                "O Review não abre, e os logs desta suíte são apagados."
+            };
+            (
+                if *running {
+                    " Cancelar suíte "
+                } else {
+                    " Descartar suíte "
+                },
+                vec![Line::from(format!("{what} {then} (s/N)"))],
+                None,
+            )
+        }
         Dialog::ConfirmArchive { agent } => (
             " Arquivar agente ",
             vec![Line::from(format!(
@@ -3222,7 +3350,8 @@ struct Preview<'a> {
 
 /// The window of the preview of the prompt open in `app`, on a screen of `area`: the rows of the
 /// prompt shown at a time (a page) and the largest scroll (its end), for the loop to give the App
-/// (`App::set_prompt_window`) before each key; None without the preview.
+/// (`App::set_prompt_window`) before each key; so for the consumption and, without a dialog, for
+/// the results of a suite on the panel (NS-96). None without any of them.
 pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
     if matches!(app.dialog, Some(Dialog::Usage { .. })) {
         let outer = prompt_area(area, layout(app, area)).inner(ratatui::layout::Margin::new(1, 1));
@@ -3233,6 +3362,11 @@ pub fn prompt_window(app: &App, area: Rect) -> Option<(usize, usize)> {
                 .len()
                 .saturating_sub(rows),
         ));
+    }
+    if app.dialog.is_none() {
+        let node = app.checks_panel()?;
+        let inner = Block::bordered().inner(layout(app, area).panel);
+        return suite::check_window(app, node, inner.width, inner.height);
     }
     let (precheck, rendered, engine) = app.prompt_preview()?;
     let layout = prompt_layout(
@@ -3463,7 +3597,6 @@ fn quality_lines(app: &App, lines: &mut Vec<String>) {
 /// `Variantes` of each stage and engine with a draw: each group against the default, the ratios
 /// with their interval, the small sample, the refusals and the verdict.
 fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String>, width: u16) {
-    use crate::variants::{Interval, Summary, VARIANT_MIN_TICKETS, Verdict, biased};
     let label =
         |stage: &str| crate::agents::Stage::from_key(stage).map_or("?", crate::stages::role_label);
     for ((stage, engine), name) in &report.labels {
@@ -3474,6 +3607,45 @@ fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String
             motor_label(engine)
         ));
     }
+    for ((stage, engine), section) in &report.sections {
+        lines.push(format!(
+            "Variantes · {} · {}",
+            label(stage),
+            motor_label(engine)
+        ));
+        section_lines(section, SectionText::Variants, lines, width);
+    }
+    // NS-96: the suite before the Review, by what each Review received.
+    for (engine, suite) in &report.suite {
+        lines.push(format!("Suíte antes do Review · {}", motor_label(engine)));
+        section_lines(&suite.section, SectionText::Suite, lines, width);
+        if suite.mixed > 0 {
+            lines.push(format!("mistos: {} (fora da comparação)", suite.mixed));
+        }
+    }
+}
+
+/// What a comparison is of, for its words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionText {
+    Variants,
+    /// NS-96: nothing is drawn nor refused.
+    Suite,
+}
+
+/// The baseline of `section` and each group against it: the ratios with their interval, the small
+/// sample, the refusals (of the variants) and the verdict.
+fn section_lines(
+    section: &crate::variants::Section,
+    text: SectionText,
+    lines: &mut Vec<String>,
+    width: u16,
+) {
+    use crate::variants::{Interval, Summary, VARIANT_MIN_TICKETS, Verdict, biased};
+    let (baseline, in_base, in_group) = match text {
+        SectionText::Variants => ("padrão", "no padrão", "na variante"),
+        SectionText::Suite => ("sem resumo", "sem resumo", "com resumo"),
+    };
     let number = |n: Option<f64>| {
         n.map_or_else(
             || "sem dados".into(),
@@ -3511,24 +3683,19 @@ fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String
             |i| format!("{:.2}× (90%: {:.2}–{:.2})", i.point, i.low, i.high).replace('.', ","),
         )
     };
-    for ((stage, engine), section) in &report.sections {
-        lines.push(format!(
-            "Variantes · {} · {}",
-            label(stage),
-            motor_label(engine)
-        ));
-        summary(lines, "padrão", &section.baseline);
-        for group in &section.groups {
-            summary(lines, &group.name, &group.summary);
-            lines.push(format!("ticket {}", ratio(group.ticket)));
-            lines.push(format!("etapa {}", ratio(group.stage)));
-            if section.baseline.n.min(group.summary.n) < VARIANT_MIN_TICKETS {
-                lines.push(format!(
-                    "amostra pequena: {} de {VARIANT_MIN_TICKETS} no padrão, \
-                     {} de {VARIANT_MIN_TICKETS} na variante",
-                    section.baseline.n, group.summary.n
-                ));
-            }
+    summary(lines, baseline, &section.baseline);
+    for group in &section.groups {
+        summary(lines, &group.name, &group.summary);
+        lines.push(format!("ticket {}", ratio(group.ticket)));
+        lines.push(format!("etapa {}", ratio(group.stage)));
+        if section.baseline.n.min(group.summary.n) < VARIANT_MIN_TICKETS {
+            lines.push(format!(
+                "amostra pequena: {} de {VARIANT_MIN_TICKETS} {in_base}, \
+                 {} de {VARIANT_MIN_TICKETS} {in_group}",
+                section.baseline.n, group.summary.n
+            ));
+        }
+        if text == SectionText::Variants {
             lines.push(format!(
                 "recusas: {} de {} sorteios",
                 group.refused, group.draws
@@ -3536,21 +3703,22 @@ fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String
             if biased(group.refused, group.draws) {
                 lines.push("muitas recusas: o resultado pode estar enviesado".into());
             }
-            let (v, reason) = group.decision;
-            let action = match v {
-                Verdict::Adopt => "adotar",
-                Verdict::Reject => "rejeitar",
-                Verdict::More => "testar mais",
-            };
-            let prefix = if width < 50 {
-                "Veredito"
-            } else {
-                "Veredito sugerido"
-            };
-            lines.push(format!("{prefix}: {action}. {reason}"));
         }
+        let (v, reason) = group.decision;
+        let action = match v {
+            Verdict::Adopt => "adotar",
+            Verdict::Reject => "rejeitar",
+            Verdict::More => "testar mais",
+        };
+        let prefix = if width < 50 {
+            "Veredito"
+        } else {
+            "Veredito sugerido"
+        };
+        lines.push(format!("{prefix}: {action}. {reason}"));
     }
 }
+
 fn usage_lines(app: &App, width: u16) -> Vec<String> {
     let report = &app.usage;
     let mut lines = vec![
@@ -3753,8 +3921,14 @@ mod tests {
                 HELP_STATES
                     .iter()
                     .map(|&state| {
-                        let mut line =
-                            help_text_for(&f.app, state, false, None, count.clone(), false);
+                        let mut line = help_text_for(
+                            &f.app,
+                            state,
+                            false,
+                            None,
+                            count.clone(),
+                            Marks::default(),
+                        );
                         if before {
                             line = line.replace("u uso · ", "");
                         }
@@ -5970,6 +6144,7 @@ mod tests {
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
+                    checks: None,
                 },
                 precheck(!name.starts_with("fora")),
                 &mut NoSpawn,
@@ -6434,6 +6609,7 @@ mod tests {
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
+                    checks: None,
                 },
                 precheck(jail),
                 &mut NoSpawn,
@@ -7405,7 +7581,7 @@ mod tests {
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · e editar título · \
              o ocultar/restaurar · g abrir agente · m etapa · i ID · p épico · \
-             u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             s suíte · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // A history, oldest first, with the date as AAAA-MM-DD HH:MM UTC (raw when odd).
         let detail = f.app.ticket_detail.as_mut().unwrap();
@@ -7581,6 +7757,37 @@ mod tests {
         );
     }
 
+    /// The rows kept from one frame to the next are the ones of the width, of the count and of the
+    /// shortcut of now.
+    #[test]
+    fn the_reserved_help_rows_follow_the_width_and_the_count() {
+        let (mut f, _) = with_running(&["proj"]);
+        let app = &mut f.app;
+        keep_help_rows(app, 100);
+        let kept = app.help_reserve;
+        assert_eq!(
+            kept,
+            Some(((100, 1, app.shortcut()), longest_help(app, 100, 1)))
+        );
+        for _ in 0..2 {
+            render_at(app, 100, 30, None);
+            render_at(app, 40, 30, None);
+            assert_eq!(app.help_reserve, kept, "the drawing only reads");
+        }
+        let app = &f.app;
+        for (width, running) in [(100, 1), (40, 1), (40, 1), (40, 123), (100, 123), (100, 1)] {
+            assert_eq!(
+                help_rows(app, width, running, 1),
+                longest_help(app, width, running),
+                "{width} {running}"
+            );
+        }
+        assert!(help_rows(app, 40, 1, 1) > help_rows(app, 100, 1, 1));
+        assert_eq!(help_rows(app, 100, 1, 50), 50);
+        keep_help_rows(&mut f.app, 40);
+        assert_eq!(f.app.help_reserve.map(|((width, ..), _)| width), Some(40));
+    }
+
     /// NS-49: the longer help of the terminal still fits the rows `help_rows` keeps, so the
     /// toggle of the focus resizes no PTY (NS-34).
     #[test]
@@ -7728,6 +7935,7 @@ mod tests {
                     kind: StageType::Development,
                     engine: crate::agents::Engine::Claude,
                     log: Path::new("/log.md"),
+                    checks: None,
                 },
                 precheck(true),
                 &mut NoSpawn,
@@ -7756,6 +7964,15 @@ mod tests {
             Place::StoppedAgentInJail,
             Place::ArchivedAgent,
             Place::ElsewhereAgent,
+            Place::ReviewChecksRunning,
+            Place::ReviewChecksWaiting,
+            Place::ReviewChecksInterrupted,
+            Place::LiveAgentChecksRunning,
+            Place::LiveAgentChecksWaiting,
+            Place::StoppedAgentChecksRunning,
+            Place::StoppedAgentChecksWaiting,
+            Place::LiveAgentChecksInterrupted,
+            Place::StoppedAgentChecksInterrupted,
             Place::Settings,
         ] {
             // Exhaustive: a new place does not compile here until it is listed above.
@@ -7771,6 +7988,15 @@ mod tests {
                 | Place::StoppedAgentInJail
                 | Place::ArchivedAgent
                 | Place::ElsewhereAgent
+                | Place::ReviewChecksRunning
+                | Place::ReviewChecksWaiting
+                | Place::ReviewChecksInterrupted
+                | Place::LiveAgentChecksRunning
+                | Place::LiveAgentChecksWaiting
+                | Place::StoppedAgentChecksRunning
+                | Place::StoppedAgentChecksWaiting
+                | Place::LiveAgentChecksInterrupted
+                | Place::StoppedAgentChecksInterrupted
                 | Place::Settings => {}
             }
             let filters: &[(bool, bool)] = if place == Place::Settings {
@@ -7800,7 +8026,7 @@ mod tests {
                 false,
                 None,
                 None,
-                false,
+                Marks::default(),
             )
             .split(" · f ")
             .next()
@@ -7939,7 +8165,14 @@ mod tests {
                     .into_iter()
                     .filter(|state| all || before.contains(&state.0))
                     .map(|state| {
-                        let text = help_text_for(&f.app, state, false, None, count.clone(), false);
+                        let text = help_text_for(
+                            &f.app,
+                            state,
+                            false,
+                            None,
+                            count.clone(),
+                            Marks::default(),
+                        );
                         wrap_words(&text, width).len()
                     })
                     .max()
@@ -8656,7 +8889,7 @@ mod tests {
              r remover · c configuração · l leitura na jail · i instruções (limpeza pendente) · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // NS-57: 89 (the 3 places of the `l`); 65 before.
-        assert_eq!(HELP_STATES.len(), 89);
+        assert_eq!(HELP_STATES.len(), 161);
         assert_eq!(
             HELP_STATES
                 .iter()
@@ -9175,6 +9408,7 @@ mod tests {
                 kind: StageType::TechLeader,
                 engine: crate::agents::Engine::Claude,
                 log: Path::new("/log.md"),
+                checks: None,
             },
             precheck(true),
             &mut NoSpawn,
@@ -9822,11 +10056,11 @@ mod tests {
         );
     }
 
-    /// The 11 places of the tree (NS-57: 8 before) with the 8 combinations of the three filters,
+    /// The 18 places of the tree (NS-57: 8 before; NS-96: 11 before) with the 8 combinations of the three filters,
     /// and the settings.
     #[test]
     fn help_states_has_every_combination_of_the_three_filters() {
-        assert_eq!(HELP_STATES.len(), 89);
+        assert_eq!(HELP_STATES.len(), 161);
         let tree = [
             Place::Module,
             Place::Project,
@@ -9839,6 +10073,15 @@ mod tests {
             Place::StoppedAgentInJail,
             Place::ArchivedAgent,
             Place::ElsewhereAgent,
+            Place::ReviewChecksRunning,
+            Place::ReviewChecksWaiting,
+            Place::ReviewChecksInterrupted,
+            Place::LiveAgentChecksRunning,
+            Place::LiveAgentChecksWaiting,
+            Place::StoppedAgentChecksRunning,
+            Place::StoppedAgentChecksWaiting,
+            Place::LiveAgentChecksInterrupted,
+            Place::StoppedAgentChecksInterrupted,
         ];
         for place in tree {
             for hidden in [false, true] {
@@ -10829,5 +11072,714 @@ mod tests {
             println!("Painel {width}\n{}", text(&b));
             assert_has(&b, "Variante:");
         }
+    }
+
+    // ---- the suite before a Review (NS-96) ----
+
+    use crate::checks::{self, CheckOutcome, CheckResult, RunOutcome};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::Duration;
+
+    fn jail_policy(enabled: bool) -> checks::JailPolicy {
+        checks::JailPolicy {
+            enabled,
+            ..checks::JailPolicy::default()
+        }
+    }
+
+    /// `with_tree` with the suite of NS-1 running, in the `jail` or out of it, and its job.
+    fn with_running_suite(jail: bool) -> (Fixture, checks::Job) {
+        let (mut f, _) = with_tree();
+        f.app = f.app.with_suite_reader(Box::new(move |_| {
+            Ok(checks::Suite {
+                checks: checks::parse(b"cargo test; npm test")?,
+                timeout: Duration::from_secs(1800),
+                invalid_timeout: false,
+                jail: jail_policy(jail),
+            })
+        }));
+        f.app.select(tnode(&f.app, "NS-1"));
+        press(&mut f, 's');
+        let job = f.app.take_check_job().expect("a suite");
+        (f, job)
+    }
+
+    fn press(f: &mut Fixture, c: char) {
+        f.app
+            .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    /// The first command failed and the second passed, or the run ended as `outcome`.
+    fn end_suite(f: &mut Fixture, run: i64, outcome: RunOutcome) {
+        for (position, command, result, code) in [
+            (1, "cargo test", CheckOutcome::Failed, 101),
+            (2, "npm test", CheckOutcome::Passed, 0),
+        ] {
+            f.app.check_event(checks::Event::Step {
+                run,
+                result: CheckResult {
+                    position,
+                    command: command.into(),
+                    outcome: result,
+                    exit_code: Some(code),
+                    duration: Some(Duration::from_secs(100)),
+                    logged: true,
+                    truncated: false,
+                },
+                output_path: Some("x.log".into()),
+            });
+        }
+        f.app.check_event(checks::Event::Done {
+            run,
+            outcome,
+            duration: Duration::from_secs(200),
+            after: checks::After::Same,
+            error: None,
+        });
+    }
+
+    fn suite_label(f: &Fixture) -> String {
+        let row = *f
+            .app
+            .visible()
+            .iter()
+            .find(|row| matches!(row.id, NodeId::ReviewChecks(_)))
+            .expect("the node of the suite");
+        marquee_text(&f.app, &row)
+    }
+
+    #[test]
+    fn a_running_suite_shows_the_command_the_jail_and_the_end_of_the_output() {
+        let (mut f, job) = with_running_suite(true);
+        let label = suite_label(&f);
+        assert!(
+            label.starts_with("Review · suíte rodando 1 de 2 · "),
+            "{label}"
+        );
+        assert!(label.ends_with(" · na jail"), "{label}");
+        f.app.check_event(checks::Event::Started {
+            run: job.run,
+            position: 2,
+        });
+        for i in 1..=200 {
+            checks::lock(&job.tail).push(format!("linha {i}\n").as_bytes());
+        }
+        checks::lock(&job.tail).push(format!("{}\x1b[31mfim\n", "x".repeat(300)).as_bytes());
+        let buffer = render_at(&f.app, 140, 30, None);
+        assert_has(&buffer, " Suíte antes do Review ");
+        assert_has(&buffer, "Suíte: rodando 2 de 2 · ");
+        assert_has(&buffer, " · prazo 30 min");
+        assert_has(&buffer, "Jail: na jail");
+        assert_has(&buffer, "Rodando agora: npm test");
+        assert_has(&buffer, "linha 200");
+        assert_has(&buffer, "xxx…");
+        assert!(find(&buffer, "linha 1\n").is_none());
+        assert!(help_text(&f.app).contains("x cancelar suíte"));
+        // Any size draws, and the output never takes the place of the state.
+        for (width, height) in [(20, 6), (40, 12), (80, 24)] {
+            render_at(&f.app, width, height, None);
+        }
+        press(&mut f, 'x');
+        let buffer = render_at(&f.app, 140, 30, None);
+        assert_has(&buffer, "Cancelar a suíte do NS-1? O Review não abre");
+    }
+
+    /// Out of the jail: in words, and in red.
+    #[test]
+    fn a_suite_out_of_the_jail_is_marked() {
+        let (f, _job) = with_running_suite(false);
+        let label = suite_label(&f);
+        assert!(label.ends_with(" s [FORA DA JAIL]"), "{label}");
+        let buffer = render_at(&f.app, 140, 30, None);
+        let (y, x) = find(&buffer, "Jail: FORA DA JAIL").unwrap();
+        assert_eq!(buffer[(x, y)].fg, Color::Red);
+    }
+
+    #[test]
+    fn an_ended_suite_shows_the_results_the_logs_and_the_keys() {
+        for (outcome, state, keys) in [
+            (
+                RunOutcome::Failed,
+                "falhou (1 de 2) · escolha",
+                "g seguir para o Review · b devolver ao Dev · x descartar",
+            ),
+            (
+                RunOutcome::TimedOut,
+                "travada · escolha",
+                "g seguir para o Review · b devolver ao Dev · x descartar",
+            ),
+        ] {
+            let (mut f, job) = with_running_suite(true);
+            end_suite(&mut f, job.run, outcome);
+            assert_eq!(suite_label(&f), format!("Review · suíte {state}"));
+            let buffer = render_at(&f.app, 140, 30, None);
+            assert_has(
+                &buffer,
+                "1. cargo test — falhou, código de saída 101 (1 min 40 s)",
+            );
+            assert_has(
+                &buffer,
+                &format!("log: .nick/docs/NS-1/suite/{}-1.log", job.run),
+            );
+            assert_has(&buffer, "2. npm test — passou (1 min 40 s)");
+            assert!(!text(&buffer).contains("-2.log"), "a pass has no log line");
+            assert_has(&buffer, keys);
+            // The panel of the ticket: its last suite.
+            f.app.select(tnode(&f.app, "NS-1"));
+            f.app.refresh_tree();
+            let buffer = render_at(&f.app, 140, 30, None);
+            let label = checks::state_label(outcome, false);
+            assert_has(&buffer, &format!("Suíte: {label} · 3 min 20 s · "));
+        }
+    }
+
+    /// A long suite in 80×24: while it runs, the command of now and its output stay on the panel
+    /// whatever the results before it, which say how many are out; at its end, every result and
+    /// every log is reached with PgDn, with the state and the keys always there.
+    #[test]
+    fn a_long_suite_never_hides_the_output_nor_the_logs() {
+        let (mut f, _) = with_tree();
+        f.app = f.app.with_suite_reader(Box::new(|_| {
+            let commands: Vec<String> = (1..=25).map(|i| format!("cmd{i:02}")).collect();
+            Ok(checks::Suite {
+                checks: checks::parse(commands.join(";").as_bytes())?,
+                timeout: Duration::from_secs(1800),
+                invalid_timeout: false,
+                jail: jail_policy(true),
+            })
+        }));
+        f.app.select(tnode(&f.app, "NS-1"));
+        press(&mut f, 's');
+        let job = f.app.take_check_job().expect("a suite");
+        let step = |f: &mut Fixture, position: usize, outcome: CheckOutcome| {
+            f.app.check_event(checks::Event::Step {
+                run: job.run,
+                result: CheckResult {
+                    position,
+                    command: format!("cmd{position:02}"),
+                    outcome,
+                    exit_code: Some(i32::from(outcome == CheckOutcome::Failed)),
+                    duration: Some(Duration::from_secs(1)),
+                    logged: true,
+                    truncated: false,
+                },
+                output_path: Some("x.log".into()),
+            });
+        };
+        for position in 1..=24 {
+            step(&mut f, position, CheckOutcome::Passed);
+        }
+        f.app.check_event(checks::Event::Started {
+            run: job.run,
+            position: 25,
+        });
+        checks::lock(&job.tail).push(b"SAIDA-DO-ULTIMO\n");
+        let buffer = render_at(&f.app, 80, 24, None);
+        for text in [
+            "Suíte: rodando 25 de 25",
+            "Jail: na jail",
+            "Rodando agora: cmd25",
+            "SAIDA-DO-ULTIMO",
+            "24. cmd24 — passou",
+            "resultados anteriores",
+        ] {
+            assert_has(&buffer, text);
+        }
+
+        step(&mut f, 25, CheckOutcome::Failed);
+        f.app.check_event(checks::Event::Done {
+            run: job.run,
+            outcome: RunOutcome::Failed,
+            duration: Duration::from_secs(25),
+            after: checks::After::Same,
+            error: None,
+        });
+        let area = Rect::new(0, 0, 80, 24);
+        let mut seen = String::new();
+        let mut key = |f: &mut Fixture, code: KeyCode| {
+            // The window the loop gives before each key.
+            let (rows, max) = prompt_window(&f.app, area).expect("a panel that scrolls");
+            f.app.set_prompt_window(rows, max);
+            f.app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            let buffer = render_at(&f.app, 80, 24, None);
+            assert_has(&buffer, "Suíte: falhou");
+            assert_has(&buffer, "b devolver ao Dev");
+            assert_has(&buffer, "PgUp/PgDn rolar · linhas ");
+            seen.push_str(&text(&buffer));
+        };
+        key(&mut f, KeyCode::PageUp);
+        for _ in 0..5 {
+            key(&mut f, KeyCode::PageDown);
+        }
+        for i in 1..=25 {
+            assert!(seen.contains(&format!("{i}. cmd{i:02} — ")), "{i}: {seen}");
+        }
+        let log = format!("{}-25.log", job.run);
+        assert_has(&render_at(&f.app, 80, 24, None), &log);
+        // Back at the start on another node, and no scroll where everything fits.
+        f.app.select(tnode(&f.app, "NS-1"));
+        f.app.select(NodeId::ReviewChecks(job.run));
+        assert_has(&render_at(&f.app, 80, 24, None), "1. cmd01 — passou");
+        assert!(!text(&render_at(&f.app, 140, 60, None)).contains("PgUp/PgDn"));
+        for (width, height) in [(20, 6), (40, 12), (1, 1)] {
+            render_at(&f.app, width, height, None);
+        }
+    }
+
+    /// The rows of the panel (the right half of the screen), with no blanks nor borders, joined: a
+    /// path cut in rows is found whole.
+    fn panel_text(buffer: &Buffer) -> String {
+        let area = buffer.area;
+        let mut text = String::new();
+        for y in 0..area.height {
+            for x in area.width / 2..area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        text.retain(|c| !c.is_whitespace() && !('\u{2500}'..='\u{257f}').contains(&c));
+        text
+    }
+
+    /// A title, an agent and an error of any size never take the panel: in 40×24 the state, the
+    /// jail, the command and the output stay while it runs, and the log is reached at its end.
+    #[test]
+    fn a_long_head_never_hides_the_suite() {
+        let area = Rect::new(0, 0, 40, 24);
+        for (jail, round) in [(true, false), (false, false), (true, true)] {
+            let (mut f, root) = if round {
+                with_running(&["proj"])
+            } else {
+                with_tree()
+            };
+            let db = Db::open(&root.join("nick.db")).unwrap();
+            let long = "0".repeat(400);
+            db.connection()
+                .execute("UPDATE tickets SET title = ?1", [&long])
+                .unwrap();
+            f.app = f.app.with_suite_reader(Box::new(move |_| {
+                Ok(checks::Suite {
+                    checks: checks::parse(b"cargo test")?,
+                    timeout: Duration::from_secs(1800),
+                    invalid_timeout: false,
+                    jail: jail_policy(jail),
+                })
+            }));
+            f.app.focus = Focus::List;
+            if round {
+                let id = f.app.agents[0].id;
+                db.connection()
+                    .execute("UPDATE agents SET stage = 'review', name = ?1", [&long])
+                    .unwrap();
+                f.app.refresh_tree();
+                f.app.select(NodeId::Agent(id));
+            } else {
+                f.app.refresh_tree();
+                f.app.select(tnode(&f.app, "NS-1"));
+            }
+            press(&mut f, 's');
+            let job = f.app.take_check_job().expect("a suite");
+            checks::lock(&job.tail).push(b"SAIDA\n");
+            let shown = panel_text(&render_at(&f.app, 40, 24, None));
+            let place = if jail {
+                "Jail:najail"
+            } else {
+                "Jail:FORADAJAIL"
+            };
+            for part in [
+                "Suíte:rodando1de1",
+                place,
+                "Rodandoagora:cargotest",
+                "SAIDA",
+            ] {
+                assert!(shown.contains(part), "{jail} {round} {part}: {shown}");
+            }
+
+            // One row each for the title and the agent, and both are there.
+            assert!(shown.matches('0').count() < 36, "{shown}");
+            assert_eq!(shown.contains("Agente:"), round, "{shown}");
+
+            f.app.check_event(checks::Event::Step {
+                run: job.run,
+                result: CheckResult {
+                    position: 1,
+                    command: "cargo test".into(),
+                    outcome: CheckOutcome::Failed,
+                    exit_code: Some(101),
+                    duration: Some(Duration::from_secs(1)),
+                    logged: true,
+                    truncated: false,
+                },
+                output_path: Some("x.log".into()),
+            });
+            f.app.check_event(checks::Event::Done {
+                run: job.run,
+                outcome: RunOutcome::Error,
+                duration: Duration::from_secs(1),
+                after: checks::After::Same,
+                error: Some(format!("{}FIM", "erro ".repeat(80))),
+            });
+            let mut seen = String::new();
+            for _ in 0..40 {
+                let (rows, max) = prompt_window(&f.app, area).expect("a panel that scrolls");
+                f.app.set_prompt_window(rows, max);
+                let shown = panel_text(&render_at(&f.app, 40, 24, None));
+                assert!(shown.contains("Suíte:comerro"), "{shown}");
+                assert!(shown.contains("xdescartar"), "{shown}");
+                // Before the first PgDn too: nothing else on the screen says how to scroll.
+                assert!(shown.contains("PgUp/PgDn"), "{shown}");
+                seen.push_str(&shown);
+                f.app
+                    .handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+            }
+            assert!(seen.contains("FIM"), "the error is read whole: {seen}");
+            let shown = panel_text(&render_at(&f.app, 40, 24, None));
+            assert!(shown.contains(&format!("{}-1.log", job.run)), "{shown}");
+        }
+    }
+
+    /// The last results by the room: none, the count, the count with the newest, and, when they
+    /// fit exactly, all of them with no count.
+    #[test]
+    fn the_last_results_fill_the_room_exactly() {
+        let (mut f, job) = with_running_suite(true);
+        end_suite(&mut f, job.run, RunOutcome::Failed);
+        let mut node = f.app.check_node(job.run).expect("the run").clone();
+        for (i, result) in node.results.iter_mut().enumerate() {
+            result.outcome = CheckOutcome::Passed;
+            result.command = format!("cmd{i}");
+        }
+        node.results.push(node.results[1].clone());
+        let last = |room: usize| -> Vec<String> {
+            suite::last_results(&f.app, &node, 60, room)
+                .iter()
+                .map(|line| line.to_string())
+                .collect()
+        };
+        assert!(last(0).is_empty());
+        assert_eq!(last(1), ["… 3 resultados anteriores"]);
+        let two = last(2);
+        assert_eq!(two[0], "… 2 resultados anteriores");
+        assert!(two.len() == 2 && two[1].contains("cmd1"), "{two:?}");
+        let all = last(3);
+        assert!(all.len() == 3 && all[0].contains("cmd0"), "{all:?}");
+        assert_eq!(last(9), all);
+    }
+
+    /// The keys the panel cites are the ones of the table on the place.
+    #[test]
+    fn the_keys_of_the_suite_panel_are_the_ones_of_the_table() {
+        for (outcome, place) in [
+            (RunOutcome::Running, Place::ReviewChecksInterrupted),
+            (RunOutcome::Failed, Place::ReviewChecksWaiting),
+        ] {
+            let help = help_text_for(
+                &fixture().app,
+                (place, false, false, false),
+                false,
+                None,
+                None,
+                Marks::default(),
+            );
+            for item in suite::check_hint(outcome, false).split(" · ") {
+                assert!(help.contains(item), "{place:?} {item}: {help}");
+            }
+        }
+    }
+
+    /// The question before the Review: every command, and where they run.
+    #[test]
+    fn the_question_of_the_suite_shows_the_commands_and_the_jail() {
+        let (mut f, _) = with_tree();
+        for (jail, place) in [(true, "na jail"), (false, "FORA DA JAIL")] {
+            f.app.dialog = Some(Dialog::AskChecks {
+                form: Box::new(Dialog::ConfirmQuit),
+                suite: checks::Suite {
+                    checks: checks::parse(b"cargo test; npm run lint").unwrap(),
+                    timeout: Duration::from_secs(60),
+                    invalid_timeout: false,
+                    jail: jail_policy(jail),
+                },
+                index: 0,
+            });
+            let buffer = render_at(&f.app, 140, 30, None);
+            assert_has(
+                &buffer,
+                &format!("Rodar a suíte antes da IA? 2 comandos, {place}:"),
+            );
+            assert_has(&buffer, "npm run lint");
+            assert_has(&buffer, "> Rodar a suíte (recomendado)");
+            assert_has(&buffer, "  Abrir sem a suíte");
+        }
+    }
+
+    /// The round of an agent that is in the jail, or stopped: a suite out of the jail says so by
+    /// itself, on the node, on the border of the terminal and on the panel.
+    #[test]
+    fn a_round_out_of_the_jail_is_marked_apart_from_the_agent() {
+        let (mut f, root) = with_running(&["proj"]);
+        let db = Db::open(&root.join("nick.db")).unwrap();
+        let id = f.app.agents[0].id;
+        db.connection()
+            .execute("UPDATE agents SET stage = 'review' WHERE id = ?1", [id])
+            .unwrap();
+        f.app = f.app.with_suite_reader(Box::new(|_| {
+            Ok(checks::Suite {
+                checks: checks::parse(b"cargo test")?,
+                timeout: Duration::from_secs(60),
+                invalid_timeout: false,
+                jail: jail_policy(false),
+            })
+        }));
+        f.app.agents[0].jail = true;
+        f.app.focus = Focus::List;
+        f.app.refresh_tree();
+        press(&mut f, 's');
+        let label = |f: &Fixture| {
+            let row = *f
+                .app
+                .visible()
+                .iter()
+                .find(|row| row.id == NodeId::Agent(id))
+                .unwrap();
+            marquee_text(&f.app, &row)
+        };
+        assert!(label(&f).contains("suíte [FORA DA JAIL]"), "{}", label(&f));
+        let buffer = render(&f.app);
+        assert_has(&buffer, "Jail: FORA DA JAIL");
+        f.app.focus = Focus::Terminal;
+        let buffer = render(&f.app);
+        assert_has(&buffer, "suíte rodando 1 de 1");
+        assert_has(&buffer, "FORA DA JAIL ━");
+        f.app.focus = Focus::List;
+        f.app.agent_ended(id, 0);
+        f.app.select(NodeId::Agent(id));
+        f.app.refresh_tree();
+        assert!(label(&f).contains("suíte [FORA DA JAIL]"), "{}", label(&f));
+        let buffer = render_at(&f.app, 140, 30, None);
+        assert_has(&buffer, "Suíte: rodando");
+        assert_has(&buffer, "Jail: FORA DA JAIL");
+
+        // The keys its panel cites are the ones of the place: running, waiting, interrupted.
+        let cited = |f: &Fixture, place: Place| {
+            assert_eq!(f.app.place(), place);
+            let hint = suite::check_hint(f.app.agent_checks(id).unwrap().run.outcome, true);
+            assert_has(&render_at(&f.app, 140, 30, None), hint);
+            for item in hint.split(" · ") {
+                assert!(help_text(&f.app).contains(item), "{place:?} {item}");
+            }
+        };
+        assert_eq!(f.app.place(), Place::StoppedAgentChecksRunning);
+        let run = f.app.agent_checks(id).unwrap().run.id;
+        end_suite(&mut f, run, RunOutcome::Failed);
+        cited(&f, Place::StoppedAgentChecksWaiting);
+        db.connection()
+            .execute("UPDATE check_runs SET outcome = 'running'", [])
+            .unwrap();
+        f.app.refresh_tree();
+        cited(&f, Place::StoppedAgentChecksInterrupted);
+        assert!(label(&f).contains(" · suíte interrompida"), "{}", label(&f));
+    }
+
+    /// `s` on a Review shows the output of its suite on the panel, only to read, with the agent
+    /// live or stopped; the terminal of a live one is a key away, and the agent goes on whatever
+    /// the end of the suite.
+    #[test]
+    fn a_round_shows_its_output_on_the_panel_of_the_agent() {
+        let (mut f, root) = with_running(&["proj"]);
+        let db = Db::open(&root.join("nick.db")).unwrap();
+        let id = f.app.agents[0].id;
+        db.connection()
+            .execute("UPDATE agents SET stage = 'review' WHERE id = ?1", [id])
+            .unwrap();
+        f.app = f.app.with_suite_reader(Box::new(|_| {
+            Ok(checks::Suite {
+                checks: checks::parse(b"cargo test")?,
+                timeout: Duration::from_secs(60),
+                invalid_timeout: false,
+                jail: jail_policy(true),
+            })
+        }));
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(b"TELA-DO-AGENTE");
+        let draw = |f: &Fixture| render_at(&f.app, 140, 30, Some(parser.screen()));
+        f.app.focus = Focus::List;
+        f.app.refresh_tree();
+        for live in [true, false] {
+            if !live {
+                f.app.agent_ended(id, 0);
+            }
+            f.app.select(NodeId::Agent(id));
+            f.app.refresh_tree();
+            press(&mut f, 's');
+            let job = f.app.take_check_job().expect("a suite");
+            checks::lock(&job.tail).push(b"SAIDA-DA-SUITE\n");
+            let buffer = draw(&f);
+            assert_has(&buffer, "SAIDA-DA-SUITE");
+            assert_has(&buffer, "Rodando agora: cargo test");
+            assert!(find(&buffer, "TELA-DO-AGENTE").is_none());
+            // A key goes to the tree, never to the program.
+            let key = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+            assert_eq!(f.app.handle_key(key), crate::app::Action::None);
+            assert_eq!(f.app.agent(id).is_some(), live);
+            if live {
+                assert_eq!(f.app.shown(), None, "its output is not seen");
+                assert!(f.app.hidden_output(id, "novo"));
+                f.app
+                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                assert!(f.app.on_terminal() && !f.app.agent(id).unwrap().unseen);
+                assert_has(&draw(&f), "TELA-DO-AGENTE");
+                f.app.focus = Focus::List;
+                assert_has(&draw(&f), "SAIDA-DA-SUITE");
+            }
+            // The end waits on the same panel; dropped, the agent is back.
+            end_suite(&mut f, job.run, RunOutcome::Failed);
+            assert_has(&draw(&f), "g seguir para o Review");
+            press(&mut f, 'x');
+            press(&mut f, 's');
+            assert_eq!(f.app.agent(id).is_some(), live);
+            if live {
+                assert_has(&draw(&f), "TELA-DO-AGENTE");
+                assert_eq!(f.app.shown(), Some(id));
+            } else {
+                assert_has(&draw(&f), "r retomar esta conversa");
+            }
+        }
+    }
+
+    /// A round on a live agent is on its node and on the bottom border: its terminal keeps the
+    /// size.
+    #[test]
+    fn a_round_never_resizes_the_terminal_of_the_agent() {
+        let (mut f, root) = with_running(&["proj"]);
+        let db = Db::open(&root.join("nick.db")).unwrap();
+        let id = f.app.agents[0].id;
+        db.connection()
+            .execute("UPDATE agents SET stage = 'review' WHERE id = ?1", [id])
+            .unwrap();
+        f.app = f.app.with_suite_reader(Box::new(|_| {
+            Ok(checks::Suite {
+                checks: checks::parse(b"cargo test")?,
+                timeout: Duration::from_secs(60),
+                invalid_timeout: false,
+                jail: jail_policy(true),
+            })
+        }));
+        f.app.focus = Focus::List;
+        f.app.refresh_tree();
+        assert!(help_text(&f.app).contains("s nova rodada"));
+        // The bar with the message of the start may take a row of its own.
+        f.app.status = Some("x".into());
+        let area = Rect::new(0, 0, 100, 30);
+        let size = |f: &Fixture| agent_area(&f.app, area, f.app.agent(id).unwrap());
+        let before = size(&f);
+        press(&mut f, 's');
+        f.app.status = Some("x".into());
+        assert_eq!(size(&f), before);
+        f.app.focus = Focus::Terminal;
+        assert_eq!(size(&f), before);
+        let buffer = render(&f.app);
+        f.app.focus = Focus::List;
+        assert_has(&buffer, "━ suíte rodando 1 de 1 · ");
+        let row = *f
+            .app
+            .visible()
+            .iter()
+            .find(|row| row.id == NodeId::Agent(id))
+            .unwrap();
+        assert!(marquee_text(&f.app, &row).contains(" · suíte rodando 1 de 1  "));
+        assert!(!help_text(&f.app).contains("x encerrar"));
+    }
+
+    /// The text of a section of the variants, whole, as before the NS-96; the one of the suite has
+    /// its own words, and no draw nor refusal.
+    #[test]
+    fn the_sections_of_the_variants_and_of_the_suite() {
+        use crate::variants::{Comparison, Interval, Section, SuiteSection, Summary, Verdict};
+        let summary = Summary {
+            n: 5,
+            ticket: Some(24.),
+            stage: Some(14.5),
+            rounds: Some(2.),
+            severity: Some([0.3, 0.2, 0.]),
+            interventions: Some(1.),
+            reopened: None,
+        };
+        let section = |name: &str| Section {
+            baseline: summary.clone(),
+            groups: vec![Comparison {
+                name: name.into(),
+                summary: summary.clone(),
+                ticket: Some(Interval {
+                    point: 0.77,
+                    low: 0.58,
+                    high: 1.04,
+                }),
+                stage: None,
+                draws: 7,
+                refused: 2,
+                decision: (Verdict::More, "Amostra pequena."),
+            }],
+        };
+        let mut report = crate::variants::VariantReport::default();
+        report.sections.insert(
+            ("development".into(), "claude".into()),
+            section("fast · abcdef12"),
+        );
+        let lines_of = |report: &crate::variants::VariantReport| {
+            let mut lines = Vec::new();
+            variant_lines(report, &mut lines, 80);
+            lines
+        };
+        let numbers = [
+            "ticket 24 · etapa 14,5",
+            "rodadas 2 · alta 0,3 · média 0,2 · baixa 0",
+            "intervenções 1 · reaberturas sem dados",
+        ];
+        let ratios = ["ticket 0,77× (90%: 0,58–1,04)", "etapa sem dados"];
+        let expected = |head: &[&str], base: &str, group: &str, tail: &[&str]| {
+            let mut all: Vec<String> = head.iter().map(|l| l.to_string()).collect();
+            all.push(format!("{base} · 5 tickets"));
+            all.extend(numbers.map(String::from));
+            all.push(format!("{group} · 5 tickets"));
+            all.extend(numbers.map(String::from));
+            all.extend(ratios.map(String::from));
+            all.extend(tail.iter().map(|l| l.to_string()));
+            all
+        };
+        assert_eq!(
+            lines_of(&report),
+            expected(
+                &["Variantes · Desenvolvimento · Claude"],
+                "padrão",
+                "fast · abcdef12",
+                &[
+                    "amostra pequena: 5 de 8 no padrão, 5 de 8 na variante",
+                    "recusas: 2 de 7 sorteios",
+                    "muitas recusas: o resultado pode estar enviesado",
+                    "Veredito sugerido: testar mais. Amostra pequena.",
+                ],
+            )
+        );
+        report.sections.clear();
+        report.suite.insert(
+            "codex".into(),
+            SuiteSection {
+                section: section("com resumo"),
+                mixed: 3,
+            },
+        );
+        assert_eq!(
+            lines_of(&report),
+            expected(
+                &["Suíte antes do Review · Codex"],
+                "sem resumo",
+                "com resumo",
+                &[
+                    "amostra pequena: 5 de 8 sem resumo, 5 de 8 com resumo",
+                    "Veredito sugerido: testar mais. Amostra pequena.",
+                    "mistos: 3 (fora da comparação)",
+                ],
+            )
+        );
     }
 }

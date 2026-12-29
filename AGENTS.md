@@ -65,6 +65,8 @@ Leia o arquivo do assunto só quando a tarefa tocar nele.
 - Ao mexer em `nick/src/jail/`, leia `docs/regras/jail.md`; na rede e nas portas da jail, leia
   também `docs/regras/jail-rede.md`; no home, no clipboard ou no aviso ao agente, leia também
   `docs/regras/jail-ambiente.md`.
+- Ao mexer em `nick/src/checks.rs`, `nick/src/db/checks.rs`, `nick/src/app/suite.rs` ou
+  `nick/src/ui/suite.rs`, leia `docs/regras/suite.md`.
 - Ao mexer em `nick/src/claude/`, leia `docs/regras/claude.md`.
 - Ao mexer em `nick/src/codex/`, leia `docs/regras/codex.md`.
 - Ao mexer em `nick/src/agents.rs`, `agent_session.rs`, `terminal.rs` ou `launch.rs`, leia

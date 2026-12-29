@@ -23,6 +23,7 @@ use portable_pty::CommandBuilder;
 mod prompt_log;
 
 use crate::agents::Engine;
+use crate::checks::{self, Check, JailPolicy, Suite};
 use crate::claude;
 use crate::codex::{self, index};
 use crate::config::{self, Legacy};
@@ -697,6 +698,7 @@ pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Re
             sentry_link: answer("--sentry-link"),
             plan_path,
             review_path,
+            checks_summary: request.checks.clone().unwrap_or_default().into_bytes(),
         },
         &prompt::Flags {
             stack_description: values.get("STACK_DESCRIPTION").to_vec(),
@@ -735,13 +737,15 @@ pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Re
     })
 }
 
-/// The command of an agent, ready for its PTY (`pty_command`): only `prepare` builds one, so the
-/// argv of claude and of ai-jail never comes from anywhere else.
+/// The command of an agent, ready for its PTY (`pty_command`), or of a check of the suite
+/// (`prepare_check`): only this module builds one, so the argv of claude and of ai-jail never
+/// comes from anywhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommand {
     /// NS-107, D6: mounts skipped without preventing the agent from starting.
     pub warnings: Vec<String>,
-    /// The program, `ai-jail` or `claude` (looked up in the PATH as the `exec` of bash did): a
+    /// The program, `ai-jail`, the engine or, since the NS-96, the one of a check of the suite
+    /// (looked up in the PATH as the `exec` of bash did): a
     /// field of its own, so the PTY never needs a default one (NS-81 review: no path may fall back
     /// to claude, which would run it out of the jail).
     program: OsString,
@@ -891,6 +895,7 @@ pub fn prepare(
                 stage,
                 engine: Engine::Codex,
                 last_jail,
+                message,
                 ..
             },
             _,
@@ -901,6 +906,7 @@ pub fn prepare(
             session: CodexSession::Resume {
                 last_jail,
                 id_notice: resume_id_notice(launch),
+                message,
             },
         }),
         _ => None,
@@ -923,7 +929,15 @@ pub fn prepare(
             id: session_id,
             prompt: OsString::from_vec(prompt),
         },
-        None => claude::Session::Resume { id: session_id },
+        None => claude::Session::Resume {
+            id: session_id,
+            message: match launch {
+                Launch::Resume { message, .. } => {
+                    message.map(|message| OsString::from_vec(message.to_vec()))
+                }
+                Launch::New { .. } => None,
+            },
+        },
     };
     if let Some(id_notice) = resume_id_notice(launch) {
         notice.extend_from_slice(b"\n\n");
@@ -974,6 +988,75 @@ fn claude_notice(
     notice
 }
 
+/// The suite before the Review of `project` (NS-96): its commands, its time limit and whether it
+/// runs in the jail, with the jail checked as in a launch (`load_and_check`).
+pub fn review_suite(project: &Path, host: &Host) -> Result<Suite, String> {
+    let dir = physical(project)?;
+    let checked = load_and_check(&dir, host, &mut Vec::new())?;
+    let values = &checked.values;
+    let (timeout, invalid_timeout) = checks::timeout(values.get(checks::TIMEOUT_KEY));
+    Ok(Suite {
+        checks: checks::parse(values.get(checks::CHECKS_KEY))?,
+        timeout,
+        invalid_timeout,
+        jail: jail_policy(&checked),
+    })
+}
+
+/// The isolation the config of `checked` gives to the suite.
+fn jail_policy(checked: &Checked) -> JailPolicy {
+    let values = &checked.values;
+    if !values.is_true("JAIL_ENABLED") {
+        return JailPolicy::default();
+    }
+    JailPolicy {
+        enabled: true,
+        clipboard: values.get("JAIL_CLIPBOARD").to_vec(),
+        hosts: checked.hosts.clone(),
+        ports: values.get("JAIL_FORWARD_PORTS").to_vec(),
+    }
+}
+
+/// The command of a check of the suite (NS-96), for `headless_command`: the program of the check
+/// with its arguments, straight or, with the jail of the project on, behind the same `ai-jail
+/// <jail::options> --` of an agent. The config and the jail are checked as in a launch
+/// (`load_and_check`), so a broken jail refuses the check as it refuses an agent; and so does an
+/// isolation that is no longer `jail`, the one the suite started with (and the nick shows).
+pub fn prepare_check(
+    project: &Path,
+    check: &Check,
+    jail: &JailPolicy,
+    host: &Host,
+) -> Result<AgentCommand, String> {
+    let (program, args) = check
+        .argv
+        .split_first()
+        .ok_or_else(|| format!("Erro: {} tem um comando vazio.", checks::CHECKS_KEY))?;
+    let dir = physical(project)?;
+    let mut stderr = Vec::new();
+    let checked = load_and_check(&dir, host, &mut stderr)?;
+    if jail_policy(&checked) != *jail {
+        return Err(
+            "Erro: a configuração da jail mudou depois do início da suíte. Rode a suíte de novo."
+                .into(),
+        );
+    }
+    docs::prepare_nick_dir(&dir).map_err(|message| {
+        stderr.extend_from_slice(message.as_bytes());
+        failure(&stderr)
+    })?;
+    let jail_on = checked.values.is_true("JAIL_ENABLED");
+    Ok(agent_command(
+        &checked,
+        host,
+        Reads::default(),
+        jail_on.then(Vec::new),
+        program,
+        args.to_vec(),
+        dir,
+    ))
+}
+
 /// The command of `program` with `args` in `dir`: behind `ai-jail <jail::options> <jail> --`
 /// when `jail` is given (the options of codex for a Codex agent, none for claude), alone
 /// otherwise.
@@ -982,7 +1065,7 @@ fn agent_command(
     host: &Host,
     reads: Reads,
     jail: Option<Vec<OsString>>,
-    program: &str,
+    program: impl Into<OsString>,
     args: Vec<OsString>,
     dir: PathBuf,
 ) -> AgentCommand {
@@ -1049,6 +1132,8 @@ enum CodexSession<'a> {
     Resume {
         last_jail: Option<bool>,
         id_notice: Option<Vec<u8>>,
+        /// NS-96: the first message of the operator.
+        message: Option<&'a [u8]>,
     },
 }
 
@@ -1094,14 +1179,19 @@ fn prepare_codex(
         CodexSession::Resume {
             last_jail,
             id_notice,
+            message,
         } => {
-            let message = crate::codex::resume_message(
+            let notices = crate::codex::resume_message(
                 *last_jail,
                 codex.jail_on,
                 &jail_notice,
                 jail::read_notice_line(&reads.mounts).as_deref(),
                 id_notice.as_deref(),
             );
+            let message = match message {
+                Some(message) => Some(crate::codex::resume_message_with(notices, message)),
+                None => notices,
+            };
             crate::codex::resume_args(
                 codex.stage,
                 codex.jail_on,
@@ -1773,6 +1863,7 @@ mod tests {
             kind,
             answers: answers.iter().map(|(f, v)| (*f, v.to_string())).collect(),
             logs_dir: Some(world.root.join("logs")),
+            checks: None,
         }
     }
 
@@ -2424,6 +2515,7 @@ mod tests {
                         holder_key: HolderKey::Ticket("NS-1"),
                         jail_off,
                         last_jail: Some(true),
+                        message: None,
                     };
                     let cmd = prepare(&proj, resume, SESSION, NAME, &world.host).unwrap();
                     assert_eq!(cmd.warnings.len(), usize::from(on && !jail_off));
@@ -2911,6 +3003,39 @@ mod tests {
         assert!(link(SESSION).is_err());
     }
 
+    /// NS-96: the message of a resume is the last argument of either engine; without it the argv
+    /// is the one of before.
+    #[test]
+    fn a_resume_takes_a_message_of_the_operator() {
+        let world = World::new().with_codex(Some("0.174.0"));
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        for engine in [Engine::Claude, Engine::Codex] {
+            let argv = |message| {
+                let launch = Launch::Resume {
+                    reads: &[],
+                    variant: None,
+                    stage: Stage::Review,
+                    engine,
+                    opened_key: Some("NS-1"),
+                    holder_key: HolderKey::Ticket("NS-1"),
+                    jail_off: false,
+                    last_jail: Some(false),
+                    message,
+                };
+                prepare(&proj, launch, SESSION, NAME, &world.host)
+                    .unwrap()
+                    .argv()
+            };
+            let mut expected = argv(None);
+            expected.push("[nick] rodada\nfim".into());
+            assert_eq!(
+                argv(Some(b"[nick] rodada\nfim".as_slice())),
+                expected,
+                "{engine:?}"
+            );
+        }
+    }
+
     fn resume_codex(
         stage: Stage,
         jail_off: bool,
@@ -2926,6 +3051,7 @@ mod tests {
             holder_key: HolderKey::Ticket(key),
             jail_off,
             last_jail,
+            message: None,
         }
     }
 
@@ -3040,6 +3166,7 @@ mod tests {
             holder_key: HolderKey::Ticket("NS-1"),
             jail_off: false,
             last_jail: Some(true),
+            message: None,
         };
         let resume = prepare(&proj, launch, SESSION, NAME, &world.host);
         assert!(resume.is_ok(), "{resume:?}");
@@ -3109,6 +3236,123 @@ mod tests {
                 "the options of the nick first"
             );
         }
+    }
+
+    // ---- the suite before the Review (NS-96) ----
+
+    fn one_check(value: &str) -> Check {
+        checks::parse(value.as_bytes()).unwrap().remove(0)
+    }
+
+    #[test]
+    fn a_check_out_of_the_jail_runs_the_program_of_the_project() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let jail = review_suite(&proj, &world.host).unwrap().jail;
+        let command =
+            prepare_check(&proj, &one_check("cargo test --lib"), &jail, &world.host).unwrap();
+        assert_eq!(command.argv(), ["cargo", "test", "--lib"]);
+        assert_eq!(command.dir, proj);
+        assert!(
+            proj.join(".nick/.gitignore").is_file(),
+            "the tree of the nick"
+        );
+        // Without a PTY: the cwd and the PWD at the project, no TERM.
+        let built = headless_command(command, &world.host);
+        assert_eq!(built.get_current_dir(), Some(proj.as_path()));
+        assert!(built.get_envs().any(|(k, v)| k == "TERM" && v.is_none()));
+    }
+
+    /// With the jail, the options of any agent of the project, then `--` and the program.
+    #[test]
+    fn a_check_in_the_jail_runs_ai_jail_with_the_options_then_the_program() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
+        let jail = review_suite(&proj, &world.host).unwrap().jail;
+        let command = prepare_check(&proj, &one_check("make test"), &jail, &world.host).unwrap();
+        let mut expected = jail_prefix(expected_argv(&proj, true, false, "", &[]));
+        expected.extend(["make".into(), "test".into()]);
+        assert_eq!(command.argv(), expected);
+        assert_eq!(expected[0], "ai-jail");
+    }
+
+    /// The isolation of a suite is the one it started with: the jail turned off (or on), or
+    /// opened to one more host, in the middle refuses the next command.
+    #[test]
+    fn a_jail_changed_in_the_middle_refuses_the_next_command() {
+        let world = World::new();
+        let conf = |jail: &str, hosts: &str| {
+            full_conf(jail, "").replace(
+                "JAIL_ALLOW_HOSTS=\"\"",
+                &format!("JAIL_ALLOW_HOSTS=\"{hosts}\""),
+            )
+        };
+        let proj = world.project("p", Some(&conf("true", "a.com")));
+        let write = |text: String| fs::write(proj.join(".nick/nick.conf"), text).unwrap();
+        let jail = review_suite(&proj, &world.host).unwrap().jail;
+        let next = |jail: &JailPolicy| prepare_check(&proj, &one_check("true"), jail, &world.host);
+        assert!(next(&jail).is_ok());
+        for (enabled, hosts) in [("false", "a.com"), ("true", "a.com b.com")] {
+            write(conf(enabled, hosts));
+            let err = next(&jail).unwrap_err();
+            assert!(err.contains("a configuração da jail mudou"), "{err}");
+        }
+        write(conf("false", ""));
+        let off = review_suite(&proj, &world.host).unwrap().jail;
+        write(conf("true", ""));
+        assert!(next(&off).is_err());
+    }
+
+    /// A broken jail refuses the suite as it refuses an agent, before anything is written.
+    #[test]
+    fn a_broken_jail_refuses_the_suite() {
+        let world = World::new().without_ai_jail();
+        let conf = full_conf("true", "REVIEW_CHECKS=\"make test\"\n");
+        let proj = world.project("p", Some(&conf));
+        let expected = check(&proj, &world.host).unwrap_err();
+        assert!(expected.contains("ai-jail não encontrado no PATH."));
+        assert_eq!(
+            prepare_check(
+                &proj,
+                &one_check("true"),
+                &JailPolicy::default(),
+                &world.host
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(review_suite(&proj, &world.host).unwrap_err(), expected);
+        assert_eq!(snapshot(&proj).len(), 2, "only .nick/ and the config");
+    }
+
+    #[test]
+    fn the_suite_of_a_project_comes_from_its_config() {
+        let world = World::new();
+        let conf = |extra: &str| full_conf("false", extra);
+        let proj = world.project("p", Some(&conf("")));
+        let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+        assert_eq!(
+            review_suite(&proj, &world.host).unwrap(),
+            Suite {
+                checks: vec![],
+                timeout: minutes(30),
+                invalid_timeout: false,
+                jail: JailPolicy::default(),
+            }
+        );
+        let write = |text: String| fs::write(proj.join(".nick/nick.conf"), text).unwrap();
+        write(full_conf(
+            "true",
+            "REVIEW_CHECKS=\"make test; false\"\nREVIEW_CHECKS_TIMEOUT=\"5\"\n",
+        ));
+        let suite = review_suite(&proj, &world.host).unwrap();
+        assert_eq!(suite.checks, [one_check("make test"), one_check("false")]);
+        assert_eq!((suite.timeout, suite.jail.enabled), (minutes(5), true));
+        write(conf("REVIEW_CHECKS_TIMEOUT=\"x\"\n"));
+        assert!(review_suite(&proj, &world.host).unwrap().invalid_timeout);
+        write(conf("REVIEW_CHECKS=\"a\x07\"\n"));
+        let err = review_suite(&proj, &world.host).unwrap_err();
+        assert!(err.contains("caractere de controle"), "{err}");
     }
 
     /// The prompt as the `$(cat)` of the old script read it: the NULs dropped, then every final
@@ -3233,6 +3477,7 @@ mod tests {
             holder_key,
             jail_off,
             last_jail: None,
+            message: None,
         }
     }
 

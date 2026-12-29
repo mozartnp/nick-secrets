@@ -31,7 +31,8 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   instruções (migração ou limpeza): na criação, o nick grava `.nick/docs/<ID>/validacao-antes.txt`;
   ao abrir o Tech Leader, o padrão (`.nick/docs/<ID>/instrucoes.md`) e os modelos
   (`.nick/docs/<ID>/qualidade.md`), sempre por cima; no Concluído aprovado,
-  `.nick/docs/<ID>/validacao-depois.txt`.
+  `.nick/docs/<ID>/validacao-depois.txt`. Os logs da suíte antes do Review também são do nick
+  (`.nick/docs/<ID>/suite/`, `suite.md`).
 - Para versionar os docs (decisão do time do projeto alvo), acrescenta-se `!docs/` e
   `!docs/**` ao `.nick/.gitignore`. Quem não quer versionar o `.nick/` põe `.nick/` no
   `.git/info/exclude` do repositório dele.
@@ -59,7 +60,8 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   teste).
 - O valor de `STACK_DESCRIPTION` entra literal no prompt, inclusive no Desenvolvimento em modo
   auto: o leitor protege o shell, não o prompt. Mudanças num `.nick/nick.conf` passam pelo
-  mesmo review de PR que as instruções do projeto.
+  mesmo review de PR que as instruções do projeto; o `REVIEW_CHECKS` mais que as outras, porque
+  o nick executa os comandos dele (sem a jail, como o usuário).
 - O `<projeto>/.nick.conf` antigo nunca é lido, movido nem apagado (`config::legacy_check`): só
   ele existe → erro com o comando de migração (`mkdir -p .nick && mv .nick.conf
   .nick/nick.conf`); os dois existem → vale o novo, com aviso de que o antigo é ignorado.
@@ -76,7 +78,7 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   `""`. A única exceção é `TDD_ENABLED`, com `"true"`: uma flag nova só copia essa exceção se
   desligar por padrão removesse um comportamento que todo projeto já tinha.
 - A nota da chave existe só quando o texto genérico enganaria (hoje `PRODUCTION_ENABLED`,
-  `TDD_ENABLED`, `ALERT_FACTOR` e `ALERT_MIN_TICKETS`). Nas de número, a nota começa com "vazio
-  usa o padrão N:", e um teste de `quality.rs` confere que N é o padrão que os limites usam.
+  `TDD_ENABLED`, `ALERT_FACTOR`, `ALERT_MIN_TICKETS` e `REVIEW_CHECKS_TIMEOUT`). Nas de número, a nota começa com "vazio
+  usa o padrão N:", e um teste confere que N é o padrão que o código usa.
 - Um projeto com `nick.conf` sem a chave nova fica em vermelho na árvore
   (`· atualizar configuração`) e no painel, e a tecla `c` acrescenta as que faltam.

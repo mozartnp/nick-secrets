@@ -26,6 +26,9 @@ pub enum NodeId {
     Epic(i64),
     Ticket(i64),
     Agent(i64),
+    /// The suite of a Review that did not open yet (NS-96), by its run: once it opens, the node is
+    /// the one of the agent.
+    ReviewChecks(i64),
 }
 
 impl From<Owner> for NodeId {
@@ -65,6 +68,8 @@ pub struct TreeData<'a> {
     pub agents: &'a HashMap<Owner, Vec<Agent>>,
     /// The agents this nick runs.
     pub live: &'a [LiveAgent],
+    /// The runs of the suite with a node of their own (NS-96), by ticket, the newest first.
+    pub checks: &'a HashMap<i64, Vec<i64>>,
 }
 
 /// The ids of the done epics and closed tickets of a `TreeData`, read once per `Tree::visible` with
@@ -366,7 +371,8 @@ impl Tree {
             return;
         }
         let agents = self.agents_of(data, owner);
-        let expandable = !agents.is_empty();
+        let checks = data.checks.get(&ticket.id).map_or(&[][..], Vec::as_slice);
+        let expandable = !agents.is_empty() || !checks.is_empty();
         let open = expandable && (self.only_active || self.is_open(NodeId::Ticket(ticket.id)));
         rows.push(Visible {
             id: NodeId::Ticket(ticket.id),
@@ -376,6 +382,13 @@ impl Tree {
             unseen_below: !open && data.live.iter().any(|a| a.unseen && a.owner == owner),
         });
         if open {
+            rows.extend(checks.iter().map(|run| Visible {
+                id: NodeId::ReviewChecks(*run),
+                depth: depth + 1,
+                expandable: false,
+                open: false,
+                unseen_below: false,
+            }));
             Tree::push_agents(rows, &agents, depth + 1);
         }
     }
@@ -465,6 +478,11 @@ impl Tree {
                         .map(|a| a.owner)
                 })
                 .map(NodeId::from),
+            NodeId::ReviewChecks(run) => data
+                .checks
+                .iter()
+                .find(|(_, runs)| runs.contains(&run))
+                .map(|(ticket, _)| NodeId::Ticket(*ticket)),
         }
     }
 
@@ -583,6 +601,7 @@ mod tests {
         epics: HashMap<i64, Vec<Epic>>,
         agents: HashMap<Owner, Vec<Agent>>,
         live: Vec<LiveAgent>,
+        checks: HashMap<i64, Vec<i64>>,
     }
 
     impl Data {
@@ -607,6 +626,7 @@ mod tests {
                     (Owner::Ticket(20), vec![agent(200, 20)]),
                 ]),
                 live: Vec::new(),
+                checks: HashMap::new(),
             }
         }
 
@@ -618,6 +638,7 @@ mod tests {
                 epics: &self.epics,
                 agents: &self.agents,
                 live: &self.live,
+                checks: &self.checks,
             }
         }
 
@@ -647,6 +668,44 @@ mod tests {
             .iter()
             .find(|v| v.id == id)
             .unwrap_or_else(|| panic!("{id:?} not visible"))
+    }
+
+    /// NS-96: the suite of a Review that did not open is a node of its ticket, before the
+    /// agents; a ticket with only it opens too.
+    #[test]
+    fn the_suite_of_a_review_is_a_node_of_its_ticket() {
+        let mut data = Data::new();
+        data.checks = HashMap::from([(10, vec![8, 7]), (12, vec![9])]);
+        let mut tree = Tree::default();
+        for id in [
+            M,
+            NodeId::Project(1),
+            NodeId::Ticket(10),
+            NodeId::Ticket(12),
+        ] {
+            tree.open(id);
+        }
+        assert_eq!(
+            rows(&tree, &data)[2..8],
+            [
+                (NodeId::Ticket(12), 2),
+                (NodeId::ReviewChecks(9), 3),
+                (NodeId::Ticket(10), 2),
+                (NodeId::ReviewChecks(8), 3),
+                (NodeId::ReviewChecks(7), 3),
+                (NodeId::Agent(101), 3),
+            ]
+        );
+        let node = find(&tree, &data, NodeId::ReviewChecks(9));
+        assert!(!node.expandable && !node.open && !node.unseen_below);
+        assert_eq!(
+            tree.parent(NodeId::ReviewChecks(7), &data.data()),
+            Some(NodeId::Ticket(10))
+        );
+        assert_eq!(tree.parent(NodeId::ReviewChecks(1), &data.data()), None);
+        let mut closed = Tree::default();
+        closed.reveal(NodeId::ReviewChecks(9), &data.data());
+        assert!(rows(&closed, &data).contains(&(NodeId::ReviewChecks(9), 3)));
     }
 
     #[test]
@@ -1615,6 +1674,7 @@ mod tests {
                 (Owner::Ticket(40), vec![agent(800, 40), agent(801, 40)]),
             ]),
             live: Vec::new(),
+            checks: HashMap::new(),
         }
     }
 

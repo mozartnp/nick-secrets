@@ -65,4 +65,5 @@ que já saiu do repositório).
   analista, e o banco registra a decisão sem alterar variantes. Só a avaliação humana compara
   alarmes falsos; só há concordância com as duas fontes.
 - O executor com prazo é `nick/src/exec.rs` (`run_captured`, `wait`, `kill_group`), comum à
-  captura do `snapshot.rs` e à repetição.
+  captura do `snapshot.rs` e à repetição. A suíte antes do Review usa `run_logged`, do mesmo
+  arquivo: a saída vai para um log com teto, com cancelamento.

@@ -5038,7 +5038,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 23);
+    assert_eq!(version, 24);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 
@@ -7046,4 +7046,164 @@ fn usage_imports_on_exit_while_navigation_stays_responsive() {
     );
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
+}
+
+// ---- the suite before a Review (NS-96) ----
+
+/// `world_with` a suite of one script, out of the jail: `script`, in the project.
+fn world_with_suite(script: &str) -> (World, PathBuf) {
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"false\"", "REVIEW_CHECKS=\"sh suite.sh\""]);
+    fs::write(proj.join("suite.sh"), script).unwrap();
+    (world, proj)
+}
+
+/// The flow of a Review up to the question of the suite.
+fn ask_checks(nick: &mut Nick) {
+    assert!(open_menu(nick));
+    choose_session(nick, "Review");
+    nick.send(ENTER);
+    nick.wait_for("Rodar a suíte antes da IA?");
+}
+
+/// The form of the Review (its ID comes from the ticket) and the `s` of the preview, which
+/// shows `preview`.
+fn confirm_review(nick: &mut Nick, preview: &str) {
+    nick.send(ENTER);
+    nick.wait_for("Tipo: Review");
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    if !preview.is_empty() {
+        // The block is after the start of the prompt.
+        for _ in 0..200 {
+            if nick.screen().contains(preview) {
+                break;
+            }
+            nick.send(DOWN);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        nick.wait_for(preview);
+    }
+    nick.send("s");
+}
+
+/// The suite runs with its output on the panel, and the Review opens by itself with the summary.
+#[test]
+fn an_approved_suite_opens_the_review_by_itself() {
+    let (world, proj) = world_with_suite(
+        "echo SAIDA-DA-SUITE\nwhile [ ! -e ../go ]; do sleep 0.05; done\necho fim\n",
+    );
+    let mut nick = spawn(&world, "sleep", &[]);
+    open_tickets(&mut nick, "proj");
+    ask_checks(&mut nick);
+    nick.keep_screen("suite-pergunta");
+    confirm_review(&mut nick, "[o resultado da suíte entra aqui]");
+    nick.wait_for_panel("SAIDA-DA-SUITE");
+    nick.keep_screen("suite-rodando");
+    assert!(!logs(&world).claude.exists(), "no agent before the suite");
+    fs::write(proj.parent().unwrap().join("go"), "").unwrap();
+    nick.wait_for_flat("Review do NS-1 aberto com a suíte aprovada.");
+    nick.wait_for_panel("READY");
+    nick.keep_screen("suite-review-aberto");
+    let prompt = read(&logs(&world).claude);
+    assert!(prompt.contains("sh suite.sh — passou"), "{prompt}");
+    assert!(!prompt.contains("SAIDA-DA-SUITE"), "only the summary");
+    assert_eq!(
+        read(&proj.join(".nick/docs/NS-1/suite/1-1.log")),
+        "SAIDA-DA-SUITE\nfim\n"
+    );
+    nick.send("q");
+    nick.wait_for("Sair do nick");
+    nick.send("s");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
+/// A failed suite opens nothing until the `g`, which sends the end of the output.
+#[test]
+fn a_failed_suite_waits_and_g_opens_the_review_with_it() {
+    let (world, _) = world_with_suite("echo ERRO-GRAVE\nexit 3\n");
+    let mut nick = spawn(&world, "sleep", &[]);
+    open_tickets(&mut nick, "proj");
+    ask_checks(&mut nick);
+    confirm_review(&mut nick, "");
+    nick.wait_for_panel("falhou, código de saída 3");
+    nick.keep_screen("suite-falhou");
+    assert!(world.agents().is_empty());
+    nick.send("g");
+    nick.wait_for_panel("READY");
+    let prompt = read(&logs(&world).claude);
+    assert!(prompt.contains("ERRO-GRAVE"), "{prompt}");
+    kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+    assert_eq!(nick.wait_exit(), Some(143));
+}
+
+/// A new round of a live Review: the result goes to its terminal as one paste (the fake `paste`
+/// only ends at the end marker); a terminal without the bracketed paste gets nothing, as each
+/// line break would be an Enter, and the result keeps waiting.
+#[test]
+fn a_round_is_pasted_in_the_terminal_of_the_agent() {
+    for (mode, pasted) in [("paste", true), ("sleep", false)] {
+        let (world, proj) = world_with_suite("exit 0\n");
+        let mut nick = spawn(&world, mode, &[]);
+        open_tickets(&mut nick, "proj");
+        ask_checks(&mut nick);
+        nick.send(DOWN);
+        nick.wait_for("> Abrir sem a suíte");
+        confirm_review(&mut nick, "");
+        nick.wait_for_panel("READY");
+        nick.send(SHORTCUT);
+        nick.wait_for_flat("s nova rodada");
+        nick.send("s");
+        if pasted {
+            nick.wait_for("terminou.");
+        } else {
+            nick.wait_for_flat("não aceitou a colagem do resultado da suíte");
+            nick.wait_for_flat("g seguir para o Review");
+        }
+        let db = nick::db::Db::open(&world.db_path()).unwrap();
+        let ticket = db
+            .list_tickets(world.project_id_at(&proj), true)
+            .unwrap()
+            .remove(0);
+        let run = db.last_check_run(ticket.id).unwrap().unwrap();
+        assert_eq!(run.outcome, nick::checks::RunOutcome::Passed);
+        assert_eq!(run.decision.is_some(), pasted, "{mode}");
+        kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+        assert_eq!(nick.wait_exit(), Some(143));
+    }
+}
+
+/// Leaving the nick ends the processes of the suite, and the next opening shows it as
+/// interrupted, opening nothing.
+#[test]
+fn leaving_the_nick_ends_the_suite() {
+    for signal in [None, Some(Signal::SIGTERM)] {
+        let (world, proj) = world_with_suite("sleep 300 &\necho $$ $! > ../pids\nwait\n");
+        let mut nick = spawn(&world, "sleep", &[]);
+        open_tickets(&mut nick, "proj");
+        nick.send("s");
+        let file = proj.parent().unwrap().join("pids");
+        nick.wait_until("the suite", || {
+            fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n'))
+        });
+        let pids: Vec<i32> = read(&file)
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        match signal {
+            None => nick.send("q"),
+            Some(signal) => kill(Pid::from_raw(nick.pid()), signal).unwrap(),
+        }
+        assert_eq!(nick.wait_exit(), Some(signal.map_or(0, |_| 143)));
+        for pid in pids {
+            wait_dead(&nick, pid);
+        }
+        let mut again = spawn(&world, "sleep", &[]);
+        open_tickets(&mut again, "proj");
+        again.send(RIGHT);
+        again.wait_for_tree("suíte interrompida");
+        assert!(world.agents().is_empty());
+        again.send("q");
+        assert_eq!(again.wait_exit(), Some(0));
+    }
 }

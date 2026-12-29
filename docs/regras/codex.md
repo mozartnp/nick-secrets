@@ -83,6 +83,6 @@ permissão dos agentes").
 - Os avisos da retomada vão como mensagem em `codex resume … -- <id> [mensagem]` (as
   `developer_instructions` novas são ignoradas na retomada); o aviso de mudança da pasta do
   ticket vai por último. O nick grava a jail efetiva de cada execução (`last_jail`) e só avisa
-  quando ela mudou.
+  quando ela mudou. O resultado da suíte (`suite.md`) vai na mesma mensagem, depois dos avisos.
 - O `/clear` do Codex cria uma sessão independente; a retomada volta à conversa antiga.
 - Revalide a descoberta da sessão e o comportamento após `/clear` a cada versão nova do Codex.

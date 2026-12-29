@@ -6,7 +6,7 @@ que está nessa branch antes de revisar; se não estiver, avise antes de prosseg
 O plano do trabalho está em ${PLAN_PATH}.
 
 Faça um review de código completo, com o mesmo rigor que um(a) senior aplicaria —
-estilo, performance (ex.: N+1), legibilidade, segurança, o que mais for relevante. ${TDD_BLOCK_REVIEW}
+estilo, performance (ex.: N+1), legibilidade, segurança, o que mais for relevante. ${TDD_BLOCK_REVIEW}${CHECKS_BLOCK_REVIEW}
 
 Trate como problema o código novo que duplica algo que já existe no projeto (classes,
 funções, componentes e afins, ou um padrão/convenção da base escrito de outro jeito) e a

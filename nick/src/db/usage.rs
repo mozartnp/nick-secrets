@@ -163,7 +163,7 @@ impl Db {
         let mut report = Report::default();
         let mut cutoff: Option<String> = None;
         let (filter, id) = match node {
-            NodeId::Module(_) => return Ok(report),
+            NodeId::Module(_) | NodeId::ReviewChecks(_) => return Ok(report),
             NodeId::Agent(id) => ("agent_id=?1", id),
             NodeId::Project(id) => ("project_id=?1", id),
             NodeId::Epic(id) => ("epic_id=?1", id),

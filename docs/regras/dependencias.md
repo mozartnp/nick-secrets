@@ -15,6 +15,7 @@ Vale para `nick/Cargo.toml`, `nick/Cargo.lock`, `nick/deny.toml` e `LICENSE`.
   das features ativas (`cargo deny list` mostra o que ele vê), não o `Cargo.lock` inteiro.
 - Versões fixadas: `ratatui` 0.30.2, `crossterm` 0.29.0 e `rusqlite` com a feature `bundled` (o
   SQLite compilado no binário). Dependência só de teste vai em `[dev-dependencies]` (ex: o
-  `serde_json` dos testes das regras do Claude), nunca no binário.
+  `serde_json` dos testes das regras do Claude), nunca no binário. O `rusqlite` aparece também ali,
+  só pela feature `trace` dos testes que contam consultas.
 - Sem crate de migração, de data nem `dirs`/`directories`: a versão do esquema é o
   `PRAGMA user_version`, e o diretório de estado sai de duas variáveis de ambiente.

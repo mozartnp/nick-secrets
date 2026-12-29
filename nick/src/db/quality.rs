@@ -14,7 +14,7 @@ struct TicketData {
     done: bool,
     consumption: BTreeMap<String, Totals>,
 }
-use crate::variants::{Arm, Group, Sample, Section, VariantReport, group};
+use crate::variants::{Arm, Group, Sample, Section, SuiteSection, VariantReport, group};
 #[derive(Default)]
 struct Samples {
     metrics: Metrics,
@@ -119,6 +119,7 @@ impl Db {
                     // the snapshot of the project.
                     let mut samples = self.samples("p.id=?1", project)?;
                     self.variant_samples(project, &mut samples)?;
+                    self.suite_samples(project, &mut samples)?;
                     samples.into()
                 })
                 .clone(),
@@ -423,6 +424,62 @@ impl Db {
         data.project.sections = sections
             .into_iter()
             .map(|(key, arms)| (key, Section::compare(arms)))
+            .collect();
+        Ok(())
+    }
+
+    /// NS-96: the comparison of the suite before the Review, only in a project where some Review
+    /// got a result: the tickets by what their Reviews of each engine received. An agent with no
+    /// call (opened and closed) received nothing that counts; a ticket with an agent not read
+    /// whole is out, as in the variants.
+    fn suite_samples(&self, project: i64, data: &mut Samples) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT a.ticket_id,a.engine,
+                    count(DISTINCT a.id),
+                    count(DISTINCT d.usage_agent_id),
+                    (SELECT count(*) FROM ticket_stage_changes
+                     WHERE ticket_id=a.ticket_id AND {REOPENING}),
+                    EXISTS(SELECT 1 FROM usage_agents u WHERE u.ticket_id=a.ticket_id
+                           AND NOT EXISTS(SELECT 1 FROM usage_sessions s
+                                          WHERE s.usage_agent_id=u.id AND s.status='ok'))
+             FROM usage_agents a JOIN tickets t ON t.id=a.ticket_id
+             LEFT JOIN check_deliveries d ON d.usage_agent_id=a.id
+             WHERE t.project_id=?1 AND t.stage='done' AND a.stage='review'
+               AND EXISTS(SELECT 1 FROM usage_sessions s JOIN usage_calls c
+                          ON c.usage_session_id=s.id WHERE s.usage_agent_id=a.id)
+               AND EXISTS(SELECT 1 FROM check_deliveries e JOIN usage_agents u
+                          ON u.id=e.usage_agent_id JOIN tickets x ON x.id=u.ticket_id
+                          WHERE x.project_id=?1)
+             GROUP BY a.ticket_id,a.engine ORDER BY a.ticket_id"
+        ))?;
+        let mut rows = stmt.query([project])?;
+        let mut engines: BTreeMap<String, (BTreeMap<Option<i64>, Arm>, usize)> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let (id, engine): (i64, String) = (r.get(0)?, r.get(1)?);
+            let (reviews, received): (i64, i64) = (r.get(2)?, r.get(3)?);
+            let (arms, mixed) = engines.entry(engine.clone()).or_default();
+            let arm = match received {
+                0 => None,
+                all if all == reviews => Some(1),
+                _ => {
+                    *mixed += 1;
+                    continue;
+                }
+            };
+            if r.get::<_, bool>(5)? {
+                continue;
+            }
+            if let Some(sample) = ticket_sample(&data.metrics, id, "review", &engine, r.get(4)?) {
+                arms.entry(arm).or_default().samples.push(sample);
+            }
+        }
+        data.project.suite = engines
+            .into_iter()
+            .map(|(engine, (mut arms, mixed))| {
+                arms.entry(Some(1)).or_default().name = "com resumo".into();
+                let section = Section::compare(arms);
+                (engine, SuiteSection { section, mixed })
+            })
             .collect();
         Ok(())
     }

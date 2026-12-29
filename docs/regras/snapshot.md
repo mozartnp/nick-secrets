@@ -22,6 +22,11 @@ Vale para `nick/src/snapshot.rs` e para as refs `refs/nick/review/<ID>/<rodada>`
 - Gatilhos: a coleta em segundo plano que lê o `review.md` e o `App::open_agent` antes de abrir um
   Desenvolvimento de ticket (síncrono, antes do `agents::open` e do `spawn`), os dois por
   `snapshot::capture_last`. Na abertura, a mensagem da captura vem antes de qualquer outra.
+- `snapshot::code_version` dá a versão do código que a suíte antes do Review verificou (commit,
+  branch, mudanças locais e o hash da árvore), pelos mesmos passos da captura num índice
+  temporário, com os objetos também numa pasta temporária: não cria ref nem escreve no projeto. O
+  `.nick/` fica fora mesmo quando versionado (os logs e o `review.md` mudam durante o trabalho),
+  e o que parece segredo também (limitação: uma mudança só nele não muda a versão).
 - Falhas (projeto sem git, git ausente, erro, prazo estourado) nunca impedem a coleta nem a
   abertura do agente; o aviso aparece uma vez por projeto, ticket e rodada em cada execução.
 - Nada sai da máquina: o nick nunca roda `push`, `fetch`, `pull`, `clone`, `gc` nem `remote`

@@ -52,3 +52,14 @@ Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.r
   amostra; só contam tickets concluídos com consumo completo. Menos de oito tickets por grupo:
   testar mais. O intervalo de 90% usa 2.000 reamostragens com semente fixa. A sugestão nunca
   altera a configuração.
+
+## Suíte antes do Review
+
+- No `u` do projeto, "Suíte antes do Review" compara, por motor de Review, os tickets concluídos
+  em que todos os agentes de Review receberam o resumo ("com resumo") com aqueles em que nenhum
+  recebeu ("sem resumo", a linha de base, que inclui o histórico). Vale o que está em
+  `check_deliveries`, não o que o operador escolheu. Os mistos ficam fora e são contados; um
+  agente de Review sem nenhuma chamada não conta.
+- As contas, o mínimo de oito tickets e o veredito são os das variantes (`Section::compare`,
+  `ui::section_lines`), sem sorteio nem recusa. Não há sorteio entre os lados: a comparação indica,
+  não prova. A seção só aparece num projeto com alguma entrega.

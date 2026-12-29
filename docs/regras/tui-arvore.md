@@ -30,7 +30,8 @@ painel em `ui.rs`. Foco, teclas e colagem estão em `docs/regras/tui.md`.
   `sorted_by_key`, `agents_of`), nunca no SQL nem nos `HashMap` do `App`: as listas do banco
   continuam com `ORDER BY id`.
 - Tipos por nível: no projeto, os épicos e depois os tickets sem épico; no épico, os tickets e
-  depois os agentes; no ticket, só os agentes.
+  depois os agentes; no ticket, a suíte que espera um Review (`NodeId::ReviewChecks`) e depois os
+  agentes. Aberto o Review, o nó vira o do agente e a seleção o acompanha (`suite.md`).
 - Épicos e tickets: as chaves do Jira antes das provisórias (quem decide é o `is_provisional` do
   banco, nunca o formato da chave); Jira pelo prefixo em ordem alfabética sem diferenciar
   maiúscula (ASCII) e depois pelo número em ordem decrescente e numérica; uma chave sem número

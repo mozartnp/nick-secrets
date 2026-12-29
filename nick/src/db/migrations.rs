@@ -657,6 +657,51 @@ CHECK (kind IN ('migration', 'cleanup'));
 ALTER TABLE instruction_cleanups ADD COLUMN before_check TEXT;
 ALTER TABLE instruction_cleanups ADD COLUMN after_check TEXT;";
 
+/// NS-96: the runs of the suite before a Review, the result of each command and what each Review
+/// agent received. The lists of the CHECKs are the `key()` of the enums of `checks.rs`.
+pub const MIGRATION_24: &str = "\
+CREATE TABLE check_runs (
+    id INTEGER PRIMARY KEY,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    agent_id INTEGER REFERENCES agents(id) ON DELETE SET NULL,
+    purpose TEXT NOT NULL CHECK (purpose IN ('opening','round','standalone')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    head TEXT,
+    branch TEXT,
+    tree TEXT,                -- NULL: the version of the code is not known
+    dirty INTEGER CHECK (dirty IN (0, 1)),
+    outcome TEXT NOT NULL CHECK (outcome IN ('running','passed','failed','timed_out','cancelled','error')),
+    decision TEXT CHECK (decision IN ('review','development')),  -- NULL: the result still waits
+    stale_at TEXT,
+    error TEXT
+);
+CREATE INDEX check_runs_ticket ON check_runs(ticket_id, id);
+CREATE INDEX check_runs_agent ON check_runs(agent_id);
+CREATE TABLE check_results (
+    run_id INTEGER NOT NULL REFERENCES check_runs(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    command TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('passed','failed','timed_out','cancelled','not_started','not_run')),
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    output_path TEXT,
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+    PRIMARY KEY (run_id, position)
+);
+CREATE TABLE check_deliveries (
+    id INTEGER PRIMARY KEY,
+    usage_agent_id INTEGER NOT NULL REFERENCES usage_agents(id) ON DELETE CASCADE,
+    run_id INTEGER REFERENCES check_runs(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('opening','round')),
+    run_outcome TEXT NOT NULL,
+    delivered_at TEXT NOT NULL
+);
+CREATE INDEX check_deliveries_agent ON check_deliveries(usage_agent_id);
+CREATE INDEX check_deliveries_run ON check_deliveries(run_id);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -682,4 +727,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_21,
     MIGRATION_22,
     MIGRATION_23,
+    MIGRATION_24,
 ];

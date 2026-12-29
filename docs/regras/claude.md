@@ -49,6 +49,8 @@ permissão dos agentes").
 - Entrega: um único `--append-system-prompt`, sempre, em todas as etapas, com e sem jail, no
   lançamento e na retomada. Ordem, com uma linha em branco entre os avisos: instrução → aviso da
   jail (só com a jail ligada) → aviso do ID (só na retomada com o ID mudado).
+- Uma retomada com o resultado da suíte (`suite.md`) leva a mensagem como último argumento,
+  depois do `--name`; sem mensagem, o argv da retomada não muda.
 - O texto foi capturado em `bin/tests/fixtures/argv/aviso_permissao.txt`, o gabarito dos
   diferenciais de argv: mudar o texto de propósito exige mudar o fixture junto. A frase não é
   copiada nos templates nem no `prompt.rs`.

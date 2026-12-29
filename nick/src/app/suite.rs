@@ -3,17 +3,35 @@
 //! loop runs each `Job` in a thread (`checks::execute`) and gives its events back; only this
 //! thread writes in the database.
 
+use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
 use crate::checks::{
-    self, After, CheckResult, Decision, JailPolicy, Job, Purpose, Run, RunOutcome, Suite, Tail,
-    VersionJob,
+    self, After, CheckResult, Decision, Delivery, JailPolicy, Job, Purpose, Run, RunOutcome, Suite,
+    Tail, Venv, VersionJob,
 };
-use crate::prompt;
+use crate::prompt::{self, ReviewSuite};
 use crate::snapshot::{self, Git, VersionError};
+
+/// Why there is no suite to run nor to ask for.
+fn no_suite_message() -> String {
+    format!(
+        "Defina {} na configuração do projeto (c).",
+        checks::CHECKS_KEY
+    )
+}
+
+/// The texts of the commands of `suite`.
+fn commands_of(suite: &Suite) -> Vec<String> {
+    suite
+        .checks
+        .iter()
+        .map(|check| check.text.clone())
+        .collect()
+}
 
 /// Reads the suite of a project (`launcher::review_suite`).
 pub type SuiteReader = Box<dyn FnMut(&Path) -> Result<Suite, String>>;
@@ -33,6 +51,7 @@ pub struct LiveCheck {
     pub commands: Vec<String>,
     pub position: usize,
     pub jail: bool,
+    pub venv: Option<Venv>,
     pub timeout: Duration,
     pub started: Instant,
     pub tail: Arc<Mutex<Tail>>,
@@ -66,8 +85,14 @@ pub(super) enum FlowChecks {
     /// Not asked yet.
     #[default]
     Ask,
-    /// "Abrir sem a suíte".
-    Without,
+    /// The agent runs the `commands` itself (NS-109): "Abrir sem a suíte" (`run: None`), or the
+    /// `run` the operator handed over (`a`). The request of the preview is kept to compare its
+    /// commands with the ones of the confirmation.
+    ByAgent {
+        run: Option<i64>,
+        commands: Vec<String>,
+        request: Option<Box<RenderRequest>>,
+    },
     /// Run the `suite` the question showed after the preview, whose request is kept to build the
     /// prompt again.
     Run {
@@ -82,37 +107,78 @@ pub(super) enum FlowChecks {
     },
 }
 
-/// The run whose result a new Review gets.
+/// What a Review gets of the suite, in its prompt, its terminal or its resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handover {
+    /// The result of the run the nick has.
+    Result,
+    /// The request to run the suite itself (NS-109).
+    Request,
+}
+
+impl Handover {
+    /// Whether `prompt` has it (the template of a variant may not).
+    pub(super) fn is_in(self, prompt: &str) -> bool {
+        match self {
+            Handover::Result => prompt::has_checks_block(prompt),
+            Handover::Request => prompt::has_agent_checks_block(prompt),
+        }
+    }
+
+    /// The key that tries it again, on the node of the run.
+    fn key(self) -> char {
+        match self {
+            Handover::Result => 'g',
+            Handover::Request => 'a',
+        }
+    }
+
+    /// For the messages: `este resultado`, `o resultado da suíte`.
+    fn noun(self) -> &'static str {
+        match self {
+            Handover::Result => "resultado",
+            Handover::Request => "pedido",
+        }
+    }
+}
+
+/// What a new Review gets of the suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewChecks {
-    pub run: i64,
-    /// Whether the prompt has the summary (the template of a variant may not).
+    /// The run it comes from; `None` for a request without any ("Abrir sem a suíte").
+    pub run: Option<i64>,
+    pub handover: Handover,
+    /// Whether the prompt has it (`Handover::is_in`).
     pub delivered: bool,
     /// Whether the operator asked for the opening now: it takes the focus. Otherwise the suite
     /// ended by itself, and nothing of what the operator is doing changes.
     pub front: bool,
 }
 
-/// The result of the run `run` to give to `agent` when it resumes.
-struct ResumeWith {
-    run: i64,
-    agent: i64,
-    message: String,
+/// The message of the run `run` to give to `agent` when it resumes.
+pub(super) struct ResumeWith {
+    pub run: i64,
+    pub agent: i64,
+    pub handover: Handover,
+    pub message: String,
 }
 
-/// A result a Review already has, whose record the database refused: only the record is tried
-/// again (`g`, `b`, `x`), never the delivery.
+/// What the Review `agent` already has of a run, as it opened or in a new round, whose record the
+/// database refused: only the record is tried again (`g`, `a`, `b`, `x`), never the delivery.
 #[derive(Clone, Copy)]
-enum Given {
-    /// The Review `agent` opened, with the summary in its prompt or not.
-    Opening { agent: i64, delivered: bool },
-    /// The Review `agent` got a new round.
-    Round { agent: i64 },
+struct Given {
+    agent: i64,
+    kind: Delivery,
+    handover: Handover,
+    /// Whether its text has it.
+    delivered: bool,
 }
 
 /// The state of the suite in the App.
 pub(super) struct State {
     reader: SuiteReader,
+    /// The PATH of the nick, for the git of the suite (`git`).
+    path: Option<OsString>,
     live: Vec<LiveCheck>,
     /// The runs on the tree, by id.
     nodes: HashMap<i64, CheckNode>,
@@ -150,8 +216,10 @@ impl Default for State {
                     timeout: Duration::ZERO,
                     invalid_timeout: false,
                     jail: JailPolicy::default(),
+                    venv: None,
                 })
             }),
+            path: None,
             live: Vec::new(),
             nodes: HashMap::new(),
             tree: HashMap::new(),
@@ -183,6 +251,17 @@ impl App {
     pub fn with_suite_reader(mut self, reader: SuiteReader) -> App {
         self.suite.reader = reader;
         self
+    }
+
+    /// The PATH of the nick (only `main.rs` reads the environment).
+    pub fn with_suite_path(mut self, path: Option<OsString>) -> App {
+        self.suite.path = path;
+        self
+    }
+
+    /// The git of the suite of `project`, which never runs a program of it (NS-109).
+    fn suite_git(&self, project: &Path) -> Git {
+        Git::default().outside(self.suite.path.as_deref(), project)
     }
 
     /// The suite `run`, when this nick runs it now.
@@ -342,26 +421,30 @@ impl App {
         };
         let suite = (self.suite.reader)(&path)?;
         if suite.checks.is_empty() {
-            return Err(format!(
-                "Defina {} na configuração do projeto (c).",
-                checks::CHECKS_KEY
-            ));
+            return Err(no_suite_message());
         }
         if shown.is_some_and(|shown| *shown != suite) {
             return Err(
-                "A configuração da suíte ou da jail mudou depois da pergunta. Nenhum comando \
+                "A configuração da suíte, da venv ou da jail mudou depois da pergunta. Nenhum comando \
                  rodou: peça o Review de novo."
                     .into(),
             );
         }
-        let (version, error) = match snapshot::code_version(&Git::default(), &path) {
+        let (version, error) = match snapshot::code_version(&self.suite_git(&path), &path) {
             Ok(version) => (Some(version), None),
             Err(VersionError::NotGit) => (None, None),
             Err(VersionError::Failed(message)) => (None, Some(message)),
         };
         let run = self
             .db
-            .insert_check_run(ticket, agent, purpose, version.as_ref(), error.as_deref())
+            .insert_check_run(
+                ticket,
+                agent,
+                purpose,
+                version.as_ref(),
+                error.as_deref(),
+                suite.venv,
+            )
             .map_err(db_error)?;
         // The id may be the one of a run dropped before: what was compared of it is not of this.
         self.suite.version = VersionCheck {
@@ -385,9 +468,10 @@ impl App {
             run: run.id,
             ticket,
             project: holder.project_id,
-            commands: suite.checks.iter().map(|c| c.text.clone()).collect(),
+            commands: commands_of(&suite),
             position: 1,
             jail: suite.jail.enabled,
+            venv: suite.venv,
             timeout: suite.timeout,
             started: Instant::now(),
             tail: Arc::clone(&tail),
@@ -574,11 +658,12 @@ impl App {
             None if passed && self.suite.pending.contains_key(&id) => {
                 return Action::OpenReview {
                     run: id,
+                    handover: Handover::Result,
                     front: false,
                 };
             }
             Some(agent) if passed && self.agent(agent).is_some() => {
-                return self.paste_round(id, agent, false);
+                return self.paste_round(id, agent, Handover::Result, false);
             }
             None | Some(_) => {}
         }
@@ -651,7 +736,8 @@ impl App {
         let ticket = self.ticket(run.ticket_id).ok_or_else(gone)?;
         let project = self.project_row(ticket.project_id).ok_or_else(gone)?;
         let path = &project.project.path;
-        let freshness = checks::freshness(&run, &snapshot::code_version(&Git::default(), path));
+        let freshness =
+            checks::freshness(&run, &snapshot::code_version(&self.suite_git(path), path));
         if freshness == checks::Freshness::Stale && !run.stale {
             self.db.mark_check_run_stale(id).map_err(db_error)?;
         }
@@ -664,27 +750,93 @@ impl App {
         ))
     }
 
-    /// The Review `agent` opened with the result of `checks`: the run is of it, and the delivery
-    /// is stored.
-    pub(super) fn review_opened(
-        &mut self,
-        checks: ReviewChecks,
-        agent: i64,
-    ) -> rusqlite::Result<()> {
-        let delivered = checks.delivered;
-        self.record_given(checks.run, Given::Opening { agent, delivered })
+    /// The commands of the suite of `project`, as the config has them now, to ask an agent for.
+    /// `Err`: why there is nothing to ask.
+    fn commands_now(&mut self, project: &Path) -> Result<Vec<String>, String> {
+        let suite = (self.suite.reader)(project)?;
+        if suite.checks.is_empty() {
+            return Err(no_suite_message());
+        }
+        Ok(commands_of(&suite))
     }
 
-    fn round_delivered(&mut self, run: i64, agent: i64) -> rusqlite::Result<()> {
-        self.record_given(run, Given::Round { agent })
+    /// The `commands_now` of the project of the ticket `ticket`.
+    fn ticket_commands_now(&mut self, ticket: i64) -> Result<Vec<String>, String> {
+        let project = self
+            .ticket(ticket)
+            .and_then(|ticket| self.project_row(ticket.project_id))
+            .map(|row| row.project.path.clone())
+            .ok_or("O projeto deste ticket não está mais no nick.")?;
+        self.commands_now(&project)
+    }
+
+    /// What goes to the Review for the run `run`: its result, or the request.
+    fn handover_text(&mut self, run: i64, handover: Handover) -> Result<ReviewSuite, String> {
+        match handover {
+            Handover::Result => self.checks_summary(run).map(ReviewSuite::Result),
+            Handover::Request => {
+                let ticket = self
+                    .check_node(run)
+                    .map(|node| node.run.ticket_id)
+                    .ok_or("Esta suíte não está mais no nick.")?;
+                let commands = self.ticket_commands_now(ticket)?;
+                Ok(ReviewSuite::ByAgent { commands })
+            }
+        }
+    }
+
+    /// The Review `agent` opened with `checks`: the run, when there is one, is of it, and what it
+    /// received is stored. `Err`: what the bar says.
+    pub(super) fn review_opened(&mut self, checks: ReviewChecks, agent: i64) -> Result<(), String> {
+        let given = Given {
+            agent,
+            kind: Delivery::Opening,
+            handover: checks.handover,
+            delivered: checks.delivered,
+        };
+        match checks.run {
+            Some(run) => self.record_given(run, given).map_err(db_error),
+            // Nothing to try again on: only the comparison of the suite misses this Review.
+            None => self
+                .db
+                .record_request(None, agent, given.kind, given.delivered)
+                .map_err(|err| {
+                    format!(
+                        "O Review abriu sem o registro do pedido da suíte. {}",
+                        db_error(err)
+                    )
+                }),
+        }
+    }
+
+    fn round_delivered(
+        &mut self,
+        run: i64,
+        agent: i64,
+        handover: Handover,
+    ) -> rusqlite::Result<()> {
+        let given = Given {
+            agent,
+            kind: Delivery::Round,
+            handover,
+            delivered: true,
+        };
+        self.record_given(run, given)
     }
 
     /// Stores what the Review got, whole or not at all; one not stored is kept to try again
     /// (`record_again`).
     fn record_given(&mut self, run: i64, given: Given) -> rusqlite::Result<()> {
-        let stored = match given {
-            Given::Opening { agent, delivered } => self.db.record_opening(run, agent, delivered),
-            Given::Round { agent } => self.db.record_round(run, agent),
+        let Given {
+            agent,
+            kind,
+            handover,
+            delivered,
+        } = given;
+        let stored = match (handover, kind) {
+            (Handover::Result, Delivery::Opening) => self.db.record_opening(run, agent, delivered),
+            (Handover::Result, Delivery::Round) => self.db.record_round(run, agent),
+            (Handover::Request, _) => self.db.record_request(Some(run), agent, kind, delivered),
         };
         if stored.is_ok() {
             self.suite.given.remove(&run);
@@ -694,35 +846,42 @@ impl App {
         stored
     }
 
-    /// Whether the Review already has the result of the run `run`, only not recorded: records it,
-    /// with nothing pasted, opened or decided again.
+    /// Whether the Review already has what it was given of the run `run`, only not recorded:
+    /// records it, with nothing pasted, opened or decided again.
     fn record_again(&mut self, run: i64) -> bool {
         let Some(given) = self.suite.given.get(&run).copied() else {
             return false;
         };
+        let noun = given.handover.noun();
         self.status = Some(match self.record_given(run, given) {
-            Ok(()) => "O Review já tinha este resultado: agora a entrega está registrada.".into(),
+            Ok(()) => format!("O Review já tinha este {noun}: agora a entrega está registrada."),
             Err(err) => format!(
-                "O Review já tem este resultado, mas o registro falhou de novo. {}",
+                "O Review já tem este {noun}, mas o registro falhou de novo. {}",
                 db_error(err)
             ),
         });
         true
     }
 
-    /// `Action::OpenReview`: the Review of the run `id`, already confirmed, opens with the result
-    /// in its prompt. When it does not open, the node keeps waiting and says why.
-    pub fn open_review(&mut self, id: i64, front: bool, launcher: &mut dyn AgentLauncher) {
+    /// `Action::OpenReview`: the Review of the run `id`, already confirmed, opens with the result,
+    /// or the request, in its prompt. When it does not open, the node keeps waiting and says why.
+    pub fn open_review(
+        &mut self,
+        id: i64,
+        handover: Handover,
+        front: bool,
+        launcher: &mut dyn AgentLauncher,
+    ) {
         let Some(pending) = self.suite.pending.remove(&id) else {
             return;
         };
         // The dialog the operator has open is never lost for an opening by itself.
         let dialog = self.dialog.take();
         let before = self.agents.len();
-        let failure = match self.checks_summary(id) {
-            Ok(summary) => {
+        let failure = match self.handover_text(id, handover) {
+            Ok(suite) => {
                 let request = RenderRequest {
-                    checks: Some(summary),
+                    checks: Some(suite),
                     ..pending.request.clone()
                 };
                 match launcher.render(&pending.of.project, &request) {
@@ -739,8 +898,9 @@ impl App {
                                 engine: of.engine,
                                 log: &rendered.log,
                                 checks: Some(ReviewChecks {
-                                    run: id,
-                                    delivered: prompt::has_checks_block(&rendered.prompt),
+                                    run: Some(id),
+                                    handover,
+                                    delivered: handover.is_in(&rendered.prompt),
                                     front,
                                 }),
                             },
@@ -756,10 +916,10 @@ impl App {
         };
         let key = pending.of.holder.key.clone();
         if self.agents.len() > before {
-            let how = if front {
-                "com o resultado da suíte"
-            } else {
-                "com a suíte aprovada"
+            let how = match handover {
+                Handover::Result if front => "com o resultado da suíte",
+                Handover::Result => "com a suíte aprovada",
+                Handover::Request => "com o pedido de rodar a suíte",
             };
             let said = self
                 .status
@@ -771,9 +931,10 @@ impl App {
                 Some(Dialog::AgentError { message }) => message,
                 _ => self.status.take().unwrap_or_default(),
             });
-            let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = one_line(&message);
             self.status = Some(format!(
-                "O Review do {key} não abriu. No nó da suíte, g tenta de novo. {line}"
+                "O Review do {key} não abriu. No nó da suíte, {} tenta de novo. {line}",
+                handover.key()
             ));
             self.suite.pending.insert(
                 id,
@@ -787,18 +948,29 @@ impl App {
         self.refresh_tree();
     }
 
-    /// The result of the run `run` to paste in the terminal of the live `agent`, without the
+    /// The message of a new round, with what goes for the run `run`.
+    fn round_message(&mut self, run: i64, handover: Handover) -> Result<String, String> {
+        let suite = self.handover_text(run, handover)?;
+        let ticket = self.check_node(run).map_or(0, |node| node.run.ticket_id);
+        Ok(prompt::checks_round_message(
+            &suite,
+            self.ticket_key(ticket),
+        ))
+    }
+
+    /// The message of the run `run` to paste in the terminal of the live `agent`, without the
     /// Enter: the loop writes it and calls `round_pasted`.
-    fn paste_round(&mut self, run: i64, agent: i64, front: bool) -> Action {
-        match self.checks_summary(run) {
-            Ok(summary) => Action::PasteChecks {
+    fn paste_round(&mut self, run: i64, agent: i64, handover: Handover, front: bool) -> Action {
+        match self.round_message(run, handover) {
+            Ok(text) => Action::PasteChecks {
                 run,
                 agent,
-                text: prompt::checks_round_message(&summary),
+                text,
+                handover,
                 front,
             },
             Err(message) => {
-                self.status = Some(message);
+                self.status = Some(one_line(&message));
                 Action::None
             }
         }
@@ -806,22 +978,35 @@ impl App {
 
     /// `Action::PasteChecks` was carried out: `pasted` when the terminal of `agent` took it. The
     /// focus and the selection change only when the operator asked for it now (`front`).
-    pub fn round_pasted(&mut self, run: i64, agent: i64, pasted: bool, front: bool) {
+    pub fn round_pasted(
+        &mut self,
+        run: i64,
+        agent: i64,
+        handover: Handover,
+        pasted: bool,
+        front: bool,
+    ) {
         let name = self
             .agent(agent)
             .map_or("?", |a| a.name.as_str())
             .to_string();
         if !pasted {
             self.status = Some(format!(
-                "O terminal de {name} não aceitou a colagem do resultado da suíte. No nó dele, g \
-                 tenta de novo."
+                "O terminal de {name} não aceitou a colagem do {} da suíte. No nó dele, {} \
+                 tenta de novo.",
+                handover.noun(),
+                handover.key()
             ));
             return;
         }
+        let what = match handover {
+            Handover::Result => "Resultado",
+            Handover::Request => "Pedido",
+        };
         self.status = Some(format!(
-            "Resultado da suíte colado no terminal de {name}: confira e aperte Enter."
+            "{what} da suíte colado no terminal de {name}: confira e aperte Enter."
         ));
-        if let Err(err) = self.round_delivered(run, agent) {
+        if let Err(err) = self.round_delivered(run, agent, handover) {
             self.append_status(&db_error(err));
         }
         if front {
@@ -833,12 +1018,11 @@ impl App {
     }
 
     /// The message a resume of `agent` carries, taken once.
-    pub(super) fn resume_message(&mut self, agent: i64) -> Option<(i64, String)> {
+    pub(super) fn resume_message(&mut self, agent: i64) -> Option<ResumeWith> {
         self.suite
             .resume
             .take()
             .filter(|resume| resume.agent == agent)
-            .map(|resume| (resume.run, resume.message))
     }
 
     /// No resume carries a message, but the one asked with it (`confirm_resume_checks`).
@@ -846,21 +1030,26 @@ impl App {
         self.suite.resume = None;
     }
 
-    /// The agent resumed with the result of the run `run`, for the bar.
-    pub(super) fn round_resumed(&mut self, run: i64, agent: i64) {
-        self.append_status("Ele recebeu o resultado da suíte.");
-        if let Err(err) = self.round_delivered(run, agent) {
+    /// The agent resumed `with` a message of the suite, for the bar.
+    pub(super) fn round_resumed(&mut self, with: &ResumeWith) {
+        self.append_status(&format!("Ele recebeu o {} da suíte.", with.handover.noun()));
+        if let Err(err) = self.round_delivered(with.run, with.agent, with.handover) {
             self.append_status(&db_error(err));
         }
         self.refresh_tree();
     }
 
-    /// The `s` of "Retomar com o resultado da suíte?".
-    pub(super) fn confirm_resume_checks(&mut self, run: i64, agent: i64) -> Action {
-        let message = match self.checks_summary(run) {
-            Ok(summary) => prompt::checks_round_message(&summary),
+    /// The `s` of "Retomar com o resultado da suíte?", or with the request.
+    pub(super) fn confirm_resume_checks(
+        &mut self,
+        run: i64,
+        agent: i64,
+        handover: Handover,
+    ) -> Action {
+        let message = match self.round_message(run, handover) {
+            Ok(message) => message,
             Err(message) => {
-                self.status = Some(message);
+                self.status = Some(one_line(&message));
                 return Action::None;
             }
         };
@@ -869,6 +1058,7 @@ impl App {
             self.suite.resume = Some(ResumeWith {
                 run,
                 agent,
+                handover,
                 message,
             });
         }
@@ -951,7 +1141,11 @@ impl App {
                             request: None,
                         }
                     } else {
-                        FlowChecks::Without
+                        FlowChecks::ByAgent {
+                            run: None,
+                            commands: commands_of(&suite),
+                            request: None,
+                        }
                     };
                     self.dialog = Some(*form);
                     return Action::None;
@@ -965,47 +1159,74 @@ impl App {
     }
 
     /// What the preview of the flow in progress, of an agent of `kind`, shows of the suite.
-    pub(super) fn flow_summary(&mut self, kind: StageType) -> Result<Option<String>, String> {
+    pub(super) fn flow_summary(&mut self, kind: StageType) -> Result<Option<ReviewSuite>, String> {
         if kind != StageType::Review {
             return Ok(None);
         }
-        match self.suite.flow {
-            FlowChecks::Ask | FlowChecks::Without => Ok(None),
-            FlowChecks::Run { .. } => Ok(Some(prompt::CHECKS_PLACEHOLDER.into())),
-            FlowChecks::Attached { run, .. } => self.checks_summary(run).map(Some),
+        match &self.suite.flow {
+            FlowChecks::Ask => Ok(None),
+            FlowChecks::Run { .. } => Ok(Some(ReviewSuite::Pending)),
+            FlowChecks::ByAgent { commands, .. } => Ok(Some(ReviewSuite::ByAgent {
+                commands: commands.clone(),
+            })),
+            FlowChecks::Attached { run, .. } => {
+                let run = *run;
+                self.checks_summary(run)
+                    .map(|summary| Some(ReviewSuite::Result(summary)))
+            }
         }
     }
 
     /// Keeps the request of the preview: with the suite, the prompt is built again after it; with
-    /// a result, when the result is no longer the one it showed.
+    /// a result, or the commands for the agent, when they are no longer the ones it showed.
     pub(super) fn keep_request(&mut self, shown: &RenderRequest) {
         match &mut self.suite.flow {
-            FlowChecks::Run { request, .. } | FlowChecks::Attached { request, .. } => {
+            FlowChecks::Run { request, .. }
+            | FlowChecks::ByAgent { request, .. }
+            | FlowChecks::Attached { request, .. } => {
                 *request = Some(Box::new(shown.clone()));
             }
-            FlowChecks::Ask | FlowChecks::Without => {}
+            FlowChecks::Ask => {}
         }
     }
 
     /// The request to build again the preview on the screen, whose result changed.
     pub(super) fn preview_again(&self) -> Option<RenderRequest> {
         match &self.suite.flow {
-            FlowChecks::Attached { request, .. } => request.as_deref().cloned(),
-            FlowChecks::Ask | FlowChecks::Without | FlowChecks::Run { .. } => None,
+            FlowChecks::Attached { request, .. } | FlowChecks::ByAgent { request, .. } => {
+                request.as_deref().cloned()
+            }
+            FlowChecks::Ask | FlowChecks::Run { .. } => None,
         }
     }
 
-    /// Whether the result of the flow in progress, of an agent of `kind`, is no longer the one its
-    /// preview showed (the code changed): the operator sees it before anything opens.
-    pub(super) fn preview_outdated(&mut self, kind: StageType) -> Result<bool, String> {
+    /// Whether what the flow in progress, of an agent of `kind` in `project`, has of the suite is
+    /// no longer what its preview showed (the code or the commands changed): the operator sees it
+    /// before anything opens.
+    pub(super) fn preview_outdated(
+        &mut self,
+        kind: StageType,
+        project: &Path,
+    ) -> Result<bool, String> {
+        if kind != StageType::Review {
+            return Ok(false);
+        }
         let shown = match &self.suite.flow {
             FlowChecks::Attached {
                 request: Some(request),
                 ..
             } => request.checks.clone(),
+            FlowChecks::ByAgent { .. } => {
+                let now = self.commands_now(project)?;
+                let FlowChecks::ByAgent { commands, .. } = &mut self.suite.flow else {
+                    return Ok(false);
+                };
+                let changed = *commands != now;
+                *commands = now;
+                return Ok(changed);
+            }
             FlowChecks::Attached { request: None, .. }
             | FlowChecks::Ask
-            | FlowChecks::Without
             | FlowChecks::Run { .. } => return Ok(false),
         };
         Ok(self.flow_summary(kind)? != shown)
@@ -1017,7 +1238,7 @@ impl App {
         if kind == StageType::Review {
             flow
         } else {
-            FlowChecks::Without
+            FlowChecks::Ask
         }
     }
 
@@ -1110,7 +1331,7 @@ impl App {
                 true
             }
             Err(message) => {
-                self.status = Some(message.split_whitespace().collect::<Vec<_>>().join(" "));
+                self.status = Some(one_line(&message));
                 false
             }
         }
@@ -1120,6 +1341,27 @@ impl App {
     /// without one (the nick was closed, or `s` on the ticket), the flow of a Review starts with
     /// the result; a round goes to its agent.
     pub(super) fn follow_review_key(&mut self) -> Action {
+        self.hand_over(Handover::Result)
+    }
+
+    /// Whether the suite of the selected node, or of its round, passed.
+    pub fn selected_suite_passed(&self) -> bool {
+        self.selected_run()
+            .and_then(|run| self.check_node(run))
+            .is_some_and(|node| node.run.outcome == RunOutcome::Passed)
+    }
+
+    /// `a` on a suite that did not pass (NS-109): the Review goes on, asked to run it itself.
+    pub(super) fn agent_runs_checks_key(&mut self) -> Action {
+        if self.selected_suite_passed() {
+            self.status = Some("A suíte passou: g segue para o Review com o resultado.".into());
+            return Action::None;
+        }
+        self.hand_over(Handover::Request)
+    }
+
+    /// Gives the selected run to its Review: its result, or the request to run the suite.
+    fn hand_over(&mut self, handover: Handover) -> Action {
         let Some(node) = self.selected_run().and_then(|run| self.check_node(run)) else {
             return Action::None;
         };
@@ -1130,12 +1372,13 @@ impl App {
         }
         if let Some(agent) = agent {
             if self.agent(agent).is_some() {
-                return self.paste_round(run, agent, true);
+                return self.paste_round(run, agent, handover, true);
             }
             if let Some(record) = self.agent_record(agent) {
                 self.dialog = Some(Dialog::ConfirmResumeChecks {
                     run,
                     agent,
+                    handover,
                     name: record.name.clone(),
                 });
             }
@@ -1149,12 +1392,30 @@ impl App {
             .get(&run)
             .is_some_and(|pending| pending.of.holder.key == self.ticket_key(ticket));
         if same {
-            return Action::OpenReview { run, front: true };
+            return Action::OpenReview {
+                run,
+                handover,
+                front: true,
+            };
         }
+        let flow = match handover {
+            Handover::Result => FlowChecks::Attached { run, request: None },
+            Handover::Request => match self.ticket_commands_now(ticket) {
+                Ok(commands) => FlowChecks::ByAgent {
+                    run: Some(run),
+                    commands,
+                    request: None,
+                },
+                Err(message) => {
+                    self.status = Some(one_line(&message));
+                    return Action::None;
+                }
+            },
+        };
         self.suite.pending.remove(&run);
         let action = self.choose_stage(self.ticket(ticket).map(Holder::from));
         if matches!(action, Action::CheckAgent { .. }) {
-            self.suite.flow = FlowChecks::Attached { run, request: None };
+            self.suite.flow = flow;
         }
         action
     }
@@ -1282,6 +1543,11 @@ impl App {
             None => Ok(()),
         }
     }
+}
+
+/// `message` in one line, for the bar.
+fn one_line(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `agent` is a Review of a ticket.

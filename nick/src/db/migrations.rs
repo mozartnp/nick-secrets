@@ -702,6 +702,21 @@ CREATE INDEX check_deliveries_agent ON check_deliveries(usage_agent_id);
 CREATE INDEX check_deliveries_run ON check_deliveries(run_id);
 ";
 
+/// NS-109: the virtualenv a run used, the runs the operator handed to the agent and what each
+/// Review agent was asked (to run the suite). The `decision` of a run handed over stays 'review':
+/// `by_agent_at` tells it. The lists of the CHECKs are the `key()` of the enums of `checks.rs`.
+pub const MIGRATION_25: &str = "\
+ALTER TABLE check_runs ADD COLUMN venv TEXT CHECK (venv IN ('.venv','venv'));
+ALTER TABLE check_runs ADD COLUMN by_agent_at TEXT;  -- the operator handed the suite to the agent
+CREATE TABLE check_requests (       -- a Review was asked to run the suite
+    id INTEGER PRIMARY KEY,
+    usage_agent_id INTEGER NOT NULL REFERENCES usage_agents(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('opening','round')),
+    requested_at TEXT NOT NULL
+);
+CREATE INDEX check_requests_agent ON check_requests(usage_agent_id);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -728,4 +743,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_22,
     MIGRATION_23,
     MIGRATION_24,
+    MIGRATION_25,
 ];

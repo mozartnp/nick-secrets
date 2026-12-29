@@ -57,7 +57,7 @@ use crate::tree::{LiveAgent, NodeId, Tree, TreeData, Visible};
 
 mod suite;
 
-pub use suite::{CheckNode, LiveCheck, ReviewChecks, SuiteReader};
+pub use suite::{CheckNode, Handover, LiveCheck, ReviewChecks, SuiteReader};
 
 /// What the column on the left shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,14 +438,20 @@ pub enum Dialog {
         scroll: usize,
     },
     /// NS-96: whether to run the `suite` before the Review of `form` (0, the default) or open it
-    /// without the suite (1).
+    /// without the suite, which the agent runs (1).
     AskChecks {
         form: Box<Dialog>,
         suite: crate::checks::Suite,
         index: usize,
     },
-    /// NS-96: the `(s/N)` of resuming the stopped Review `agent` with the result of the `run`.
-    ConfirmResumeChecks { run: i64, agent: i64, name: String },
+    /// NS-96: the `(s/N)` of resuming the stopped Review `agent` with the result of the `run`, or
+    /// asking it to run the suite (NS-109).
+    ConfirmResumeChecks {
+        run: i64,
+        agent: i64,
+        handover: Handover,
+        name: String,
+    },
     /// NS-96: the `(s/N)` of cancelling the suite of the ticket `key` (`running`) or discarding
     /// its result; `round` when it is of an agent, which stays as it is.
     ConfirmDropChecks {
@@ -802,7 +808,7 @@ pub enum Opening<'a> {
         kind: StageType,
         engine: Engine,
         log: &'a Path,
-        /// NS-96: the run whose result goes to this Review.
+        /// NS-96: what this Review gets of the suite.
         checks: Option<ReviewChecks>,
     },
     /// NS-62: the stage of the type chosen, the session pasted (the `session_id`, the key of the
@@ -853,7 +859,7 @@ pub enum Action {
         engine: Engine,
         log: PathBuf,
         precheck: Precheck,
-        /// NS-96: the run whose result goes to this Review.
+        /// NS-96: what this Review gets of the suite.
         checks: Option<ReviewChecks>,
     },
     /// NS-62: check, by the launcher, the `session` pasted to link
@@ -918,18 +924,21 @@ pub enum Action {
         agent: Agent,
         jail: ResumeJail,
     },
-    /// NS-96: the Review confirmed before the suite of `run` opens with its result: the loop calls
-    /// `open_review`. `front`: the operator asked for it now, and it takes the focus.
+    /// NS-96: the Review confirmed before the suite of `run` opens with its result, or with the
+    /// request to run it (NS-109): the loop calls `open_review`. `front`: the operator asked for it
+    /// now, and it takes the focus.
     OpenReview {
         run: i64,
+        handover: Handover,
         front: bool,
     },
-    /// NS-96: paste `text`, the result of `run`, in the terminal of the live `agent`, with no
+    /// NS-96: paste `text`, the message of `run`, in the terminal of the live `agent`, with no
     /// Enter: the loop writes it and calls `round_pasted`.
     PasteChecks {
         run: i64,
         agent: i64,
         text: String,
+        handover: Handover,
         front: bool,
     },
     /// The ticket was rejected (its stage already written, NS-61, D6) and these live `agents` of it
@@ -2137,10 +2146,15 @@ impl App {
             Some(Dialog::AskChecks { form, suite, index }) => {
                 self.key_ask_checks(key, form, suite, index)
             }
-            Some(Dialog::ConfirmResumeChecks { run, agent, .. }) => {
+            Some(Dialog::ConfirmResumeChecks {
+                run,
+                agent,
+                handover,
+                ..
+            }) => {
                 // Anything else keeps the result waiting on the node.
                 if is_yes(key) {
-                    self.confirm_resume_checks(run, agent)
+                    self.confirm_resume_checks(run, agent, handover)
                 } else {
                     Action::None
                 }
@@ -3046,6 +3060,7 @@ impl App {
                 }
             }
             Command::FollowReview => return self.follow_review_key(),
+            Command::AgentRunsChecks => return self.agent_runs_checks_key(),
             Command::BackToDevelopment => self.back_to_development_key(),
             Command::RestartChecks => self.restart_checks_key(),
             Command::DropChecks => self.drop_checks_key(),
@@ -4136,9 +4151,12 @@ impl App {
                     row.jail = Some(precheck.jail);
                 }
                 let types = types_of(holder.owner, &precheck);
-                // NS-96: with a result to give, the type is the Review.
-                if matches!(self.suite.flow, suite::FlowChecks::Attached { .. })
-                    && types.contains(&StageType::Review)
+                // NS-96: with a result, or a suite handed over, to give, the type is the Review.
+                if matches!(
+                    self.suite.flow,
+                    suite::FlowChecks::Attached { .. }
+                        | suite::FlowChecks::ByAgent { run: Some(_), .. }
+                ) && types.contains(&StageType::Review)
                 {
                     self.open_engine_step(
                         project.to_path_buf(),
@@ -4472,7 +4490,7 @@ impl App {
             holder_key: holder_key(&holder),
             jail_off: jail == ResumeJail::Off,
             last_jail: record.agent.last_jail,
-            message: with_checks.as_ref().map(|(_, text)| text.as_bytes()),
+            message: with_checks.as_ref().map(|with| with.message.as_bytes()),
         };
         let id = record.agent.id;
         let name = record.agent.name.clone();
@@ -4528,8 +4546,8 @@ impl App {
         if let Err(err) = jail_write {
             self.append_status(&projects::db_error_message(&err));
         }
-        if let Some((run, _)) = with_checks {
-            self.round_resumed(run, id);
+        if let Some(with) = with_checks {
+            self.round_resumed(&with);
         }
     }
 
@@ -5385,12 +5403,12 @@ impl App {
     ) -> Action {
         if is_yes(key) {
             // NS-96: what opens is what the preview showed; a result that changed is shown first.
-            match self.preview_outdated(of.kind) {
+            match self.preview_outdated(of.kind, &of.project) {
                 Ok(false) => {}
                 Ok(true) => {
                     self.status = Some(
-                        "O resultado da suíte mudou depois da prévia (o código mudou?): confira de \
-                         novo e confirme."
+                        "O que a prévia mostrava da suíte mudou (o código ou os comandos?): confira \
+                         de novo e confirme."
                             .into(),
                     );
                     self.dialog = Some(Dialog::ConfirmPrompt {
@@ -5412,6 +5430,12 @@ impl App {
                 }
             }
             // NS-96: the Review waits for its suite, or gets the result of one.
+            let given = |run, handover: Handover| ReviewChecks {
+                run,
+                handover,
+                delivered: handover.is_in(&rendered.prompt),
+                front: true,
+            };
             let checks = match self.take_flow(of.kind) {
                 suite::FlowChecks::Run {
                     suite,
@@ -5420,14 +5444,9 @@ impl App {
                     self.open_after_checks(of, &suite, *request);
                     return Action::None;
                 }
-                suite::FlowChecks::Attached { run, .. } => Some(ReviewChecks {
-                    run,
-                    delivered: crate::prompt::has_checks_block(&rendered.prompt),
-                    front: true,
-                }),
-                suite::FlowChecks::Ask
-                | suite::FlowChecks::Without
-                | suite::FlowChecks::Run { request: None, .. } => None,
+                suite::FlowChecks::Attached { run, .. } => Some(given(Some(run), Handover::Result)),
+                suite::FlowChecks::ByAgent { run, .. } => Some(given(run, Handover::Request)),
+                suite::FlowChecks::Ask | suite::FlowChecks::Run { request: None, .. } => None,
             };
             return Action::OpenAgent {
                 checks,
@@ -5631,7 +5650,9 @@ impl App {
             Opening::Linked { .. } => None,
         };
         let linked = checks.map_or(Ok(()), |checks| self.review_opened(checks, id));
-        let behind = checks.filter(|checks| !checks.front).map(|c| c.run);
+        let behind = checks
+            .filter(|checks| !checks.front)
+            .and_then(|checks| checks.run);
         let jail_write = self.start_running(record, name.clone(), holder, check, false, behind);
         let advance = match advance {
             Ok(message) => message,
@@ -5662,8 +5683,9 @@ impl App {
             }
         };
         self.launch_warnings(warnings);
-        for err in [linked, jail_write].into_iter().filter_map(Result::err) {
-            self.append_status(&projects::db_error_message(&err));
+        let jail_write = jail_write.map_err(|err| projects::db_error_message(&err));
+        for message in [linked, jail_write].into_iter().filter_map(Result::err) {
+            self.append_status(&message);
         }
         self.put_first(snapshot);
     }
@@ -20396,6 +20418,15 @@ pub(crate) mod tests {
     // ---- the suite before a Review (NS-96) ----
 
     use crate::checks::{self, CheckOutcome, Purpose};
+    use crate::prompt::ReviewSuite;
+
+    /// The summary the last render got.
+    fn last_summary(launcher: &FakeLauncher) -> String {
+        match &launcher.renders.last().unwrap().1.checks {
+            Some(ReviewSuite::Result(summary)) => summary.clone(),
+            other => panic!("no result: {other:?}"),
+        }
+    }
 
     /// The reader of a suite of `commands`, out of the jail.
     fn suite_of(commands: &'static str) -> SuiteReader {
@@ -20405,6 +20436,7 @@ pub(crate) mod tests {
                 timeout: std::time::Duration::from_secs(60),
                 invalid_timeout: false,
                 jail: checks::JailPolicy::default(),
+                venv: None,
             })
         })
     }
@@ -20416,7 +20448,10 @@ pub(crate) mod tests {
         let mut launcher = FakeLauncher::new(false);
         // What the render gives a Review with a result: a prompt with its block.
         launcher.render = Ok(Rendered {
-            prompt: crate::prompt::checks_round_message("resumo"),
+            prompt: crate::prompt::checks_round_message(
+                &ReviewSuite::Result("resumo".into()),
+                "NS-1",
+            ),
             ..rendered(1)
         });
         (f, launcher)
@@ -20523,7 +20558,10 @@ pub(crate) mod tests {
             else {
                 panic!("no OpenAgent: {:?}", self.app.dialog);
             };
-            assert_eq!(checks, None);
+            // NS-109: without the suite, the agent is asked to run it.
+            let checks = checks.expect("the request");
+            assert_eq!((checks.run, checks.handover), (None, Handover::Request));
+            let checks = Some(checks);
             self.app.open_agent(
                 &project,
                 &holder,
@@ -20577,15 +20615,20 @@ pub(crate) mod tests {
         assert!(launcher.spawns.is_empty(), "nothing before the suite");
         assert_eq!(f.stage_of_ns1(), stage);
         let preview = &launcher.renders.last().unwrap().1;
-        assert_eq!(
-            preview.checks.as_deref(),
-            Some(crate::prompt::CHECKS_PLACEHOLDER)
-        );
+        assert_eq!(preview.checks, Some(ReviewSuite::Pending));
 
         let action = f.suite_ends(run, CheckOutcome::Passed);
-        assert_eq!(action, Action::OpenReview { run, front: false });
-        f.app.open_review(run, false, &mut launcher);
-        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert_eq!(
+            action,
+            Action::OpenReview {
+                run,
+                handover: Handover::Result,
+                front: false
+            }
+        );
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
+        let summary = last_summary(&launcher);
         assert!(summary.contains("1. make test — passou"), "{summary}");
         assert_eq!(launcher.spawns.len(), 1);
         let agent = f.app.agents[0].id;
@@ -20600,7 +20643,8 @@ pub(crate) mod tests {
         assert_eq!(stored.agent_id, Some(agent));
         assert_eq!(stored.decision, Some(checks::Decision::Review));
         assert_eq!(f.deliveries(), [(run, "opening".to_string())]);
-        f.app.open_review(run, false, &mut launcher);
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
         assert_eq!(launcher.spawns.len(), 1, "never twice");
     }
 
@@ -20611,7 +20655,8 @@ pub(crate) mod tests {
         launcher.render = Ok(rendered(3));
         let run = f.review_after_suite(&mut launcher);
         f.suite_ends(run, CheckOutcome::Passed);
-        f.app.open_review(run, false, &mut launcher);
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
         assert_eq!(f.check_run(run).unwrap().agent_id, Some(f.app.agents[0].id));
         assert!(f.deliveries().is_empty());
     }
@@ -20627,7 +20672,8 @@ pub(crate) mod tests {
         let dialog = f.app.dialog.clone();
         assert!(dialog.is_some());
         f.suite_ends(run, CheckOutcome::Passed);
-        f.app.open_review(run, false, &mut launcher);
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
         assert_eq!(f.app.agents.len(), 1);
         assert_eq!(f.app.dialog, dialog);
         assert_eq!(f.app.selected, f.tnode("NS-2"));
@@ -20644,7 +20690,8 @@ pub(crate) mod tests {
         let dialog = f.app.dialog.clone();
         f.suite_ends(run, CheckOutcome::Passed);
         launcher.spawn = Err(SpawnError::Refused("a jail falhou".into()));
-        f.app.open_review(run, false, &mut launcher);
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
         assert_eq!(f.app.dialog, dialog, "no alert over the dialog");
         assert!(f.status().unwrap().contains("a jail falhou"));
         assert!(
@@ -20658,8 +20705,16 @@ pub(crate) mod tests {
         f.key(KeyCode::Esc);
         f.select(NodeId::ReviewChecks(run));
         launcher.spawn = Ok(vec![]);
-        assert_eq!(f.ch('g'), Action::OpenReview { run, front: true });
-        f.app.open_review(run, true, &mut launcher);
+        assert_eq!(
+            f.ch('g'),
+            Action::OpenReview {
+                run,
+                handover: Handover::Result,
+                front: true
+            }
+        );
+        f.app
+            .open_review(run, Handover::Result, true, &mut launcher);
         assert_eq!(f.app.focus, Focus::Terminal, "asked for now");
     }
 
@@ -20698,9 +20753,17 @@ pub(crate) mod tests {
         let (mut f, mut launcher) = with_suite("make test");
         let run = f.review_after_suite(&mut launcher);
         f.suite_ends(run, CheckOutcome::Failed);
-        assert_eq!(f.ch('g'), Action::OpenReview { run, front: true });
-        f.app.open_review(run, true, &mut launcher);
-        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert_eq!(
+            f.ch('g'),
+            Action::OpenReview {
+                run,
+                handover: Handover::Result,
+                front: true
+            }
+        );
+        f.app
+            .open_review(run, Handover::Result, true, &mut launcher);
+        let summary = last_summary(&launcher);
         assert!(summary.contains("falhou, código de saída 1"), "{summary}");
         assert_eq!(f.app.focus, Focus::Terminal);
     }
@@ -20768,14 +20831,19 @@ pub(crate) mod tests {
         f.key(KeyCode::Enter);
         assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
-        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        let summary = last_summary(&launcher);
         assert!(summary.contains("make test — passou"), "{summary}");
         let action = f.ch('s');
         assert!(
             matches!(
                 action,
                 Action::OpenAgent {
-                    checks: Some(ReviewChecks { run: r, delivered: true, front: true }),
+                    checks: Some(ReviewChecks {
+                        run: Some(r),
+                        handover: Handover::Result,
+                        delivered: true,
+                        front: true,
+                    }),
                     ..
                 } if r == run
             ),
@@ -20849,6 +20917,7 @@ pub(crate) mod tests {
             run: r,
             agent: a,
             text,
+            handover: Handover::Result,
             front: false,
         } = action
         else {
@@ -20858,13 +20927,15 @@ pub(crate) mod tests {
         assert!(text.contains("Nova rodada do Review") && text.contains("make test — passou"));
 
         // The terminal refused it: the result keeps waiting, and `g` tries again.
-        f.app.round_pasted(run, agent, false, false);
+        f.app
+            .round_pasted(run, agent, Handover::Result, false, false);
         assert_eq!(f.check_run(run).unwrap().decision, None);
         f.select(NodeId::Agent(agent));
         assert_eq!(f.app.place(), Place::LiveAgentChecksWaiting);
         assert!(matches!(f.ch('g'), Action::PasteChecks { front: true, .. }));
         f.select(f.tnode("NS-2"));
-        f.app.round_pasted(run, agent, true, false);
+        f.app
+            .round_pasted(run, agent, Handover::Result, true, false);
         assert_eq!(f.app.selected, f.tnode("NS-2"));
         assert_eq!(f.app.focus, Focus::List);
         assert!(f.status().unwrap().contains("confira e aperte Enter"));
@@ -20880,7 +20951,7 @@ pub(crate) mod tests {
         let run = f.started();
         assert_eq!(f.suite_ends(run, CheckOutcome::Failed), Action::None);
         assert!(matches!(f.ch('g'), Action::PasteChecks { front: true, .. }));
-        f.app.round_pasted(run, agent, true, true);
+        f.app.round_pasted(run, agent, Handover::Result, true, true);
         assert_eq!(f.app.focus, Focus::Terminal);
     }
 
@@ -21036,7 +21107,7 @@ pub(crate) mod tests {
         assert_eq!(f.ch('s'), Action::RenderPrompt);
         f.app.render_prompt(&mut launcher);
         assert!(matches!(f.app.dialog, Some(Dialog::ConfirmPrompt { .. })));
-        let shown = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        let shown = last_summary(&launcher);
         assert!(shown.starts_with("Resultado DESATUALIZADO"), "{shown}");
         assert!(f.check_run(run).unwrap().stale);
         assert!(matches!(
@@ -21071,6 +21142,7 @@ pub(crate) mod tests {
                     timeout: std::time::Duration::from_secs(60),
                     invalid_timeout: false,
                     jail: jail.clone(),
+                    venv: None,
                 })
             }));
             assert_eq!(f.ch('s'), Action::None);
@@ -21091,7 +21163,8 @@ pub(crate) mod tests {
         docs::test_support::git(&project, &["init", "-q", "-b", "NS-1"]);
         let run = f.review_after_suite(&mut launcher);
         f.suite_ends(run, CheckOutcome::Passed);
-        f.app.open_review(run, false, &mut launcher);
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
         fs::write(project.join("novo.txt"), "1").unwrap();
         if let Some(job) = f.app.take_version_job() {
             f.app.check_event(job.answer(false));
@@ -21158,7 +21231,8 @@ pub(crate) mod tests {
         let run = f.started();
         f.suite_ends(run, CheckOutcome::Passed);
         f.app.db.connection().execute_batch(block).unwrap();
-        f.app.round_pasted(run, agent, true, false);
+        f.app
+            .round_pasted(run, agent, Handover::Result, true, false);
         assert!(f.deliveries().is_empty());
         assert_eq!(f.check_run(run).unwrap().decision, None);
         f.app
@@ -21174,7 +21248,8 @@ pub(crate) mod tests {
         let run = f.review_after_suite(&mut launcher);
         f.suite_ends(run, CheckOutcome::Passed);
         f.app.db.connection().execute_batch(block).unwrap();
-        f.app.open_review(run, false, &mut launcher);
+        f.app
+            .open_review(run, Handover::Result, false, &mut launcher);
         assert_eq!(launcher.spawns.len(), 1);
         assert_eq!(f.check_run(run).unwrap().agent_id, None);
         f.app
@@ -21216,8 +21291,9 @@ pub(crate) mod tests {
         f.suite_ends(run, CheckOutcome::Failed);
         fs::write(project.join("a.txt"), "2").unwrap();
         f.ch('g');
-        f.app.open_review(run, true, &mut launcher);
-        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        f.app
+            .open_review(run, Handover::Result, true, &mut launcher);
+        let summary = last_summary(&launcher);
         assert!(summary.starts_with("Resultado DESATUALIZADO"), "{summary}");
         assert!(f.check_run(run).unwrap().stale);
     }
@@ -21254,5 +21330,437 @@ pub(crate) mod tests {
         assert!(f.app.tick_checks(now + std::time::Duration::from_secs(1)));
         f.suite_ends(run, CheckOutcome::Failed);
         assert!(!f.app.tick_checks(now + std::time::Duration::from_secs(9)));
+    }
+
+    // ---- the suite handed to the agent (NS-109) ----
+
+    /// `with_suite`, with prompts that ask the agent for the suite.
+    fn with_agent_suite(commands: &'static str) -> (Fixture, FakeLauncher) {
+        let (f, mut launcher) = with_suite(commands);
+        launcher.render = Ok(Rendered {
+            prompt: crate::prompt::checks_round_message(&asks_for(commands), "NS-1"),
+            ..rendered(1)
+        });
+        (f, launcher)
+    }
+
+    /// The request of the single command `command`.
+    fn asks_for(command: &str) -> ReviewSuite {
+        ReviewSuite::ByAgent {
+            commands: vec![command.into()],
+        }
+    }
+
+    fn last_request(launcher: &FakeLauncher) -> Option<ReviewSuite> {
+        launcher.renders.last().unwrap().1.checks.clone()
+    }
+
+    impl Fixture {
+        /// The kinds of the requests stored, in order.
+        fn requests(&self) -> Vec<String> {
+            let db = self.app.db.connection();
+            let mut stmt = db
+                .prepare("SELECT kind FROM check_requests ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        /// A run of `s` on NS-1, ended as `outcome` with its node waiting.
+        fn suite_apart(&mut self, outcome: CheckOutcome) -> i64 {
+            self.select(self.tnode("NS-1"));
+            self.ch('s');
+            let run = self.started();
+            assert_eq!(self.suite_ends(run, outcome), Action::None);
+            self.select(NodeId::ReviewChecks(run));
+            run
+        }
+
+        /// The run `run` was handed to `agent`: it waits for nobody.
+        fn assert_handed(&self, run: i64, agent: i64) {
+            let stored = self.check_run(run).unwrap();
+            assert!(stored.by_agent);
+            assert_eq!(stored.agent_id, Some(agent));
+            assert_eq!(stored.decision, Some(checks::Decision::Review));
+            assert!(self.deliveries().is_empty(), "no result was given");
+        }
+    }
+
+    /// `a` on a suite that did not pass: the Review already confirmed opens with the commands the
+    /// config has now, and nothing of the failure.
+    #[test]
+    fn the_agent_runs_the_suite_that_did_not_pass() {
+        for outcome in [
+            CheckOutcome::Failed,
+            CheckOutcome::TimedOut,
+            CheckOutcome::NotStarted,
+        ] {
+            let (mut f, mut launcher) = with_agent_suite("make novo");
+            f.app = f.app.with_suite_reader(suite_of("make velho"));
+            let run = f.review_after_suite(&mut launcher);
+            f.suite_ends(run, outcome);
+            f.app = f.app.with_suite_reader(suite_of("make novo"));
+            let expected = Action::OpenReview {
+                run,
+                handover: Handover::Request,
+                front: true,
+            };
+            assert_eq!(f.ch('a'), expected);
+            assert!(launcher.spawns.is_empty() && f.requests().is_empty());
+            f.app
+                .open_review(run, Handover::Request, true, &mut launcher);
+            assert_eq!(last_request(&launcher), Some(asks_for("make novo")));
+            assert_eq!(launcher.spawns.len(), 1);
+            assert_eq!(f.app.focus, Focus::Terminal);
+            f.assert_handed(run, f.app.agents[0].id);
+            assert_eq!(f.requests(), ["opening"]);
+        }
+    }
+
+    #[test]
+    fn a_suite_that_passed_is_not_for_the_agent() {
+        let (mut f, mut launcher) = with_agent_suite("make test");
+        let refused = Some("A suíte passou: g segue para o Review com o resultado.");
+        let run = f.suite_apart(CheckOutcome::Passed);
+        assert_eq!(f.ch('a'), Action::None);
+        assert_eq!(f.status(), refused);
+        assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
+        assert_eq!(f.check_run(run).unwrap().decision, None);
+
+        f.ch('x');
+        f.ch('s');
+        let agent = f.live_review(&mut launcher);
+        let asked = f.requests();
+        f.ch('s');
+        let run = f.started();
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.app
+            .round_pasted(run, agent, Handover::Result, false, false);
+        assert_eq!(f.ch('a'), Action::None);
+        assert_eq!(f.status(), refused);
+        assert_eq!(f.requests(), asked);
+    }
+
+    /// With no Review confirmed (a suite apart, or the nick closed in the middle), `a` goes through
+    /// the flow of the Review, whose preview has the request; Esc keeps the node waiting, and the
+    /// request never goes to an agent opened later.
+    #[test]
+    fn a_without_a_confirmed_review_goes_through_its_preview() {
+        for interrupted in [false, true] {
+            let (mut f, mut launcher) = with_agent_suite("make test");
+            let run = if interrupted {
+                let run = f.review_after_suite(&mut launcher);
+                f.app.suite = suite::State::default();
+                f.app = f.app.with_suite_reader(suite_of("make test"));
+                f.app.refresh_tree();
+                assert_eq!(f.app.place(), Place::ReviewChecksInterrupted);
+                run
+            } else {
+                f.suite_apart(CheckOutcome::Failed)
+            };
+            let place = f.app.place();
+            let preview = |f: &mut Fixture, launcher: &mut FakeLauncher| {
+                f.select(NodeId::ReviewChecks(run));
+                let Action::CheckAgent { project, holder } = f.ch('a') else {
+                    panic!("no CheckAgent: {:?}", f.app.status);
+                };
+                f.app.check_agent(&project, &holder, launcher);
+                f.key(KeyCode::Enter);
+                f.key(KeyCode::Enter);
+                assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+                f.app.render_prompt(launcher);
+                assert_eq!(last_request(launcher), Some(asks_for("make test")));
+            };
+            preview(&mut f, &mut launcher);
+            f.key(KeyCode::Esc);
+            assert_eq!(f.app.place(), place, "still waiting");
+            assert!(f.requests().is_empty() && f.app.agents.is_empty());
+
+            // The next agent, a Dev, has nothing of the suite.
+            f.select(f.tnode("NS-2"));
+            f.g(&mut launcher);
+            f.choose_type_for_agent(StageType::Development);
+            f.key(KeyCode::Enter);
+            f.key(KeyCode::Enter);
+            assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+            f.app.render_prompt(&mut launcher);
+            assert_eq!(last_request(&launcher), None);
+            assert!(matches!(f.ch('s'), Action::OpenAgent { checks: None, .. }));
+
+            preview(&mut f, &mut launcher);
+            let action = f.ch('s');
+            let Action::OpenAgent {
+                checks: Some(checks),
+                ..
+            } = action
+            else {
+                panic!("no request: {action:?}");
+            };
+            assert_eq!(
+                checks,
+                ReviewChecks {
+                    run: Some(run),
+                    handover: Handover::Request,
+                    delivered: true,
+                    front: true,
+                }
+            );
+        }
+    }
+
+    /// A live Review: the request is pasted; one the terminal refused is not stored.
+    #[test]
+    fn a_live_review_is_asked_for_the_suite_in_its_terminal() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.ch('s');
+        let run = f.started();
+        f.suite_ends(run, CheckOutcome::Failed);
+        for pasted in [false, true] {
+            let Action::PasteChecks {
+                text,
+                handover: Handover::Request,
+                front: true,
+                ..
+            } = f.ch('a')
+            else {
+                panic!("nothing to paste: {:?}", f.app.status);
+            };
+            assert_eq!(
+                text,
+                crate::prompt::checks_round_message(&asks_for("make test"), "NS-1")
+            );
+            f.app
+                .round_pasted(run, agent, Handover::Request, pasted, true);
+            let status = f.status().unwrap().to_string();
+            if pasted {
+                assert!(status.starts_with("Pedido da suíte colado"), "{status}");
+            } else {
+                assert!(status.contains("No nó dele, a tenta de novo"), "{status}");
+                assert_eq!(f.app.place(), Place::LiveAgentChecksWaiting);
+                assert!(f.requests().is_empty());
+            }
+        }
+        f.assert_handed(run, agent);
+        assert_eq!(f.requests(), ["round"]);
+        assert_eq!(f.app.focus, Focus::Terminal);
+        assert_eq!(f.app.agent_checks(agent), None);
+    }
+
+    /// A stopped Review, with its round failed or interrupted, is resumed with the request only
+    /// after the `s`.
+    #[test]
+    fn a_stopped_review_is_resumed_with_the_request() {
+        for interrupted in [false, true] {
+            let (mut f, mut launcher) = with_suite("make test");
+            let agent = f.live_review(&mut launcher);
+            f.app.agent_ended(agent, 0);
+            f.app.refresh_tree();
+            f.select(NodeId::Agent(agent));
+            f.ch('s');
+            let run = f.started();
+            if interrupted {
+                f.app.suite = suite::State::default();
+                f.app = f.app.with_suite_reader(suite_of("make test"));
+                f.app.refresh_tree();
+            } else {
+                f.suite_ends(run, CheckOutcome::Failed);
+            }
+            let place = f.app.place();
+            for answer in ['n', 's'] {
+                f.ch('a');
+                assert!(matches!(
+                    f.app.dialog,
+                    Some(Dialog::ConfirmResumeChecks {
+                        handover: Handover::Request,
+                        ..
+                    })
+                ));
+                if answer == 'n' {
+                    assert_eq!(f.ch('n'), Action::None);
+                    assert_eq!(f.app.place(), place);
+                }
+            }
+            let Action::CheckResume {
+                project,
+                agent: record,
+                jail,
+            } = f.ch('s')
+            else {
+                panic!("no CheckResume: {:?}", f.app.status);
+            };
+            assert!(f.requests().is_empty(), "not resumed yet");
+            f.app.check_resume(&project, &record, jail, &mut launcher);
+            let message = launcher.messages.last().unwrap().clone().unwrap();
+            assert_eq!(
+                message,
+                crate::prompt::checks_round_message(&asks_for("make test"), "NS-1")
+            );
+            assert!(
+                f.status()
+                    .unwrap()
+                    .contains("Ele recebeu o pedido da suíte.")
+            );
+            f.assert_handed(run, agent);
+            assert_eq!(f.requests(), ["round"]);
+        }
+    }
+
+    /// The suite taken out of the config, or a config that can't be read: nothing opens nor is
+    /// stored, and the node goes on waiting.
+    #[test]
+    fn a_without_commands_opens_nothing() {
+        type Reader = fn() -> SuiteReader;
+        let readers: [(Reader, &str); 2] = [
+            (|| suite_of(""), "Defina REVIEW_CHECKS"),
+            (
+                || Box::new(|_| Err("config com erro".into())),
+                "config com erro",
+            ),
+        ];
+        for (reader, said) in readers {
+            // Confirmed before.
+            let (mut f, mut launcher) = with_agent_suite("make test");
+            let run = f.review_after_suite(&mut launcher);
+            f.suite_ends(run, CheckOutcome::Failed);
+            f.app = f.app.with_suite_reader(reader());
+            f.ch('a');
+            f.app
+                .open_review(run, Handover::Request, true, &mut launcher);
+            assert!(launcher.spawns.is_empty());
+            let status = f.status().unwrap();
+            assert!(status.contains(said) && status.contains("a tenta de novo"));
+            assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
+            assert_eq!(f.check_run(run).unwrap().decision, None);
+
+            // Apart, and in the terminal of a live agent.
+            let (mut f, _) = with_agent_suite("make test");
+            let run = f.suite_apart(CheckOutcome::Failed);
+            f.app = f.app.with_suite_reader(reader());
+            assert_eq!(f.ch('a'), Action::None);
+            assert!(f.status().unwrap().contains(said));
+            assert_eq!(f.check_run(run).unwrap().decision, None);
+
+            let (mut f, mut launcher) = with_suite("make test");
+            f.live_review(&mut launcher);
+            f.ch('s');
+            let run = f.started();
+            f.suite_ends(run, CheckOutcome::Failed);
+            f.app = f.app.with_suite_reader(reader());
+            assert_eq!(f.ch('a'), Action::None);
+            assert!(f.status().unwrap().contains(said));
+            assert_eq!(f.app.place(), Place::LiveAgentChecksWaiting);
+            assert!(!f.check_run(run).unwrap().by_agent);
+        }
+    }
+
+    /// The template of a variant may not have the block: the run was handed over all the same, but
+    /// no request is stored.
+    #[test]
+    fn a_prompt_without_the_request_is_no_request() {
+        let (mut f, mut launcher) = with_suite("make test");
+        launcher.render = Ok(rendered(3));
+        let run = f.review_after_suite(&mut launcher);
+        f.suite_ends(run, CheckOutcome::Failed);
+        f.ch('a');
+        f.app
+            .open_review(run, Handover::Request, true, &mut launcher);
+        f.assert_handed(run, f.app.agents[0].id);
+        assert!(f.requests().is_empty());
+    }
+
+    /// "Abrir sem a suíte": the request, stored with no run; commands changed after the preview are
+    /// shown before anything opens.
+    #[test]
+    fn a_review_without_the_suite_asks_the_agent_for_it() {
+        let (mut f, mut launcher) = with_agent_suite("make test");
+        f.live_review(&mut launcher);
+        assert_eq!(last_request(&launcher), Some(asks_for("make test")));
+        assert_eq!(f.requests(), ["opening"]);
+        assert!(f.deliveries().is_empty());
+
+        let (mut f, mut launcher) = with_agent_suite("make test");
+        f.ask_checks(&mut launcher);
+        f.key(KeyCode::Down);
+        f.key(KeyCode::Enter);
+        f.fill_and_enter();
+        f.app.render_prompt(&mut launcher);
+        f.app = f.app.with_suite_reader(suite_of("make outro"));
+        assert_eq!(f.ch('s'), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        assert_eq!(last_request(&launcher), Some(asks_for("make outro")));
+        assert!(matches!(
+            f.ch('s'),
+            Action::OpenAgent {
+                checks: Some(_),
+                ..
+            }
+        ));
+    }
+
+    /// The database refused the record: with a run, `a` stores it again and nothing opens twice;
+    /// with none, the bar says it.
+    #[test]
+    fn a_request_not_stored_is_only_stored_again() {
+        let block = "CREATE TRIGGER t BEFORE INSERT ON check_requests \
+                     BEGIN SELECT RAISE(ABORT, 'disco cheio'); END;";
+        let sql = |f: &Fixture, sql: &str| f.app.db.connection().execute_batch(sql).unwrap();
+        let (mut f, mut launcher) = with_agent_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.suite_ends(run, CheckOutcome::Failed);
+        sql(&f, block);
+        f.ch('a');
+        f.app
+            .open_review(run, Handover::Request, true, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 1);
+        assert!(!f.check_run(run).unwrap().by_agent, "all or nothing");
+        sql(&f, "DROP TRIGGER t;");
+        f.app.focus = Focus::List;
+        f.app.refresh_tree();
+        f.select(NodeId::ReviewChecks(run));
+        assert_eq!(f.ch('a'), Action::None);
+        assert_eq!(launcher.spawns.len(), 1, "not opened again");
+        f.assert_handed(run, f.app.agents[0].id);
+        assert_eq!(f.requests(), ["opening"]);
+
+        let (mut f, mut launcher) = with_agent_suite("make test");
+        sql(&f, block);
+        f.live_review(&mut launcher);
+        assert_eq!(launcher.spawns.len(), 1);
+        let status = f.status().unwrap();
+        assert!(
+            status.contains("O Review abriu sem o registro do pedido da suíte."),
+            "{status}"
+        );
+    }
+
+    /// With the nick opened in the activated venv, a `git` planted there is never run: not when
+    /// the suite starts nor when its result is given.
+    #[test]
+    fn no_git_of_the_project_is_run_for_a_suite() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut f, mut launcher) = with_suite("make test");
+        let project = f.root.join("proj");
+        docs::test_support::git(&project, &["init", "-q", "-b", "NS-1"]);
+        let bin = project.join(".venv/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let mark = f.root.join("marca");
+        let planted = format!("#!/bin/sh\necho git >>'{}'\nexit 1\n", mark.display());
+        fs::write(bin.join("git"), planted).unwrap();
+        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let system = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&system)))
+            .unwrap();
+        f.app = f.app.with_suite_path(Some(path));
+        let run = f.review_after_suite(&mut launcher);
+        assert!(f.check_run(run).unwrap().tree.is_some(), "the real git ran");
+        f.suite_ends(run, CheckOutcome::Failed);
+        f.ch('g');
+        f.app
+            .open_review(run, Handover::Result, true, &mut launcher);
+        assert!(!last_summary(&launcher).starts_with("Resultado DESATUALIZADO"));
+        assert!(!mark.exists(), "{}", fs::read_to_string(&mark).unwrap());
     }
 }

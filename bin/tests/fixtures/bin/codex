@@ -12,6 +12,8 @@
 #            needs to see it on the screen (the panel of the agent goes with its end), exits
 #            with 0;
 #   sleep    prints READY and waits until it is ended;
+#   paste    as the one of the fake claude: bracketed paste on, READY, and it ends after the end
+#            marker of a paste;
 #   exit     prints BYE and exits with $FAKE_CODEX_EXIT (default 0).
 set -euo pipefail
 
@@ -51,6 +53,20 @@ case "${FAKE_CODEX_MODE:-}" in
     while true; do
       sleep 1
     done
+    ;;
+  paste)
+    stty raw -echo
+    printf '\033[?2004hREADY\r\n'
+    got=""
+    while :; do
+      IFS= read -r -N 1 byte || break
+      got="$got$byte"
+      case "$got" in
+        *$'\033[201~') break ;;
+      esac
+    done
+    printf 'GOT\r\n'
+    sleep 0.5
     ;;
   exit)
     echo "BYE"

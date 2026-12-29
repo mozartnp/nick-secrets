@@ -13,7 +13,8 @@ agente e leitura de outro projeto: `docs/regras/jail-ambiente.md`.
 - Quem pede jail nunca roda sem: não existe pergunta "seguir sem jail?" nem variável de ambiente
   que pule a verificação. Uma jail quebrada falha também ao liberar a jail de um agente.
 - Os comandos da suíte antes do Review (`launcher::prepare_check`) passam pela mesma verificação e
-  pelas mesmas opções de um agente.
+  pelas mesmas opções de um agente, mais o `PATH` e o `VIRTUAL_ENV` da venv do projeto por `--env`
+  (`suite-agente.md`).
 - Mudanças nas chaves da jail do `.nick/nick.conf` (`JAIL_ENABLED`, `JAIL_ALLOW_HOSTS`,
   `JAIL_FORWARD_PORTS`) passam pelo review de PR: desligar a flag tira a jail do time inteiro, e
   cada host ou porta amplia o acesso do agente.
@@ -67,7 +68,8 @@ agente e leitura de outro projeto: `docs/regras/jail-ambiente.md`.
   `--forward-port`, `--no-inherit-env`, `--map`, `--terminal-passthrough` nem o
   `allow_hosts.txt`. Dentro dele, cada opção de base aparece uma vez, `--allow-host` e
   `--forward-port` uma vez, `--map` quatro vezes (toolchains, Playwright, regras do Codex e
-  projetos ligados) e `--env` uma.
+  projetos ligados) e `--env` uma (`env_option`,
+  usada pelo Playwright e pela venv da suíte).
 - Opções proibidas em todo o `nick/src`: `--bootstrap` (sobrescreveria o
   `~/.claude/settings.json`), `--init` (grava configuração), `--rw-map`, `--overlay-map`,
   `--network`, `--no-private-home`, `--exec`, `--github`, `--ssh`, `--aws`, `--kube`,

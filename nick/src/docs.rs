@@ -256,6 +256,12 @@ pub fn check_logs_text(key: &str) -> String {
     format!("{}{CHECK_LOGS_DIR_NAME}/", dir_text(key))
 }
 
+/// `.nick/docs/<key>/suite-agente/`: where a Review agent keeps the output of the suite it runs
+/// itself (NS-109); the nick never writes nor reads there.
+pub fn agent_check_logs_text(key: &str) -> String {
+    format!("{}{CHECK_LOGS_DIR_NAME}-agente/", dir_text(key))
+}
+
 /// `.nick/docs/<key>/suite/<run>-<position>.log`, relative to the project: the output of a command
 /// of the suite before the Review (NS-96).
 pub fn check_log_path(key: &str, run: i64, position: usize) -> String {

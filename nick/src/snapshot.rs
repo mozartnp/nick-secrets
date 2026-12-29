@@ -1,7 +1,7 @@
 //! The reviewed code saved when the Review rejects (docs/regras/snapshot.md;
 //! .nick/HISTORY.md, NS-104).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Duration;
 
@@ -54,6 +54,18 @@ impl Default for Git {
             command_limit: Duration::from_secs(5),
             total_limit: Duration::from_secs(15),
         }
+    }
+}
+
+impl Git {
+    /// This git for a suite of `project`: looked for, with what it runs, in `path` (the PATH of the
+    /// nick) without anything of the project (`paths::path_outside`, NS-109).
+    pub fn outside(mut self, path: Option<&OsStr>, project: &Path) -> Git {
+        if let Some(path) = path {
+            let path = crate::paths::path_outside(path, project);
+            self.env.push(("PATH".into(), path));
+        }
+        self
     }
 }
 

@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use nick::prompt::{self, Answers, Flags};
+use nick::prompt::{self, Answers, Flags, ReviewSuite};
 use nick::stages::StageType;
 
 /// The dir of the captured prompts.
@@ -210,12 +210,28 @@ fn fixtures() -> Vec<Fixture> {
         ("review_suite_falhou", CHECKS_FAILED),
     ] {
         let mut answers = stages_answers(StageType::Review, "NS-1", line_link);
-        answers.checks_summary = bytes(summary);
+        answers.checks_summary = Some(ReviewSuite::Result(summary.into()));
         all.push(Fixture {
             dir: name.into(),
             kind: StageType::Review,
             answers,
             flags: stages_flags.clone(),
+        });
+    }
+    // NS-109: a Review that runs the suite itself.
+    for (name, tdd) in [
+        ("review_suite_agente", "true"),
+        ("review_suite_agente_sem_tdd", "false"),
+    ] {
+        let mut answers = stages_answers(StageType::Review, "NS-1", line_link);
+        answers.checks_summary = Some(ReviewSuite::ByAgent {
+            commands: vec!["cargo test".into(), "npm run lint".into()],
+        });
+        all.push(Fixture {
+            dir: name.into(),
+            kind: StageType::Review,
+            answers,
+            flags: flags("Bash e Rust", "true", "true", "true", tdd),
         });
     }
     all
@@ -250,8 +266,8 @@ fn each_captured_prompt_is_what_prompt_render_gives() {
     let all = fixtures();
     assert_eq!(
         all.len(),
-        61,
-        "41 of the matrix, 18 of stages.rs and 2 of the suite"
+        63,
+        "41 of the matrix, 18 of stages.rs and 4 of the suite"
     );
     for fixture in &all {
         let captured = std::fs::read(fixture.path())

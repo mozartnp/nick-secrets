@@ -148,7 +148,7 @@ fn rows_or_cut(text: &str, width: u16, room: usize) -> Vec<Line<'static>> {
     vec![cut_line(text.to_string(), width)]
 }
 
-/// The state and the jail of a suite that runs.
+/// The state, the jail and the venv of a suite that runs: `head_rows` keeps them all.
 fn live_rows(live: &LiveCheck, width: u16, rows: usize) -> Vec<Line<'static>> {
     let state = format!(
         "Suíte: rodando {} de {} · {} · prazo {}",
@@ -158,18 +158,18 @@ fn live_rows(live: &LiveCheck, width: u16, rows: usize) -> Vec<Line<'static>> {
         checks::duration_text(live.timeout)
     );
     let mut lines = rows_or_cut(&state, width, rows / 3);
-    if live.jail {
-        lines.push(cut_line("Jail: na jail".into(), width));
-        return lines;
-    }
     let red = Style::new().fg(Color::Red);
     let long = "Jail: FORA DA JAIL, os comandos rodam direto no seu shell";
     let place = rows_of(long, red, width);
-    if place.len() <= rows / 4 {
+    if live.jail {
+        lines.push(cut_line("Jail: na jail".into(), width));
+    } else if place.len() <= rows / 4 {
         lines.extend(place);
     } else {
         lines.push(cut_line("Jail: FORA DA JAIL".into(), width).style(red));
     }
+    let venv = live.venv.map(|venv| format!("Venv: {}", venv.folder()));
+    lines.extend(venv.map(|text| cut_line(text, width)));
     lines
 }
 
@@ -243,7 +243,8 @@ fn ended(app: &App, node: &CheckNode, width: u16, rows: u16) -> Ended {
     let text = format!("Suíte: {}", checks::run_line(run, false, key));
     let state = rows_or_cut(&text, width, rows / 3);
     let hint = check_hint(run.outcome, run.agent_id.is_some());
-    let mut keys = rows_or_cut(hint, width, rows / 3);
+    // A row more than the third of the state in a narrow panel: the keys are whole or useless.
+    let mut keys = rows_or_cut(hint, width, rows / 3 + 1);
 
     let mut body = Vec::new();
     let whole = rows_of(&text, Style::new(), width);
@@ -371,12 +372,11 @@ pub(super) fn check_window(
 /// the panel check them against the table. A `round` dropped stays, as cancelled.
 pub(super) fn check_hint(outcome: RunOutcome, round: bool) -> &'static str {
     match outcome {
-        RunOutcome::Running if round => "r recomeçar a suíte · x descartar",
-        RunOutcome::Running => "r recomeçar a suíte · x excluir",
-        RunOutcome::Passed
-        | RunOutcome::Failed
-        | RunOutcome::TimedOut
-        | RunOutcome::Cancelled
-        | RunOutcome::Error => "g seguir para o Review · b devolver ao Dev · x descartar",
+        RunOutcome::Running if round => "r recomeçar a suíte · x descartar · a o agente roda",
+        RunOutcome::Running => "r recomeçar a suíte · x excluir · a o agente roda",
+        RunOutcome::Passed => "g seguir para o Review · b devolver ao Dev · x descartar",
+        RunOutcome::Failed | RunOutcome::TimedOut | RunOutcome::Cancelled | RunOutcome::Error => {
+            "g seguir para o Review · b devolver ao Dev · x descartar · a o agente roda"
+        }
     }
 }

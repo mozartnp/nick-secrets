@@ -32,7 +32,8 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   ao abrir o Tech Leader, o padrão (`.nick/docs/<ID>/instrucoes.md`) e os modelos
   (`.nick/docs/<ID>/qualidade.md`), sempre por cima; no Concluído aprovado,
   `.nick/docs/<ID>/validacao-depois.txt`. Os logs da suíte antes do Review também são do nick
-  (`.nick/docs/<ID>/suite/`, `suite.md`).
+  (`.nick/docs/<ID>/suite/`, `suite.md`); os da suíte que o agente roda, em `suite-agente/`, são
+  do agente.
 - Para versionar os docs (decisão do time do projeto alvo), acrescenta-se `!docs/` e
   `!docs/**` ao `.nick/.gitignore`. Quem não quer versionar o `.nick/` põe `.nick/` no
   `.git/info/exclude` do repositório dele.
@@ -75,10 +76,13 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   comentário não vazio e sem espaço, tab ou `\r` no fim de linha, rótulo em toda chave.
 - Liga/desliga é a chave com nome terminado em `_ENABLED` (`config::is_toggle`). Uma flag nova
   termina em `_ENABLED` e entra com padrão `"false"` (opt-in); uma chave de texto entra com
-  `""`. A única exceção é `TDD_ENABLED`, com `"true"`: uma flag nova só copia essa exceção se
-  desligar por padrão removesse um comportamento que todo projeto já tinha.
+  `""`. As exceções, com `"true"`, são `TDD_ENABLED` e `REVIEW_CHECKS_VENV_ENABLED`: uma flag nova
+  só as copia se desligar por padrão removesse um comportamento que todo projeto já tinha, ou se
+  o desligado fosse quase sempre um erro (a suíte de um projeto com venv, sem ela, falha).
 - A nota da chave existe só quando o texto genérico enganaria (hoje `PRODUCTION_ENABLED`,
-  `TDD_ENABLED`, `ALERT_FACTOR`, `ALERT_MIN_TICKETS` e `REVIEW_CHECKS_TIMEOUT`). Nas de número, a nota começa com "vazio
-  usa o padrão N:", e um teste confere que N é o padrão que o código usa.
+  `TDD_ENABLED`, `REVIEW_CHECKS_VENV_ENABLED`, `ALERT_FACTOR`, `ALERT_MIN_TICKETS`,
+  `INSTRUCTIONS_CLEANUP_DAYS`, `INSTRUCTIONS_CLEANUP_GROWTH` e `REVIEW_CHECKS_TIMEOUT`). Nas de
+  número, a nota começa com "vazio usa o padrão N:", e um teste confere que N é o padrão que o
+  código usa.
 - Um projeto com `nick.conf` sem a chave nova fica em vermelho na árvore
   (`· atualizar configuração`) e no painel, e a tecla `c` acrescenta as que faltam.

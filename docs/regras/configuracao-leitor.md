@@ -27,12 +27,13 @@ avisos que ele escreve. O resto da configuração está em `docs/regras/configur
   As ausentes geram um único aviso, com o caminho do arquivo e a linha a adicionar para cada
   uma, na ordem do registro. A ausente vale como vazia, e vazio funciona como o padrão da
   chave; o cabeçalho diz "cada chave ausente funciona como o valor sugerido abaixo", e não que
-  as opções ficam desligadas (seria falso para `TDD_ENABLED`).
+  as opções ficam desligadas (seria falso para `TDD_ENABLED` e
+  `REVIEW_CHECKS_VENV_ENABLED`).
 - Valor inválido: as chaves liga/desliga aceitam só `"true"`, `"false"` e `""`. Outro valor
   (`"TRUE"`, `"True"`, `"sim"`) gera um aviso por linha, com arquivo, linha, chave, valor,
   valores aceitos e o efeito: "a opção está desligada." ou, quando a chave tem nota, a nota.
 - O valor inválido continua guardado literal: nas flags opt-in só `"true"` exato liga, e a
-  `TDD_ENABLED` só desliga com `"false"` exato.
+  `TDD_ENABLED` e a `REVIEW_CHECKS_VENV_ENABLED` só desligam com `"false"` exato.
 - Presença: conta como presente a linha válida com qualquer valor, inclusive inválido, e a linha
   fora do formato (as duas já têm aviso próprio). Conta como ausente a linha comentada, a chave
   de nome parecido (`JIRA_ENABLED_OLD`), o nome digitado errado (`JIRA_ENABLE`) e o arquivo

@@ -38,6 +38,7 @@ use nick::launcher::{self, Host};
 use nick::marquee::Marquee;
 use nick::mascot::Mascot;
 use nick::paths::{self, DB_FILE_NAME};
+use nick::snapshot::Git;
 use nick::terminal::{self, InputGate, TerminalGuard};
 use nick::ui;
 use ratatui::layout::Rect;
@@ -131,6 +132,7 @@ fn main() -> ExitCode {
         let host = host.clone();
         Box::new(move |project| launcher::review_suite(project, &host))
     })
+    .with_suite_path(host.probe.path.clone())
     .with_deps(deps);
     // The reserved shortcut of the database (NS-34): an invalid one, or an error, falls back
     // to the default with a message. The status has a single line: every message is joined
@@ -659,11 +661,11 @@ impl Shell {
         if let Some(job) = self.app.take_version_job() {
             let tx = self.tx.clone();
             let failed = job.answer(false);
+            let git = Git::default().outside(self.host.probe.path.as_deref(), &job.project);
             let started = thread::Builder::new()
                 .name("checks-version".into())
                 .spawn(move || {
-                    let changed =
-                        nick::checks::version_changed(&job, &nick::snapshot::Git::default());
+                    let changed = nick::checks::version_changed(&job, &git);
                     let _ = tx.send(LoopEvent::Checks(job.answer(changed)));
                 });
             // Not compared: the result is, when a Review gets it.
@@ -676,7 +678,7 @@ impl Shell {
             let tx = self.tx.clone();
             let host = self.host.clone();
             let started = thread::Builder::new().name("checks".into()).spawn(move || {
-                nick::checks::execute(&job, &host, &nick::snapshot::Git::default(), &|event| {
+                nick::checks::execute(&job, &host, &Git::default(), &|event| {
                     let _ = tx.send(LoopEvent::Checks(event));
                 });
             });
@@ -1015,15 +1017,20 @@ impl Shell {
                 self.terminate_sessions(&agents);
                 self.app.remove_project_ending_agents(&project, &agents);
             }
-            Action::OpenReview { run, front } => {
+            Action::OpenReview {
+                run,
+                handover,
+                front,
+            } => {
                 let mut launcher = self.pty_launcher(guard)?;
-                self.app.open_review(run, front, &mut launcher);
+                self.app.open_review(run, handover, front, &mut launcher);
                 self.adopt_session(&mut launcher);
             }
             Action::PasteChecks {
                 run,
                 agent,
                 text,
+                handover,
                 front,
             } => {
                 // Without the bracketed paste each line break would be an Enter: nothing is
@@ -1037,7 +1044,7 @@ impl Shell {
                             .is_ok()
                     }
                 });
-                self.app.round_pasted(run, agent, pasted, front);
+                self.app.round_pasted(run, agent, handover, pasted, front);
             }
             Action::EndRejectedAgents { agents, message } => {
                 // NS-61, D6: the stage is already written; the live agents of the rejected ticket

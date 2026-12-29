@@ -269,9 +269,9 @@ pub fn options(clipboard: &[u8], hosts: &[u8], ports: &[u8], env: &Env) -> Vec<O
         options.extend([
             b"--map".to_vec(),
             [browsers.as_slice(), b":", &target].concat(),
-            b"--env".to_vec(),
-            [b"PLAYWRIGHT_BROWSERS_PATH=".as_slice(), &target].concat(),
         ]);
+        let env = env_option("PLAYWRIGHT_BROWSERS_PATH", OsStr::from_bytes(&target));
+        options.extend(env.map(OsString::into_vec));
     }
     let all_hosts = [hosts, b" ", &nick_hosts()].concat();
     for host in words(&all_hosts) {
@@ -281,6 +281,15 @@ pub fn options(clipboard: &[u8], hosts: &[u8], ports: &[u8], env: &Env) -> Vec<O
         options.extend([b"--forward-port".to_vec(), port.to_vec()]);
     }
     options.into_iter().map(OsString::from_vec).collect()
+}
+
+/// The option that gives the variable `name`, with `value`, to what runs inside the jail, and to
+/// the search of its program (NS-109). The process `ai-jail` itself never gets it.
+pub fn env_option(name: &str, value: &OsStr) -> [OsString; 2] {
+    let mut variable = OsString::from(name);
+    variable.push("=");
+    variable.push(value);
+    ["--env".into(), variable]
 }
 
 /// NS-107, D5: registered project name and path, validated again before each mount.
@@ -968,10 +977,19 @@ impl Probe {
         }
     }
 
+    /// Gives `command`, an ai-jail of a check, the PATH it was found in: what it runs itself (the
+    /// bwrap) is looked for in the same one, which for a suite has nothing of the project (NS-109).
+    fn give_path(&self, command: &mut std::process::Command) {
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
+    }
+
     /// The `--version` of the ai-jail at `path` (`ai_jail`), run by `run`: the exit code and the
     /// stdout, or `None` when it gave no answer.
     fn version(&self, path: &Path, run: &RunVersion) -> Option<(i32, Vec<u8>)> {
         let mut command = std::process::Command::new(path);
+        self.give_path(&mut command);
         command
             .arg("--version")
             .stdin(std::process::Stdio::null())
@@ -1141,6 +1159,7 @@ pub fn check(input: &CheckInput, env: &Env, probe: &Probe) -> Result<String, Vec
         ));
     };
     let mut command = std::process::Command::new(&ai_jail);
+    probe.give_path(&mut command);
     command
         .args(options(input.clipboard, input.hosts, input.ports, env))
         .args(["--", "true"])
@@ -3084,6 +3103,8 @@ mod tests {
                 ),
                 &format!("readlink /proc/$$/fd/0 >> '{}'", log.display()),
             );
+            std::os::unix::fs::symlink("/usr/bin/readlink", machine.root.join("bin/readlink"))
+                .unwrap();
             assert_eq!(
                 machine.check("", "", "", "false"),
                 Ok("inativo".to_string())

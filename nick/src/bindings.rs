@@ -270,6 +270,8 @@ pub enum Text {
     Instructions(&'static str, &'static str),
     /// The `s` of an agent (NS-96), only on the help of a Review of a ticket.
     Round(&'static str),
+    /// Shown on every suite but one that passed (NS-109).
+    NotPassed(&'static str),
     /// The reserved shortcut, whose label is configurable: "{shortcut} {suffix}" (the `label`
     /// of the row only names it).
     Shortcut(&'static str),
@@ -375,6 +377,8 @@ pub enum Command {
     RunChecks,
     NewRound,
     FollowReview,
+    /// NS-109: `a`, the agent runs the suite that did not pass.
+    AgentRunsChecks,
     BackToDevelopment,
     RestartChecks,
     DropChecks,
@@ -432,6 +436,7 @@ impl Command {
         Command::RunChecks,
         Command::NewRound,
         Command::FollowReview,
+        Command::AgentRunsChecks,
         Command::BackToDevelopment,
         Command::RestartChecks,
         Command::DropChecks,
@@ -791,6 +796,19 @@ pub const BINDINGS: &[Binding] = &[
         "descartar",
         letter!('x', Command::DropChecks),
     ),
+    // NS-109: refused on a suite that passed.
+    Binding {
+        context: Context::Places(&WAITING_CHECKS_PLACES),
+        label: "a",
+        text: Text::NotPassed("o agente roda"),
+        keys: letter!('a', Command::AgentRunsChecks),
+    },
+    Binding {
+        context: Context::Places(&INTERRUPTED_CHECKS_PLACES),
+        label: "a",
+        text: Text::NotPassed("o agente roda"),
+        keys: letter!('a', Command::AgentRunsChecks),
+    },
     Binding {
         context: Context::Places(&LIVE_AGENT_CHECKS_PLACES),
         label: "atalho",
@@ -1169,11 +1187,12 @@ mod tests {
             Command::RestartChecks => 49,
             Command::DropChecks => 50,
             Command::PanelScroll => 51,
+            Command::AgentRunsChecks => 52,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 52;
+    const COMMANDS: usize = 53;
 
     #[test]
     fn all_has_every_command_once() {
@@ -1380,27 +1399,41 @@ mod tests {
                 Place::ReviewChecksWaiting,
                 &[
                     ('g', C::FollowReview),
+                    ('a', C::AgentRunsChecks),
                     ('b', C::BackToDevelopment),
                     ('x', C::DropChecks),
                 ],
             ),
             (
                 Place::ReviewChecksInterrupted,
-                &[('r', C::RestartChecks), ('x', C::DropChecks)],
+                &[
+                    ('r', C::RestartChecks),
+                    ('a', C::AgentRunsChecks),
+                    ('x', C::DropChecks),
+                ],
             ),
             (
                 Place::LiveAgentChecksInterrupted,
-                &[('r', C::RestartChecks), ('x', C::DropChecks)],
+                &[
+                    ('r', C::RestartChecks),
+                    ('a', C::AgentRunsChecks),
+                    ('x', C::DropChecks),
+                ],
             ),
             (
                 Place::StoppedAgentChecksInterrupted,
-                &[('r', C::RestartChecks), ('x', C::DropChecks)],
+                &[
+                    ('r', C::RestartChecks),
+                    ('a', C::AgentRunsChecks),
+                    ('x', C::DropChecks),
+                ],
             ),
             (Place::LiveAgentChecksRunning, &[('x', C::DropChecks)]),
             (
                 Place::LiveAgentChecksWaiting,
                 &[
                     ('g', C::FollowReview),
+                    ('a', C::AgentRunsChecks),
                     ('b', C::BackToDevelopment),
                     ('x', C::DropChecks),
                 ],
@@ -1413,6 +1446,7 @@ mod tests {
                 Place::StoppedAgentChecksWaiting,
                 &[
                     ('g', C::FollowReview),
+                    ('a', C::AgentRunsChecks),
                     ('b', C::BackToDevelopment),
                     ('r', C::ResumeAgent),
                     ('x', C::DropChecks),

@@ -14,6 +14,16 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2026-12-29 NS-109 — "Abrir sem a suíte" virou um pedido ao agente
+- Decisão: abrir o Review sem a suíte do nick passou a pedir que o agente a rode; antes o prompt saía sem nada sobre ela.
+- Motivo: sem o pedido, o Review podia terminar sem ninguém ter rodado a suíte. A linha de base do `u` deixa de crescer.
+- Onde vale hoje: docs/regras/suite-agente.md
+
+## 2026-12-29 NS-109 — segunda flag ligada por padrão
+- Decisão: `REVIEW_CHECKS_VENV_ENABLED` nasce `"true"`; até então a `TDD_ENABLED` era a única exceção ao opt-in.
+- Motivo: num projeto com venv, a suíte sem ela falha por ambiente, e a falha parecia defeito do código.
+- Onde vale hoje: docs/regras/configuracao.md
+
 ## 2026-12-26 50136256 — `match` e `unwrap` no modelo Rust
 - Decisão: o `match` do modelo virou "sem `_` em `match` sobre um `enum` do projeto", e cada `unwrap`/`expect` fora de teste leva um comentário com a invariante; o código que falta é dívida.
 - Motivo: decisão do operador na migração 5b85f855 (2026-12-23), que só estava na pasta do ticket, fora do git.

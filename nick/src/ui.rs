@@ -15,8 +15,8 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::agents::{self, Agent, AgentState, Engine, Holder, Owner};
 use crate::app::{
-    App, Button, ConfigForm, ConfigMode, Dialog, EpicDetail, InstructionsButton, InstructionsView,
-    NewItem, Row, RunningAgent, Screen, TicketDetail, TicketField,
+    App, Button, ConfigForm, ConfigMode, Dialog, EpicDetail, Handover, InstructionsButton,
+    InstructionsView, NewItem, Row, RunningAgent, Screen, TicketDetail, TicketField,
 };
 /// `Place` lives in bindings.rs since the NS-59 (the place of a key and of its help).
 pub(crate) use crate::bindings::Place;
@@ -547,6 +547,7 @@ fn help_text(app: &App) -> String {
         Marks {
             alert: instructions_alert(app).is_some(),
             review: app.on_review_agent(),
+            passed: app.selected_suite_passed(),
         },
     )
 }
@@ -558,6 +559,8 @@ struct Marks {
     alert: bool,
     /// The agent is a Review of a ticket, which can have a new round of the suite (NS-96).
     review: bool,
+    /// The suite of the node passed: it is not for the agent to run (NS-109).
+    passed: bool,
 }
 
 /// The alert of the instructions of the project selected (NS-94, D14), from its row.
@@ -879,6 +882,8 @@ fn help_item(
         }
         Text::Round(text) if marks.review => format!("{label} {text}"),
         Text::Round(_) => return None,
+        Text::NotPassed(_) if marks.passed => return None,
+        Text::NotPassed(text) => format!("{label} {text}"),
         Text::Shortcut(suffix) => format!("{shortcut} {suffix}"),
     })
 }
@@ -994,6 +999,7 @@ fn longest_help(app: &App, width: u16, running: usize) -> usize {
             let marks = Marks {
                 alert: true,
                 review: true,
+                passed: false,
             };
             let text = help_text_for(app, state, false, None, Some(count.clone()), marks);
             wrap_words(&text, width.max(1)).len()
@@ -2749,19 +2755,30 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                     .iter()
                     .map(|command| Line::from(format!("  {}", printable(&command.text)))),
             );
+            let venv = suite.venv.map(crate::checks::Venv::folder);
+            lines.extend(venv.map(|dir| Line::from(format!("Com a venv do projeto: {dir}"))));
             lines.push(Line::from(""));
             lines.push(choice_line("Rodar a suíte (recomendado)", *index == 0));
-            lines.push(choice_line("Abrir sem a suíte", *index == 1));
+            lines.push(choice_line(
+                "Abrir sem a suíte (o agente roda)",
+                *index == 1,
+            ));
             (" Suíte antes do Review ", lines, None)
         }
-        Dialog::ConfirmResumeChecks { name, .. } => (
-            " Nova rodada do Review ",
-            vec![Line::from(format!(
-                "O agente {} está parado. Retomar com o resultado da suíte? (s/N)",
-                printable(name)
-            ))],
-            None,
-        ),
+        Dialog::ConfirmResumeChecks { name, handover, .. } => {
+            let ask = match handover {
+                Handover::Result => "Retomar com o resultado da suíte?",
+                Handover::Request => "Retomar pedindo que ele rode a suíte?",
+            };
+            (
+                " Nova rodada do Review ",
+                vec![Line::from(format!(
+                    "O agente {} está parado. {ask} (s/N)",
+                    printable(name)
+                ))],
+                None,
+            )
+        }
         Dialog::ConfirmDropChecks {
             key,
             running,
@@ -3642,9 +3659,9 @@ fn section_lines(
     width: u16,
 ) {
     use crate::variants::{Interval, Summary, VARIANT_MIN_TICKETS, Verdict, biased};
-    let (baseline, in_base, in_group) = match text {
-        SectionText::Variants => ("padrão", "no padrão", "na variante"),
-        SectionText::Suite => ("sem resumo", "sem resumo", "com resumo"),
+    let (baseline, in_base) = match text {
+        SectionText::Variants => ("padrão", "no padrão"),
+        SectionText::Suite => ("sem resumo", "sem resumo"),
     };
     let number = |n: Option<f64>| {
         n.map_or_else(
@@ -3689,6 +3706,10 @@ fn section_lines(
         lines.push(format!("ticket {}", ratio(group.ticket)));
         lines.push(format!("etapa {}", ratio(group.stage)));
         if section.baseline.n.min(group.summary.n) < VARIANT_MIN_TICKETS {
+            let in_group = match text {
+                SectionText::Variants => "na variante",
+                SectionText::Suite => &group.name,
+            };
             lines.push(format!(
                 "amostra pequena: {} de {VARIANT_MIN_TICKETS} {in_base}, \
                  {} de {VARIANT_MIN_TICKETS} {in_group}",
@@ -11096,6 +11117,7 @@ mod tests {
                 timeout: Duration::from_secs(1800),
                 invalid_timeout: false,
                 jail: jail_policy(jail),
+                venv: None,
             })
         }));
         f.app.select(tnode(&f.app, "NS-1"));
@@ -11184,6 +11206,81 @@ mod tests {
         assert_has(&buffer, "Cancelar a suíte do NS-1? O Review não abre");
     }
 
+    /// The venv has its own row, with the state and the jail: whatever the title, the commands and
+    /// the results, in 80×24 and in 40 columns too. Without one, nothing of it.
+    #[test]
+    fn the_panel_of_a_suite_says_its_venv() {
+        for (venv, row) in [
+            (Some(checks::Venv::Hidden), "Venv: .venv/"),
+            (Some(checks::Venv::Plain), "Venv: venv/"),
+            (None, ""),
+        ] {
+            for (width, height, jail) in [(140, 30, true), (80, 24, false), (40, 24, true)] {
+                let (mut f, root) = with_tree();
+                Db::open(&root.join("nick.db"))
+                    .unwrap()
+                    .connection()
+                    .execute("UPDATE tickets SET title = ?1", ["0".repeat(400)])
+                    .unwrap();
+                f.app = f.app.with_suite_reader(Box::new(move |_| {
+                    let commands: Vec<String> = (1..=25).map(|i| format!("cmd{i:02}")).collect();
+                    Ok(checks::Suite {
+                        checks: checks::parse(commands.join(";").as_bytes())?,
+                        timeout: Duration::from_secs(1800),
+                        invalid_timeout: false,
+                        jail: jail_policy(jail),
+                        venv,
+                    })
+                }));
+                f.app.refresh_tree();
+                f.app.select(tnode(&f.app, "NS-1"));
+                press(&mut f, 's');
+                let job = f.app.take_check_job().expect("a suite");
+                for position in 1..=24 {
+                    f.app.check_event(checks::Event::Step {
+                        run: job.run,
+                        result: CheckResult {
+                            position,
+                            command: format!("cmd{position:02}"),
+                            outcome: CheckOutcome::Failed,
+                            exit_code: Some(1),
+                            duration: Some(Duration::from_secs(1)),
+                            logged: true,
+                            truncated: false,
+                        },
+                        output_path: Some("x.log".into()),
+                    });
+                }
+                checks::lock(&job.tail).push(b"SAIDA\n");
+                let buffer = render_at(&f.app, width, height, None);
+                let shown = text(&buffer);
+                if venv.is_none() {
+                    assert!(!shown.to_lowercase().contains("venv"), "{shown}");
+                } else {
+                    assert_has(&buffer, row);
+                }
+                for part in ["Suíte: rodando", "Jail: ", "Rodando agora", "SAIDA"] {
+                    assert_has(&buffer, part);
+                }
+                f.app.check_event(checks::Event::Done {
+                    run: job.run,
+                    outcome: RunOutcome::Failed,
+                    duration: Duration::from_secs(200),
+                    after: checks::After::Same,
+                    error: None,
+                });
+                let shown = panel_text(&render_at(&f.app, 140, 60, None));
+                let said = row.replace("Venv: ", "venvdoprojeto:");
+                assert_eq!(
+                    shown.contains("venv"),
+                    venv.is_some(),
+                    "after it too: {shown}"
+                );
+                assert!(shown.contains(&said), "{said}: {shown}");
+            }
+        }
+    }
+
     /// Out of the jail: in words, and in red.
     #[test]
     fn a_suite_out_of_the_jail_is_marked() {
@@ -11246,6 +11343,7 @@ mod tests {
                 timeout: Duration::from_secs(1800),
                 invalid_timeout: false,
                 jail: jail_policy(true),
+                venv: None,
             })
         }));
         f.app.select(tnode(&f.app, "NS-1"));
@@ -11362,6 +11460,7 @@ mod tests {
                     timeout: Duration::from_secs(1800),
                     invalid_timeout: false,
                     jail: jail_policy(jail),
+                    venv: None,
                 })
             }));
             f.app.focus = Focus::List;
@@ -11471,18 +11570,58 @@ mod tests {
         for (outcome, place) in [
             (RunOutcome::Running, Place::ReviewChecksInterrupted),
             (RunOutcome::Failed, Place::ReviewChecksWaiting),
+            (RunOutcome::TimedOut, Place::ReviewChecksWaiting),
+            (RunOutcome::Error, Place::ReviewChecksWaiting),
+            (RunOutcome::Passed, Place::ReviewChecksWaiting),
         ] {
+            let passed = outcome == RunOutcome::Passed;
+            let hint = suite::check_hint(outcome, false);
+            assert_eq!(hint.contains("a o agente roda"), !passed, "{hint}");
             let help = help_text_for(
                 &fixture().app,
                 (place, false, false, false),
                 false,
                 None,
                 None,
-                Marks::default(),
+                Marks {
+                    passed,
+                    ..Marks::default()
+                },
             );
-            for item in suite::check_hint(outcome, false).split(" · ") {
+            assert_eq!(help.contains("a o agente roda"), !passed, "{help}");
+            for item in hint.split(" · ") {
                 assert!(help.contains(item), "{place:?} {item}: {help}");
             }
+        }
+    }
+
+    /// The `a` on the node of a suite: on the panel and on the help, but not when it passed; and
+    /// the question of resuming a stopped agent for it.
+    #[test]
+    fn the_a_is_shown_only_on_a_suite_that_did_not_pass() {
+        for (outcome, shown) in [(RunOutcome::Failed, true), (RunOutcome::Passed, false)] {
+            let (mut f, job) = with_running_suite(true);
+            end_suite(&mut f, job.run, outcome);
+            f.app.select(NodeId::ReviewChecks(job.run));
+            assert_eq!(help_text(&f.app).contains("a o agente roda"), shown);
+            let panel = panel_text(&render_at(&f.app, 140, 40, None));
+            assert_eq!(panel.contains("aoagenteroda"), shown, "{panel}");
+        }
+        let (mut f, _) = with_tree();
+        for (handover, ask) in [
+            (Handover::Result, "Retomar com o resultado da suíte? (s/N)"),
+            (
+                Handover::Request,
+                "Retomar pedindo que ele rode a suíte? (s/N)",
+            ),
+        ] {
+            f.app.dialog = Some(Dialog::ConfirmResumeChecks {
+                run: 1,
+                agent: 1,
+                handover,
+                name: "proj".into(),
+            });
+            assert_has(&render_at(&f.app, 140, 30, None), ask);
         }
     }
 
@@ -11498,6 +11637,7 @@ mod tests {
                     timeout: Duration::from_secs(60),
                     invalid_timeout: false,
                     jail: jail_policy(jail),
+                    venv: None,
                 },
                 index: 0,
             });
@@ -11507,8 +11647,16 @@ mod tests {
                 &format!("Rodar a suíte antes da IA? 2 comandos, {place}:"),
             );
             assert_has(&buffer, "npm run lint");
+            assert!(!text(&buffer).contains("venv"), "no venv, no word of it");
+            if let Some(Dialog::AskChecks { suite, .. }) = &mut f.app.dialog {
+                suite.venv = Some(checks::Venv::Hidden);
+            }
+            assert_has(
+                &render_at(&f.app, 140, 30, None),
+                "Com a venv do projeto: .venv/",
+            );
             assert_has(&buffer, "> Rodar a suíte (recomendado)");
-            assert_has(&buffer, "  Abrir sem a suíte");
+            assert_has(&buffer, "  Abrir sem a suíte (o agente roda)");
         }
     }
 
@@ -11528,6 +11676,7 @@ mod tests {
                 timeout: Duration::from_secs(60),
                 invalid_timeout: false,
                 jail: jail_policy(false),
+                venv: None,
             })
         }));
         f.app.agents[0].jail = true;
@@ -11597,6 +11746,7 @@ mod tests {
                 timeout: Duration::from_secs(60),
                 invalid_timeout: false,
                 jail: jail_policy(true),
+                venv: None,
             })
         }));
         let mut parser = vt100::Parser::new(24, 80, 0);
@@ -11662,6 +11812,7 @@ mod tests {
                 timeout: Duration::from_secs(60),
                 invalid_timeout: false,
                 jail: jail_policy(true),
+                venv: None,
             })
         }));
         f.app.focus = Focus::List;
@@ -11778,6 +11929,27 @@ mod tests {
                     "amostra pequena: 5 de 8 sem resumo, 5 de 8 com resumo",
                     "Veredito sugerido: testar mais. Amostra pequena.",
                     "mistos: 3 (fora da comparação)",
+                ],
+            )
+        );
+
+        // NS-109: the small sample says the group it is of.
+        report.suite.insert(
+            "codex".into(),
+            SuiteSection {
+                section: section("suíte pelo agente"),
+                mixed: 0,
+            },
+        );
+        assert_eq!(
+            lines_of(&report),
+            expected(
+                &["Suíte antes do Review · Codex"],
+                "sem resumo",
+                "suíte pelo agente",
+                &[
+                    "amostra pequena: 5 de 8 sem resumo, 5 de 8 suíte pelo agente",
+                    "Veredito sugerido: testar mais. Amostra pequena.",
                 ],
             )
         );

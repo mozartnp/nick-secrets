@@ -698,7 +698,7 @@ pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Re
             sentry_link: answer("--sentry-link"),
             plan_path,
             review_path,
-            checks_summary: request.checks.clone().unwrap_or_default().into_bytes(),
+            checks_summary: request.checks.clone(),
         },
         &prompt::Flags {
             stack_description: values.get("STACK_DESCRIPTION").to_vec(),
@@ -753,6 +753,9 @@ pub struct AgentCommand {
     args: Vec<OsString>,
     /// The physical project: the cwd and the PWD of the agent.
     dir: PathBuf,
+    /// NS-109: what changes in the environment of the program itself (`None` removes it), for a
+    /// check of the suite; empty for an agent.
+    env: Vec<(&'static str, Option<OsString>)>,
 }
 
 /// NS-107, D5–D6: validated mounts and warnings for this opening only.
@@ -992,7 +995,7 @@ fn claude_notice(
 /// runs in the jail, with the jail checked as in a launch (`load_and_check`).
 pub fn review_suite(project: &Path, host: &Host) -> Result<Suite, String> {
     let dir = physical(project)?;
-    let checked = load_and_check(&dir, host, &mut Vec::new())?;
+    let checked = load_and_check(&dir, &outside(host, &dir), &mut Vec::new())?;
     let values = &checked.values;
     let (timeout, invalid_timeout) = checks::timeout(values.get(checks::TIMEOUT_KEY));
     Ok(Suite {
@@ -1000,7 +1003,33 @@ pub fn review_suite(project: &Path, host: &Host) -> Result<Suite, String> {
         timeout,
         invalid_timeout,
         jail: jail_policy(&checked),
+        venv: (values.get(checks::VENV_KEY) != b"false")
+            .then(|| checks::find_venv(&dir))
+            .flatten(),
     })
+}
+
+/// `host` with the PATH where the suite of the project `dir` looks for what runs out of the jail
+/// (`paths::path_outside`, NS-109).
+fn outside(host: &Host, dir: &Path) -> Host {
+    let mut outside = host.clone();
+    outside.probe.path = host
+        .probe
+        .path
+        .as_deref()
+        .map(|path| crate::paths::path_outside(path, dir));
+    outside
+}
+
+/// The PATH of a command of the suite with the virtualenv `root`: its `bin/`, then `path`, the one
+/// of the nick. Without one, nothing after it: an empty entry is the cwd.
+fn venv_path(root: &Path, path: Option<&OsStr>) -> OsString {
+    let mut inner = root.join("bin").into_os_string();
+    if let Some(path) = path.filter(|path| !path.is_empty()) {
+        inner.push(":");
+        inner.push(path);
+    }
+    inner
 }
 
 /// The isolation the config of `checked` gives to the suite.
@@ -1021,11 +1050,15 @@ fn jail_policy(checked: &Checked) -> JailPolicy {
 /// with its arguments, straight or, with the jail of the project on, behind the same `ai-jail
 /// <jail::options> --` of an agent. The config and the jail are checked as in a launch
 /// (`load_and_check`), so a broken jail refuses the check as it refuses an agent; and so does an
-/// isolation that is no longer `jail`, the one the suite started with (and the nick shows).
+/// isolation that is no longer the one the suite started with (and the nick shows).
+///
+/// There are two PATHs (NS-109, docs/regras/suite-agente.md): the one inside, of the command, with
+/// the virtualenv of the suite first; and the one outside, where `ai-jail` is looked for, with
+/// nothing of the project. With the jail, the one inside goes only in its options.
 pub fn prepare_check(
     project: &Path,
     check: &Check,
-    jail: &JailPolicy,
+    suite: &Suite,
     host: &Host,
 ) -> Result<AgentCommand, String> {
     let (program, args) = check
@@ -1034,8 +1067,9 @@ pub fn prepare_check(
         .ok_or_else(|| format!("Erro: {} tem um comando vazio.", checks::CHECKS_KEY))?;
     let dir = physical(project)?;
     let mut stderr = Vec::new();
-    let checked = load_and_check(&dir, host, &mut stderr)?;
-    if jail_policy(&checked) != *jail {
+    let outer = outside(host, &dir);
+    let checked = load_and_check(&dir, &outer, &mut stderr)?;
+    if jail_policy(&checked) != suite.jail {
         return Err(
             "Erro: a configuração da jail mudou depois do início da suíte. Rode a suíte de novo."
                 .into(),
@@ -1045,16 +1079,47 @@ pub fn prepare_check(
         stderr.extend_from_slice(message.as_bytes());
         failure(&stderr)
     })?;
-    let jail_on = checked.values.is_true("JAIL_ENABLED");
-    Ok(agent_command(
+    if let Some(venv) = suite.venv
+        && !venv.valid_in(&dir)
+    {
+        return Err(format!(
+            "Erro: a venv {} deixou de ser válida. Rode a suíte de novo.",
+            venv.folder()
+        ));
+    }
+    let root = suite.venv.map(|venv| dir.join(venv.key()));
+    let path = host.probe.path.as_deref();
+    let (jail, env) = if checked.values.is_true("JAIL_ENABLED") {
+        let mut options = Vec::new();
+        if let Some(root) = &root {
+            options.extend(jail::env_option("VIRTUAL_ENV", root.as_os_str()));
+            options.extend(jail::env_option("PATH", &venv_path(root, path)));
+        } else if let Some(path) = path.filter(|path| outer.probe.path.as_deref() != Some(path)) {
+            // The command still sees the PATH of the nick.
+            options.extend(jail::env_option("PATH", path));
+        }
+        let env = outer.probe.path.clone().map(|path| ("PATH", Some(path)));
+        (Some(options), env.into_iter().collect())
+    } else {
+        let env = root.map(|root| {
+            vec![
+                ("PATH", Some(venv_path(&root, path))),
+                ("VIRTUAL_ENV", Some(root.into_os_string())),
+                ("PYTHONHOME", None),
+            ]
+        });
+        (None, env.unwrap_or_default())
+    };
+    let command = agent_command(
         &checked,
         host,
         Reads::default(),
-        jail_on.then(Vec::new),
+        jail,
         program,
         args.to_vec(),
         dir,
-    ))
+    );
+    Ok(AgentCommand { env, ..command })
 }
 
 /// The command of `program` with `args` in `dir`: behind `ai-jail <jail::options> <jail> --`
@@ -1087,6 +1152,7 @@ fn agent_command(
                 program: "ai-jail".into(),
                 args: all,
                 dir,
+                env: vec![],
             }
         }
         None => AgentCommand {
@@ -1094,6 +1160,7 @@ fn agent_command(
             program: program.into(),
             args,
             dir,
+            env: vec![],
         },
     }
 }
@@ -1426,6 +1493,12 @@ pub fn headless_command(command: AgentCommand, host: &Host) -> std::process::Com
     if let Some(path) = &host.probe.path {
         built.env("PATH", path);
     }
+    for (name, value) in command.env {
+        match value {
+            Some(value) => built.env(name, value),
+            None => built.env_remove(name),
+        };
+    }
     built
 }
 
@@ -1441,6 +1514,12 @@ pub fn pty_command(command: AgentCommand) -> CommandBuilder {
     builder.env("PWD", &command.dir);
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
+    for (name, value) in command.env {
+        match value {
+            Some(value) => builder.env(name, value),
+            None => builder.env_remove(name),
+        }
+    }
     builder
 }
 
@@ -1448,6 +1527,7 @@ pub fn pty_command(command: AgentCommand) -> CommandBuilder {
 mod tests {
     use super::*;
     use crate::agents::Stage;
+    use crate::checks::{Venv, tests::make_venv};
     use crate::jail::test_support::write_executable;
     use crate::projects::snapshot::snapshot;
     use std::fs;
@@ -1474,6 +1554,8 @@ mod tests {
                 fs::create_dir_all(root.join(dir)).unwrap();
             }
             std::os::unix::fs::symlink("/bin/true", root.join("bwrap/bwrap")).unwrap();
+            // The fake ai-jail uses /usr/bin/env bash, including for the probe.
+            std::os::unix::fs::symlink("/bin/bash", root.join("bwrap/bash")).unwrap();
             let path = format!(
                 "{}:{}",
                 repo("bin/tests/fixtures/bin").display(),
@@ -1566,6 +1648,13 @@ mod tests {
     #[test]
     fn the_runner_of_the_requirements_gives_up_after_the_time_limit() {
         let world = World::new();
+        for helper in ["sleep", "tr"] {
+            std::os::unix::fs::symlink(
+                Path::new("/usr/bin").join(helper),
+                world.root.join("bwrap").join(helper),
+            )
+            .unwrap();
+        }
         let pid_file = world.root.join("ai-jail.pids");
         let start = std::time::Instant::now();
         let answer = requirements_lines(world.host.probe.requirements_with(&|mut command| {
@@ -3244,13 +3333,24 @@ mod tests {
         checks::parse(value.as_bytes()).unwrap().remove(0)
     }
 
+    /// Out of the jail, with no command.
+    fn no_suite() -> Suite {
+        Suite {
+            checks: vec![],
+            timeout: std::time::Duration::ZERO,
+            invalid_timeout: false,
+            jail: JailPolicy::default(),
+            venv: None,
+        }
+    }
+
     #[test]
     fn a_check_out_of_the_jail_runs_the_program_of_the_project() {
         let world = World::new();
         let proj = world.project("p", Some(&full_conf("false", "")));
-        let jail = review_suite(&proj, &world.host).unwrap().jail;
+        let suite = review_suite(&proj, &world.host).unwrap();
         let command =
-            prepare_check(&proj, &one_check("cargo test --lib"), &jail, &world.host).unwrap();
+            prepare_check(&proj, &one_check("cargo test --lib"), &suite, &world.host).unwrap();
         assert_eq!(command.argv(), ["cargo", "test", "--lib"]);
         assert_eq!(command.dir, proj);
         assert!(
@@ -3268,8 +3368,8 @@ mod tests {
     fn a_check_in_the_jail_runs_ai_jail_with_the_options_then_the_program() {
         let world = World::new();
         let proj = world.project("p", Some(&full_conf("true", ALL_ON)));
-        let jail = review_suite(&proj, &world.host).unwrap().jail;
-        let command = prepare_check(&proj, &one_check("make test"), &jail, &world.host).unwrap();
+        let suite = review_suite(&proj, &world.host).unwrap();
+        let command = prepare_check(&proj, &one_check("make test"), &suite, &world.host).unwrap();
         let mut expected = jail_prefix(expected_argv(&proj, true, false, "", &[]));
         expected.extend(["make".into(), "test".into()]);
         assert_eq!(command.argv(), expected);
@@ -3289,16 +3389,16 @@ mod tests {
         };
         let proj = world.project("p", Some(&conf("true", "a.com")));
         let write = |text: String| fs::write(proj.join(".nick/nick.conf"), text).unwrap();
-        let jail = review_suite(&proj, &world.host).unwrap().jail;
-        let next = |jail: &JailPolicy| prepare_check(&proj, &one_check("true"), jail, &world.host);
-        assert!(next(&jail).is_ok());
+        let suite = review_suite(&proj, &world.host).unwrap();
+        let next = |suite: &Suite| prepare_check(&proj, &one_check("true"), suite, &world.host);
+        assert!(next(&suite).is_ok());
         for (enabled, hosts) in [("false", "a.com"), ("true", "a.com b.com")] {
             write(conf(enabled, hosts));
-            let err = next(&jail).unwrap_err();
+            let err = next(&suite).unwrap_err();
             assert!(err.contains("a configuração da jail mudou"), "{err}");
         }
         write(conf("false", ""));
-        let off = review_suite(&proj, &world.host).unwrap().jail;
+        let off = review_suite(&proj, &world.host).unwrap();
         write(conf("true", ""));
         assert!(next(&off).is_err());
     }
@@ -3312,17 +3412,146 @@ mod tests {
         let expected = check(&proj, &world.host).unwrap_err();
         assert!(expected.contains("ai-jail não encontrado no PATH."));
         assert_eq!(
-            prepare_check(
-                &proj,
-                &one_check("true"),
-                &JailPolicy::default(),
-                &world.host
-            )
-            .unwrap_err(),
+            prepare_check(&proj, &one_check("true"), &no_suite(), &world.host).unwrap_err(),
             expected
         );
         assert_eq!(review_suite(&proj, &world.host).unwrap_err(), expected);
         assert_eq!(snapshot(&proj).len(), 2, "only .nick/ and the config");
+    }
+
+    // ---- the virtualenv of the project (NS-109) ----
+
+    /// Only the exact "false" turns it off.
+    #[test]
+    fn the_suite_has_the_venv_of_the_project_unless_the_key_is_false() {
+        let world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        let venv = |conf: String| {
+            fs::write(proj.join(".nick/nick.conf"), conf).unwrap();
+            review_suite(&proj, &world.host).unwrap().venv
+        };
+        assert_eq!(venv(full_conf("false", "")), None, "no folder");
+        make_venv(&proj.join("venv"));
+        let line = |value: &str| format!("{}=\"{value}\"\n", checks::VENV_KEY);
+        let absent = full_conf("false", "").replace(&line(""), "");
+        assert!(!absent.contains(checks::VENV_KEY));
+        assert_eq!(venv(absent), Some(Venv::Plain));
+        for (value, expected) in [
+            ("", Some(Venv::Plain)),
+            ("true", Some(Venv::Plain)),
+            ("sim", Some(Venv::Plain)),
+            ("False", Some(Venv::Plain)),
+            ("false", None),
+        ] {
+            assert_eq!(venv(full_conf("true", &line(value))), expected, "{value}");
+        }
+    }
+
+    /// The environment `headless_command` changes, sorted.
+    fn changes(command: AgentCommand, host: &Host) -> Vec<(String, Option<String>)> {
+        let text = |os: &OsStr| os.to_str().unwrap().to_string();
+        headless_command(command, host)
+            .get_envs()
+            .map(|(name, value)| (text(name), value.map(text)))
+            .collect()
+    }
+
+    /// Out of the jail, the environment of the command itself: its `bin/` first in the PATH.
+    #[test]
+    fn a_venv_out_of_the_jail_is_the_environment_of_the_command() {
+        let mut world = World::new();
+        let proj = world.project("p", Some(&full_conf("false", "")));
+        make_venv(&proj.join(".venv"));
+        let p = proj.to_str().unwrap();
+        let inner = format!("{p}/.venv/bin");
+        for (path, expected) in [
+            (Some("/usr/bin:/bin"), format!("{inner}:/usr/bin:/bin")),
+            // An empty entry would be the cwd.
+            (Some(""), inner.clone()),
+            (None, inner.clone()),
+        ] {
+            world.host.probe.path = path.map(OsString::from);
+            let suite = review_suite(&proj, &world.host).unwrap();
+            let command =
+                prepare_check(&proj, &one_check("pytest -q"), &suite, &world.host).unwrap();
+            assert_eq!(command.argv(), ["pytest", "-q"]);
+            let expected = [
+                ("COLORTERM", None),
+                ("PATH", Some(expected.as_str())),
+                ("PWD", Some(p)),
+                ("PYTHONHOME", None),
+                ("TERM", None),
+                ("VIRTUAL_ENV", Some(&format!("{p}/.venv"))),
+            ]
+            .map(|(name, value)| (name.to_string(), value.map(String::from)));
+            assert_eq!(changes(command, &world.host), expected, "{path:?}");
+        }
+    }
+
+    /// The value of `--env <name>=` in the options of the jail, all before the `--`.
+    fn jail_env(argv: &[OsString], name: &str) -> Vec<String> {
+        let end = argv.iter().position(|arg| arg == "--").unwrap();
+        argv[..end]
+            .windows(2)
+            .filter(|pair| pair[0] == "--env")
+            .filter_map(|pair| pair[1].to_str().unwrap().strip_prefix(&format!("{name}=")))
+            .map(String::from)
+            .collect()
+    }
+
+    /// In the jail the venv is only of what runs inside: the process `ai-jail` never sees it, nor
+    /// any program of the project, also when the nick was opened with the venv active.
+    #[test]
+    fn a_venv_in_the_jail_never_reaches_the_process_of_the_jail() {
+        let mut world = World::new();
+        let proj = world.project("p", Some(&full_conf("true", "")));
+        make_venv(&proj.join(".venv"));
+        let p = proj.to_str().unwrap().to_string();
+        let inner = format!("{p}/.venv/bin");
+        let system = world
+            .host
+            .probe
+            .path
+            .clone()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        for (path, active) in [(system.clone(), false), (format!("{inner}:{system}"), true)] {
+            world.host.probe.path = Some(path.clone().into());
+            for (key, venv) in [("true", Some(Venv::Hidden)), ("false", None)] {
+                let conf = format!("{ALL_ON}{}=\"{key}\"\n", checks::VENV_KEY);
+                let conf = full_conf("true", &conf);
+                fs::write(proj.join(".nick/nick.conf"), conf).unwrap();
+                let suite = review_suite(&proj, &world.host).unwrap();
+                assert_eq!(suite.venv, venv);
+                let command =
+                    prepare_check(&proj, &one_check("make test"), &suite, &world.host).unwrap();
+                let argv = command.argv();
+                assert_eq!(argv[0], "ai-jail");
+                assert_eq!(argv[argv.len() - 3..], ["--", "make", "test"]);
+                let (root, inside) = match venv {
+                    Some(_) => (vec![format!("{p}/.venv")], vec![format!("{inner}:{path}")]),
+                    // The filter took something out: the command still sees what it saw.
+                    None if active => (vec![], vec![path.clone()]),
+                    None => (vec![], vec![]),
+                };
+                assert_eq!(jail_env(&argv, "VIRTUAL_ENV"), root, "{key} {active}");
+                assert_eq!(jail_env(&argv, "PATH"), inside, "{key} {active}");
+                if !active && venv.is_none() {
+                    let mut today = jail_prefix(expected_argv(&proj, true, false, "", &[]));
+                    today.extend(["make".into(), "test".into()]);
+                    assert_eq!(argv, today, "with no venv, the argv of before");
+                }
+                let expected = [
+                    ("COLORTERM", None),
+                    ("PATH", Some(system.as_str())),
+                    ("PWD", Some(p.as_str())),
+                    ("TERM", None),
+                ]
+                .map(|(name, value)| (name.to_string(), value.map(String::from)));
+                assert_eq!(changes(command, &world.host), expected, "{key} {active}");
+            }
+        }
     }
 
     #[test]
@@ -3338,6 +3567,7 @@ mod tests {
                 timeout: minutes(30),
                 invalid_timeout: false,
                 jail: JailPolicy::default(),
+                venv: None,
             }
         );
         let write = |text: String| fs::write(proj.join(".nick/nick.conf"), text).unwrap();

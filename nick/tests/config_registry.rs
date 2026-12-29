@@ -72,7 +72,7 @@ fn the_skeleton_is_read_with_no_warning() {
     // The skeleton has the defaults the bash tests asserted.
     assert!(skeleton.contains("\nTDD_ENABLED=\"true\"\n"));
     assert!(skeleton.contains("\nJAIL_ENABLED=\"false\"\n"));
-    assert!(skeleton.ends_with("REVIEW_CHECKS_TIMEOUT=\"\"\n"));
+    assert!(skeleton.ends_with("REVIEW_CHECKS_VENV_ENABLED=\"true\"\n"));
 }
 
 /// Every toggle key of the skeleton (`"true"`/`"false"`) is checked by the reader, and no text
@@ -190,6 +190,15 @@ fn the_keys_of_the_jail_and_the_jira_url_in_the_reader() {
             "{key}"
         );
     }
+    // NS-109: on by default, so its note says so ("a opção está desligada" would be false).
+    let (_, warnings) = read(&without("REVIEW_CHECKS_VENV_ENABLED"));
+    assert!(
+        warnings.ends_with(
+            "  # REVIEW_CHECKS_VENV_ENABLED: a suíte usa a .venv/ ou a venv/ da raiz do projeto. \
+             Use \"false\" para rodar sem ela.\n  REVIEW_CHECKS_VENV_ENABLED=\"true\"\n"
+        ),
+        "{warnings}"
+    );
     // The alert keys (NS-103): the note before the line says what empty means.
     for (key, note) in [
         (

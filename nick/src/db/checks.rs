@@ -1,5 +1,6 @@
 //! NS-96: the runs of the suite before a Review (`check_runs`), the result of each command
-//! (`check_results`) and what each Review agent received (`check_deliveries`).
+//! (`check_results`) and what each Review agent received (`check_deliveries`) or, since the
+//! NS-109, was asked for (`check_requests`).
 
 use rusqlite::{OptionalExtension, Result, Row, params, params_from_iter};
 use std::collections::HashMap;
@@ -7,13 +8,13 @@ use std::time::Duration;
 
 use super::Db;
 use crate::checks::{
-    After, CheckOutcome, CheckResult, Decision, Delivery, Purpose, Run, RunOutcome,
+    After, CheckOutcome, CheckResult, Decision, Delivery, Purpose, Run, RunOutcome, Venv,
 };
 use crate::snapshot::CodeVersion;
 
 /// The columns of `Run`, in the order of `run_from_row`.
 const RUN_COLUMNS: &str = "id, ticket_id, agent_id, purpose, started_at, duration_ms, head, \
-                           branch, tree, dirty, outcome, decision, stale_at, error";
+                           branch, tree, dirty, outcome, decision, stale_at, error, venv, by_agent_at";
 
 /// The value of an enum kept by its key in the column `index` (the CHECK of the schema allows
 /// only its keys).
@@ -35,7 +36,8 @@ fn millis(duration: Duration) -> i64 {
 }
 
 fn run_from_row(row: &Row) -> Result<Run> {
-    let decided = row.get::<_, Option<String>>(11)?.is_some();
+    let has =
+        |index: usize| Ok::<_, rusqlite::Error>(row.get::<_, Option<String>>(index)?.is_some());
     Ok(Run {
         id: row.get(0)?,
         ticket_id: row.get(1)?,
@@ -48,11 +50,15 @@ fn run_from_row(row: &Row) -> Result<Run> {
         tree: row.get(8)?,
         dirty: row.get::<_, Option<bool>>(9)?.unwrap_or(false),
         outcome: keyed(row, 10, RunOutcome::from_key)?,
-        decision: decided
+        decision: has(11)?
             .then(|| keyed(row, 11, Decision::from_key))
             .transpose()?,
-        stale: row.get::<_, Option<String>>(12)?.is_some(),
+        stale: has(12)?,
         error: row.get(13)?,
+        venv: has(14)?
+            .then(|| keyed(row, 14, Venv::from_key))
+            .transpose()?,
+        by_agent: has(15)?,
     })
 }
 
@@ -71,7 +77,7 @@ fn places(count: usize) -> String {
 
 impl Db {
     /// A new run, `running`, on `version` of the code (`None`: not known; `error` says why git
-    /// failed, nothing without a repository).
+    /// failed, nothing without a repository), with the virtualenv `venv`.
     pub fn insert_check_run(
         &self,
         ticket: i64,
@@ -79,14 +85,15 @@ impl Db {
         purpose: Purpose,
         version: Option<&CodeVersion>,
         error: Option<&str>,
+        venv: Option<Venv>,
     ) -> Result<Run> {
         self.conn.query_row(
             &format!(
                 "INSERT INTO check_runs \
                  (ticket_id, agent_id, purpose, started_at, head, branch, tree, dirty, outcome, \
-                  error) \
+                  error, venv) \
                  VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?4, ?5, ?6, ?7, ?8, \
-                         ?9) \
+                         ?9, ?10) \
                  RETURNING {RUN_COLUMNS}"
             ),
             params![
@@ -98,7 +105,8 @@ impl Db {
                 version.map(|v| v.tree.as_str()),
                 version.map(|v| v.dirty),
                 RunOutcome::Running.key(),
-                error
+                error,
+                venv.map(Venv::key)
             ],
             run_from_row,
         )
@@ -204,6 +212,35 @@ impl Db {
         let tx = self.conn.unchecked_transaction()?;
         self.insert_check_delivery(agent, id, Delivery::Round)?;
         self.decide_check_run(id, Decision::Review)?;
+        tx.commit()
+    }
+
+    /// The Review agent `agent` was asked to run the suite itself (NS-109), as it opened or in a
+    /// new round (`kind`), when its text had the request (`delivered`). The handed-over run now
+    /// belongs to the agent and no longer waits. All or nothing.
+    pub fn record_request(
+        &self,
+        run: Option<i64>,
+        agent: i64,
+        kind: Delivery,
+        delivered: bool,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(run) = run {
+            one_row(tx.execute(
+                "UPDATE check_runs SET agent_id = ?2, decision = ?3, \
+                 by_agent_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+                params![run, agent, Decision::Review.key()],
+            )?)?;
+        }
+        if delivered {
+            one_row(tx.execute(
+                "INSERT INTO check_requests (usage_agent_id, kind, requested_at) \
+                 SELECT id, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+                 FROM usage_agents WHERE agent_id = ?1",
+                params![agent, kind.key()],
+            )?)?;
+        }
         tx.commit()
     }
 
@@ -326,7 +363,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::migrations::{MIGRATION_24, MIGRATIONS};
+    use crate::db::migrations::{MIGRATION_24, MIGRATION_25, MIGRATIONS};
     use crate::db::{Owner, Project, Ticket};
     use rusqlite::Connection;
 
@@ -371,7 +408,7 @@ mod tests {
 
         fn run(&self, purpose: Purpose, agent: Option<i64>) -> Run {
             self.db
-                .insert_check_run(self.ticket.id, agent, purpose, Some(&version()), None)
+                .insert_check_run(self.ticket.id, agent, purpose, Some(&version()), None, None)
                 .unwrap()
         }
 
@@ -456,10 +493,85 @@ mod tests {
             .connection()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
         assert_eq!(db.get_agent(agent.id).unwrap(), Some(agent));
         assert_eq!(db.last_check_run(ticket.id).unwrap(), None);
+        checks(db.connection());
+    }
+
+    /// The migration 25 over a database of the 24 with runs and deliveries: what was there stays as
+    /// it was, without a venv and not of an agent.
+    #[test]
+    fn migration_25_is_additive_over_existing_runs() {
+        assert_eq!(MIGRATIONS[24], MIGRATION_25);
+        for change in ["DROP ", "UPDATE ", "INSERT ", "RENAME "] {
+            assert!(!MIGRATION_25.contains(change), "{change}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let db = Db::open_with(&path, &MIGRATIONS[..24]).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let (ticket, _) = db
+            .insert_ticket_reopening(project.id, "NS-1", false, "t", None)
+            .unwrap();
+        let agent = db
+            .insert_agent(
+                Owner::Ticket(ticket.id),
+                "review",
+                "codex",
+                "s",
+                "n",
+                "NS-1",
+                None,
+            )
+            .unwrap();
+        db.connection()
+            .execute_batch(
+                "INSERT INTO check_runs (id, ticket_id, agent_id, purpose, started_at, outcome, \
+                                         decision) \
+                 VALUES (3, 1, 1, 'opening', '2026-12-28T10:00:00Z', 'passed', 'review'), \
+                        (4, 1, 1, 'round', '2026-12-28T11:00:00Z', 'failed', NULL); \
+                 INSERT INTO check_results (run_id, position, command, outcome) \
+                 VALUES (3, 1, 'make test', 'passed'); \
+                 INSERT INTO check_deliveries (usage_agent_id, run_id, kind, run_outcome, \
+                                               delivered_at) \
+                 SELECT id, 3, 'opening', 'passed', 'x' FROM usage_agents;",
+            )
+            .unwrap();
+        let dump = |db: &Db| -> Vec<String> {
+            ["check_results", "check_deliveries"]
+                .iter()
+                .map(|table| {
+                    let sql = format!("SELECT * FROM {table}");
+                    let mut stmt = db.connection().prepare(&sql).unwrap();
+                    let columns = stmt.column_count();
+                    let rows = stmt.query_map([], |r| {
+                        (0..columns)
+                            .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                            .collect::<Result<Vec<_>>>()
+                    });
+                    format!("{:?}", rows.unwrap().collect::<Vec<_>>())
+                })
+                .collect()
+        };
+        let before = dump(&db);
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(dump(&db), before);
+        assert_eq!(db.get_agent(agent.id).unwrap(), Some(agent.clone()));
+        let run = db.check_run(3).unwrap().unwrap();
+        assert_eq!((run.venv, run.by_agent), (None, false));
+        assert_eq!(run.agent_id, Some(agent.id));
+        assert_eq!(run.decision, Some(Decision::Review));
+        let waiting = db.tree_check_runs(&[project.id], &[]).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!((waiting[0].0.id, waiting[0].0.venv), (4, None));
+        let refused = |sql: &str| db.connection().execute(sql, []).is_err();
+        assert!(refused("UPDATE check_runs SET venv = 'env'"));
+        assert!(refused(
+            "INSERT INTO check_requests (usage_agent_id, kind, requested_at) VALUES (1, 'x', 'x')"
+        ));
         checks(db.connection());
     }
 
@@ -471,9 +583,12 @@ mod tests {
         }
         macro_rules! same {
             ($enum:ident, $column:literal, $times:literal) => {
+                same!($enum, $column, $times, MIGRATION_24)
+            };
+            ($enum:ident, $column:literal, $times:literal, $migration:ident) => {
                 let keys = list($enum::ALL.iter().map(|v| v.key()).collect());
                 let check = format!("CHECK ({} IN {keys})", $column);
-                assert_eq!(MIGRATION_24.matches(&check).count(), $times, "{check}");
+                assert_eq!($migration.matches(&check).count(), $times, "{check}");
                 for value in $enum::ALL {
                     assert_eq!($enum::from_key(value.key()), Some(*value));
                 }
@@ -485,6 +600,8 @@ mod tests {
         same!(CheckOutcome, "outcome", 1);
         same!(Decision, "decision", 1);
         same!(Delivery, "kind", 1);
+        same!(Delivery, "kind", 1, MIGRATION_25);
+        same!(Venv, "venv", 1, MIGRATION_25);
     }
 
     #[test]
@@ -535,8 +652,15 @@ mod tests {
         assert_eq!((run.tree, run.stale), (None, false));
         // Without git, no version since the start.
         let run =
-            w.db.insert_check_run(w.ticket.id, None, Purpose::Standalone, None, Some("git"))
-                .unwrap();
+            w.db.insert_check_run(
+                w.ticket.id,
+                None,
+                Purpose::Standalone,
+                None,
+                Some("git"),
+                None,
+            )
+            .unwrap();
         assert_eq!((run.tree, run.error.as_deref()), (None, Some("git")));
         w.db.mark_check_run_stale(run.id).unwrap();
         assert!(w.db.check_run(run.id).unwrap().unwrap().stale);
@@ -675,7 +799,7 @@ mod tests {
                         .unwrap()
                         .0;
                 let run =
-                    w.db.insert_check_run(ticket.id, None, Purpose::Opening, None, None)
+                    w.db.insert_check_run(ticket.id, None, Purpose::Opening, None, None, None)
                         .unwrap()
                         .id;
                 for position in 1..=2 {
@@ -719,5 +843,127 @@ mod tests {
         // Without the summary in the prompt there is no delivery to store.
         w.db.record_opening(opening, agent, false).unwrap();
         assert!(w.db.record_round(999, agent).is_err());
+    }
+
+    impl World {
+        /// Each request: its kind and the session of its agent.
+        fn requests(&self) -> Vec<(String, String)> {
+            let mut stmt = self
+                .db
+                .connection()
+                .prepare(
+                    "SELECT q.kind, u.session_id FROM check_requests q \
+                     JOIN usage_agents u ON u.id = q.usage_agent_id ORDER BY q.id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        fn deliveries(&self) -> i64 {
+            self.db
+                .connection()
+                .query_row("SELECT count(*) FROM check_deliveries", [], |r| r.get(0))
+                .unwrap()
+        }
+    }
+
+    // ---- the suite with a venv, or handed to the agent (NS-109) ----
+
+    #[test]
+    fn a_run_keeps_the_venv_it_used() {
+        let w = world();
+        for venv in [None, Some(Venv::Hidden), Some(Venv::Plain)] {
+            let run =
+                w.db.insert_check_run(w.ticket.id, None, Purpose::Standalone, None, None, venv)
+                    .unwrap();
+            assert_eq!(run.venv, venv);
+            assert_eq!(w.db.check_run(run.id).unwrap().unwrap().venv, venv);
+        }
+    }
+
+    /// The run handed to the agent no longer waits, says so, and is no delivery; the request
+    /// outlives the agent.
+    #[test]
+    fn a_suite_handed_to_the_agent_is_a_request_and_no_delivery() {
+        let w = world();
+        let opening = w.run(Purpose::Opening, None).id;
+        w.finish(opening, RunOutcome::Failed);
+        let agent = w.agent("s1");
+        w.db.record_request(Some(opening), agent, Delivery::Opening, true)
+            .unwrap();
+        let run = w.db.check_run(opening).unwrap().unwrap();
+        assert_eq!(
+            (run.agent_id, run.decision, run.by_agent, run.outcome),
+            (
+                Some(agent),
+                Some(Decision::Review),
+                true,
+                RunOutcome::Failed
+            )
+        );
+        let round = w.run(Purpose::Round, Some(agent)).id;
+        assert_eq!(w.pending(), [round], "interrupted");
+        w.db.record_request(Some(round), agent, Delivery::Round, true)
+            .unwrap();
+        assert_eq!(w.pending(), Vec::<i64>::new());
+        assert!(w.db.check_run(round).unwrap().unwrap().by_agent);
+        // "Abrir sem a suíte": no run at all.
+        let other = w.agent("s2");
+        w.db.record_request(None, other, Delivery::Opening, true)
+            .unwrap();
+        w.db.delete_agent(agent).unwrap();
+        let expected = [("opening", "s1"), ("round", "s1"), ("opening", "s2")];
+        assert_eq!(
+            w.requests(),
+            expected.map(|(kind, session)| (kind.to_string(), session.to_string()))
+        );
+        assert_eq!(w.deliveries(), 0);
+        checks(w.db.connection());
+    }
+
+    /// The result and the request are told apart: only the second is of the agent.
+    #[test]
+    fn a_result_given_to_the_review_is_not_of_the_agent() {
+        let w = world();
+        let run = w.run(Purpose::Opening, None).id;
+        w.finish(run, RunOutcome::Failed);
+        let agent = w.agent("s1");
+        w.db.record_opening(run, agent, true).unwrap();
+        assert!(!w.db.check_run(run).unwrap().unwrap().by_agent);
+        assert_eq!((w.deliveries(), w.requests().len()), (1, 0));
+    }
+
+    /// The decision, the mark and the request, or nothing.
+    #[test]
+    fn a_request_not_stored_changes_nothing() {
+        let w = world();
+        let agent = w.agent("s1");
+        let run = w.run(Purpose::Opening, None).id;
+        w.db.connection()
+            .execute("DELETE FROM usage_agents", [])
+            .unwrap();
+        for with in [Some(run), None] {
+            assert!(
+                w.db.record_request(with, agent, Delivery::Opening, true)
+                    .is_err()
+            );
+        }
+        let same = w.db.check_run(run).unwrap().unwrap();
+        assert_eq!(
+            (same.decision, same.by_agent, same.agent_id),
+            (None, false, None)
+        );
+        assert!(
+            w.db.record_request(Some(999), agent, Delivery::Opening, false)
+                .is_err()
+        );
+        // The template of a variant without the block: handed over, with no request.
+        w.db.record_request(Some(run), agent, Delivery::Opening, false)
+            .unwrap();
+        assert!(w.db.check_run(run).unwrap().unwrap().by_agent);
+        assert!(w.requests().is_empty());
     }
 }

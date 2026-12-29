@@ -429,7 +429,8 @@ impl Db {
     }
 
     /// NS-96: the comparison of the suite before the Review, only in a project where some Review
-    /// got a result: the tickets by what their Reviews of each engine received. An agent with no
+    /// got a result or the request to run it (NS-109): the tickets by what their Reviews of each
+    /// engine received, all of them the same, or the ticket is mixed. An agent with no
     /// call (opened and closed) received nothing that counts; a ticket with an agent not read
     /// whole is out, as in the variants.
     fn suite_samples(&self, project: i64, data: &mut Samples) -> Result<()> {
@@ -441,26 +442,32 @@ impl Db {
                      WHERE ticket_id=a.ticket_id AND {REOPENING}),
                     EXISTS(SELECT 1 FROM usage_agents u WHERE u.ticket_id=a.ticket_id
                            AND NOT EXISTS(SELECT 1 FROM usage_sessions s
-                                          WHERE s.usage_agent_id=u.id AND s.status='ok'))
+                                          WHERE s.usage_agent_id=u.id AND s.status='ok')),
+                    count(DISTINCT q.usage_agent_id)
              FROM usage_agents a JOIN tickets t ON t.id=a.ticket_id
              LEFT JOIN check_deliveries d ON d.usage_agent_id=a.id
+             LEFT JOIN check_requests q ON q.usage_agent_id=a.id
              WHERE t.project_id=?1 AND t.stage='done' AND a.stage='review'
                AND EXISTS(SELECT 1 FROM usage_sessions s JOIN usage_calls c
                           ON c.usage_session_id=s.id WHERE s.usage_agent_id=a.id)
-               AND EXISTS(SELECT 1 FROM check_deliveries e JOIN usage_agents u
-                          ON u.id=e.usage_agent_id JOIN tickets x ON x.id=u.ticket_id
-                          WHERE x.project_id=?1)
+               AND EXISTS(SELECT 1 FROM usage_agents u JOIN tickets x ON x.id=u.ticket_id
+                          WHERE x.project_id=?1
+                            AND (EXISTS(SELECT 1 FROM check_deliveries e
+                                        WHERE e.usage_agent_id=u.id)
+                                 OR EXISTS(SELECT 1 FROM check_requests e
+                                           WHERE e.usage_agent_id=u.id)))
              GROUP BY a.ticket_id,a.engine ORDER BY a.ticket_id"
         ))?;
         let mut rows = stmt.query([project])?;
         let mut engines: BTreeMap<String, (BTreeMap<Option<i64>, Arm>, usize)> = BTreeMap::new();
         while let Some(r) = rows.next()? {
             let (id, engine): (i64, String) = (r.get(0)?, r.get(1)?);
-            let (reviews, received): (i64, i64) = (r.get(2)?, r.get(3)?);
+            let (reviews, received, asked): (i64, i64, i64) = (r.get(2)?, r.get(3)?, r.get(6)?);
             let (arms, mixed) = engines.entry(engine.clone()).or_default();
-            let arm = match received {
-                0 => None,
-                all if all == reviews => Some(1),
+            let arm = match (received, asked) {
+                (0, 0) => None,
+                (all, 0) if all == reviews => Some(WITH_RESULT),
+                (0, all) if all == reviews => Some(BY_AGENT),
                 _ => {
                     *mixed += 1;
                     continue;
@@ -476,7 +483,10 @@ impl Db {
         data.project.suite = engines
             .into_iter()
             .map(|(engine, (mut arms, mixed))| {
-                arms.entry(Some(1)).or_default().name = "com resumo".into();
+                arms.entry(Some(WITH_RESULT)).or_default().name = "com resumo".into();
+                if let Some(arm) = arms.get_mut(&Some(BY_AGENT)) {
+                    arm.name = "suíte pelo agente".into();
+                }
                 let section = Section::compare(arms);
                 (engine, SuiteSection { section, mixed })
             })
@@ -484,6 +494,10 @@ impl Db {
         Ok(())
     }
 }
+
+/// The groups of the suite before the Review, in the order they are shown.
+const WITH_RESULT: i64 = 1;
+const BY_AGENT: i64 = 2;
 
 fn ticket_sample(
     metrics: &Metrics,

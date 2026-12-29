@@ -70,8 +70,8 @@ resumo que o Review recebe.
   resultado e teclas) no lugar do terminal ou dos dados dele (`App::round_panel`). `Enter` ou o
   atalho leva ao terminal do agente vivo, que nunca muda de tamanho; enquanto a suíte o cobre, a
   saída dele conta como a de um agente escondido.
-- O painel nunca perde o essencial numa suíte longa: rodando, o estado, a jail, o comando atual e a
-  saída têm lugar reservado, e só os últimos resultados que cabem aparecem, com a contagem dos
+- O painel nunca perde o essencial numa suíte longa: rodando, o estado, a jail, a venv, o comando atual
+  e a saída têm lugar reservado, e só os últimos resultados que cabem aparecem, com a contagem dos
   outros. Terminada, o estado e as teclas ficam fixos, e `PgUp`/`PgDn` rolam erros, resultados e
   caminhos dos logs (fora da ajuda; o painel cita a tecla quando não cabe tudo). Título e nome do
   agente têm uma linha, cortada com `…`: nada de tamanho livre fica fixo.
@@ -82,7 +82,8 @@ resumo que o Review recebe.
 - Aprovada, a suíte segue sozinha (abre o Review ou cola a nova rodada) sem mudar o foco nem a
   seleção. Só o `g` do operador traz o foco.
 - Sem aprovação, o nó espera: `g` segue para o Review com o resultado; `b` devolve ao Dev, só
-  como decisão registrada (o Review não recebe a suíte); `x` descarta.
+  como decisão registrada (o Review não recebe a suíte); `x` descarta; `a` pede que o agente a
+  rode (`suite-agente.md`).
 - `x` pede `(s/N)`. Antes de o agente existir, a execução, os resultados e os logs são excluídos;
   numa nova rodada, a execução fica como cancelada e o agente não é tocado.
 - `r` numa interrompida roda só a suíte de novo; a de uma rodada, para o mesmo agente (num agente

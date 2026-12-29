@@ -5038,7 +5038,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 
@@ -7068,10 +7068,15 @@ fn ask_checks(nick: &mut Nick) {
 /// The form of the Review (its ID comes from the ticket) and the `s` of the preview, which
 /// shows `preview`.
 fn confirm_review(nick: &mut Nick, preview: &str) {
+    confirm_review_of(nick, "claude", preview);
+}
+
+/// `confirm_review` of the `engine`.
+fn confirm_review_of(nick: &mut Nick, engine: &str, preview: &str) {
     nick.send(ENTER);
     nick.wait_for("Tipo: Review");
     nick.send(ENTER);
-    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    nick.wait_for(&format!("Confirma o envio para o {engine}? (s/N)"));
     if !preview.is_empty() {
         // The block is after the start of the prompt.
         for _ in 0..200 {
@@ -7082,6 +7087,7 @@ fn confirm_review(nick: &mut Nick, preview: &str) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         nick.wait_for(preview);
+        nick.keep_screen(&format!("prévia do Review ({engine}): {preview}"));
     }
     nick.send("s");
 }
@@ -7206,4 +7212,241 @@ fn leaving_the_nick_ends_the_suite() {
         again.send("q");
         assert_eq!(again.wait_exit(), Some(0));
     }
+}
+
+// ---- the suite handed to the agent, and the venv of the project (NS-109) ----
+
+/// The start of the request in the prompt of the agent.
+const REQUEST: &str = "O nick não entrega o resultado da suíte neste Review:";
+
+/// The nick on a ticket already in the Review, so no opening moves it, with the agents of the two
+/// engines in `mode` and their conversations kept in the world.
+fn spawn_for_review(world: &World, mode: &str) -> Nick {
+    let db = rusqlite::Connection::open(world.db_path()).unwrap();
+    db.execute("UPDATE tickets SET stage = 'review'", [])
+        .unwrap();
+    let config = world.home().join("claude config");
+    fs::create_dir_all(config.join("projects")).unwrap();
+    spawn(
+        world,
+        mode,
+        &[
+            ("CLAUDE_CONFIG_DIR", config.to_str().unwrap()),
+            (
+                "CODEX_HOME",
+                world.root.join("codex-home").to_str().unwrap(),
+            ),
+            (
+                "FAKE_CODEX_LOG",
+                world.root.join("codex.argv").to_str().unwrap(),
+            ),
+            ("FAKE_CODEX_MODE", mode),
+        ],
+    )
+}
+
+/// `ask_checks` of the `engine`.
+fn ask_checks_of(nick: &mut Nick, engine: &str) {
+    if engine == "claude" {
+        return ask_checks(nick);
+    }
+    assert!(open_menu(nick));
+    choose_engine(nick, "Review");
+    nick.send(DOWN);
+    nick.wait_for("> Codex");
+    nick.send(ENTER);
+    nick.wait_for("Motor: Codex");
+    nick.send(ENTER);
+    nick.wait_for("Rodar a suíte antes da IA?");
+}
+
+fn argv_of(world: &World, engine: &str) -> String {
+    match engine {
+        "claude" => read(&logs(world).claude),
+        _ => read(&world.root.join("codex.argv")),
+    }
+}
+
+/// The changes of stage and the kinds of the requests stored.
+fn changes_and_requests(world: &World) -> (i64, Vec<String>) {
+    let db = rusqlite::Connection::open(world.db_path()).unwrap();
+    let changes = db
+        .query_row("SELECT count(*) FROM ticket_stage_changes", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut stmt = db
+        .prepare("SELECT kind FROM check_requests ORDER BY id")
+        .unwrap();
+    let kinds = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (changes, kinds)
+}
+
+/// A suite that failed by the environment: `a` opens the Review with the request and nothing of the
+/// failure, and then resumes it, stopped, with the same request, in the two engines. The stage of
+/// the ticket never moves.
+fn the_agent_runs_the_suite(engine: &str) {
+    let (world, proj) = world_with_suite("echo ERRO-DE-AMBIENTE\nexit 3\n");
+    let mut nick = spawn_for_review(&world, "sleep");
+    let (changes, _) = changes_and_requests(&world);
+    let assert_asked = |argv: &str| {
+        assert!(argv.contains(REQUEST), "{argv}");
+        assert!(argv.contains("<comandos_da_suite>\nsh suite.sh\n</comandos_da_suite>"));
+        assert!(argv.contains(".nick/docs/NS-1/suite-agente/rodada-"));
+        for word in ["ERRO-DE-AMBIENTE", "FALHOU", "código de saída 3"] {
+            assert!(!argv.contains(word), "{word}: {argv}");
+        }
+    };
+    open_tickets(&mut nick, "proj");
+    ask_checks_of(&mut nick, engine);
+    confirm_review_of(&mut nick, engine, "");
+    nick.wait_for_panel("falhou, código de saída 3");
+    nick.wait_for_flat("a o agente roda");
+    nick.keep_screen(&format!("NS-109: suíte que falhou, com o a ({engine})"));
+    nick.send("a");
+    nick.wait_for_panel("READY");
+    nick.keep_screen(&format!("NS-109: Review aberto pelo a ({engine})"));
+    assert_eq!(engines(&world), [engine]);
+    let argv = argv_of(&world, engine);
+    assert_asked(&argv);
+    assert_eq!(
+        changes_and_requests(&world),
+        (changes, vec!["opening".to_string()])
+    );
+
+    // Stopped, and a new round that fails.
+    nick.send(SHORTCUT);
+    nick.wait_for_flat("x encerrar");
+    nick.send("x");
+    nick.wait_for("(s/N)");
+    nick.send("s");
+    nick.wait_for_flat("foi encerrado.");
+    let session = world.agents()[0].0.clone();
+    if engine == "claude" {
+        let config = world.home().join("claude config");
+        keep_conversation_in(&world, &proj, &config, &session);
+    } else {
+        let home = world.root.join("codex-home");
+        keep_codex_conversation(&proj, &home, &nick::codex::marker(&session));
+    }
+    nick.wait_for_flat("s nova rodada");
+    nick.send("s");
+    nick.wait_for_flat("a o agente roda");
+    nick.send("a");
+    nick.wait_for_flat("Retomar pedindo que ele rode a suíte? (s/N)");
+    nick.keep_screen(&format!("NS-109: retomar com o pedido ({engine})"));
+    nick.send("s");
+    nick.wait_for_flat("Ele recebeu o pedido da suíte.");
+    nick.wait_for_panel("READY");
+    nick.wait_until("the argv of the resume", || {
+        argv_of(&world, engine) != argv && argv_of(&world, engine).contains(REQUEST)
+    });
+    let argv = argv_of(&world, engine);
+    assert!(argv.contains("[nick] Nova rodada do Review: "), "{argv}");
+    assert_asked(&argv);
+    assert_eq!(
+        changes_and_requests(&world),
+        (changes, vec!["opening".to_string(), "round".to_string()])
+    );
+    kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+    assert_eq!(nick.wait_exit(), Some(143));
+}
+
+#[test]
+fn a_claude_review_is_asked_to_run_the_suite() {
+    the_agent_runs_the_suite("claude");
+}
+
+#[test]
+fn a_codex_review_is_asked_to_run_the_suite() {
+    the_agent_runs_the_suite("codex");
+}
+
+/// "Abrir sem a suíte" and then a failed round of the live agent: the preview has the request, and
+/// `a` pastes it in the terminal.
+#[test]
+fn a_live_review_gets_the_request_in_its_terminal() {
+    for engine in ["claude", "codex"] {
+        let (world, _) = world_with_suite("exit 3\n");
+        let mut nick = spawn_for_review(&world, "paste");
+        open_tickets(&mut nick, "proj");
+        ask_checks_of(&mut nick, engine);
+        nick.send(DOWN);
+        nick.wait_for("> Abrir sem a suíte (o agente roda)");
+        nick.keep_screen(&format!("NS-109: abrir sem a suíte ({engine})"));
+        confirm_review_of(&mut nick, engine, "<comandos_da_suite>");
+        nick.wait_for_panel("READY");
+        nick.send(SHORTCUT);
+        nick.wait_for_flat("s nova rodada");
+        nick.send("s");
+        nick.wait_for_flat("a o agente roda");
+        nick.send("a");
+        nick.wait_for("terminou.");
+        let (_, requests) = changes_and_requests(&world);
+        assert_eq!(requests, ["opening", "round"], "{engine}");
+        kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+        assert_eq!(nick.wait_exit(), Some(143));
+    }
+}
+
+/// The nick opened with the venv of the project activated, in the jail: of the programs planted in
+/// the venv, only the `make` of the suite runs, and inside. They are planted with the nick already
+/// open, as its start asks the ai-jail of the PATH its version.
+#[test]
+fn a_suite_uses_the_venv_and_runs_nothing_of_it_out_of_the_jail() {
+    use std::os::unix::fs::PermissionsExt;
+    let (world, proj) = world_with(&["JAIL_ENABLED=\"true\"", "REVIEW_CHECKS=\"make verify\""]);
+    let bin = proj.join(".venv/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(proj.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    let path = format!("{}:{}", bin.display(), common::fake_path());
+    let log = world.root.join("outer-paths");
+    let mut nick = spawn(
+        &world,
+        "sleep",
+        &[
+            ("PATH", &path),
+            ("FAKE_JAIL_PATH_LOG", log.to_str().unwrap()),
+        ],
+    );
+    open_tickets(&mut nick, "proj");
+    fs::write(&log, "").unwrap();
+    let mark = |name: &str| world.root.join(format!("marca-{name}"));
+    let planted = ["make", "ai-jail", "bwrap", "git"];
+    for name in planted {
+        let script = format!(
+            "#!/bin/sh\necho \"${{FAKE_JAIL_INSIDE:-fora}} $VIRTUAL_ENV\" >> '{}'\n",
+            mark(name).display()
+        );
+        fs::write(bin.join(name), script).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    nick.send("s");
+    nick.wait_for_panel("make verify — passou");
+    nick.wait_for_panel(".venv/");
+    nick.keep_screen("NS-109: painel da suíte com a venv");
+    let venv = proj.canonicalize().unwrap().join(".venv");
+    assert_eq!(read(&mark("make")), format!("dentro {}\n", venv.display()));
+    for name in &planted[1..] {
+        assert!(!mark(name).exists(), "{name} ran: {}", read(&mark(name)));
+    }
+    let paths = read(&log);
+    for probe in ["--version", "true"] {
+        let prefix = format!("{probe} ");
+        let mut probes = paths
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .peekable();
+        assert!(probes.peek().is_some(), "{paths}");
+        assert!(
+            probes.all(|line| !line.contains(bin.to_str().unwrap())),
+            "{paths}"
+        );
+    }
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
 }

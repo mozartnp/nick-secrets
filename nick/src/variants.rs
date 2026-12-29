@@ -490,8 +490,9 @@ pub struct VariantReport {
     /// NS-96: the suite before the Review, by the engine of the Review (project).
     pub suite: BTreeMap<String, SuiteSection>,
 }
-/// The done tickets whose Reviews all got the result of the suite (the only group) against the
-/// ones whose Reviews got none (the baseline), and how many had both (`mixed`, out of it).
+/// The done tickets whose Reviews all got the result of the suite, and the ones whose Reviews were
+/// all asked to run it (NS-109, only when there is any), against the ones whose Reviews got nothing
+/// (the baseline), and how many are of no group (`mixed`, out of it).
 #[derive(Debug, Default, Clone)]
 pub struct SuiteSection {
     pub section: Section,

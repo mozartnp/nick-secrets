@@ -57,9 +57,13 @@ Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.r
 
 - No `u` do projeto, "Suíte antes do Review" compara, por motor de Review, os tickets concluídos
   em que todos os agentes de Review receberam o resumo ("com resumo") com aqueles em que nenhum
-  recebeu ("sem resumo", a linha de base, que inclui o histórico). Vale o que está em
-  `check_deliveries`, não o que o operador escolheu. Os mistos ficam fora e são contados; um
-  agente de Review sem nenhuma chamada não conta.
+  recebeu nada ("sem resumo", a linha de base) e, quando há algum, com aqueles em que todos foram
+  pedidos a rodar a suíte ("suíte pelo agente"). Vale o que está em `check_deliveries` e
+  `check_requests`, não o que o operador escolheu. Qualquer outra combinação é mista: fica fora e
+  é contada; um agente de Review sem nenhuma chamada não conta.
+- Num projeto com `REVIEW_CHECKS`, "Abrir sem a suíte" também é um pedido: a linha de base deixa de
+  crescer e passa a ser, na prática, o histórico. O gasto da suíte que o agente roda já está no
+  consumo do Review.
 - As contas, o mínimo de oito tickets e o veredito são os das variantes (`Section::compare`,
   `ui::section_lines`), sem sorteio nem recusa. Não há sorteio entre os lados: a comparação indica,
-  não prova. A seção só aparece num projeto com alguma entrega.
+  não prova. A seção só aparece num projeto com alguma entrega ou pedido.

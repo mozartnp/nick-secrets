@@ -2,7 +2,7 @@
 //! the environment received by parameter: only main.rs reads it) and the helpers that turn
 //! what the operator typed into a path and what the system returned into printable text.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -67,6 +67,36 @@ pub fn prompt_logs_dir(state_dir: &Path, name: &str, id: i64) -> PathBuf {
     state_dir.join("logs").join(format!("{clean}-{id}"))
 }
 
+/// Where the system looks for a program without a PATH.
+const SYSTEM_PATH: &str = "/usr/bin:/bin";
+
+/// The PATH where the nick looks for the programs it runs out of the jail for a suite of `project`
+/// (its physical path), from `path`, its own (NS-109). The commands may write in the project, so a
+/// program planted there would run with the user's permissions: out go the entries inside the
+/// project (as written or by their real path), the `bin/` of any virtualenv (the nick may have been
+/// opened from an active one) and the empty and relative ones, which are the cwd. Never empty.
+pub fn path_outside(path: &OsStr, project: &Path) -> OsString {
+    let real = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = real(project);
+    let of_venv = |dir: &Path| {
+        dir.parent()
+            .is_some_and(|parent| parent.join("pyvenv.cfg").exists())
+    };
+    let kept = std::env::split_paths(path).filter(|dir| {
+        let target = real(dir);
+        dir.is_absolute()
+            && !dir.starts_with(project)
+            && !target.starts_with(&root)
+            && !of_venv(dir)
+            && !of_venv(&target)
+    });
+    match std::env::join_paths(kept) {
+        Ok(path) if !path.is_empty() => path,
+        // The pieces of a split PATH have no `:`, so joining them cannot fail.
+        Ok(_) | Err(_) => SYSTEM_PATH.into(),
+    }
+}
+
 /// Replaces every control character with `?`, so a path typed by the operator or a message
 /// from the system can't move the cursor nor change the terminal (the same rule as lib/).
 pub fn printable(text: &str) -> String {
@@ -103,6 +133,63 @@ mod tests {
             "3 agentes ativos"
         );
         assert_eq!(count_of(1i64, "oculto", "ocultos"), "1 oculto");
+    }
+
+    /// NS-109: nothing of the project, of a virtualenv or of the cwd is left; what is left keeps
+    /// its order and its text.
+    #[test]
+    fn the_path_outside_drops_what_the_project_may_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for dir in [
+            "p/.venv/bin",
+            "p/tools",
+            "p2/bin",
+            "other/env/bin",
+            "sys/bin",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for venv in ["p/.venv", "other/env"] {
+            std::fs::write(root.join(venv).join("pyvenv.cfg"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("p/tools"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/env/bin"), root.join("envlink")).unwrap();
+        let project = root.join("p");
+        let outside = |path: &str| {
+            let path = path.replace('@', root.to_str().unwrap());
+            let kept = path_outside(OsStr::new(&path), &project);
+            kept.to_str().unwrap().replace(root.to_str().unwrap(), "@")
+        };
+        for (path, expected) in [
+            ("/usr/bin:/bin", "/usr/bin:/bin"),
+            // One that does not exist, a repeated one and a final slash stay as they are.
+            (
+                "/nao-existe:@/sys/bin/:/bin:/bin",
+                "/nao-existe:@/sys/bin/:/bin:/bin",
+            ),
+            ("@/p/.venv/bin:/usr/bin", "/usr/bin"),
+            ("/usr/bin:@/p/tools:/bin", "/usr/bin:/bin"),
+            ("@/p:/bin", "/bin"),
+            ("@/p/nao-existe:/bin", "/bin"),
+            ("@/sys/../p/tools:/bin", "/bin"),
+            ("@/link:/bin", "/bin"),
+            // A sibling whose name starts as the project is out of it.
+            ("@/p2/bin:/bin", "@/p2/bin:/bin"),
+            // The virtualenv of another project, also through a link.
+            ("@/other/env/bin:/bin", "/bin"),
+            ("@/other/env/bin/:/bin", "/bin"),
+            ("@/envlink:/bin", "/bin"),
+            // The cwd of the command is the project.
+            (":/usr/bin::/bin:", "/usr/bin:/bin"),
+            (".:bin:../x:/bin", "/bin"),
+            // Never an empty PATH, which would be the cwd: the one of the system.
+            ("", SYSTEM_PATH),
+            (":", SYSTEM_PATH),
+            ("@/p/.venv/bin", SYSTEM_PATH),
+        ] {
+            assert_eq!(outside(path), expected, "{path}");
+        }
     }
 
     fn os(text: &str) -> Option<&OsStr> {

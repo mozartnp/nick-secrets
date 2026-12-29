@@ -21,8 +21,35 @@ use crate::snapshot::{CodeVersion, Git, VersionError, code_version};
 pub const CHECKS_KEY: &str = "REVIEW_CHECKS";
 /// The key of the nick.conf with the time limit of the whole suite.
 pub const TIMEOUT_KEY: &str = "REVIEW_CHECKS_TIMEOUT";
+/// The key of the nick.conf that turns off the virtualenv of the project (`find_venv`, NS-109).
+pub const VENV_KEY: &str = "REVIEW_CHECKS_VENV_ENABLED";
 /// The time limit of the whole suite without a valid `REVIEW_CHECKS_TIMEOUT`, in minutes.
 pub const DEFAULT_TIMEOUT_MINUTES: u64 = 30;
+
+/// An enum kept in the database by its key: `ALL`, `key` and `from_key`.
+macro_rules! keyed {
+    ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident => $key:literal,)+ }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($(#[$variant_doc])* $variant,)+
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant,)+];
+
+            pub fn key(self) -> &'static str {
+                match self {
+                    $($name::$variant => $key,)+
+                }
+            }
+
+            pub fn from_key(key: &str) -> Option<$name> {
+                $name::ALL.iter().copied().find(|value| value.key() == key)
+            }
+        }
+    };
+}
 
 /// One command of the suite: its text, as the operator wrote it, and its argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +67,52 @@ pub struct Suite {
     /// Whether `REVIEW_CHECKS_TIMEOUT` is not valid (the default is used).
     pub invalid_timeout: bool,
     pub jail: JailPolicy,
+    /// The virtualenv of the project, for all the commands: one a command creates is of the next
+    /// suite (NS-109).
+    pub venv: Option<Venv>,
+}
+
+keyed! {
+    /// The virtualenv of a project the commands run with (NS-109, docs/regras/suite-agente.md): the
+    /// folder at its root, in the order they are looked for.
+    Venv {
+        Hidden => ".venv",
+        Plain => "venv",
+    }
+}
+
+impl Venv {
+    /// The folder as the texts of the nick say it: `.venv/`.
+    pub fn folder(self) -> String {
+        format!("{}/", self.key())
+    }
+
+    /// Whether it is a virtualenv of `project` now (`find_venv`). Asked again before each command
+    /// of a suite, as one of them may remove it or put a link out of the project in its place.
+    pub(crate) fn valid_in(self, project: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if project.as_os_str().as_bytes().contains(&b':') {
+            return false;
+        }
+        let Ok(root) = std::fs::canonicalize(project) else {
+            return false;
+        };
+        let inside =
+            |path: &Path| std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(&root));
+        let dir = project.join(self.key());
+        let bin = dir.join("bin");
+        dir.join("pyvenv.cfg").is_file() && bin.is_dir() && inside(&dir) && inside(&bin)
+    }
+}
+
+/// The virtualenv of `project` (its physical path), the first that is one: a folder with a
+/// `pyvenv.cfg` and a `bin/`. One that a link takes out of the project counts as missing (the jail
+/// does not mount it), and so does any in a path with a `:`, which would split the PATH.
+pub fn find_venv(project: &Path) -> Option<Venv> {
+    Venv::ALL
+        .iter()
+        .copied()
+        .find(|venv| venv.valid_in(project))
 }
 
 /// The isolation of the commands, as the config had it when the suite was read: a run never goes
@@ -99,31 +172,6 @@ pub fn timeout(value: &[u8]) -> (Duration, bool) {
         .filter(|minutes| *minutes >= 1)
         .map(|minutes| Duration::from_secs(u64::from(minutes) * 60));
     (limit.unwrap_or(default), limit.is_none())
-}
-
-/// An enum kept in the database by its key: `ALL`, `key` and `from_key`.
-macro_rules! keyed {
-    ($(#[$doc:meta])* $name:ident { $($(#[$variant_doc:meta])* $variant:ident => $key:literal,)+ }) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum $name {
-            $($(#[$variant_doc])* $variant,)+
-        }
-
-        impl $name {
-            pub const ALL: &'static [$name] = &[$($name::$variant,)+];
-
-            pub fn key(self) -> &'static str {
-                match self {
-                    $($name::$variant => $key,)+
-                }
-            }
-
-            pub fn from_key(key: &str) -> Option<$name> {
-                $name::ALL.iter().copied().find(|value| value.key() == key)
-            }
-        }
-    };
 }
 
 keyed! {
@@ -200,6 +248,11 @@ pub struct Run {
     pub decision: Option<Decision>,
     pub stale: bool,
     pub error: Option<String>,
+    /// The virtualenv its commands ran with (NS-109).
+    pub venv: Option<Venv>,
+    /// Whether the operator handed the suite to the agent: its result is of the environment, and
+    /// no failure of the code (NS-109).
+    pub by_agent: bool,
 }
 
 /// The result of a command of a run (a row of `check_results`).
@@ -384,6 +437,9 @@ pub fn outcome_of(results: &[CheckOutcome], stop: Option<&Stop>) -> RunOutcome {
 /// the next ones out. At the end it compares the version of the code with the one before. It
 /// only tells what happens through `send`: who receives it writes in the database.
 pub fn execute(job: &Job, host: &Host, git: &Git, send: &dyn Fn(Event)) {
+    let git = &git
+        .clone()
+        .outside(host.probe.path.as_deref(), &job.project);
     let start = Instant::now();
     let deadline = start + job.suite.timeout;
     let mut outcomes = Vec::new();
@@ -495,7 +551,7 @@ fn run_check(
     deadline: Instant,
 ) -> Result<Checked, Stop> {
     let command =
-        launcher::prepare_check(&job.project, check, &job.suite.jail, host).map_err(Stop::Error)?;
+        launcher::prepare_check(&job.project, check, &job.suite, host).map_err(Stop::Error)?;
     // The check of the jail takes its time.
     if let Some(stop) = stop_now(job, deadline) {
         return Err(stop);
@@ -507,13 +563,19 @@ fn run_check(
             "Erro: não foi possível gravar o log da suíte ({path}): {err}."
         ))
     };
+    // The venv is said in the log itself; its line takes its room of the cap.
+    let head = job.suite.venv.map_or(String::new(), |venv| {
+        format!("[nick: venv do projeto em uso: {}]\n", venv.folder())
+    });
+    log.write_all(head.as_bytes())
+        .map_err(|err| log_error(&err))?;
     let sink = log.try_clone().map_err(|err| log_error(&err))?;
     *lock(&job.tail) = Tail::default();
     let tail = Arc::clone(&job.tail);
     let run = exec::run_logged(
         launcher::headless_command(command, host),
         sink,
-        LOG_CAP,
+        LOG_CAP - head.len() as u64,
         deadline,
         &job.cancel,
         move |bytes| lock(&tail).push(bytes),
@@ -560,7 +622,7 @@ fn run_check(
             let said = writeln!(log, "nick: não foi possível executar {}: {err}", check.text);
             stop = said.err().map(|err| log_error(&err));
         }
-        // It never started: its log is empty.
+        // It never started: its log has no output.
         Err(exec::Error::TimedOut) => return Err(Stop::TimedOut),
         Err(exec::Error::Cancelled) => return Err(Stop::Cancelled),
     }
@@ -622,12 +684,16 @@ pub fn state_label(outcome: RunOutcome, live: bool) -> &'static str {
     }
 }
 
-/// The run in one line, for the panels: the state, the duration, the start, the branch, the
-/// version, what is wrong with it and where it went.
+/// The run in one line, for the panels: the state, the duration, the start, the venv, the branch,
+/// the version, what is wrong with it and where it went.
 pub fn run_line(run: &Run, live: bool, key: &str) -> String {
     let mut parts = vec![state_label(run.outcome, live).to_string()];
     parts.extend(run.duration.map(duration_text));
     parts.push(crate::usage::short_date(&run.started_at));
+    parts.extend(
+        run.venv
+            .map(|venv| format!("venv do projeto: {}", venv.folder())),
+    );
     if run.tree.is_none() {
         parts.push("versão desconhecida".into());
     } else {
@@ -649,6 +715,7 @@ pub fn run_line(run: &Run, live: bool, key: &str) -> String {
     }
     match run.decision {
         Some(Decision::Development) => parts.push("devolvida ao Dev".into()),
+        Some(Decision::Review) if run.by_agent => parts.push("passada ao agente".into()),
         Some(Decision::Review) | None => {}
     }
     parts.join(" · ")
@@ -776,6 +843,10 @@ pub fn summary(
         .unwrap_or_default();
     lines.push(format!("Início: {}{total}", printable(&run.started_at)));
     lines.extend(version_lines(run, key, freshness));
+    lines.extend(
+        run.venv
+            .map(|venv| format!("Venv do projeto em uso: {}", venv.folder())),
+    );
     if !results.is_empty() {
         lines.push("Comandos:".into());
     }
@@ -852,7 +923,7 @@ pub fn project_summary(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn argvs(value: &str) -> Vec<Vec<OsString>> {
@@ -950,6 +1021,116 @@ mod tests {
         );
     }
 
+    // ---- the virtualenv of the project (NS-109) ----
+
+    /// A venv at `dir`, as `python -m venv` leaves it (the tests of the launcher use it too).
+    pub(crate) fn make_venv(dir: &Path) {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    }
+
+    #[test]
+    fn the_venv_is_the_first_folder_that_is_one() {
+        use std::os::unix::fs::symlink;
+        type Setup = fn(&Path, &Path);
+        let cases: [(&str, Setup, Option<Venv>); 12] = [
+            ("none", |_, _| {}, None),
+            (
+                ".venv",
+                |p, _| make_venv(&p.join(".venv")),
+                Some(Venv::Hidden),
+            ),
+            ("venv", |p, _| make_venv(&p.join("venv")), Some(Venv::Plain)),
+            (
+                "both",
+                |p, _| {
+                    make_venv(&p.join(".venv"));
+                    make_venv(&p.join("venv"));
+                },
+                Some(Venv::Hidden),
+            ),
+            (
+                "a .venv without pyvenv.cfg, and a venv",
+                |p, _| {
+                    std::fs::create_dir_all(p.join(".venv/bin")).unwrap();
+                    make_venv(&p.join("venv"));
+                },
+                Some(Venv::Plain),
+            ),
+            (
+                "without bin",
+                |p, _| {
+                    make_venv(&p.join(".venv"));
+                    std::fs::remove_dir(p.join(".venv/bin")).unwrap();
+                },
+                None,
+            ),
+            (
+                "pyvenv.cfg is a folder",
+                |p, _| std::fs::create_dir_all(p.join(".venv/pyvenv.cfg")).unwrap(),
+                None,
+            ),
+            (
+                "a file in the place of the folder",
+                |p, _| std::fs::write(p.join(".venv"), "").unwrap(),
+                None,
+            ),
+            (
+                "a link inside the project",
+                |p, _| {
+                    make_venv(&p.join("envs/a"));
+                    symlink("envs/a", p.join(".venv")).unwrap();
+                },
+                Some(Venv::Hidden),
+            ),
+            (
+                "a link out of the project, and a venv",
+                |p, out| {
+                    make_venv(&out.join("a"));
+                    symlink(out.join("a"), p.join(".venv")).unwrap();
+                    make_venv(&p.join("venv"));
+                },
+                Some(Venv::Plain),
+            ),
+            (
+                "its bin is a link out of the project",
+                |p, out| {
+                    make_venv(&out.join("a"));
+                    make_venv(&p.join(".venv"));
+                    std::fs::remove_dir(p.join(".venv/bin")).unwrap();
+                    symlink(out.join("a/bin"), p.join(".venv/bin")).unwrap();
+                },
+                None,
+            ),
+            (
+                "a sibling whose name starts as the project",
+                |p, _| {
+                    make_venv(&p.with_file_name("p2/a"));
+                    symlink(p.with_file_name("p2/a"), p.join(".venv")).unwrap();
+                },
+                None,
+            ),
+        ];
+        for (name, setup, expected) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            let (project, out) = (root.join("p"), root.join("out"));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            setup(&project, &out);
+            assert_eq!(find_venv(&project), expected, "{name}");
+        }
+    }
+
+    /// A `:` in the path would split the PATH.
+    #[test]
+    fn a_project_with_a_colon_has_no_venv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(tmp.path()).unwrap().join("a:b");
+        make_venv(&project.join(".venv"));
+        assert_eq!(find_venv(&project), None);
+    }
+
     // ---- the execution ----
 
     struct World {
@@ -991,6 +1172,7 @@ mod tests {
                     timeout,
                     invalid_timeout: false,
                     jail: JailPolicy::default(),
+                    venv: None,
                 },
                 tree: None,
                 cancel: Arc::default(),
@@ -1286,6 +1468,180 @@ mod tests {
         assert_eq!(done(&w.run(&job)).1, After::Unknown);
     }
 
+    // ---- the suite with the virtualenv of the project (NS-109) ----
+
+    fn executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The PATH of the nick of `world_in`: the fake ai-jail, a bwrap and the system.
+    fn path_of(w: &World) -> String {
+        w.host.probe.path.clone().unwrap().into_string().unwrap()
+    }
+
+    /// `world`, with a venv, in or out of the (fake) jail, whose options reach the command.
+    fn world_in(jail: bool) -> World {
+        let mut w = world();
+        make_venv(&w.project.join(".venv"));
+        let conf =
+            crate::config::skeleton(&[("JAIL_ENABLED", if jail { "true" } else { "false" })]);
+        std::fs::write(w.project.join(".nick/nick.conf"), conf).unwrap();
+        let bwrap = w.project.with_file_name("bwrap");
+        std::fs::create_dir(&bwrap).unwrap();
+        std::os::unix::fs::symlink("/bin/true", bwrap.join("bwrap")).unwrap();
+        let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/tests/fixtures/bin");
+        let system = std::env::var("PATH").unwrap();
+        w.host.probe.path =
+            Some(format!("{}:{}:{system}", fakes.display(), bwrap.display()).into());
+        w
+    }
+
+    /// The job of `value` as the nick starts it: the suite read from the config.
+    fn job_of(w: &World, value: &str) -> Job {
+        let mut job = w.job(value, LONG);
+        let read = launcher::review_suite(&w.project, &w.host).unwrap();
+        (job.suite.jail, job.suite.venv) = (read.jail, read.venv);
+        job
+    }
+
+    /// Criterion 6: with the jail on, no program of the venv runs out of it, with the PATH of
+    /// every day and with the nick opened from the venv active. An agent may have written these.
+    #[test]
+    fn no_program_of_the_venv_runs_out_of_the_jail() {
+        for active in [false, true] {
+            let mut w = world_in(true);
+            let bin = w.project.join(".venv/bin");
+            let marks = w.project.with_file_name("marks");
+            for name in ["ai-jail", "bwrap", "git", "make"] {
+                let text = format!(
+                    "#!/bin/sh\necho {name} ${{FAKE_JAIL_INSIDE:-fora}} >> '{}'\n",
+                    marks.display()
+                );
+                executable(&bin.join(name), &text);
+            }
+            let made = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&w.project)
+                .envs(git().env)
+                .status();
+            assert!(made.unwrap().success());
+            if active {
+                let path = format!("{}:{}", bin.display(), path_of(&w));
+                w.host.probe.path = Some(path.into());
+            }
+            let mut job = job_of(&w, "make test");
+            assert!(job.suite.jail.enabled && job.suite.venv == Some(Venv::Hidden));
+            job.tree = Some("t".into());
+            let (outcome, after, error) = done(&w.run(&job));
+            assert_eq!((outcome, error), (RunOutcome::Passed, None), "{active}");
+            assert_eq!(after, After::Changed, "the real git answered");
+            let said = std::fs::read_to_string(&marks).unwrap();
+            assert_eq!(said, "make dentro\n", "{active}");
+        }
+    }
+
+    /// One a command creates is of the next suite: this one goes on as it began, with the
+    /// environment of the nick (which may have another venv active).
+    #[test]
+    fn a_venv_created_in_the_middle_is_of_the_next_suite() {
+        let w = world_in(false);
+        std::fs::remove_file(w.project.join(".venv/pyvenv.cfg")).unwrap();
+        let says = "echo \"venv ${VIRTUAL_ENV-nenhuma} $PATH\"";
+        let creates = "echo 'home = /usr/bin' > .venv/pyvenv.cfg";
+        w.script("cria.sh", &format!("{says}\n{creates}"));
+        w.script("diz.sh", says);
+        let job = job_of(&w, "sh cria.sh; sh diz.sh");
+        assert_eq!(job.suite.venv, None);
+        assert_eq!(done(&w.run(&job)).0, RunOutcome::Passed);
+        assert!(w.log(1).starts_with("venv "), "{}", w.log(1));
+        assert_eq!(w.log(1), w.log(2));
+        assert_eq!(find_venv(&w.project), Some(Venv::Hidden));
+    }
+
+    /// Removed, or with its `bin/` out of the project: an error, and never the other venv.
+    #[test]
+    fn a_lost_venv_stops_the_suite_before_the_next_command() {
+        for jail in [false, true] {
+            for change in [
+                "mv .venv old",
+                "mv .venv/bin old && ln -s /usr/bin .venv/bin",
+            ] {
+                let w = world_in(jail);
+                make_venv(&w.project.join("venv"));
+                w.script("change.sh", change);
+                let events = w.run(&job_of(&w, "sh change.sh; touch unexpected"));
+                let (outcome, _, error) = done(&events);
+                assert_eq!(outcome, RunOutcome::Error, "{change}");
+                assert!(error.unwrap().contains(".venv/"));
+                assert_eq!(
+                    outcomes(&events),
+                    [CheckOutcome::Passed, CheckOutcome::NotStarted]
+                );
+                assert!(!w.project.join("unexpected").exists());
+            }
+        }
+    }
+
+    /// Criterion 1: the `python` that a `make` calls is the one of the venv.
+    #[test]
+    fn what_a_command_runs_has_the_venv_too() {
+        for jail in [false, true] {
+            let w = world_in(jail);
+            executable(
+                &w.project.join(".venv/bin/python"),
+                "#!/bin/sh\necho \"python da venv $VIRTUAL_ENV ${PYTHONHOME-sem}\"\n",
+            );
+            let makefile = "verify:\n\t@sh -c 'python -V'\n";
+            std::fs::write(w.project.join("Makefile"), makefile).unwrap();
+            let job = job_of(&w, "make verify; python -V");
+            assert_eq!(done(&w.run(&job)).0, RunOutcome::Passed, "{jail}");
+            let line = format!("python da venv {}/.venv sem\n", w.project.display());
+            assert!(w.log(1).contains(&line), "{}", w.log(1));
+            assert!(w.log(2).contains(&line), "{}", w.log(2));
+        }
+    }
+
+    /// The log says which venv the command ran with, and still holds no more than the cap, with the
+    /// mark of the cut in its place; without a venv it is the output, byte by byte (the tests
+    /// above).
+    #[test]
+    fn the_log_starts_with_the_venv_and_keeps_the_cap() {
+        const LINE: &str = "[nick: venv do projeto em uso: .venv/]\n";
+        let w = world_in(false);
+        w.script("a.sh", "echo oi");
+        let events = w.run(&job_of(&w, "sh a.sh; /nao-existe/x"));
+        assert_eq!(outcomes(&events)[0], CheckOutcome::Passed);
+        assert_eq!(w.log(1), format!("{LINE}oi\n"));
+        assert!(w.log(2).starts_with(LINE), "{}", w.log(2));
+        let room = usize::try_from(LOG_CAP).unwrap() - LINE.len();
+        let whole: Vec<u8> = (1..)
+            .flat_map(|n: u32| format!("{n}\n").into_bytes())
+            .take(room + 1)
+            .collect();
+        for size in [room, room + 1] {
+            let _ = std::fs::remove_dir_all(w.project.join(".nick/docs"));
+            w.script("n.sh", &format!("seq 1 9999999 | head -c {size}"));
+            let events = w.run(&job_of(&w, "sh n.sh"));
+            let Event::Step { result, .. } = &events[1] else {
+                panic!();
+            };
+            let log = std::fs::read(w.project.join(docs::check_log_path("NS-1", 7, 1))).unwrap();
+            assert_eq!(result.truncated, size > room, "{size}");
+            assert_eq!(log.len() as u64, LOG_CAP, "{size}");
+            let output = log.strip_prefix(LINE.as_bytes()).expect("the venv first");
+            if size == room {
+                assert!(*output == whole[..size]);
+                continue;
+            }
+            let mark = format!("\n{CUT_MARK}\n").into_bytes();
+            let at = output.windows(mark.len()).position(|w| w == mark).unwrap();
+            assert!(output[..at] == whole[..at], "the start");
+            assert!(whole.ends_with(&output[at + mark.len()..]), "the end");
+        }
+    }
+
     // ---- the states ----
 
     /// Criterion 7: only a run whose commands all passed is a pass.
@@ -1343,6 +1699,8 @@ mod tests {
             decision: None,
             stale: false,
             error: None,
+            venv: None,
+            by_agent: false,
         }
     }
 
@@ -1389,6 +1747,36 @@ mod tests {
             run_line(&run, false, "NS-1"),
             "falhou · 3 min 12 s · 2026-12-26 14:00 UTC · versão desconhecida"
         );
+    }
+
+    /// The venv the run used, and a run the operator handed to the agent; without them, the texts
+    /// are the ones above.
+    #[test]
+    fn the_texts_of_a_run_say_the_venv_and_the_agent() {
+        let mut run = a_run(RunOutcome::Failed);
+        for (venv, name) in [(Venv::Hidden, ".venv/"), (Venv::Plain, "venv/")] {
+            run.venv = Some(venv);
+            assert_eq!(
+                run_line(&run, false, "NS-1"),
+                format!(
+                    "falhou · 3 min 12 s · 2026-12-26 14:00 UTC · venv do projeto: {name} · \
+                     branch NS-1 · versão abc1234"
+                )
+            );
+            let text = summary(&run, &[], "NS-1", Freshness::Fresh, &|_| None);
+            assert!(
+                text.ends_with(&format!("\nVenv do projeto em uso: {name}")),
+                "{text}"
+            );
+        }
+        run.venv = None;
+        run.decision = Some(Decision::Review);
+        run.by_agent = true;
+        assert!(run_line(&run, false, "NS-1").ends_with(" · passada ao agente"));
+        run.by_agent = false;
+        assert!(run_line(&run, false, "NS-1").ends_with("versão abc1234"));
+        let text = summary(&run, &[], "NS-1", Freshness::Fresh, &|_| None);
+        assert!(!text.contains("Venv"), "{text}");
     }
 
     #[test]
@@ -1608,6 +1996,8 @@ mod tests {
             decision: None,
             stale: false,
             error: None,
+            venv: None,
+            by_agent: false,
         };
         let text = summary(&run, &results, "NS-1", Freshness::Unknown, &|_| {
             Some(log.clone().into_bytes())

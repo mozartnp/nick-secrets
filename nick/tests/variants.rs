@@ -281,7 +281,7 @@ fn the_suite_is_compared_by_what_the_reviews_received() {
                 )
                 .unwrap();
             let run = db
-                .insert_check_run(ticket, None, Purpose::Opening, None, None)
+                .insert_check_run(ticket, None, Purpose::Opening, None, None, None)
                 .unwrap();
             db.record_opening(run.id, agent.id, *received).unwrap();
         }
@@ -320,4 +320,106 @@ fn the_suite_is_compared_by_what_the_reviews_received() {
         .unwrap();
     let report = db.usage_report(NodeId::Project(project.id), None).unwrap();
     assert!(report.variants.suite.is_empty());
+}
+
+/// NS-109: the Reviews asked to run the suite are a group of their own; with a result too, in the
+/// ticket or in the agent itself, the ticket is mixed. The records outlive the agent.
+#[test]
+fn the_suite_run_by_the_agent_is_a_group_of_its_own() {
+    use nick::{
+        checks::{Delivery, Purpose},
+        db::{Db, Owner},
+        tree::NodeId,
+    };
+    /// What a Review received.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Got {
+        Nothing,
+        Result,
+        Request,
+        Both,
+    }
+    use Got::*;
+    let report = |tickets: &[&[Got]]| {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("db")).unwrap();
+        let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+        let mut agents = Vec::new();
+        for (i, reviews) in tickets.iter().enumerate() {
+            let key = format!("NS-{}", i + 1);
+            let ticket = db
+                .insert_ticket(project.id, &key, false, "test", None)
+                .unwrap()
+                .id;
+            for (n, got) in reviews.iter().enumerate() {
+                let session = format!("s{ticket}-{n}");
+                let owner = Owner::Ticket(ticket);
+                let agent = db
+                    .insert_agent(owner, "review", "codex", &session, "name", &key, None)
+                    .unwrap();
+                if matches!(got, Result | Both) {
+                    let run = db
+                        .insert_check_run(ticket, None, Purpose::Opening, None, None, None)
+                        .unwrap();
+                    db.record_opening(run.id, agent.id, true).unwrap();
+                }
+                if matches!(got, Request | Both) {
+                    // Twice, as in two rounds: one agent all the same.
+                    for kind in [Delivery::Opening, Delivery::Round] {
+                        db.record_request(None, agent.id, kind, true).unwrap();
+                    }
+                }
+                agents.push(agent.id);
+            }
+        }
+        db.connection().execute_batch("UPDATE tickets SET stage='done';
+ INSERT INTO usage_sessions(engine,session_id,usage_agent_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at)
+ SELECT engine,session_id,id,project_name,project_path,owner_key,stage,'agent','ok',2,'now' FROM usage_agents;
+ INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,cache_read,output,subagent)
+ SELECT id,engine,session_id,'2020',10,0,0,2,0 FROM usage_sessions;").unwrap();
+        for agent in agents {
+            db.stop_agent(agent).unwrap();
+            db.connection()
+                .execute("DELETE FROM agents WHERE id=?1", [agent])
+                .unwrap();
+        }
+        db.usage_report(NodeId::Project(project.id), None)
+            .unwrap()
+            .variants
+            .suite
+            .remove("codex")
+    };
+    let shape = |section: &nick::variants::SuiteSection| {
+        let groups: Vec<(String, usize)> = section
+            .section
+            .groups
+            .iter()
+            .map(|group| (group.name.clone(), group.summary.n))
+            .collect();
+        (section.section.baseline.n, groups, section.mixed)
+    };
+    let with = |n: usize| ("com resumo".to_string(), n);
+    let by_agent = |n: usize| ("suíte pelo agente".to_string(), n);
+
+    let all: [&[Got]; 9] = [
+        &[Nothing],
+        &[Nothing, Nothing],
+        &[Result],
+        &[Request],
+        &[Request, Request],
+        &[Request, Nothing],
+        &[Request, Result],
+        &[Both],
+        &[Result, Both],
+    ];
+    let suite = report(&all).unwrap();
+    assert_eq!(shape(&suite), (2, vec![with(1), by_agent(2)], 4));
+
+    // Only requests in the project: the section is there.
+    let suite = report(&[&[Nothing], &[Request]]).unwrap();
+    assert_eq!(shape(&suite), (1, vec![with(0), by_agent(1)], 0));
+    // None: the section of before, and none without any.
+    let suite = report(&[&[Nothing], &[Result]]).unwrap();
+    assert_eq!(shape(&suite), (1, vec![with(1)], 0));
+    assert!(report(&[&[Nothing]]).is_none());
 }

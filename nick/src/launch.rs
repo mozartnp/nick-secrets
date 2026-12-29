@@ -15,6 +15,7 @@ use std::sync::mpsc::Sender;
 use crate::agent_session::{AgentEvent, AgentSession};
 use crate::agents::{Engine, Stage};
 use crate::launcher::{self, Host};
+use crate::prompt::ReviewSuite;
 use crate::stages::StageType;
 
 /// How an agent starts (NS-39): a new one, with the prompt `launcher::render` built, or the
@@ -122,9 +123,8 @@ pub struct RenderRequest {
     /// Where the log of the prompt goes (NS-52: `paths::prompt_logs_dir`), absolute; `None` is
     /// refused by the render (there is no default dir).
     pub logs_dir: Option<PathBuf>,
-    /// The summary of the suite before a Review (NS-96), or `prompt::CHECKS_PLACEHOLDER` in the
-    /// preview; `None` without a suite.
-    pub checks: Option<String>,
+    /// What a Review is told of the suite of the project (NS-96); `None` without one.
+    pub checks: Option<ReviewSuite>,
 }
 
 /// What a successful render gave: the log with the prompt, read for the preview.

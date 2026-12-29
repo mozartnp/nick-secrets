@@ -13,8 +13,14 @@
 #                    $FAKE_ORDER_LOG (if set) and exits with 0, writing nothing else;
 #   ... -- <command> the launch: writes the whole argv (one argument per line) to
 #                    $FAKE_JAIL_LOG, appends "ai-jail" to $FAKE_ORDER_LOG (each only if set) and
-#                    execs what comes after the "--".
+#                    execs what comes after the "--" with the variables of the --env options and
+#                    FAKE_JAIL_INSIDE=dentro (NS-109).
 set -euo pipefail
+
+# The PTY test creates this log only after startup, before requesting the suite.
+if [ -f "${FAKE_JAIL_PATH_LOG:-}" ]; then
+  printf '%s %s\n' "${!#}" "$PATH" >> "$FAKE_JAIL_PATH_LOG"
+fi
 
 if [ "${1:-}" = "--version" ]; then
   if [ -n "${FAKE_JAIL_SLEEP:-}" ]; then
@@ -48,4 +54,16 @@ fi
 if [ -n "${FAKE_ORDER_LOG:-}" ]; then
   echo "ai-jail" >> "$FAKE_ORDER_LOG"
 fi
+# The real one gives each --env NAME=value to what runs inside, and looks its program up there; its
+# own environment, with which everything above ran, stays the one of who called it (NS-109).
+inside=("FAKE_JAIL_INSIDE=dentro")
+for ((i = 0; i < ${#all[@]}; i++)); do
+  case "${all[i]}" in
+    --) break ;;
+    --env) inside+=("${all[i + 1]}") ;;
+  esac
+done
+# The real one starts from a clean environment (--no-inherit-env): no venv of the nick gets in.
+unset VIRTUAL_ENV PYTHONHOME
+export "${inside[@]}"
 exec "$@"

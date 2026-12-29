@@ -35,11 +35,24 @@ pub enum Place {
     StoppedAgentInJail,
     ArchivedAgent,
     ElsewhereAgent,
+    /// The suite of a Review that did not open (NS-96): running in this nick, with a result that
+    /// waits for the operator, or interrupted (the nick that ran it was closed).
+    ReviewChecksRunning,
+    ReviewChecksWaiting,
+    ReviewChecksInterrupted,
+    /// A Review agent, live or stopped, whose new round of the suite runs, waits or was interrupted
+    /// (NS-96): `x` is of the suite, and the agent ends only without it.
+    LiveAgentChecksRunning,
+    LiveAgentChecksWaiting,
+    StoppedAgentChecksRunning,
+    StoppedAgentChecksWaiting,
+    LiveAgentChecksInterrupted,
+    StoppedAgentChecksInterrupted,
     Settings,
 }
 
 /// The places of the tree, each with every combination of the three filters in `HELP_STATES`.
-pub const TREE_PLACES: [Place; 11] = [
+pub const TREE_PLACES: [Place; 20] = [
     Place::Module,
     Place::Project,
     Place::Epic,
@@ -51,10 +64,19 @@ pub const TREE_PLACES: [Place; 11] = [
     Place::StoppedAgentInJail,
     Place::ArchivedAgent,
     Place::ElsewhereAgent,
+    Place::ReviewChecksRunning,
+    Place::ReviewChecksWaiting,
+    Place::ReviewChecksInterrupted,
+    Place::LiveAgentChecksRunning,
+    Place::LiveAgentChecksWaiting,
+    Place::StoppedAgentChecksRunning,
+    Place::StoppedAgentChecksWaiting,
+    Place::LiveAgentChecksInterrupted,
+    Place::StoppedAgentChecksInterrupted,
 ];
 
 /// The places of the list: the tree and the settings (where `q` quits).
-pub const LIST_PLACES: [Place; 12] = [
+pub const LIST_PLACES: [Place; 21] = [
     Place::Module,
     Place::Project,
     Place::Epic,
@@ -66,6 +88,15 @@ pub const LIST_PLACES: [Place; 12] = [
     Place::StoppedAgentInJail,
     Place::ArchivedAgent,
     Place::ElsewhereAgent,
+    Place::ReviewChecksRunning,
+    Place::ReviewChecksWaiting,
+    Place::ReviewChecksInterrupted,
+    Place::LiveAgentChecksRunning,
+    Place::LiveAgentChecksWaiting,
+    Place::StoppedAgentChecksRunning,
+    Place::StoppedAgentChecksWaiting,
+    Place::LiveAgentChecksInterrupted,
+    Place::StoppedAgentChecksInterrupted,
     Place::Settings,
 ];
 
@@ -116,6 +147,69 @@ pub const DELETABLE_AGENT_PLACES: [Place; 6] = [
 
 /// The agents whose jail `l` releases (NS-57).
 pub const JAILED_AGENT_PLACES: [Place; 2] = [Place::LiveAgentInJail, Place::StoppedAgentInJail];
+
+/// The places of the suite before a Review (NS-96): its node, and the agent of a round.
+pub const CHECKS_PLACES: [Place; 9] = [
+    Place::ReviewChecksRunning,
+    Place::ReviewChecksWaiting,
+    Place::ReviewChecksInterrupted,
+    Place::LiveAgentChecksRunning,
+    Place::LiveAgentChecksWaiting,
+    Place::StoppedAgentChecksRunning,
+    Place::StoppedAgentChecksWaiting,
+    Place::LiveAgentChecksInterrupted,
+    Place::StoppedAgentChecksInterrupted,
+];
+
+/// The suite running in this nick.
+pub const RUNNING_CHECKS_PLACES: [Place; 3] = [
+    Place::ReviewChecksRunning,
+    Place::LiveAgentChecksRunning,
+    Place::StoppedAgentChecksRunning,
+];
+
+/// The suite with a result that waits.
+pub const WAITING_CHECKS_PLACES: [Place; 3] = [
+    Place::ReviewChecksWaiting,
+    Place::LiveAgentChecksWaiting,
+    Place::StoppedAgentChecksWaiting,
+];
+
+/// A live agent with a round of the suite.
+pub const LIVE_AGENT_CHECKS_PLACES: [Place; 3] = [
+    Place::LiveAgentChecksRunning,
+    Place::LiveAgentChecksWaiting,
+    Place::LiveAgentChecksInterrupted,
+];
+
+/// A stopped agent with a round of the suite.
+pub const STOPPED_AGENT_CHECKS_PLACES: [Place; 3] = [
+    Place::StoppedAgentChecksRunning,
+    Place::StoppedAgentChecksWaiting,
+    Place::StoppedAgentChecksInterrupted,
+];
+
+/// The ones of them that `r` resumes; with the suite interrupted, `r` is of the suite.
+pub const RESUMABLE_AGENT_CHECKS_PLACES: [Place; 2] = [
+    Place::StoppedAgentChecksRunning,
+    Place::StoppedAgentChecksWaiting,
+];
+
+/// The suite whose nick was closed in the middle.
+pub const INTERRUPTED_CHECKS_PLACES: [Place; 3] = [
+    Place::ReviewChecksInterrupted,
+    Place::LiveAgentChecksInterrupted,
+    Place::StoppedAgentChecksInterrupted,
+];
+
+/// The agents `s` asks for a new round (NS-96): the handler refuses the ones that are no Review.
+pub const ROUND_PLACES: [Place; 5] = [
+    Place::LiveAgent,
+    Place::LiveAgentInJail,
+    Place::LiveAgentReleased,
+    Place::StoppedAgent,
+    Place::StoppedAgentInJail,
+];
 
 /// Where a row works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +268,8 @@ pub enum Text {
     Filter(Filter, &'static str, &'static str),
     /// The `i` of a project (NS-94, D14): (without, with the alert of the cleanup).
     Instructions(&'static str, &'static str),
+    /// The `s` of an agent (NS-96), only on the help of a Review of a ticket.
+    Round(&'static str),
     /// The reserved shortcut, whose label is configurable: "{shortcut} {suffix}" (the `label`
     /// of the row only names it).
     Shortcut(&'static str),
@@ -236,6 +332,8 @@ pub enum Command {
     DropSuspend,
     ScrollPageUp,
     ScrollPageDown,
+    /// PageUp/PageDown on the panel of a suite that ended (NS-96).
+    PanelScroll,
     MoveUp,
     MoveDown,
     /// `→`/`Enter` on the tree (`App::tree_enter`).
@@ -273,6 +371,13 @@ pub enum Command {
     ArchiveAgent,
     ToggleJail,
     DeleteAgent,
+    /// NS-96: `s` on a ticket and on an agent, and the keys of the node of the suite.
+    RunChecks,
+    NewRound,
+    FollowReview,
+    BackToDevelopment,
+    RestartChecks,
+    DropChecks,
     CaptureShortcut,
     ResetShortcut,
     ToggleClaude,
@@ -291,6 +396,7 @@ impl Command {
         Command::DropSuspend,
         Command::ScrollPageUp,
         Command::ScrollPageDown,
+        Command::PanelScroll,
         Command::MoveUp,
         Command::MoveDown,
         Command::TreeEnter,
@@ -323,6 +429,12 @@ impl Command {
         Command::ArchiveAgent,
         Command::ToggleJail,
         Command::DeleteAgent,
+        Command::RunChecks,
+        Command::NewRound,
+        Command::FollowReview,
+        Command::BackToDevelopment,
+        Command::RestartChecks,
+        Command::DropChecks,
         Command::CaptureShortcut,
         Command::ResetShortcut,
         Command::ToggleClaude,
@@ -390,6 +502,12 @@ macro_rules! letter {
 const BACK: &[(KeyMatch, Command)] = &[(
     KeyMatch::Code(&[KeyCode::Left, KeyCode::Esc], Mods::Any),
     Command::TreeBack,
+)];
+
+/// The results of a suite on the panel (NS-96).
+const PANEL_SCROLL: &[(KeyMatch, Command)] = &[(
+    KeyMatch::Code(&[KeyCode::PageUp, KeyCode::PageDown], Mods::Any),
+    Command::PanelScroll,
 )];
 
 /// `→`/`Enter` on the tree.
@@ -599,6 +717,86 @@ pub const BINDINGS: &[Binding] = &[
         "épico",
         letter!('p', Command::MoveTicket),
     ),
+    shown(
+        &[Place::Ticket],
+        "s",
+        "suíte",
+        letter!('s', Command::RunChecks),
+    ),
+    // NS-96: the suite before a Review, on its node and on the agent of a round.
+    shown(&LIVE_AGENT_CHECKS_PLACES, "Enter", "ir ao terminal", ENTER),
+    hidden(&STOPPED_AGENT_CHECKS_PLACES, "Enter/→", ENTER),
+    hidden(
+        &[
+            Place::ReviewChecksRunning,
+            Place::ReviewChecksWaiting,
+            Place::ReviewChecksInterrupted,
+        ],
+        "Enter/→",
+        ENTER,
+    ),
+    // Cited by the panel itself, and only when the results do not fit.
+    hidden(&WAITING_CHECKS_PLACES, "PgUp/PgDn", PANEL_SCROLL),
+    hidden(&INTERRUPTED_CHECKS_PLACES, "PgUp/PgDn", PANEL_SCROLL),
+    shown(&CHECKS_PLACES, "←", "subir", BACK),
+    shown(
+        &WAITING_CHECKS_PLACES,
+        "g",
+        "seguir para o Review",
+        letter!('g', Command::FollowReview),
+    ),
+    shown(
+        &WAITING_CHECKS_PLACES,
+        "b",
+        "devolver ao Dev",
+        letter!('b', Command::BackToDevelopment),
+    ),
+    shown(
+        &INTERRUPTED_CHECKS_PLACES,
+        "r",
+        "recomeçar a suíte",
+        letter!('r', Command::RestartChecks),
+    ),
+    shown(
+        &RESUMABLE_AGENT_CHECKS_PLACES,
+        "r",
+        "retomar",
+        letter!('r', Command::ResumeAgent),
+    ),
+    shown(
+        &RUNNING_CHECKS_PLACES,
+        "x",
+        "cancelar suíte",
+        letter!('x', Command::DropChecks),
+    ),
+    shown(
+        &WAITING_CHECKS_PLACES,
+        "x",
+        "descartar",
+        letter!('x', Command::DropChecks),
+    ),
+    shown(
+        &[Place::ReviewChecksInterrupted],
+        "x",
+        "excluir",
+        letter!('x', Command::DropChecks),
+    ),
+    // The run of a round stays, as cancelled.
+    shown(
+        &[
+            Place::LiveAgentChecksInterrupted,
+            Place::StoppedAgentChecksInterrupted,
+        ],
+        "x",
+        "descartar",
+        letter!('x', Command::DropChecks),
+    ),
+    Binding {
+        context: Context::Places(&LIVE_AGENT_CHECKS_PLACES),
+        label: "atalho",
+        text: Text::Shortcut("alternar"),
+        keys: RESERVED,
+    },
     // The agents. A live one: `→` goes to the terminal too; `o` is refused.
     shown(&LIVE_AGENT_PLACES, "Enter", "ir ao terminal", ENTER),
     shown(&LIVE_AGENT_PLACES, "←", "subir", BACK),
@@ -654,6 +852,13 @@ pub const BINDINGS: &[Binding] = &[
         "prender na jail",
         letter!('l', Command::ToggleJail),
     ),
+    // NS-96: a new round of a Review.
+    Binding {
+        context: Context::Places(&ROUND_PLACES),
+        label: "s",
+        text: Text::Round("nova rodada"),
+        keys: letter!('s', Command::NewRound),
+    },
     // NS-68, D9: `Delete apagar` after the last action of the node, on every agent it works
     // on (not on one active in another nick: refused).
     shown(&DELETABLE_AGENT_PLACES, "Delete", "apagar", DELETE),
@@ -713,6 +918,18 @@ pub const BINDINGS: &[Binding] = &[
     ),
     shown(&BRANCH_PLACES, "u", "uso", letter!('u', Command::Usage)),
     shown(&AGENT_PLACES, "u", "uso", letter!('u', Command::Usage)),
+    shown(
+        &LIVE_AGENT_CHECKS_PLACES,
+        "u",
+        "uso",
+        letter!('u', Command::Usage),
+    ),
+    shown(
+        &STOPPED_AGENT_CHECKS_PLACES,
+        "u",
+        "uso",
+        letter!('u', Command::Usage),
+    ),
     // The filters of the tree (`v` as the view of before, which worked without agents too),
     // then `q`.
     Binding {
@@ -945,11 +1162,18 @@ mod tests {
             Command::Usage => 42,
             Command::ProjectReads => 43,
             Command::ProjectInstructions => 44,
+            Command::RunChecks => 45,
+            Command::NewRound => 46,
+            Command::FollowReview => 47,
+            Command::BackToDevelopment => 48,
+            Command::RestartChecks => 49,
+            Command::DropChecks => 50,
+            Command::PanelScroll => 51,
         }
     }
 
     /// The number of variants of `Command` (the last `position` plus one).
-    const COMMANDS: usize = 45;
+    const COMMANDS: usize = 52;
 
     #[test]
     fn all_has_every_command_once() {
@@ -1051,7 +1275,10 @@ mod tests {
             for m in [CTRL, ALT, SHIFT] {
                 assert_eq!(at(place, key(ch('q'), m)), None, "{place:?} q {m:?}");
             }
-            assert_eq!(at(place, key(ch('b'), NONE)), None, "{place:?}");
+            let back = WAITING_CHECKS_PLACES
+                .contains(&place)
+                .then_some(C::BackToDevelopment);
+            assert_eq!(at(place, key(ch('b'), NONE)), back, "{place:?}");
             assert_eq!(at(place, key(KeyCode::Tab, NONE)), None, "{place:?}");
         }
         // The keys of each node, with any modifier (as the `match key.code` of before), and
@@ -1094,15 +1321,21 @@ mod tests {
                     ('m', C::ChooseTicketStage),
                     ('i', C::EditTicketId),
                     ('p', C::MoveTicket),
+                    ('s', C::RunChecks),
                 ],
             ),
             (
                 Place::LiveAgent,
-                &[('x', C::EndAgent), ('o', C::ArchiveAgent)],
+                &[
+                    ('s', C::NewRound),
+                    ('x', C::EndAgent),
+                    ('o', C::ArchiveAgent),
+                ],
             ),
             (
                 Place::LiveAgentInJail,
                 &[
+                    ('s', C::NewRound),
                     ('x', C::EndAgent),
                     ('o', C::ArchiveAgent),
                     ('l', C::ToggleJail),
@@ -1111,6 +1344,7 @@ mod tests {
             (
                 Place::LiveAgentReleased,
                 &[
+                    ('s', C::NewRound),
                     ('x', C::EndAgent),
                     ('o', C::ArchiveAgent),
                     ('l', C::ToggleJail),
@@ -1118,11 +1352,16 @@ mod tests {
             ),
             (
                 Place::StoppedAgent,
-                &[('r', C::ResumeAgent), ('o', C::ArchiveAgent)],
+                &[
+                    ('s', C::NewRound),
+                    ('r', C::ResumeAgent),
+                    ('o', C::ArchiveAgent),
+                ],
             ),
             (
                 Place::StoppedAgentInJail,
                 &[
+                    ('s', C::NewRound),
                     ('r', C::ResumeAgent),
                     ('o', C::ArchiveAgent),
                     ('l', C::ToggleJail),
@@ -1136,10 +1375,61 @@ mod tests {
                 Place::ElsewhereAgent,
                 &[('r', C::ResumeAgent), ('o', C::ArchiveAgent)],
             ),
+            (Place::ReviewChecksRunning, &[('x', C::DropChecks)]),
+            (
+                Place::ReviewChecksWaiting,
+                &[
+                    ('g', C::FollowReview),
+                    ('b', C::BackToDevelopment),
+                    ('x', C::DropChecks),
+                ],
+            ),
+            (
+                Place::ReviewChecksInterrupted,
+                &[('r', C::RestartChecks), ('x', C::DropChecks)],
+            ),
+            (
+                Place::LiveAgentChecksInterrupted,
+                &[('r', C::RestartChecks), ('x', C::DropChecks)],
+            ),
+            (
+                Place::StoppedAgentChecksInterrupted,
+                &[('r', C::RestartChecks), ('x', C::DropChecks)],
+            ),
+            (Place::LiveAgentChecksRunning, &[('x', C::DropChecks)]),
+            (
+                Place::LiveAgentChecksWaiting,
+                &[
+                    ('g', C::FollowReview),
+                    ('b', C::BackToDevelopment),
+                    ('x', C::DropChecks),
+                ],
+            ),
+            (
+                Place::StoppedAgentChecksRunning,
+                &[('r', C::ResumeAgent), ('x', C::DropChecks)],
+            ),
+            (
+                Place::StoppedAgentChecksWaiting,
+                &[
+                    ('g', C::FollowReview),
+                    ('b', C::BackToDevelopment),
+                    ('r', C::ResumeAgent),
+                    ('x', C::DropChecks),
+                ],
+            ),
         ];
         for (place, letters) in nodes {
             for c in 'a'..='z' {
-                if c == 'u' && *place != Place::Module {
+                if c == 'u'
+                    && !matches!(
+                        place,
+                        Place::Module
+                            | Place::ReviewChecksRunning
+                            | Place::ReviewChecksWaiting
+                            | Place::ReviewChecksInterrupted
+                    )
+                {
                     for m in [NONE, CTRL, ALT, SHIFT] {
                         assert_eq!(at(*place, key(ch(c), m)), Some(C::Usage));
                     }
@@ -1164,7 +1454,9 @@ mod tests {
         }
         // The reserved shortcut is on the help of a live agent (it is taken before, `Always`).
         for place in LIST_PLACES {
-            let toggles = LIVE_AGENT_PLACES.contains(&place).then_some(C::ToggleFocus);
+            let live =
+                LIVE_AGENT_PLACES.contains(&place) || LIVE_AGENT_CHECKS_PLACES.contains(&place);
+            let toggles = live.then_some(C::ToggleFocus);
             assert_eq!(at(place, key(ch('\\'), CTRL)), toggles, "{place:?}");
         }
         // The settings.
@@ -1248,7 +1540,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "↑/↓", "Enter", "←", "x", "l", "Delete", "atalho", "u", "f", "d", "v", "q"
+                "↑/↓", "Enter", "←", "x", "l", "s", "Delete", "atalho", "u", "f", "d", "v", "q"
             ]
         );
     }

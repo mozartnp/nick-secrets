@@ -105,7 +105,9 @@ fn run(git: &Git, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
             })
         }
         Err(exec::Error::Spawn(e)) => Err(format!("git não pôde ser executado: {e}")),
-        Err(exec::Error::TimedOut) => Err(format!("git {}: prazo esgotado", args[0])),
+        Err(exec::Error::TimedOut | exec::Error::Cancelled) => {
+            Err(format!("git {}: prazo esgotado", args[0]))
+        }
     }
 }
 

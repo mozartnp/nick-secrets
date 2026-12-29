@@ -77,6 +77,20 @@ Pressione `i` no projeto para ver e adotar o padrão curto de instruções dos a
 (`AGENTS.md`). Para conferir as instruções fora da TUI, rode `nick instructions validate` na
 pasta do projeto. Veja [Instruções do projeto](docs/instrucoes.md).
 
+## Suíte antes do Review
+
+O nick pode rodar os testes do projeto, sem IA, antes de abrir o Review, e entregar ao agente só
+o resumo. Preencha **Suíte antes do Review** na configuração do projeto, com os comandos
+separados por `;` (ex: `REVIEW_CHECKS="cargo test; npm run lint"`). Os comandos rodam sem shell e,
+com a jail ligada, dentro dela.
+
+Ao abrir um Review em sessão nova, escolha rodar a suíte e confirme a prévia. A suíte roda em
+segundo plano, e você pode usar os outros agentes. Se tudo passar, o Review abre sozinho; se não,
+o nó espera: `g` segue para o Review com o resultado, `b` registra a devolução ao Dev e `x`
+descarta. Para uma nova rodada, pressione `s` no agente de Review: o resultado é colado no
+terminal dele, e você confere e envia com `Enter`. A saída completa fica em
+`.nick/docs/<ID>/suite/`.
+
 ## Onde ficam seus dados
 
 O nick guarda o banco SQLite (`nick.db`) com projetos, tickets e agentes e os logs dos

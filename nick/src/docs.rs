@@ -247,6 +247,132 @@ fn read_capped(project: &Path, key: &str, name: &str, max: usize) -> io::Result<
     Ok(bytes)
 }
 
+/// The folder of the logs of the suite (NS-96), in the docs of the ticket.
+const CHECK_LOGS_DIR_NAME: &str = "suite";
+const CHECK_LOG_SUFFIX: &str = ".log";
+
+/// `.nick/docs/<key>/suite/`: where the logs of the suite of a ticket are, for the messages.
+pub fn check_logs_text(key: &str) -> String {
+    format!("{}{CHECK_LOGS_DIR_NAME}/", dir_text(key))
+}
+
+/// `.nick/docs/<key>/suite/<run>-<position>.log`, relative to the project: the output of a command
+/// of the suite before the Review (NS-96).
+pub fn check_log_path(key: &str, run: i64, position: usize) -> String {
+    format!(
+        "{}{CHECK_LOGS_DIR_NAME}/{run}-{position}{CHECK_LOG_SUFFIX}",
+        dir_text(key)
+    )
+}
+
+/// `check_log_path`, refusing a key that is no name of a folder.
+fn checked_log_path(key: &str, run: i64, position: usize) -> io::Result<String> {
+    if crate::tickets::jira_id_valid(key) {
+        Ok(check_log_path(key, run, position))
+    } else {
+        Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            crate::tickets::INVALID_ID_MESSAGE,
+        ))
+    }
+}
+
+/// Creates the log of a command of the suite, new (`O_EXCL`) and readable only by the user, with
+/// its folders and without following links: the file, for the thread that drains the output
+/// (`exec::run_logged`), and its path relative to the project. The message, in PT-BR.
+pub fn create_check_log(
+    project: &Path,
+    key: &str,
+    run: i64,
+    position: usize,
+) -> Result<(std::fs::File, String), String> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    let create = || -> io::Result<(std::fs::File, String)> {
+        let rel = checked_log_path(key, run, position)?;
+        let (dir, name) = open_parent_beneath(project, &rel)?;
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+        let fd = openat(&dir, name, flags, Mode::from_bits_truncate(0o600))?;
+        Ok((fd.into(), rel))
+    };
+    create().map_err(|err| format!("Erro: não foi possível criar o log da suíte: {err}."))
+}
+
+/// The folder `rel` of `project`, opened one component at a time and never through a link.
+fn open_dir_beneath(project: &Path, rel: &str) -> io::Result<std::os::fd::OwnedFd> {
+    use nix::fcntl::{AT_FDCWD, OFlag, openat};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY;
+    let mut dir = openat(AT_FDCWD, project, flags, Mode::empty())?;
+    for part in rel.split('/') {
+        dir = openat(&dir, part, flags | OFlag::O_NOFOLLOW, Mode::empty())?;
+    }
+    Ok(dir)
+}
+
+/// The last `max` bytes of the log of a command of the suite, without following links. Only of a
+/// regular file: a fifo in its place would hold the TUI.
+pub fn check_log_end(
+    project: &Path,
+    key: &str,
+    run: i64,
+    position: usize,
+    max: u64,
+) -> io::Result<Vec<u8>> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::io::{Seek, SeekFrom};
+    let rel = checked_log_path(key, run, position)?;
+    let (dir, name) = rel.rsplit_once('/').ok_or(ErrorKind::InvalidInput)?;
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+    let dir = open_dir_beneath(project, dir)?;
+    let mut file = std::fs::File::from(openat(&dir, name, flags, Mode::empty())?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let size = metadata.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(max)))?;
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Removes the logs of the run `run` of the suite, and nothing else of the folder, without
+/// following links: only when a Review that never opened is given up (NS-96). The message, in
+/// PT-BR.
+pub fn remove_check_logs(project: &Path, key: &str, run: i64) -> Result<(), String> {
+    use nix::dir::Dir;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let remove = || -> io::Result<()> {
+        let rel = checked_log_path(key, run, 0)?;
+        let (parent, _) = rel.rsplit_once('/').ok_or(ErrorKind::InvalidInput)?;
+        let dir = match open_dir_beneath(project, parent) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let prefix = format!("{run}-");
+        let mut names = Vec::new();
+        for entry in Dir::from_fd(dir.try_clone()?)?.iter() {
+            let name = entry?.file_name().to_owned();
+            let of_the_run = name
+                .to_str()
+                .ok()
+                .and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(CHECK_LOG_SUFFIX))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if of_the_run {
+                names.push(name);
+            }
+        }
+        for name in names {
+            unlinkat(&dir, name.as_c_str(), UnlinkatFlags::NoRemoveDir)?;
+        }
+        Ok(())
+    };
+    remove().map_err(|err| format!("Não consegui apagar os logs da suíte: {err}."))
+}
+
 /// The gravity of a problem the Review marked in its report (NS-104): the template of the Review
 /// (prompt.rs) asks to mark each one with `(alta)`, `(média)` or `(baixa)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2134,5 +2260,114 @@ mod instructions_tests {
         assert!(!status().contains("HISTORY"), "ignored before the line");
         adopt_instructions(&root, &[Item::HistoryLine]).unwrap();
         assert!(status().contains("?? .nick/HISTORY.md\n"), "{}", status());
+    }
+}
+
+/// NS-96: the logs of the suite before a Review.
+#[cfg(test)]
+mod check_log_tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        (tmp, root)
+    }
+
+    #[test]
+    fn a_log_is_new_private_and_in_the_folder_of_the_ticket() {
+        let (_tmp, root) = project();
+        let (mut file, rel) = create_check_log(&root, "NS-1", 7, 2).unwrap();
+        assert_eq!(rel, ".nick/docs/NS-1/suite/7-2.log");
+        assert_eq!(rel, check_log_path("NS-1", 7, 2));
+        file.write_all(b"um\ndois\n").unwrap();
+        assert_eq!(fs::read(root.join(&rel)).unwrap(), b"um\ndois\n");
+        let mode = fs::metadata(root.join(&rel)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(
+            create_check_log(&root, "NS-1", 7, 2).is_err(),
+            "never over another"
+        );
+        assert_eq!(
+            check_log_end(&root, "NS-1", 7, 2, 100).unwrap(),
+            b"um\ndois\n"
+        );
+        assert_eq!(check_log_end(&root, "NS-1", 7, 2, 5).unwrap(), b"dois\n");
+        assert!(check_log_end(&root, "NS-1", 7, 3, 5).is_err());
+    }
+
+    #[test]
+    fn a_log_never_follows_a_link_nor_an_invalid_key() {
+        let (_tmp, root) = project();
+        let outside = root.join("fora");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("7-1.log"), "de fora").unwrap();
+        fs::create_dir_all(root.join(".nick/docs/NS-1")).unwrap();
+        symlink(&outside, root.join(".nick/docs/NS-1/suite")).unwrap();
+        assert!(create_check_log(&root, "NS-1", 7, 9).is_err());
+        assert!(check_log_end(&root, "NS-1", 7, 1, 9).is_err());
+        assert!(remove_check_logs(&root, "NS-1", 7).is_err());
+        assert!(outside.join("7-1.log").exists());
+        fs::create_dir_all(root.join(".nick/docs/NS-2/suite")).unwrap();
+        symlink(
+            outside.join("7-1.log"),
+            root.join(".nick/docs/NS-2/suite/7-1.log"),
+        )
+        .unwrap();
+        assert!(create_check_log(&root, "NS-2", 7, 1).is_err());
+        assert!(check_log_end(&root, "NS-2", 7, 1, 9).is_err());
+        for key in ["../x", "", "a/b"] {
+            assert!(create_check_log(&root, key, 1, 1).is_err(), "{key}");
+            assert!(remove_check_logs(&root, key, 1).is_err(), "{key}");
+        }
+    }
+
+    /// A fifo in the place of a log, with nobody writing in it, never holds the TUI.
+    #[test]
+    fn a_log_that_is_no_regular_file_is_refused_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join(NICK_DIR_NAME)).unwrap();
+        create_check_log(&root, "NS-1", 7, 1).unwrap();
+        let path = root.join(check_log_path("NS-1", 7, 1));
+        fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check_log_end(&root, "NS-1", 7, 1, 9).is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn only_the_logs_of_the_run_are_removed() {
+        let (_tmp, root) = project();
+        for (run, position) in [(7, 1), (7, 12), (77, 1), (6, 1)] {
+            create_check_log(&root, "NS-1", run, position).unwrap();
+        }
+        let dir = root.join(".nick/docs/NS-1/suite");
+        for name in ["7-x.log", "7-1.txt", "7-.log", "nota.md"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        fs::write(root.join(".nick/docs/NS-1/plan.md"), "").unwrap();
+        remove_check_logs(&root, "NS-1", 7).unwrap();
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "6-1.log", "7-.log", "7-1.txt", "7-x.log", "77-1.log", "nota.md"
+            ]
+        );
+        assert!(root.join(".nick/docs/NS-1/plan.md").exists());
+        // Without the folder there is nothing to remove, and nothing is created.
+        remove_check_logs(&root, "NS-9", 1).unwrap();
+        assert!(!root.join(".nick/docs/NS-9").exists());
     }
 }

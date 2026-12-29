@@ -338,6 +338,17 @@ pub fn event_session(sessions: &[(i64, AgentSession)], event: &AgentEvent) -> Op
     })
 }
 
+/// The process group `group` (a command of the suite, NS-96) ends with the ones of the agents if
+/// the nick panics, until `forget_group`.
+pub(crate) fn remember_group(group: i32) {
+    lock(&GROUPS).push(group);
+}
+
+/// The group `group` ended.
+pub(crate) fn forget_group(group: i32) {
+    lock(&GROUPS).retain(|g| *g != group);
+}
+
 /// Ends the groups of every agent not reaped yet, from anywhere (the panic hook): the same
 /// signals as [`AgentSession::terminate`], without the session.
 pub fn terminate_registered() {
@@ -944,6 +955,7 @@ mod tests {
             holder_key: HolderKey::Ticket("NS-9"),
             jail_off: false,
             last_jail: None,
+            message: None,
         };
         let mut session = case.spawn_launch(AGENT_ID, "", &[], (24, 80), tx, launch);
         assert_eq!(wait_exit(&session), 0);
@@ -983,6 +995,7 @@ mod tests {
             holder_key: HolderKey::Ticket("NS-9"),
             jail_off: false,
             last_jail: None,
+            message: None,
         };
         let mut session = case.spawn_launch(AGENT_ID, "", &[], (24, 80), tx, launch);
         assert_eq!(wait_exit(&session), 0);
@@ -1013,6 +1026,7 @@ mod tests {
             holder_key: HolderKey::Epic("EPIC-2"),
             jail_off: false,
             last_jail: None,
+            message: None,
         };
         let mut session = case.spawn_launch(AGENT_ID, "", &[], (24, 80), tx, launch);
         assert_eq!(wait_exit(&session), 0);
@@ -1049,6 +1063,7 @@ mod tests {
                 holder_key: HolderKey::Ticket("NS-9"),
                 jail_off,
                 last_jail: None,
+                message: None,
             };
             let extra = [("FAKE_JAIL_LOG", jail_log.as_str())];
             let mut session = case.spawn_launch(AGENT_ID, "", &extra, (24, 80), tx, launch);

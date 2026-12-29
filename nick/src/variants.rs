@@ -487,6 +487,15 @@ impl Section {
 pub struct VariantReport {
     pub sections: BTreeMap<(String, String), Section>,
     pub labels: BTreeMap<(String, String), String>,
+    /// NS-96: the suite before the Review, by the engine of the Review (project).
+    pub suite: BTreeMap<String, SuiteSection>,
+}
+/// The done tickets whose Reviews all got the result of the suite (the only group) against the
+/// ones whose Reviews got none (the baseline), and how many had both (`mixed`, out of it).
+#[derive(Debug, Default, Clone)]
+pub struct SuiteSection {
+    pub section: Section,
+    pub mixed: usize,
 }
 
 #[cfg(test)]

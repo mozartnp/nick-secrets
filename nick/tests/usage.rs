@@ -152,7 +152,10 @@ fn status_line_keeps_rules_and_captures_only_quota() {
         claude::args(
             Stage::Po,
             "notice".as_ref(),
-            claude::Session::Resume { id: "abc" },
+            claude::Session::Resume {
+                id: "abc",
+                message: None,
+            },
             "name",
             quota,
             None,

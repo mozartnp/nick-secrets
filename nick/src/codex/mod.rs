@@ -280,6 +280,8 @@ pub fn resume_args(
 }
 
 pub const RESUME_HEADER: &str = "[nick] Aviso na retomada desta conversa. Leia, responda só \"ok\" e aguarde a próxima instrução do usuário.";
+/// `RESUME_HEADER` when the operator already has a message for this resume (NS-96).
+pub const RESUME_HEADER_WITH_MESSAGE: &str = "[nick] Aviso na retomada desta conversa. Leia o aviso e, depois, siga a mensagem do operador no fim.";
 pub const JAIL_OFF_NOTICE: &str = "A jail do nick (ai-jail) está desligada nesta retomada. O aviso de jail anterior deixa de valer até o operador prender o agente de novo. As regras de permissão do nick e o sandbox do próprio codex continuam valendo.";
 
 pub fn resume_message(
@@ -314,6 +316,25 @@ pub fn resume_message(
         append(id_notice);
     }
     (message.len() > RESUME_HEADER.len()).then_some(message)
+}
+
+/// The `notices` of a resume (`resume_message`) followed by the `message` of the operator
+/// (NS-96): the header no longer asks to only answer and wait. Without notices, the message goes
+/// alone.
+pub fn resume_message_with(notices: Option<Vec<u8>>, message: &[u8]) -> Vec<u8> {
+    let Some(notices) = notices else {
+        return message.to_vec();
+    };
+    let parts = notices
+        .strip_prefix(RESUME_HEADER.as_bytes())
+        .unwrap_or(&notices);
+    [
+        RESUME_HEADER_WITH_MESSAGE.as_bytes(),
+        parts,
+        b"\n\n",
+        message,
+    ]
+    .concat()
 }
 
 /// Where the rules go without the jail: `${CODEX_HOME:-$HOME/.codex}/rules/nick.rules` (an empty
@@ -1126,6 +1147,29 @@ mod message_tests {
                 );
             }
         }
+    }
+
+    /// NS-96: with a message of the operator, the notices don't ask to wait, and the message is
+    /// the last part; without notices, it goes alone.
+    #[test]
+    fn the_message_of_the_operator_closes_the_notices() {
+        let notices = resume_message(Some(true), false, b"jail\n", None, Some(b"chave"));
+        let with = resume_message_with(notices, b"[nick] rodada");
+        assert_eq!(
+            String::from_utf8(with).unwrap(),
+            [
+                RESUME_HEADER_WITH_MESSAGE,
+                JAIL_OFF_NOTICE,
+                "chave",
+                "[nick] rodada"
+            ]
+            .join("\n\n")
+        );
+        assert!(!RESUME_HEADER_WITH_MESSAGE.contains("aguarde"));
+        assert_eq!(
+            resume_message_with(None, b"[nick] rodada"),
+            b"[nick] rodada"
+        );
     }
 }
 

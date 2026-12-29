@@ -80,3 +80,8 @@ ALERT_MIN_TICKETS=""
 INSTRUCTIONS_CLEANUP_DAYS=""
 # INSTRUCTIONS_CLEANUP_GROWTH: Crescimento das instruções, em %, para pedir a limpeza, de 1 a 1000. Vazio usa 25.
 INSTRUCTIONS_CLEANUP_GROWTH=""
+# REVIEW_CHECKS: Comandos rodados pelo nick antes do Review, sem IA, separados por ';' (ex: cargo test; npm run lint).
+# Sem shell: cada comando é o programa e os argumentos separados por espaço. Vazio desliga.
+REVIEW_CHECKS=""
+# REVIEW_CHECKS_TIMEOUT: Prazo da suíte inteira, em minutos inteiros, pelo menos 1. Vazio usa 30.
+REVIEW_CHECKS_TIMEOUT=""

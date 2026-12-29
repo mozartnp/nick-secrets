@@ -46,6 +46,8 @@ pub enum Launch<'a> {
         holder_key: HolderKey<'a>,
         jail_off: bool,
         last_jail: Option<bool>,
+        /// NS-96: the first message of this resume (the result of the suite, in a new round).
+        message: Option<&'a [u8]>,
     },
 }
 
@@ -120,6 +122,9 @@ pub struct RenderRequest {
     /// Where the log of the prompt goes (NS-52: `paths::prompt_logs_dir`), absolute; `None` is
     /// refused by the render (there is no default dir).
     pub logs_dir: Option<PathBuf>,
+    /// The summary of the suite before a Review (NS-96), or `prompt::CHECKS_PLACEHOLDER` in the
+    /// preview; `None` without a suite.
+    pub checks: Option<String>,
 }
 
 /// What a successful render gave: the log with the prompt, read for the preview.
@@ -200,7 +205,8 @@ pub struct TerminalAgentLauncher<E> {
     tx: Sender<E>,
     size_of: SizeOf,
     host: Host,
-    pub session: Option<AgentSession>,
+    /// The session started, with the id of its agent.
+    pub session: Option<(i64, AgentSession)>,
 }
 
 impl<E> TerminalAgentLauncher<E> {
@@ -263,7 +269,7 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
             self.tx.clone(),
         )
         .map_err(|err| SpawnError::Pty(err.to_string()))?;
-        self.session = Some(session);
+        self.session = Some((agent_id, session));
         Ok(warnings)
     }
 }

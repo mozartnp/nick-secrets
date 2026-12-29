@@ -195,6 +195,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
                 kind,
                 answers,
                 logs_dir: Some(logs.clone()),
+                checks: None,
             },
             &host,
         )
@@ -303,6 +304,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
                 kind,
                 answers,
                 logs_dir: Some(logs.clone()),
+                checks: None,
             },
             &host,
         )
@@ -360,6 +362,7 @@ fn the_app_and_the_script_build_the_same_prompt_and_argv_for_every_type() {
                 kind,
                 answers,
                 logs_dir: Some(logs.clone()),
+                checks: None,
             },
             &host,
         )

@@ -34,6 +34,8 @@ pub struct Blocks {
     pub tdd_criteria_block_tl: Vec<u8>,
     pub tdd_block_dev: Vec<u8>,
     pub tdd_block_review: Vec<u8>,
+    /// Of the answers, not of the flags (`render_with`).
+    pub checks_block_review: Vec<u8>,
     pub po_validation_block: Vec<u8>,
     pub po_ticket_format_block: Vec<u8>,
     pub tech_leader_plan_rules_block: Vec<u8>,
@@ -243,6 +245,8 @@ pub struct Answers {
     pub sentry_link: Vec<u8>,
     pub plan_path: Vec<u8>,
     pub review_path: Vec<u8>,
+    /// The summary of the suite before a Review (NS-96); empty without it.
+    pub checks_summary: Vec<u8>,
 }
 
 /// The variables a template may use (the list the old `envsubst` got): a name of a template
@@ -266,10 +270,11 @@ pub enum Variable {
     TechLeaderPlanRulesBlock,
     TddBlockDev,
     TddBlockReview,
+    ChecksBlockReview,
 }
 
 impl Variable {
-    pub const ALL: [Variable; 16] = [
+    pub const ALL: [Variable; 17] = [
         Variable::Title,
         Variable::Description,
         Variable::JiraId,
@@ -286,6 +291,7 @@ impl Variable {
         Variable::TechLeaderPlanRulesBlock,
         Variable::TddBlockDev,
         Variable::TddBlockReview,
+        Variable::ChecksBlockReview,
     ];
 
     /// The name in the templates (`$NAME` or `${NAME}`).
@@ -307,6 +313,7 @@ impl Variable {
             Variable::TechLeaderPlanRulesBlock => "TECH_LEADER_PLAN_RULES_BLOCK",
             Variable::TddBlockDev => "TDD_BLOCK_DEV",
             Variable::TddBlockReview => "TDD_BLOCK_REVIEW",
+            Variable::ChecksBlockReview => "CHECKS_BLOCK_REVIEW",
         }
     }
 
@@ -329,6 +336,7 @@ impl Variable {
             Variable::TechLeaderPlanRulesBlock => &blocks.tech_leader_plan_rules_block,
             Variable::TddBlockDev => &blocks.tdd_block_dev,
             Variable::TddBlockReview => &blocks.tdd_block_review,
+            Variable::ChecksBlockReview => &blocks.checks_block_review,
         }
     }
 }
@@ -343,7 +351,8 @@ pub fn render(kind: StageType, answers: &Answers, flags: &Flags) -> Vec<u8> {
 /// `render` with the template `source` in place of the embedded one (NS-91: the template of a
 /// variant). An unknown variable stays literal, as in the `envsubst`.
 pub fn render_with(source: &[u8], answers: &Answers, flags: &Flags) -> Vec<u8> {
-    let blocks = blocks(flags);
+    let mut blocks = blocks(flags);
+    blocks.checks_block_review = checks_block(&answers.checks_summary);
     let mut prompt = substitute(source, |name| {
         Variable::ALL
             .into_iter()
@@ -353,6 +362,52 @@ pub fn render_with(source: &[u8], answers: &Answers, flags: &Flags) -> Vec<u8> {
     prompt.push(b'\n');
     prompt.extend_from_slice(&exchange_block());
     prompt
+}
+
+/// What the preview of a Review shows in the place of the block of the suite, which runs only
+/// after the preview is confirmed (NS-96).
+pub const CHECKS_PLACEHOLDER: &str = "[o resultado da suíte entra aqui]";
+
+/// The start of the block of the suite (`checks_block`), which says whether a prompt has it.
+const CHECKS_BLOCK_START: &str =
+    "O nick rodou a suíte do projeto antes deste Review, sem IA. O resultado abaixo substitui o";
+
+/// The paragraph of the Review with the `summary` of the suite the nick ran (`checks::summary`,
+/// NS-96). It starts with a blank line, right after the block that asks to run the suite, so
+/// without a summary it leaves nothing behind.
+pub fn checks_block(summary: &[u8]) -> Vec<u8> {
+    if summary.is_empty() {
+        return Vec::new();
+    }
+    if summary == CHECKS_PLACEHOLDER.as_bytes() {
+        return [b"\n\n", summary].concat();
+    }
+    let rules = format!(
+        "\n\n{CHECKS_BLOCK_START}
+\"rodar a suíte\" do parágrafo anterior: não rode a suíte inteira de novo, porque isso só gasta
+tempo e tokens; rode testes específicos quando precisar confirmar ou investigar algo. Se o
+código mudou depois da versão verificada (confira com `git log` e `git status`), trate o
+resultado como desatualizado e diga isso no relatório. Uma falha da suíte entra no relatório
+como problema (alta), e mesmo assim revise o resto do código.
+
+"
+    );
+    [rules.as_bytes(), summary].concat()
+}
+
+/// Whether `prompt` has the block of the suite: a template of a variant (NS-91) may not have its
+/// variable, and then the Review does not get the summary.
+pub fn has_checks_block(prompt: &str) -> bool {
+    prompt.contains(CHECKS_BLOCK_START)
+}
+
+/// The message of a new round to a Review agent (NS-96), with the same block of the prompt.
+pub fn checks_round_message(summary: &str) -> String {
+    format!(
+        "[nick] Nova rodada do Review: o(a) desenvolvedor(a) fez ajustes. Revise de novo conforme \
+         as instruções do início desta conversa, mantendo o histórico do `review.md`.{}",
+        String::from_utf8_lossy(&checks_block(summary.as_bytes()))
+    )
 }
 
 /// The section that closes the prompt of every stage, telling the agent where to receive and
@@ -1190,6 +1245,72 @@ ali, menos a configuração).
         assert!(prompt.windows(3).any(|w| w == b"a\xffb"));
     }
 
+    fn review_with(summary: &str) -> String {
+        let answers = Answers {
+            jira_id: b"NS-1".to_vec(),
+            checks_summary: summary.as_bytes().to_vec(),
+            ..Answers::default()
+        };
+        text(&render(StageType::Review, &answers, &Flags::default())).to_string()
+    }
+
+    /// NS-96: the summary of the suite is one more paragraph of the prompt of the Review, right
+    /// after the one that asks to run the suite; without it, nothing changes.
+    #[test]
+    fn the_summary_of_the_suite_goes_after_the_paragraph_of_the_tests() {
+        let without = review_with("");
+        assert!(!has_checks_block(&without));
+        let with = review_with("Suíte APROVADA: x.\n1. $HOME ${JIRA_ID}");
+        assert!(has_checks_block(&with));
+        let block = text(&checks_block(
+            "Suíte APROVADA: x.\n1. $HOME ${JIRA_ID}".as_bytes(),
+        ))
+        .to_string();
+        assert!(block.starts_with("\n\n") && !block.ends_with('\n'));
+        assert_eq!(
+            with.replacen(&block, "", 1),
+            without,
+            "only the block is new"
+        );
+        let end = text(&blocks(&Flags::default()).tdd_block_review).to_string();
+        assert!(
+            with.contains(&format!("{end}{block}\n\nTrate como problema")),
+            "{with}"
+        );
+        // The summary is data: nothing of it is substituted.
+        assert!(with.contains("1. $HOME ${JIRA_ID}"));
+        for rule in [
+            "não rode a suíte inteira de novo",
+            "testes específicos",
+            "desatualizado",
+            "(alta)",
+            "revise o resto do código",
+        ] {
+            assert!(block.replace('\n', " ").contains(rule), "{rule}: {block}");
+        }
+        assert_eq!(checks_block(b""), b"");
+    }
+
+    /// The preview, before the suite: a line in the place of the block.
+    #[test]
+    fn the_preview_shows_where_the_result_goes() {
+        let preview = review_with(CHECKS_PLACEHOLDER);
+        assert!(preview.contains(&format!("\n\n{CHECKS_PLACEHOLDER}\n\nTrate como problema")));
+        assert!(!has_checks_block(&preview));
+    }
+
+    #[test]
+    fn the_message_of_a_new_round_has_the_same_block() {
+        let message = checks_round_message("Suíte FALHOU: 1 de 1.");
+        assert!(
+            message.starts_with("[nick] Nova rodada do Review: "),
+            "{message}"
+        );
+        assert!(message.contains("mantendo o histórico do `review.md`"));
+        let block = checks_block("Suíte FALHOU: 1 de 1.".as_bytes());
+        assert!(message.ends_with(text(&block)));
+    }
+
     /// The variables of a template: every `$NAME`/`${NAME}` of its source (the scan of the old
     /// consistency test, `\$\{?[A-Za-z_][A-Za-z0-9_]*\}?`), sorted and without repetition.
     fn template_variables(template: &[u8]) -> Vec<String> {
@@ -1209,14 +1330,14 @@ ali, menos a configuração).
     }
 
     #[test]
-    fn the_variables_of_the_templates_are_exactly_the_16_of_the_enum() {
+    fn the_variables_of_the_templates_are_exactly_the_17_of_the_enum() {
         let mut used = std::collections::BTreeSet::new();
         for kind in StageType::ALL {
             used.extend(template_variables(template(kind)));
         }
         let mut listed: Vec<&str> = Variable::ALL.iter().map(|v| v.name()).collect();
         listed.sort_unstable();
-        assert_eq!(listed.len(), 16);
+        assert_eq!(listed.len(), 17);
         assert_eq!(used.into_iter().collect::<Vec<_>>(), listed);
     }
 
@@ -1241,7 +1362,8 @@ ali, menos a configuração).
             ),
             (
                 StageType::Review,
-                "JIRA_ID PLAN_PATH REVIEW_PATH STACK_BLOCK_REVIEW TDD_BLOCK_REVIEW",
+                "CHECKS_BLOCK_REVIEW JIRA_ID PLAN_PATH REVIEW_PATH STACK_BLOCK_REVIEW \
+                 TDD_BLOCK_REVIEW",
             ),
         ];
         for (kind, expected) in cases {

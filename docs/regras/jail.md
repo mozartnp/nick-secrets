@@ -12,6 +12,8 @@ agente e leitura de outro projeto: `docs/regras/jail-ambiente.md`.
   etapa. É opt-in (padrão `"false"`); valor inválido desliga com o aviso de valor.
 - Quem pede jail nunca roda sem: não existe pergunta "seguir sem jail?" nem variável de ambiente
   que pule a verificação. Uma jail quebrada falha também ao liberar a jail de um agente.
+- Os comandos da suíte antes do Review (`launcher::prepare_check`) passam pela mesma verificação e
+  pelas mesmas opções de um agente.
 - Mudanças nas chaves da jail do `.nick/nick.conf` (`JAIL_ENABLED`, `JAIL_ALLOW_HOSTS`,
   `JAIL_FORWARD_PORTS`) passam pelo review de PR: desligar a flag tira a jail do time inteiro, e
   cada host ou porta amplia o acesso do agente.

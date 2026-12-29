@@ -189,6 +189,7 @@ fn run_into(
             kind: case.kind,
             answers: answers(case),
             logs_dir: Some(out.to_path_buf()),
+            checks: None,
         },
         runner.host,
     )?;

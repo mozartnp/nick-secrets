@@ -88,6 +88,48 @@ pub fn capture_with(git: &Git, project: &Path, key: &str, round: Round, review: 
     }
 }
 
+/// The version of the code of a project (NS-96): what a suite ran on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeVersion {
+    /// The commit of `HEAD`; `None` without a commit.
+    pub head: Option<String>,
+    /// The branch; `None` with `HEAD` detached.
+    pub branch: Option<String>,
+    /// The tree of the code as it is in the project: two versions with the same one are the same
+    /// code, committed or not.
+    pub tree: String,
+    /// Whether the code has changes out of the commit.
+    pub dirty: bool,
+}
+
+/// Why there is no version of the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionError {
+    /// The project is not in a git repository.
+    NotGit,
+    /// git failed (its error) or passed its time limit.
+    Failed(String),
+}
+
+/// The version of the code of `project` now, by the steps of the capture on a temporary index
+/// (`Runner::stage_working_tree`): the tracked files as they are and the untracked ones that git
+/// does not ignore. What looks like a secret stays out (a limitation), and so does the `.nick/`
+/// of the project, tracked or not: the logs of the suite, the `review.md` and the prints change
+/// during the work and are not code. Nothing is written in the project: git puts the objects in
+/// a temporary folder, and no ref is created.
+pub fn code_version(git: &Git, project: &Path) -> Result<CodeVersion, VersionError> {
+    let temporary =
+        || tempfile::TempDir::new().map_err(|err| VersionError::Failed(err.to_string()));
+    let (index, objects) = (temporary()?, temporary()?);
+    let mut runner = Runner::new(git, Some(index.path().join("index")));
+    runner
+        .code_version(project, objects.path())
+        .map_err(|failure| match failure {
+            Failure::NotGit => VersionError::NotGit,
+            Failure::Message(message) => VersionError::Failed(message),
+        })
+}
+
 /// The capture of the last of `rounds` (the rounds of the `review.md` of `key`, NS-103), shared
 /// by the collection and the opening of a Development (D8): nothing (`None`) when there are no
 /// rounds, when the last is approved, or when the last Development of the ticket
@@ -384,10 +426,23 @@ const IDENTITY: [(&str, &str); 4] = [
     ("GIT_COMMITTER_EMAIL", "nick@localhost"),
 ];
 
+/// The working tree on the temporary index (`Runner::stage_working_tree`).
+struct WorkingTree {
+    /// The commit of `HEAD`; `None` without a commit.
+    head: Option<String>,
+    /// The changed files left out, sorted.
+    skipped: Vec<String>,
+    /// Whether a changed file went in.
+    changed: bool,
+}
+
 /// Runs the commands of one capture, with the time limits of `git`.
 struct Runner<'a> {
     git: &'a Git,
     index: Option<std::path::PathBuf>,
+    /// Where git writes its objects, and the objects of the project it reads (NS-96); `None`
+    /// writes them in the project, as the capture does.
+    objects: Option<(std::path::PathBuf, std::path::PathBuf)>,
     deadline: std::time::Instant,
 }
 
@@ -396,6 +451,7 @@ impl<'a> Runner<'a> {
         Runner {
             git,
             index,
+            objects: None,
             deadline: std::time::Instant::now() + git.total_limit,
         }
     }
@@ -426,6 +482,11 @@ impl<'a> Runner<'a> {
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);
         }
+        if let Some((written, read)) = &self.objects {
+            command
+                .env("GIT_OBJECT_DIRECTORY", written)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", read);
+        }
         // NS-105: the group, the threads that drain the pipes and the SIGKILL past the limit are
         // the executor of exec.rs, taken out of here without changing it.
         match crate::exec::run_captured(command, input, deadline) {
@@ -437,7 +498,9 @@ impl<'a> Runner<'a> {
             Err(crate::exec::Error::Spawn(err)) => Err(Failure::Message(format!(
                 "git não pôde ser executado: {err}"
             ))),
-            Err(crate::exec::Error::TimedOut) => Err(Failure::Message(TIME_LIMIT_MESSAGE.into())),
+            Err(crate::exec::Error::TimedOut | crate::exec::Error::Cancelled) => {
+                Err(Failure::Message(TIME_LIMIT_MESSAGE.into()))
+            }
         }
     }
 
@@ -539,6 +602,125 @@ impl<'a> Runner<'a> {
         Ok(self.run(top, &["read-tree", "-m", "HEAD"], None)?.ok())
     }
 
+    /// The temporary index with the working tree at `top`: `HEAD` and, over it, the tracked files
+    /// changed and the untracked ones not ignored whose path (relative to `top`) `keep` accepts.
+    fn stage_working_tree(
+        &mut self,
+        top: &Path,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<WorkingTree, Failure> {
+        let head = if self.exists(top, "HEAD^{commit}")? {
+            Some(
+                self.checked(top, &["rev-parse", "HEAD^{commit}"], None)?
+                    .line(),
+            )
+        } else {
+            None
+        };
+        if head.is_none() {
+            self.checked(top, &["read-tree", "--empty"], None)?;
+        } else if !self.seed_index(top)? {
+            self.checked(top, &["read-tree", "HEAD"], None)?;
+        }
+        // Its exit says whether something changed; what changed is the diff-files below.
+        self.run(top, &["update-index", "-q", "--refresh"], None)?;
+        let changed = self.checked(
+            top,
+            &["diff-files", "-z", "--name-only", "--no-renames"],
+            None,
+        )?;
+        let untracked = self.checked(
+            top,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            None,
+        )?;
+        let mut skipped = Vec::new();
+        let mut allowed = Vec::new();
+        for (name, raw) in Self::paths(&changed)
+            .into_iter()
+            .zip(Self::raw_paths(&changed))
+            .chain(
+                Self::paths(&untracked)
+                    .into_iter()
+                    .zip(Self::raw_paths(&untracked)),
+            )
+        {
+            if keep(&name) {
+                allowed.push(raw);
+            } else {
+                skipped.push(name);
+            }
+        }
+        skipped.sort();
+        skipped.dedup();
+        let staged = !allowed.is_empty();
+        if staged {
+            let list: Vec<u8> = allowed
+                .into_iter()
+                .flat_map(|mut p| {
+                    p.push(0);
+                    p
+                })
+                .collect();
+            self.checked(
+                top,
+                &[
+                    "--literal-pathspecs",
+                    "add",
+                    "-A",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                Some(list),
+            )?;
+        }
+        Ok(WorkingTree {
+            head,
+            skipped,
+            changed: staged,
+        })
+    }
+
+    /// The steps of `code_version`, with the objects written in the folder `written`.
+    fn code_version(&mut self, project: &Path, written: &Path) -> Result<CodeVersion, Failure> {
+        let top = self.toplevel(project)?;
+        let prefix = self
+            .checked(project, &["rev-parse", "--show-prefix"], None)?
+            .line();
+        let read = self
+            .checked(&top, &["rev-parse", "--git-path", "objects"], None)?
+            .line();
+        self.objects = Some((written.to_path_buf(), top.join(read)));
+        let nick_dir = format!("{prefix}{}/", crate::docs::NICK_DIR_NAME);
+        let WorkingTree { head, changed, .. } = self.stage_working_tree(&top, |name| {
+            !secret_like(name) && !name.starts_with(&nick_dir)
+        })?;
+        // The tracked ones, which came from `HEAD`.
+        self.checked(
+            &top,
+            &[
+                "--literal-pathspecs",
+                "rm",
+                "-r",
+                "-q",
+                "-f",
+                "--cached",
+                "--ignore-unmatch",
+                "--",
+                &nick_dir,
+            ],
+            None,
+        )?;
+        let tree = self.checked(&top, &["write-tree"], None)?.line();
+        let branch = self.run(&top, &["symbolic-ref", "-q", "--short", "HEAD"], None)?;
+        Ok(CodeVersion {
+            head,
+            branch: branch.ok().then(|| branch.line()),
+            tree,
+            dirty: changed,
+        })
+    }
+
     /// Steps 2 to 11 (plan 3.2).
     fn capture(
         &mut self,
@@ -555,70 +737,8 @@ impl<'a> Runner<'a> {
         if self.exists(&top, &reference)? {
             return Ok(Outcome::AlreadySaved);
         }
-        let head = if self.exists(&top, "HEAD^{commit}")? {
-            Some(
-                self.checked(&top, &["rev-parse", "HEAD^{commit}"], None)?
-                    .line(),
-            )
-        } else {
-            None
-        };
-        if head.is_none() {
-            self.checked(&top, &["read-tree", "--empty"], None)?;
-        } else if !self.seed_index(&top)? {
-            self.checked(&top, &["read-tree", "HEAD"], None)?;
-        }
-        // Its exit says whether something changed; what changed is the diff-files below.
-        self.run(&top, &["update-index", "-q", "--refresh"], None)?;
-        let changed = self.checked(
-            &top,
-            &["diff-files", "-z", "--name-only", "--no-renames"],
-            None,
-        )?;
-        let untracked = self.checked(
-            &top,
-            &["ls-files", "-z", "--others", "--exclude-standard"],
-            None,
-        )?;
-        let mut skipped = Vec::new();
-        let mut allowed = Vec::new();
-        for (name, raw) in Self::paths(&changed)
-            .into_iter()
-            .zip(Self::raw_paths(&changed))
-            .chain(
-                Self::paths(&untracked)
-                    .into_iter()
-                    .zip(Self::raw_paths(&untracked)),
-            )
-        {
-            if secret_like(&name) {
-                skipped.push(name);
-            } else {
-                allowed.push(raw);
-            }
-        }
-        skipped.sort();
-        skipped.dedup();
-        if !allowed.is_empty() {
-            let list: Vec<u8> = allowed
-                .into_iter()
-                .flat_map(|mut p| {
-                    p.push(0);
-                    p
-                })
-                .collect();
-            self.checked(
-                &top,
-                &[
-                    "--literal-pathspecs",
-                    "add",
-                    "-A",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                Some(list),
-            )?;
-        }
+        let WorkingTree { head, skipped, .. } =
+            self.stage_working_tree(&top, |name| !secret_like(name))?;
         let docs = format!("{prefix}{}", crate::docs::dir_text(key));
         let defects = crate::docs::defects_document(
             key,

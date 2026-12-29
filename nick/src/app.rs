@@ -28,6 +28,7 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::agents::{self, Agent, AgentState, Engine, Holder, OpenAgent, Owner};
 use crate::bindings::{self, Command, Place, Query};
+use crate::checks::RunOutcome;
 use crate::complexity::{self, Assessment};
 use crate::config;
 use crate::db::{
@@ -53,6 +54,10 @@ use crate::stages::{self, Input, Rule, StageType};
 use crate::suggestion::{self, Suggestion};
 use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{LiveAgent, NodeId, Tree, TreeData, Visible};
+
+mod suite;
+
+pub use suite::{CheckNode, LiveCheck, ReviewChecks, SuiteReader};
 
 /// What the column on the left shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +437,23 @@ pub enum Dialog {
         rendered: Rendered,
         scroll: usize,
     },
+    /// NS-96: whether to run the `suite` before the Review of `form` (0, the default) or open it
+    /// without the suite (1).
+    AskChecks {
+        form: Box<Dialog>,
+        suite: crate::checks::Suite,
+        index: usize,
+    },
+    /// NS-96: the `(s/N)` of resuming the stopped Review `agent` with the result of the `run`.
+    ConfirmResumeChecks { run: i64, agent: i64, name: String },
+    /// NS-96: the `(s/N)` of cancelling the suite of the ticket `key` (`running`) or discarding
+    /// its result; `round` when it is of an agent, which stays as it is.
+    ConfirmDropChecks {
+        run: i64,
+        key: String,
+        running: bool,
+        round: bool,
+    },
     /// Why no agent was opened (the launcher is missing, or its check failed).
     AgentError { message: String },
     /// The `(s/N)` confirmation of ending the agent `id` (`x` on its node, NS-38).
@@ -529,6 +551,9 @@ impl Dialog {
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::AskChecks { .. }
+            | Dialog::ConfirmResumeChecks { .. }
+            | Dialog::ConfirmDropChecks { .. }
             | Dialog::ConfirmDeleteAgent { .. }
             | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
@@ -603,6 +628,9 @@ impl Dialog {
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::AskChecks { .. }
+            | Dialog::ConfirmResumeChecks { .. }
+            | Dialog::ConfirmDropChecks { .. }
             | Dialog::ConfirmDeleteAgent { .. }
             | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
@@ -625,7 +653,8 @@ impl Dialog {
             // Hiding, archiving, editing an ID, ending an agent (resumable, NS-39), rejecting a
             // ticket (it leaves Rejeitado by `m`, and its ended agents resume then: NS-61),
             // releasing or jailing an agent (NS-57: red by `touches_jail`), linking a session
-            // (NS-62: a new agent, which is archived like any other) and quitting have a way
+            // (NS-62: a new agent, which is archived like any other), dropping a suite (NS-96: it
+            // runs again) and quitting have a way
             // back; the others are forms, choices and alerts.
             Dialog::AddPath { .. }
             | Dialog::NeedsConfig { .. }
@@ -658,6 +687,9 @@ impl Dialog {
             | Dialog::ConfirmJailToggle { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::AskChecks { .. }
+            | Dialog::ConfirmResumeChecks { .. }
+            | Dialog::ConfirmDropChecks { .. }
             | Dialog::ConfirmQuit
             | Dialog::CaptureShortcut { .. }
             | Dialog::ChooseTicketStage { .. }
@@ -705,6 +737,9 @@ impl Dialog {
             | Dialog::ConfirmEndAgent { .. }
             | Dialog::ConversationLost { .. }
             | Dialog::ConfirmArchive { .. }
+            | Dialog::AskChecks { .. }
+            | Dialog::ConfirmResumeChecks { .. }
+            | Dialog::ConfirmDropChecks { .. }
             | Dialog::ConfirmDeleteAgent { .. }
             | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
@@ -744,6 +779,7 @@ struct ChooseEngineStep {
 
 /// What the form and the preview of a new agent carry from the steps before (NS-70: the engine
 /// joined them), for their key handlers.
+#[derive(Clone)]
 struct FormOf {
     variant: crate::variants::Choice,
     suggestion: Option<Suggestion>,
@@ -766,6 +802,8 @@ pub enum Opening<'a> {
         kind: StageType,
         engine: Engine,
         log: &'a Path,
+        /// NS-96: the run whose result goes to this Review.
+        checks: Option<ReviewChecks>,
     },
     /// NS-62: the stage of the type chosen, the session pasted (the `session_id`, the key of the
     /// lock) and the last session of its chain (`--link-check`), opened by the resume.
@@ -815,6 +853,8 @@ pub enum Action {
         engine: Engine,
         log: PathBuf,
         precheck: Precheck,
+        /// NS-96: the run whose result goes to this Review.
+        checks: Option<ReviewChecks>,
     },
     /// NS-62: check, by the launcher, the `session` pasted to link
     /// to a new agent of the stage of `kind` for `holder`; the loop calls `check_link`.
@@ -877,6 +917,20 @@ pub enum Action {
         project: PathBuf,
         agent: Agent,
         jail: ResumeJail,
+    },
+    /// NS-96: the Review confirmed before the suite of `run` opens with its result: the loop calls
+    /// `open_review`. `front`: the operator asked for it now, and it takes the focus.
+    OpenReview {
+        run: i64,
+        front: bool,
+    },
+    /// NS-96: paste `text`, the result of `run`, in the terminal of the live `agent`, with no
+    /// Enter: the loop writes it and calls `round_pasted`.
+    PasteChecks {
+        run: i64,
+        agent: i64,
+        text: String,
+        front: bool,
     },
     /// The ticket was rejected (its stage already written, NS-61, D6) and these live `agents` of it
     /// run in this nick: the loop terminates their sessions and calls `end_agents_of_rejected`
@@ -945,6 +999,8 @@ pub struct TicketDetail {
     /// Its link in the Jira (NS-53: `tickets::jira_link` of the JIRA_URL of its project and its
     /// key); None without a JIRA_URL or with a provisional key.
     pub jira_link: Option<String>,
+    /// NS-96: its last suite before a Review.
+    pub last_check: Option<crate::checks::Run>,
 }
 
 /// The selected epic (NS-40), read again after every action, as the `TicketDetail`: the artifacts
@@ -990,6 +1046,10 @@ pub struct Row {
 /// Reads the config of a project (NS-53, NS-82): the project dir, as `launcher::project_config`.
 /// The TUI never reads a nick.conf itself.
 pub type ConfigReader = Box<dyn FnMut(&Path) -> Result<ProjectConfig, String>>;
+
+/// What the rows of the longest help depend on: the width, the number of running agents and the
+/// shortcut.
+pub(crate) type HelpKey = (u16, usize, Shortcut);
 
 /// The state of the TUI.
 pub struct App {
@@ -1042,10 +1102,15 @@ pub struct App {
     /// default).
     pub(crate) shortcut: Shortcut,
     pub(crate) shortcut_stored: bool,
+    /// The rows the longest help takes, counted when what they depend on changes
+    /// (`ui::keep_help_rows`): the drawing only reads them, and counting costs more than drawing.
+    pub(crate) help_reserve: Option<(HelpKey, usize)>,
     /// The window of the preview of the prompt: the rows shown at a time (a page) and the
     /// largest scroll (its end). The loop computes it from the screen (`ui::prompt_window`) and
     /// sets it before each key, so the App does not know the drawing.
     pub(crate) prompt_window: (usize, usize),
+    /// The first row of the results of a suite on the panel (NS-96): 0 on another node.
+    pub(crate) panel_scroll: usize,
     /// The detail of the selected ticket (NS-36; the panel on the right since the NS-38).
     pub(crate) ticket_detail: Option<TicketDetail>,
     /// The tree (NS-38): the open branches and the filters.
@@ -1075,6 +1140,8 @@ pub struct App {
     palette: Palette,
     /// The marquee of the selected node on the tree (NS-55). Only `tick_marquee` moves it.
     marquee: Marquee,
+    /// The suites before a Review (NS-96, app/suite.rs).
+    suite: suite::State,
 }
 
 impl App {
@@ -1112,7 +1179,9 @@ impl App {
             agent_term: AgentTerm::default(),
             shortcut: Shortcut::DEFAULT,
             shortcut_stored: false,
+            help_reserve: None,
             prompt_window: (0, 0),
+            panel_scroll: 0,
             ticket_detail: None,
             tree: Tree::default(),
             selected: NodeId::Module(ModuleKind::ALL[0]),
@@ -1127,6 +1196,7 @@ impl App {
             truecolor: false,
             palette: Palette::new(false),
             marquee: Marquee::new(Instant::now()),
+            suite: suite::State::default(),
         };
         app.refresh_tree();
         app
@@ -1367,13 +1437,14 @@ impl App {
         }
     }
 
-    /// When the cat or the marquee changes next, the nearest (None: never): where the idle
-    /// loop wakes.
+    /// When the cat, the marquee or a running suite changes next, the nearest (None: never): where
+    /// the idle loop wakes.
     pub fn next_wake(&self) -> Option<Instant> {
         [
             self.mascot.next_wake(),
             self.marquee.next_wake(),
             self.usage_schedule.wake,
+            self.checks_wake(),
         ]
         .into_iter()
         .flatten()
@@ -1593,14 +1664,15 @@ impl App {
         self.agents.iter().find(|agent| agent.id == id)
     }
 
-    /// The id of the agent shown on the right.
+    /// The id of the agent shown on the right: not while the panel has its suite (NS-96), when
+    /// its output counts as hidden.
     pub fn shown(&self) -> Option<i64> {
-        self.shown
+        self.shown.filter(|id| !self.suite_covers(*id))
     }
 
     /// The agent shown on the right.
     pub fn shown_agent(&self) -> Option<&RunningAgent> {
-        self.shown.and_then(|id| self.agent(id))
+        self.shown().and_then(|id| self.agent(id))
     }
 
     /// Where the keys go.
@@ -1951,7 +2023,7 @@ impl App {
                                 Choice::Refused(candidates[drawn - 1].clone())
                             };
                         }
-                        self.dialog = Some(*form);
+                        self.open_form(*form);
                         return Action::None;
                     }
                     _ => {}
@@ -2062,6 +2134,23 @@ impl App {
                 rendered,
                 scroll,
             ),
+            Some(Dialog::AskChecks { form, suite, index }) => {
+                self.key_ask_checks(key, form, suite, index)
+            }
+            Some(Dialog::ConfirmResumeChecks { run, agent, .. }) => {
+                // Anything else keeps the result waiting on the node.
+                if is_yes(key) {
+                    self.confirm_resume_checks(run, agent)
+                } else {
+                    Action::None
+                }
+            }
+            Some(Dialog::ConfirmDropChecks { run, .. }) => {
+                if is_yes(key) {
+                    self.confirm_drop_checks(run);
+                }
+                Action::None
+            }
             Some(Dialog::AgentError { message }) => self.key_agent_error(key, message),
             Some(Dialog::ConfirmEndAgent { id, .. }) => confirmed(key, Action::EndAgent(id)),
             Some(Dialog::ConfirmJailToggle { id, name, release }) => {
@@ -2241,6 +2330,7 @@ impl App {
             epics: &self.epics,
             agents: &self.owner_agents,
             live,
+            checks: &self.suite.tree,
         }
     }
 
@@ -2355,6 +2445,10 @@ impl App {
                 };
                 self.project_id_of_owner(owner)?
             }
+            NodeId::ReviewChecks(run) => {
+                let ticket = self.check_node(run)?.run.ticket_id;
+                self.ticket(ticket)?.project_id
+            }
         };
         self.project_row(project).map(|row| &row.project)
     }
@@ -2382,6 +2476,9 @@ impl App {
     /// Selects `id`. "Shown" follows the selection (decision 5 of NS-38): a live agent of this
     /// nick is shown on the right; any other node leaves every agent hidden.
     pub(crate) fn select(&mut self, id: NodeId) {
+        if self.selected != id {
+            self.panel_scroll = 0;
+        }
         self.selected = id;
         self.refresh_usage();
         match id {
@@ -2425,6 +2522,7 @@ impl App {
         let mut tickets = HashMap::new();
         let mut epics = HashMap::new();
         let mut agents = HashMap::new();
+        let mut open = HashSet::new();
         let mut error = None;
         for row in &self.rows {
             let id = row.project.id;
@@ -2442,6 +2540,7 @@ impl App {
                     // them by id (the order they were opened); the order on the screen is
                     // tree.rs's (NS-64: the newest first), as for the tickets and the epics.
                     if self.tree.is_open(NodeId::Project(id)) || live_projects.contains(&id) {
+                        open.insert(id);
                         match self.db.list_project_agents(id) {
                             Ok(found) => {
                                 for ticket in &list {
@@ -2485,6 +2584,7 @@ impl App {
         self.tickets = tickets;
         self.epics = epics;
         self.owner_agents = agents;
+        self.read_checks(&open);
         let before = std::mem::take(&mut self.visible);
         self.relayout();
         let selected = Tree::reselect(&before, &self.visible, self.selected);
@@ -2496,6 +2596,7 @@ impl App {
         }
         self.read_ticket_detail();
         self.read_epic_detail();
+        self.ask_version();
         // The caller has now set the final status, including any agent exit message.
         if std::mem::take(&mut self.usage_warning_pending) {
             self.warn_usage();
@@ -2565,6 +2666,7 @@ impl App {
                     &ticket.key,
                     ticket.is_provisional,
                 ),
+                last_check: self.db.last_check_run(id)?,
                 ticket,
             }))
         };
@@ -2582,11 +2684,19 @@ impl App {
         if self.screen == Screen::Settings {
             return Place::Settings;
         }
+        let checks = |run: i64| match self.check_node(run).map(|node| node.run.outcome) {
+            _ if self.live_check(run).is_some() => Place::ReviewChecksRunning,
+            Some(RunOutcome::Running) | None => Place::ReviewChecksInterrupted,
+            Some(_) => Place::ReviewChecksWaiting,
+        };
         match self.selected {
             NodeId::Module(_) => Place::Module,
             NodeId::Project(_) => Place::Project,
             NodeId::Epic(_) => Place::Epic,
             NodeId::Ticket(_) => Place::Ticket,
+            NodeId::ReviewChecks(run) => checks(run),
+            // NS-96: a live or stopped agent with a round of the suite.
+            NodeId::Agent(id) if let Some(place) = self.round_place(id) => place,
             NodeId::Agent(id) if self.agent(id).is_some() => match self.jail_toggle(id) {
                 None => Place::LiveAgent,
                 Some(true) => Place::LiveAgentInJail,
@@ -2625,7 +2735,15 @@ impl App {
                     self.status = None;
                 } else if let Some(agent) = self.agent_record(id) {
                     // Which key, by the state (NS-39); an active one of another nick: as before.
+                    // NS-96: with its suite interrupted, `r` is of the suite.
+                    let interrupted =
+                        self.round_place(id) == Some(Place::StoppedAgentChecksInterrupted);
                     self.status = Some(match AgentState::from_key(&agent.state) {
+                        Some(AgentState::Stopped) if interrupted => format!(
+                            "A suíte da nova rodada do agente {} foi interrompida: r recomeça a \
+                             suíte, x descarta.",
+                            agent.name
+                        ),
                         Some(AgentState::Stopped) => format!(
                             "O agente {} está parado. Pressione r para retomar.",
                             agent.name
@@ -2716,6 +2834,7 @@ impl App {
             Command::DropSuspend => self.status = Some(CTRL_Z_IGNORED.into()),
             Command::ScrollPageUp => return Action::ScrollPageUp,
             Command::ScrollPageDown => return Action::ScrollPageDown,
+            Command::PanelScroll => self.panel_scroll = self.scroll_page(key, self.panel_scroll),
             // The tree. No relayout here: the refresh after the key computes the rows, and
             // `reselect` needs the ones of before the key (a filter may take the selected node
             // away).
@@ -2855,7 +2974,9 @@ impl App {
             }
             Command::EditTicketId => {
                 if let Some(ticket) = self.selected_ticket() {
-                    self.status = self.edit_id_refusal(ticket.project_id);
+                    self.status = self
+                        .edit_id_refusal(ticket.project_id)
+                        .or_else(|| self.suite_refusal(None, Some(ticket.id)));
                     if self.status.is_none() {
                         self.dialog = Some(Dialog::EditId {
                             input: ticket.key.clone(),
@@ -2913,6 +3034,21 @@ impl App {
                     self.delete_key(id);
                 }
             }
+            // NS-96: the suite before a Review.
+            Command::RunChecks => {
+                if let Some(ticket) = self.selected_ticket() {
+                    self.run_checks_key(&ticket);
+                }
+            }
+            Command::NewRound => {
+                if let NodeId::Agent(id) = self.selected {
+                    self.new_round_key(id);
+                }
+            }
+            Command::FollowReview => return self.follow_review_key(),
+            Command::BackToDevelopment => self.back_to_development_key(),
+            Command::RestartChecks => self.restart_checks_key(),
+            Command::DropChecks => self.drop_checks_key(),
             // The settings.
             Command::CaptureShortcut => {
                 self.status = None;
@@ -3031,6 +3167,7 @@ impl App {
     /// `ask_resume` with the `jail` of the resume (NS-57: `l` releases or jails again), with
     /// every refusal of the `r`.
     fn ask_resume_with(&mut self, id: i64, jail: ResumeJail) -> Action {
+        self.clear_resume_message();
         let Some(cached) = self.agent_record(id).cloned() else {
             return Action::None;
         };
@@ -3687,6 +3824,23 @@ impl App {
             .is_some_and(|row| docs::has_dir(&row.project.path, key))
     }
 
+    /// Why no agent, nor the suite of a Review (NS-96), starts for `holder` now: hidden,
+    /// rejected, or its project unavailable (read from the disk at the key).
+    fn agent_refusal(&self, holder: &Holder) -> Option<String> {
+        if let Some(refusal) = self.hidden_refusal(holder) {
+            return Some(refusal);
+        }
+        if holder.rejected {
+            return Some(tickets::REJECTED_AGENT_MESSAGE.into());
+        }
+        let project = self.project_of_holder(holder)?;
+        let mark = projects::unavailable_text(projects::availability(&project.path))?;
+        Some(format!(
+            "Projeto indisponível: {mark}. O agente só abre com a pasta e o .nick/nick.conf no \
+             lugar."
+        ))
+    }
+
     /// The refusal of a new agent of `holder` (`g`, or `n` on a lost conversation) when it is
     /// hidden, or is a ticket of a hidden epic (decision 9 of NS-40); None when it can have one.
     fn hidden_refusal(&self, holder: &Holder) -> Option<String> {
@@ -3737,7 +3891,13 @@ impl App {
         }
         self.shown = Some(id);
         self.last_shown = Some(id);
-        if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id)
+        self.mark_seen();
+    }
+
+    /// The agent on the screen has no new output to tell.
+    fn mark_seen(&mut self) {
+        let shown = self.shown();
+        if let Some(agent) = self.agents.iter_mut().find(|a| Some(a.id) == shown)
             && agent.unseen
         {
             agent.unseen = false;
@@ -3755,7 +3915,7 @@ impl App {
     /// Whether an output of the agent `id` needs its text for `hidden_output`: only a hidden
     /// agent not marked yet (a marked one costs nothing until it is seen).
     pub fn wants_hidden_text(&self, id: i64) -> bool {
-        self.shown != Some(id) && self.agent(id).is_some_and(|agent| !agent.unseen)
+        self.shown() != Some(id) && self.agent(id).is_some_and(|agent| !agent.unseen)
     }
 
     /// The rule of the "saída nova" mark (NS-34): an output of the hidden agent `id` whose
@@ -3939,28 +4099,15 @@ impl App {
                 }
             }
         }
-        if let Some(refusal) = self.hidden_refusal(&holder) {
+        if let Some(refusal) = self.agent_refusal(&holder) {
             self.status = Some(refusal);
             return Action::None;
         }
-        if holder.rejected {
-            self.status = Some(tickets::REJECTED_AGENT_MESSAGE.into());
-            return Action::None;
-        }
-        let Some(project) = self.project_of_holder(&holder) else {
+        let Some(project) = self.project_of_holder(&holder).map(|p| p.path.clone()) else {
             return Action::None;
         };
-        if let Some(mark) = projects::unavailable_text(projects::availability(&project.path)) {
-            self.status = Some(format!(
-                "Projeto indisponível: {mark}. O agente só abre com a pasta e o \
-                 .nick/nick.conf no lugar."
-            ));
-            return Action::None;
-        }
-        Action::CheckAgent {
-            project: project.path.clone(),
-            holder,
-        }
+        self.suite.flow = suite::FlowChecks::Ask;
+        Action::CheckAgent { project, holder }
     }
 
     /// The check before the menu (plan D7 of NS-35): the launcher must be a file, and its
@@ -3989,6 +4136,18 @@ impl App {
                     row.jail = Some(precheck.jail);
                 }
                 let types = types_of(holder.owner, &precheck);
+                // NS-96: with a result to give, the type is the Review.
+                if matches!(self.suite.flow, suite::FlowChecks::Attached { .. })
+                    && types.contains(&StageType::Review)
+                {
+                    self.open_engine_step(
+                        project.to_path_buf(),
+                        holder.clone(),
+                        precheck,
+                        StageType::Review,
+                    );
+                    return;
+                }
                 self.open_type_menu(project.to_path_buf(), holder.clone(), precheck, types);
             }
             Err(message) => self.agent_failed(&message),
@@ -4303,6 +4462,7 @@ impl App {
                 return;
             }
         };
+        let with_checks = self.resume_message(agent.id);
         let launch = Launch::Resume {
             reads: &reads,
             variant: applied.as_ref(),
@@ -4312,6 +4472,7 @@ impl App {
             holder_key: holder_key(&holder),
             jail_off: jail == ResumeJail::Off,
             last_jail: record.agent.last_jail,
+            message: with_checks.as_ref().map(|(_, text)| text.as_bytes()),
         };
         let id = record.agent.id;
         let name = record.agent.name.clone();
@@ -4332,6 +4493,7 @@ impl App {
             &holder,
             check,
             jail == ResumeJail::Off,
+            None,
         );
         let mut message = match jail {
             ResumeJail::AsConfig => format!("O agente {name} foi retomado."),
@@ -4365,6 +4527,9 @@ impl App {
         self.launch_warnings(warnings);
         if let Err(err) = jail_write {
             self.append_status(&projects::db_error_message(&err));
+        }
+        if let Some((run, _)) = with_checks {
+            self.round_resumed(run, id);
         }
     }
 
@@ -4408,6 +4573,7 @@ impl App {
                     ));
                 } else {
                     self.status = None;
+                    self.suite.flow = suite::FlowChecks::Ask;
                     self.open_type_menu(project, holder, precheck, types);
                 }
             }
@@ -4768,8 +4934,8 @@ impl App {
                     engine,
                     focus: 0,
                 };
-                self.dialog = Some(if candidates.is_empty() {
-                    form
+                if candidates.is_empty() {
+                    self.open_form(form);
                 } else {
                     let n = candidates.len() + 1;
                     let drawn = if let Some(draw) = &mut self.draw {
@@ -4783,13 +4949,13 @@ impl App {
                             }
                         }
                     };
-                    Dialog::VariantDraw {
+                    self.dialog = Some(Dialog::VariantDraw {
                         form: Box::new(form),
                         candidates,
                         drawn,
                         index: 0,
-                    }
-                });
+                    });
+                }
                 return Action::None;
             }
             KeyCode::Enter => {
@@ -5114,28 +5280,58 @@ impl App {
 
     /// `Action::RenderPrompt`: `launcher::render` with the answers of the form (the prompt is
     /// built by the launcher, into its log: by prompt.rs). A failure
-    /// becomes the alert, with `Nada foi aberto.` on top; a success opens the preview.
+    /// becomes the alert, with `Nada foi aberto.` on top; a success opens the preview. From a
+    /// preview whose result changed (NS-96), the same prompt with the result of now.
     pub fn render_prompt(&mut self, launcher: &mut dyn AgentLauncher) {
-        let Some(Dialog::StageForm {
-            variant,
-            suggestion,
-            project,
-            holder,
-            precheck,
-            kind,
-            engine,
-            values,
-            ..
-        }) = self.dialog.clone()
-        else {
-            return;
-        };
-        let answers = match stages::render_args(kind, &values) {
-            Ok(answers) => answers,
-            Err(refusal) => {
-                self.status = Some(refusal.message);
-                return;
-            }
+        let (variant, suggestion, project, holder, precheck, kind, engine, answers) =
+            match self.dialog.clone() {
+                Some(Dialog::StageForm {
+                    variant,
+                    suggestion,
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    engine,
+                    values,
+                    ..
+                }) => {
+                    let answers = match stages::render_args(kind, &values) {
+                        Ok(answers) => answers,
+                        Err(refusal) => {
+                            self.status = Some(refusal.message);
+                            return;
+                        }
+                    };
+                    (
+                        variant, suggestion, project, holder, precheck, kind, engine, answers,
+                    )
+                }
+                Some(Dialog::ConfirmPrompt {
+                    variant,
+                    suggestion,
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    engine,
+                    ..
+                }) if let Some(shown) = self.preview_again() => (
+                    variant,
+                    suggestion,
+                    project,
+                    holder,
+                    precheck,
+                    kind,
+                    engine,
+                    shown.answers,
+                ),
+                _ => return,
+            };
+        // NS-96: the result of the suite, or where it will be.
+        let checks = match self.flow_summary(kind) {
+            Ok(checks) => checks,
+            Err(message) => return self.agent_failed(&message),
         };
         let request = RenderRequest {
             template: variant
@@ -5144,7 +5340,9 @@ impl App {
             kind,
             answers,
             logs_dir: self.prompt_logs_of(&holder),
+            checks,
         };
+        self.keep_request(&request);
         match launcher.render(&project, &request) {
             Ok(rendered) => {
                 self.dialog = Some(Dialog::ConfirmPrompt {
@@ -5186,7 +5384,53 @@ impl App {
         mut scroll: usize,
     ) -> Action {
         if is_yes(key) {
+            // NS-96: what opens is what the preview showed; a result that changed is shown first.
+            match self.preview_outdated(of.kind) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.status = Some(
+                        "O resultado da suíte mudou depois da prévia (o código mudou?): confira de \
+                         novo e confirme."
+                            .into(),
+                    );
+                    self.dialog = Some(Dialog::ConfirmPrompt {
+                        variant: of.variant,
+                        suggestion: of.suggestion,
+                        project: of.project,
+                        holder: of.holder,
+                        precheck: of.precheck,
+                        kind: of.kind,
+                        engine: of.engine,
+                        rendered,
+                        scroll: 0,
+                    });
+                    return Action::RenderPrompt;
+                }
+                Err(message) => {
+                    self.agent_failed(&message);
+                    return Action::None;
+                }
+            }
+            // NS-96: the Review waits for its suite, or gets the result of one.
+            let checks = match self.take_flow(of.kind) {
+                suite::FlowChecks::Run {
+                    suite,
+                    request: Some(request),
+                } => {
+                    self.open_after_checks(of, &suite, *request);
+                    return Action::None;
+                }
+                suite::FlowChecks::Attached { run, .. } => Some(ReviewChecks {
+                    run,
+                    delivered: crate::prompt::has_checks_block(&rendered.prompt),
+                    front: true,
+                }),
+                suite::FlowChecks::Ask
+                | suite::FlowChecks::Without
+                | suite::FlowChecks::Run { request: None, .. } => None,
+            };
             return Action::OpenAgent {
+                checks,
                 variant: of.variant,
                 suggestion: of.suggestion,
                 project: of.project,
@@ -5362,6 +5606,7 @@ impl App {
                 holder_key: holder_key(holder),
                 jail_off: false,
                 last_jail: None,
+                message: None,
             },
         };
         let warnings = match launcher.spawn(project, id, &session_id, &name, launch) {
@@ -5380,7 +5625,14 @@ impl App {
             }
             Owner::Epic(_) => Ok(None),
         };
-        let jail_write = self.start_running(record, name.clone(), holder, check, false);
+        // NS-96: the run is of this agent before the tree is read again.
+        let checks = match opening {
+            Opening::Prompt { checks, .. } => checks,
+            Opening::Linked { .. } => None,
+        };
+        let linked = checks.map_or(Ok(()), |checks| self.review_opened(checks, id));
+        let behind = checks.filter(|checks| !checks.front).map(|c| c.run);
+        let jail_write = self.start_running(record, name.clone(), holder, check, false, behind);
         let advance = match advance {
             Ok(message) => message,
             Err(message) => Some(message),
@@ -5410,7 +5662,7 @@ impl App {
             }
         };
         self.launch_warnings(warnings);
-        if let Err(err) = jail_write {
+        for err in [linked, jail_write].into_iter().filter_map(Result::err) {
             self.append_status(&projects::db_error_message(&err));
         }
         self.put_first(snapshot);
@@ -5420,7 +5672,9 @@ impl App {
     /// jail and the warning of its `check`; its node is selected (its branches open: reading
     /// only; the stage changes only in `open_agent`, NS-45), and it is shown with the focus on its
     /// terminal. NS-57: `jail_off` (the operator released it) turns its effective jail off; the
-    /// jail of its project stays the one of the check.
+    /// jail of its project stays the one of the check. NS-96: `behind`, the run of the suite after
+    /// which it opened by itself: the focus stays where it is, and so does the selection, but the
+    /// one on the node of that suite, which is now the one of the agent.
     fn start_running(
         &mut self,
         record: OpenAgent,
@@ -5428,6 +5682,7 @@ impl App {
         holder: &Holder,
         check: Precheck,
         jail_off: bool,
+        behind: Option<i64>,
     ) -> rusqlite::Result<()> {
         let id = record.agent.id;
         let jail = check.jail && !jail_off;
@@ -5453,10 +5708,14 @@ impl App {
             unseen: false,
         });
         self.status = None;
-        self.reveal_and_select(NodeId::Agent(id));
+        if behind.is_none_or(|run| self.selected == NodeId::ReviewChecks(run)) {
+            self.reveal_and_select(NodeId::Agent(id));
+        }
         self.refresh_tree();
-        self.show(id);
-        self.focus = Focus::Terminal;
+        if behind.is_none() {
+            self.show(id);
+            self.focus = Focus::Terminal;
+        }
         jail_write
     }
 
@@ -5891,7 +6150,10 @@ impl App {
                 return;
             }
         };
-        if let Some(refusal) = self.removal_refusal(&project, &agents) {
+        let refusal = self
+            .removal_refusal(&project, &agents)
+            .or_else(|| self.suite_refusal(Some(project.id), None));
+        if let Some(refusal) = refusal {
             self.status = Some(refusal);
             return;
         }
@@ -8104,6 +8366,8 @@ pub(crate) mod tests {
         resume_epics: Vec<bool>,
         /// The `jail_off` of each resume (NS-57: `--no-jail`).
         jail_offs: Vec<bool>,
+        /// The message of each resume (NS-96: a new round of the suite).
+        messages: Vec<Option<String>>,
         resume_jails: Vec<Option<bool>>,
         codex_checks: Vec<String>,
         codex_lookup: crate::codex::index::Lookup,
@@ -8154,6 +8418,7 @@ pub(crate) mod tests {
                 resumes: Vec::new(),
                 resume_epics: Vec::new(),
                 jail_offs: Vec::new(),
+                messages: Vec::new(),
                 resume_jails: Vec::new(),
                 codex_checks: Vec::new(),
                 codex_lookup: crate::codex::index::Lookup::NotFound,
@@ -8266,9 +8531,12 @@ pub(crate) mod tests {
                         holder @ (HolderKey::Ticket(ticket_key) | HolderKey::Epic(ticket_key)),
                     jail_off,
                     last_jail,
+                    message,
                 } => {
                     self.engines.push(engine);
                     self.jail_offs.push(jail_off);
+                    self.messages
+                        .push(message.map(|m| String::from_utf8(m.to_vec()).unwrap()));
                     self.resume_jails.push(last_jail);
                     self.resume_epics.push(matches!(holder, HolderKey::Epic(_)));
                     self.resumes.push((
@@ -8880,6 +9148,7 @@ pub(crate) mod tests {
                 engine: chosen,
                 log,
                 precheck,
+                checks,
             } = self.ch('s')
             else {
                 panic!("no OpenAgent: {:?}", self.app.dialog);
@@ -8894,6 +9163,7 @@ pub(crate) mod tests {
                     kind,
                     engine,
                     log: &log,
+                    checks,
                 },
                 precheck,
                 launcher,
@@ -9284,6 +9554,7 @@ pub(crate) mod tests {
                         kind,
                         answers: expected,
                         logs_dir: Some(f.root.join(format!("state/logs/proj-{}", f.pid("proj")))),
+                        checks: None
                     }
                 )],
                 "{kind:?}"
@@ -9378,6 +9649,7 @@ pub(crate) mod tests {
             engine: _,
             log,
             precheck,
+            checks,
         } = action.clone()
         else {
             panic!("{action:?}");
@@ -9395,6 +9667,7 @@ pub(crate) mod tests {
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
+                checks,
             },
             precheck,
             &mut launcher,
@@ -9431,6 +9704,7 @@ pub(crate) mod tests {
             engine: _,
             log,
             precheck,
+            checks,
         } = f.ch('s')
         else {
             panic!("no OpenAgent");
@@ -9444,6 +9718,7 @@ pub(crate) mod tests {
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
+                checks,
             },
             precheck,
             &mut launcher,
@@ -13172,6 +13447,7 @@ pub(crate) mod tests {
             engine: _,
             log,
             precheck,
+            checks,
         } = f.ch('s')
         else {
             panic!("no OpenAgent");
@@ -13186,6 +13462,7 @@ pub(crate) mod tests {
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
+                checks,
             },
             precheck,
             &mut launcher,
@@ -14021,6 +14298,7 @@ pub(crate) mod tests {
             engine: _,
             log,
             precheck,
+            checks,
         } = f.ch('s')
         else {
             panic!("no OpenAgent");
@@ -14036,6 +14314,7 @@ pub(crate) mod tests {
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
+                checks,
             },
             precheck,
             &mut launcher,
@@ -16241,6 +16520,7 @@ pub(crate) mod tests {
             engine: _,
             log,
             precheck,
+            checks,
         } = f.ch('s')
         else {
             panic!("no OpenAgent");
@@ -16256,6 +16536,7 @@ pub(crate) mod tests {
                 kind,
                 engine: crate::agents::Engine::Claude,
                 log: &log,
+                checks,
             },
             precheck,
             &mut launcher,
@@ -19826,6 +20107,18 @@ pub(crate) mod tests {
                 f
             }),
             ("agente_de_outro_nick", || with_every_node().0),
+            ("suite_rodando", || {
+                let (mut f, mut launcher) = with_suite("make test");
+                let run = f.review_after_suite(&mut launcher);
+                assert_eq!(f.app.selected(), NodeId::ReviewChecks(run));
+                f
+            }),
+            ("suite_que_falhou", || {
+                let (mut f, mut launcher) = with_suite("make test");
+                let run = f.review_after_suite(&mut launcher);
+                assert_eq!(f.suite_ends(run, CheckOutcome::Failed), Action::None);
+                f
+            }),
             ("configuracoes", || {
                 let mut f = fixture();
                 f.ch('c');
@@ -20049,6 +20342,7 @@ pub(crate) mod tests {
                 engine,
                 log,
                 precheck,
+                checks,
             } = f.ch('s')
             else {
                 panic!()
@@ -20062,6 +20356,7 @@ pub(crate) mod tests {
                     kind,
                     engine,
                     log: &log,
+                    checks,
                 },
                 precheck,
                 &mut launcher,
@@ -20096,5 +20391,868 @@ pub(crate) mod tests {
                 assert_eq!(launcher.variants.len(), 3);
             }
         }
+    }
+
+    // ---- the suite before a Review (NS-96) ----
+
+    use crate::checks::{self, CheckOutcome, Purpose};
+
+    /// The reader of a suite of `commands`, out of the jail.
+    fn suite_of(commands: &'static str) -> SuiteReader {
+        Box::new(move |_| {
+            Ok(checks::Suite {
+                checks: checks::parse(commands.as_bytes())?,
+                timeout: std::time::Duration::from_secs(60),
+                invalid_timeout: false,
+                jail: checks::JailPolicy::default(),
+            })
+        })
+    }
+
+    /// `with_agents` in a project whose suite is `commands`.
+    fn with_suite(commands: &'static str) -> (Fixture, FakeLauncher) {
+        let (mut f, _) = with_agents();
+        f.app = f.app.with_suite_reader(suite_of(commands));
+        let mut launcher = FakeLauncher::new(false);
+        // What the render gives a Review with a result: a prompt with its block.
+        launcher.render = Ok(Rendered {
+            prompt: crate::prompt::checks_round_message("resumo"),
+            ..rendered(1)
+        });
+        (f, launcher)
+    }
+
+    impl Fixture {
+        /// `g`, the Review and its engine, up to the question of the suite.
+        fn ask_checks(&mut self, launcher: &mut FakeLauncher) {
+            self.g(launcher);
+            self.choose_type_for_agent(StageType::Review);
+            self.key(KeyCode::Enter);
+            self.key(KeyCode::Enter);
+        }
+
+        /// The whole flow of a Review that waits for its suite: the run started.
+        fn review_after_suite(&mut self, launcher: &mut FakeLauncher) -> i64 {
+            self.ask_checks(launcher);
+            assert!(matches!(
+                self.app.dialog,
+                Some(Dialog::AskChecks { index: 0, .. })
+            ));
+            self.key(KeyCode::Enter);
+            assert_eq!(self.fill_and_enter(), Action::RenderPrompt);
+            self.app.render_prompt(launcher);
+            assert_eq!(self.ch('s'), Action::None);
+            self.started()
+        }
+
+        /// The run of the next job, as the loop takes it.
+        fn started(&mut self) -> i64 {
+            self.app
+                .take_check_job()
+                .unwrap_or_else(|| panic!("no job: {:?}", self.app.status))
+                .run
+        }
+
+        /// The end of the run `run`, with a single command ended as `outcome`.
+        fn suite_ends(&mut self, run: i64, outcome: CheckOutcome) -> Action {
+            self.app
+                .check_event(checks::Event::Started { run, position: 1 });
+            let step = self.app.check_event(checks::Event::Step {
+                run,
+                result: checks::CheckResult {
+                    position: 1,
+                    command: "make test".into(),
+                    outcome,
+                    exit_code: Some(i32::from(outcome != CheckOutcome::Passed)),
+                    duration: Some(std::time::Duration::from_secs(1)),
+                    logged: false,
+                    truncated: false,
+                },
+                output_path: None,
+            });
+            assert_eq!(step, Action::None);
+            self.app.check_event(checks::Event::Done {
+                run,
+                outcome: checks::outcome_of(&[outcome], None),
+                duration: std::time::Duration::from_secs(1),
+                after: checks::After::Same,
+                error: None,
+            })
+        }
+
+        fn check_run(&self, run: i64) -> Option<checks::Run> {
+            self.app.db.check_run(run).unwrap()
+        }
+
+        /// The ticket of `NS-1`, read now.
+        fn stage_of_ns1(&self) -> String {
+            self.ticket_of("NS-1").stage
+        }
+
+        fn deliveries(&self) -> Vec<(i64, String)> {
+            let mut stmt = self
+                .app
+                .db
+                .connection()
+                .prepare("SELECT run_id, kind FROM check_deliveries ORDER BY rowid")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        /// A live Review of NS-1 opened without the suite, with the focus back on the list.
+        fn live_review(&mut self, launcher: &mut FakeLauncher) -> i64 {
+            self.ask_checks(launcher);
+            self.key(KeyCode::Down);
+            self.key(KeyCode::Enter);
+            assert_eq!(self.fill_and_enter(), Action::RenderPrompt);
+            self.app.render_prompt(launcher);
+            let Action::OpenAgent {
+                variant,
+                suggestion,
+                project,
+                holder,
+                kind,
+                engine,
+                log,
+                precheck,
+                checks,
+            } = self.ch('s')
+            else {
+                panic!("no OpenAgent: {:?}", self.app.dialog);
+            };
+            assert_eq!(checks, None);
+            self.app.open_agent(
+                &project,
+                &holder,
+                Opening::Prompt {
+                    variant: &variant,
+                    suggestion: suggestion.as_ref(),
+                    kind,
+                    engine,
+                    log: &log,
+                    checks,
+                },
+                precheck,
+                launcher,
+            );
+            assert_eq!(self.shortcut(), Action::None);
+            assert_eq!(self.app.focus, Focus::List);
+            self.app.agents.last().unwrap().id
+        }
+    }
+
+    /// Without a suite, the flow of a Review is the one of before; and only a Review asks.
+    #[test]
+    fn the_suite_is_only_asked_for_a_review_of_a_project_with_one() {
+        let (mut f, mut launcher) = with_suite(" ; ");
+        f.ask_checks(&mut launcher);
+        assert_eq!(f.form().0, StageType::Review);
+        let (mut f, mut launcher) = with_suite("make test");
+        f.g(&mut launcher);
+        f.pick(StageType::Development);
+        assert_eq!(f.form().0, StageType::Development);
+    }
+
+    #[test]
+    fn a_suite_that_cannot_be_read_opens_nothing() {
+        let (mut f, mut launcher) = with_suite("make test");
+        f.app = f
+            .app
+            .with_suite_reader(Box::new(|_| Err("config com erro".into())));
+        f.ask_checks(&mut launcher);
+        assert_eq!(f.alert(), "Nada foi aberto.\n\nconfig com erro");
+    }
+
+    /// The approved suite opens the Review by itself, once, with the summary in the prompt.
+    #[test]
+    fn an_approved_suite_opens_the_review_with_its_summary() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let stage = f.stage_of_ns1();
+        let run = f.review_after_suite(&mut launcher);
+        assert_eq!(f.app.selected, NodeId::ReviewChecks(run));
+        assert_eq!(f.app.place(), Place::ReviewChecksRunning);
+        assert!(launcher.spawns.is_empty(), "nothing before the suite");
+        assert_eq!(f.stage_of_ns1(), stage);
+        let preview = &launcher.renders.last().unwrap().1;
+        assert_eq!(
+            preview.checks.as_deref(),
+            Some(crate::prompt::CHECKS_PLACEHOLDER)
+        );
+
+        let action = f.suite_ends(run, CheckOutcome::Passed);
+        assert_eq!(action, Action::OpenReview { run, front: false });
+        f.app.open_review(run, false, &mut launcher);
+        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert!(summary.contains("1. make test — passou"), "{summary}");
+        assert_eq!(launcher.spawns.len(), 1);
+        let agent = f.app.agents[0].id;
+        assert_eq!(f.app.selected, NodeId::Agent(agent), "the node goes on");
+        assert_eq!(f.app.focus, Focus::List, "the focus does not move");
+        let status = f.status().unwrap();
+        assert!(
+            status.starts_with("Review do NS-1 aberto com a suíte aprovada."),
+            "{status}"
+        );
+        let stored = f.check_run(run).unwrap();
+        assert_eq!(stored.agent_id, Some(agent));
+        assert_eq!(stored.decision, Some(checks::Decision::Review));
+        assert_eq!(f.deliveries(), [(run, "opening".to_string())]);
+        f.app.open_review(run, false, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 1, "never twice");
+    }
+
+    /// A template without the block gives the Review nothing: no delivery is recorded.
+    #[test]
+    fn a_prompt_without_the_block_is_no_delivery() {
+        let (mut f, mut launcher) = with_suite("make test");
+        launcher.render = Ok(rendered(3));
+        let run = f.review_after_suite(&mut launcher);
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.app.open_review(run, false, &mut launcher);
+        assert_eq!(f.check_run(run).unwrap().agent_id, Some(f.app.agents[0].id));
+        assert!(f.deliveries().is_empty());
+    }
+
+    /// The Review that opens by itself takes nothing from the operator: the dialog, the
+    /// selection and the focus stay.
+    #[test]
+    fn a_review_opened_by_itself_keeps_what_the_operator_is_doing() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.select(f.tnode("NS-2"));
+        f.ch('e');
+        let dialog = f.app.dialog.clone();
+        assert!(dialog.is_some());
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.app.open_review(run, false, &mut launcher);
+        assert_eq!(f.app.agents.len(), 1);
+        assert_eq!(f.app.dialog, dialog);
+        assert_eq!(f.app.selected, f.tnode("NS-2"));
+        assert_eq!((f.app.focus, f.app.shown), (Focus::List, None));
+    }
+
+    /// A Review that fails to open by itself keeps its node, says why, and `g` tries again.
+    #[test]
+    fn a_review_that_does_not_open_waits_on_its_node() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.select(f.tnode("NS-2"));
+        f.ch('e');
+        let dialog = f.app.dialog.clone();
+        f.suite_ends(run, CheckOutcome::Passed);
+        launcher.spawn = Err(SpawnError::Refused("a jail falhou".into()));
+        f.app.open_review(run, false, &mut launcher);
+        assert_eq!(f.app.dialog, dialog, "no alert over the dialog");
+        assert!(f.status().unwrap().contains("a jail falhou"));
+        assert!(
+            f.app
+                .check_open_error(run)
+                .unwrap()
+                .contains("a jail falhou")
+        );
+        assert_eq!(f.check_run(run).unwrap().decision, None);
+
+        f.key(KeyCode::Esc);
+        f.select(NodeId::ReviewChecks(run));
+        launcher.spawn = Ok(vec![]);
+        assert_eq!(f.ch('g'), Action::OpenReview { run, front: true });
+        f.app.open_review(run, true, &mut launcher);
+        assert_eq!(f.app.focus, Focus::Terminal, "asked for now");
+    }
+
+    /// A failed suite opens nothing; `b` records the way back and touches nothing else.
+    #[test]
+    fn a_failed_suite_waits_for_the_choice() {
+        for outcome in [
+            CheckOutcome::Failed,
+            CheckOutcome::TimedOut,
+            CheckOutcome::NotStarted,
+        ] {
+            let (mut f, mut launcher) = with_suite("make test");
+            let stage = f.stage_of_ns1();
+            let run = f.review_after_suite(&mut launcher);
+            assert_eq!(f.suite_ends(run, outcome), Action::None, "{outcome:?}");
+            assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
+            assert!(launcher.spawns.is_empty());
+            f.ch('b');
+            assert_eq!(f.app.selected, f.tnode("NS-1"));
+            assert_eq!(
+                f.status(),
+                Some(
+                    "Review do NS-1 não aberto: a suíte foi devolvida ao Dev. Logs em \
+                     .nick/docs/NS-1/suite/."
+                )
+            );
+            let stored = f.check_run(run).unwrap();
+            assert_eq!(stored.decision, Some(checks::Decision::Development));
+            assert_eq!(f.stage_of_ns1(), stage, "the stage never changes");
+            assert!(f.app.agents.is_empty());
+        }
+    }
+
+    #[test]
+    fn g_on_a_failed_suite_opens_the_review_with_the_result() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.suite_ends(run, CheckOutcome::Failed);
+        assert_eq!(f.ch('g'), Action::OpenReview { run, front: true });
+        f.app.open_review(run, true, &mut launcher);
+        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert!(summary.contains("falhou, código de saída 1"), "{summary}");
+        assert_eq!(f.app.focus, Focus::Terminal);
+    }
+
+    /// `x` before the agent: nothing is left of the run, and a late event changes nothing.
+    #[test]
+    fn cancelling_the_suite_leaves_nothing() {
+        let (mut f, mut launcher) = with_suite("make test");
+        f.ask_checks(&mut launcher);
+        f.key(KeyCode::Enter);
+        f.fill_and_enter();
+        f.app.render_prompt(&mut launcher);
+        f.ch('s');
+        let job = f.app.take_check_job().unwrap();
+        let project = job.project.clone();
+        let log = |run| project.join(docs::check_log_path("NS-1", run, 1));
+        for run in [job.run, job.run + 1] {
+            docs::create_check_log(&project, "NS-1", run, 1).unwrap();
+        }
+        f.ch('x');
+        f.ch('n');
+        assert!(!job.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        f.ch('x');
+        f.ch('s');
+        assert!(job.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        // It passed at the last moment: cancelled all the same.
+        assert_eq!(f.suite_ends(job.run, CheckOutcome::Passed), Action::None);
+        assert_eq!(f.check_run(job.run), None);
+        assert!(!log(job.run).exists(), "its logs too");
+        assert!(log(job.run + 1).exists(), "only its own");
+        assert_eq!(f.app.selected, f.tnode("NS-1"));
+        assert_eq!(
+            f.status(),
+            Some("Suíte do NS-1 cancelada. Nada foi aberto.")
+        );
+        assert_eq!(f.suite_ends(job.run, CheckOutcome::Passed), Action::None);
+        assert!(f.app.agents.is_empty() && launcher.spawns.is_empty());
+    }
+
+    /// The nick closed while the suite ran: the next one shows it as interrupted, opens nothing,
+    /// and `r` runs only the suite again.
+    #[test]
+    fn an_interrupted_suite_restarts_alone() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let old = f.review_after_suite(&mut launcher);
+        f.app.suite = suite::State::default();
+        f.app = f.app.with_suite_reader(suite_of("make test"));
+        f.app.refresh_tree();
+        assert_eq!(f.app.place(), Place::ReviewChecksInterrupted);
+        assert_eq!(f.ch('g'), Action::None);
+        f.ch('r');
+        let run = f.started();
+        assert_eq!(f.check_run(old), None, "the old one is gone");
+        assert_eq!(f.app.selected, NodeId::ReviewChecks(run));
+        assert_eq!(f.check_run(run).unwrap().purpose, Purpose::Standalone);
+        assert_eq!(f.suite_ends(run, CheckOutcome::Passed), Action::None);
+        assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
+
+        // `g`: the flow of the Review with the result, without the question of the suite.
+        let Action::CheckAgent { project, holder } = f.ch('g') else {
+            panic!("no CheckAgent");
+        };
+        f.app.check_agent(&project, &holder, &mut launcher);
+        f.key(KeyCode::Enter);
+        f.key(KeyCode::Enter);
+        assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert!(summary.contains("make test — passou"), "{summary}");
+        let action = f.ch('s');
+        assert!(
+            matches!(
+                action,
+                Action::OpenAgent {
+                    checks: Some(ReviewChecks { run: r, delivered: true, front: true }),
+                    ..
+                } if r == run
+            ),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn a_project_runs_one_suite_at_a_time() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.select(f.tnode("NS-2"));
+        f.ch('s');
+        assert!(f.app.take_check_job().is_none());
+        assert_eq!(
+            f.status(),
+            Some("Já há uma suíte rodando neste projeto (NS-1).")
+        );
+        // On the ticket of the suite, `s` and `g` go to its node.
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        assert_eq!(f.app.selected, NodeId::ReviewChecks(run));
+        f.select(f.tnode("NS-1"));
+        f.ask_checks(&mut launcher);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(f.app.selected, NodeId::ReviewChecks(run));
+        // Neither the folder of its logs nor its project goes away meanwhile.
+        f.select(f.tnode("NS-1"));
+        f.ch('i');
+        assert_eq!(f.app.dialog, None);
+        assert!(
+            f.status()
+                .unwrap()
+                .contains("Há uma suíte rodando no ticket NS-1")
+        );
+        f.on_project();
+        f.ch('r');
+        assert_eq!(f.app.dialog, None);
+    }
+
+    #[test]
+    fn s_without_a_suite_says_where_to_set_it() {
+        let (mut f, _) = with_suite("");
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        assert_eq!(
+            f.status(),
+            Some("Defina REVIEW_CHECKS na configuração do projeto (c).")
+        );
+        assert!(f.app.take_check_job().is_none());
+    }
+
+    /// The suite of a live Review: an approved one is pasted without the focus moving.
+    #[test]
+    fn a_round_of_a_live_review_is_pasted_in_its_terminal() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        let run = f.started();
+        assert_eq!(
+            f.app.selected,
+            NodeId::Agent(agent),
+            "the node is the agent"
+        );
+        assert_eq!(f.app.place(), Place::LiveAgentChecksRunning);
+        assert_eq!(f.check_run(run).unwrap().purpose, Purpose::Round);
+        f.select(f.tnode("NS-2"));
+        let action = f.suite_ends(run, CheckOutcome::Passed);
+        let Action::PasteChecks {
+            run: r,
+            agent: a,
+            text,
+            front: false,
+        } = action
+        else {
+            panic!("{action:?}");
+        };
+        assert_eq!((r, a), (run, agent));
+        assert!(text.contains("Nova rodada do Review") && text.contains("make test — passou"));
+
+        // The terminal refused it: the result keeps waiting, and `g` tries again.
+        f.app.round_pasted(run, agent, false, false);
+        assert_eq!(f.check_run(run).unwrap().decision, None);
+        f.select(NodeId::Agent(agent));
+        assert_eq!(f.app.place(), Place::LiveAgentChecksWaiting);
+        assert!(matches!(f.ch('g'), Action::PasteChecks { front: true, .. }));
+        f.select(f.tnode("NS-2"));
+        f.app.round_pasted(run, agent, true, false);
+        assert_eq!(f.app.selected, f.tnode("NS-2"));
+        assert_eq!(f.app.focus, Focus::List);
+        assert!(f.status().unwrap().contains("confira e aperte Enter"));
+        assert_eq!(f.deliveries(), [(run, "round".to_string())]);
+        assert_eq!(f.app.agent_checks(agent), None);
+    }
+
+    #[test]
+    fn g_after_a_failed_round_goes_to_the_terminal() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.ch('s');
+        let run = f.started();
+        assert_eq!(f.suite_ends(run, CheckOutcome::Failed), Action::None);
+        assert!(matches!(f.ch('g'), Action::PasteChecks { front: true, .. }));
+        f.app.round_pasted(run, agent, true, true);
+        assert_eq!(f.app.focus, Focus::Terminal);
+    }
+
+    /// `x` during a round: the agent stays, with its history and no message.
+    #[test]
+    fn cancelling_a_round_keeps_the_agent() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.ch('s');
+        let run = f.started();
+        f.ch('x');
+        f.ch('s');
+        assert_eq!(f.suite_ends(run, CheckOutcome::Cancelled), Action::None);
+        assert!(f.app.agent(agent).is_some());
+        assert_eq!(f.app.selected, NodeId::Agent(agent));
+        assert_eq!(
+            f.check_run(run).unwrap().outcome,
+            checks::RunOutcome::Cancelled
+        );
+        assert!(f.deliveries().is_empty());
+        assert_eq!(f.app.place(), Place::LiveAgent);
+    }
+
+    /// A stopped Review is resumed with the result only after the `s` of its question.
+    #[test]
+    fn a_round_of_a_stopped_review_is_resumed_with_the_result() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.app.agent_ended(agent, 0);
+        f.app.refresh_tree();
+        f.select(NodeId::Agent(agent));
+        f.ch('s');
+        let run = f.started();
+        assert_eq!(f.app.place(), Place::StoppedAgentChecksRunning);
+        assert_eq!(f.suite_ends(run, CheckOutcome::Passed), Action::None);
+        assert_eq!(f.app.place(), Place::StoppedAgentChecksWaiting);
+        f.key(KeyCode::Enter);
+        assert!(f.status().unwrap().contains("Pressione r para retomar"));
+        f.ch('g');
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ConfirmResumeChecks { .. })
+        ));
+        assert_eq!(f.ch('n'), Action::None);
+        assert_eq!(f.app.place(), Place::StoppedAgentChecksWaiting);
+
+        f.ch('g');
+        let Action::CheckResume {
+            project,
+            agent: record,
+            jail,
+        } = f.ch('s')
+        else {
+            panic!("no CheckResume: {:?}", f.app.status);
+        };
+        f.app.check_resume(&project, &record, jail, &mut launcher);
+        let message = launcher.messages.last().unwrap().clone().unwrap();
+        assert!(message.contains("make test — passou"), "{message}");
+        assert_eq!(f.deliveries(), [(run, "round".to_string())]);
+        assert_eq!(
+            f.check_run(run).unwrap().decision,
+            Some(checks::Decision::Review)
+        );
+
+        // A common resume carries no message.
+        f.app.agent_ended(agent, 0);
+        f.app.refresh_tree();
+        f.select(NodeId::Agent(agent));
+        let Action::CheckResume {
+            project,
+            agent: record,
+            jail,
+        } = f.ch('r')
+        else {
+            panic!("no CheckResume");
+        };
+        f.app.check_resume(&project, &record, jail, &mut launcher);
+        assert_eq!(launcher.messages.last(), Some(&None));
+    }
+
+    /// The nick closed during a round: its agent keeps the interrupted suite, and `r` runs only
+    /// it again, for the same agent.
+    #[test]
+    fn an_interrupted_round_restarts_on_its_agent() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.app.agent_ended(agent, 0);
+        f.app.refresh_tree();
+        f.select(NodeId::Agent(agent));
+        f.ch('s');
+        let old = f.started();
+        f.app.suite = suite::State::default();
+        f.app = f.app.with_suite_reader(suite_of("make test"));
+        f.app.refresh_tree();
+        assert_eq!(
+            f.app.agent_checks(agent).map(|node| node.run.outcome),
+            Some(checks::RunOutcome::Running)
+        );
+        // Active in another nick, the suite is running there: nothing of it here.
+        let state = |f: &Fixture, state: &str| {
+            let sql = "UPDATE agents SET state = ?1 WHERE id = ?2";
+            let db = f.app.db.connection();
+            db.execute(sql, rusqlite::params![state, agent]).unwrap();
+        };
+        state(&f, "active");
+        f.app.refresh_tree();
+        assert_eq!(f.app.agent_checks(agent), None);
+        assert_eq!(f.app.place(), Place::ElsewhereAgent);
+        state(&f, "stopped");
+        f.app.refresh_tree();
+        assert_eq!(f.app.place(), Place::StoppedAgentChecksInterrupted);
+        // `r` is of the suite here: the bar never says it resumes the conversation.
+        for code in [KeyCode::Enter, KeyCode::Right] {
+            f.key(code);
+            let said = f.status().unwrap_or_default();
+            assert!(said.contains("r recomeça a suíte"), "{said}");
+            assert!(!said.contains("retomar"), "{said}");
+        }
+        f.ch('r');
+        assert_eq!(f.app.dialog, None);
+        let run = f.started();
+        assert_ne!(run, old);
+        assert_eq!(
+            f.check_run(old).unwrap().outcome,
+            checks::RunOutcome::Cancelled
+        );
+        let stored = f.check_run(run).unwrap();
+        assert_eq!(
+            (stored.agent_id, stored.purpose),
+            (Some(agent), Purpose::Round)
+        );
+        f.suite_ends(run, CheckOutcome::Failed);
+        assert_eq!(f.app.place(), Place::StoppedAgentChecksWaiting);
+    }
+
+    /// The code changed while the preview was open: it is shown again, with the result marked,
+    /// before anything opens.
+    #[test]
+    fn a_change_during_the_preview_is_shown_before_the_review_opens() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let project = f.root.join("proj");
+        docs::test_support::git(&project, &["init", "-q", "-b", "NS-1"]);
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        let run = f.started();
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.g(&mut launcher);
+        f.key(KeyCode::Enter);
+        f.key(KeyCode::Enter);
+        assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        fs::write(project.join("novo.txt"), "1").unwrap();
+        assert_eq!(f.ch('s'), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        assert!(matches!(f.app.dialog, Some(Dialog::ConfirmPrompt { .. })));
+        let shown = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert!(shown.starts_with("Resultado DESATUALIZADO"), "{shown}");
+        assert!(f.check_run(run).unwrap().stale);
+        assert!(matches!(
+            f.ch('s'),
+            Action::OpenAgent {
+                checks: Some(_),
+                ..
+            }
+        ));
+    }
+
+    /// The isolation, or the commands, changed between the question and the confirmation: nothing
+    /// runs with what the operator did not see.
+    #[test]
+    fn a_suite_changed_after_the_question_does_not_run() {
+        let jail = checks::JailPolicy {
+            enabled: true,
+            ..checks::JailPolicy::default()
+        };
+        for (checks, jail) in [
+            ("make test", jail),
+            ("make outro", checks::JailPolicy::default()),
+        ] {
+            let (mut f, mut launcher) = with_suite("make test");
+            f.ask_checks(&mut launcher);
+            f.key(KeyCode::Enter);
+            assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+            f.app.render_prompt(&mut launcher);
+            f.app = f.app.with_suite_reader(Box::new(move |_| {
+                Ok(checks::Suite {
+                    checks: checks::parse(checks.as_bytes())?,
+                    timeout: std::time::Duration::from_secs(60),
+                    invalid_timeout: false,
+                    jail: jail.clone(),
+                })
+            }));
+            assert_eq!(f.ch('s'), Action::None);
+            assert!(f.app.take_check_job().is_none());
+            let Some(Dialog::AgentError { message }) = &f.app.dialog else {
+                panic!("no alert: {:?}", f.app.dialog);
+            };
+            assert!(message.contains("mudou depois da pergunta"), "{message}");
+        }
+    }
+
+    /// The code changed after the Review got the result: the panel of the ticket says so, by a
+    /// comparison out of the loop, asked when it shows up.
+    #[test]
+    fn a_result_already_given_gets_old_on_the_panel() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let project = f.root.join("proj");
+        docs::test_support::git(&project, &["init", "-q", "-b", "NS-1"]);
+        let run = f.review_after_suite(&mut launcher);
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.app.open_review(run, false, &mut launcher);
+        fs::write(project.join("novo.txt"), "1").unwrap();
+        if let Some(job) = f.app.take_version_job() {
+            f.app.check_event(job.answer(false));
+        }
+        f.app.suite.version_forgotten();
+        f.select(f.tnode("NS-1"));
+        let job = f.app.take_version_job().expect("a comparison");
+        assert_eq!(job.run, run);
+        f.app.suite.version_forgotten();
+        f.app.refresh_tree();
+        assert_eq!(f.app.take_version_job(), None, "one at a time");
+        f.app.check_event(job.answer(false));
+        let job = f.app.take_version_job().expect("forgotten above");
+        f.app.check_event(job.answer(false));
+        assert_eq!(f.app.take_version_job(), None, "compared a moment ago");
+        let changed = checks::version_changed(&job, &crate::snapshot::Git::default());
+        assert!(changed);
+        f.app.suite.version_forgotten();
+        f.app.refresh_tree();
+        let job = f.app.take_version_job().expect("aged");
+        f.app.check_event(job.answer(changed));
+        let shown = f.app.ticket_detail.as_ref().unwrap();
+        assert!(shown.last_check.as_ref().unwrap().stale);
+        assert_eq!(f.app.take_version_job(), None, "already old");
+    }
+
+    /// A run dropped gives its id to the next one: the answer of its comparison, late, and the
+    /// moment of it are of no other run.
+    #[test]
+    fn a_late_version_of_a_dropped_run_is_not_of_the_next_one() {
+        let (mut f, _) = with_suite("make test");
+        let project = f.root.join("proj");
+        docs::test_support::git(&project, &["init", "-q", "-b", "NS-1"]);
+        let suite = |f: &mut Fixture| {
+            f.select(f.tnode("NS-1"));
+            f.ch('s');
+            let run = f.started();
+            f.suite_ends(run, CheckOutcome::Failed);
+            run
+        };
+        let old = suite(&mut f);
+        let late = f.app.take_version_job().expect("a comparison");
+        f.ch('x');
+        f.ch('s');
+        let run = suite(&mut f);
+        assert_eq!(run, old, "the id is used again");
+        let job = f.app.take_version_job().expect("one of its own");
+        f.app.check_event(late.answer(true));
+        assert!(!f.check_run(run).unwrap().stale);
+        assert_eq!(f.app.take_version_job(), None, "still one at a time");
+        f.app.check_event(job.answer(true));
+        assert!(f.check_run(run).unwrap().stale);
+    }
+
+    /// The database refused the record of a result already given: `g` only records it, with
+    /// nothing pasted nor opened twice.
+    #[test]
+    fn a_delivery_not_stored_is_only_stored_again() {
+        let block = "CREATE TRIGGER t BEFORE INSERT ON check_deliveries \
+                     BEGIN SELECT RAISE(ABORT, 'disco cheio'); END;";
+        let (mut f, mut launcher) = with_suite("make test");
+        let agent = f.live_review(&mut launcher);
+        f.ch('s');
+        let run = f.started();
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.app.db.connection().execute_batch(block).unwrap();
+        f.app.round_pasted(run, agent, true, false);
+        assert!(f.deliveries().is_empty());
+        assert_eq!(f.check_run(run).unwrap().decision, None);
+        f.app
+            .db
+            .connection()
+            .execute_batch("DROP TRIGGER t;")
+            .unwrap();
+        assert_eq!(f.ch('g'), Action::None, "not pasted again");
+        assert_eq!(f.deliveries(), [(run, "round".to_string())]);
+
+        // An opening: the run is not linked without its delivery.
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.suite_ends(run, CheckOutcome::Passed);
+        f.app.db.connection().execute_batch(block).unwrap();
+        f.app.open_review(run, false, &mut launcher);
+        assert_eq!(launcher.spawns.len(), 1);
+        assert_eq!(f.check_run(run).unwrap().agent_id, None);
+        f.app
+            .db
+            .connection()
+            .execute_batch("DROP TRIGGER t;")
+            .unwrap();
+        f.app.refresh_tree();
+        f.select(NodeId::ReviewChecks(run));
+        assert_eq!(f.ch('g'), Action::None);
+        assert_eq!(launcher.spawns.len(), 1, "not opened again");
+        assert_eq!(f.deliveries(), [(run, "opening".to_string())]);
+        assert_eq!(f.check_run(run).unwrap().agent_id, Some(f.app.agents[0].id));
+    }
+
+    #[test]
+    fn only_a_review_has_a_new_round() {
+        let (mut f, mut launcher) = with_suite("make test");
+        f.open_agent(2, &mut launcher);
+        f.shortcut();
+        f.ch('s');
+        assert_eq!(
+            f.status(),
+            Some("A nova rodada com a suíte é só para agentes de Review.")
+        );
+        assert!(f.app.take_check_job().is_none());
+        assert!(!f.app.on_review_agent());
+    }
+
+    /// The code changed after the suite: the summary says so and the run is marked.
+    #[test]
+    fn a_result_of_changed_code_goes_as_stale() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let project = f.root.join("proj");
+        docs::test_support::git(&project, &["init", "-q", "-b", "NS-1"]);
+        fs::write(project.join("a.txt"), "1").unwrap();
+        let run = f.review_after_suite(&mut launcher);
+        assert!(f.check_run(run).unwrap().tree.is_some());
+        f.suite_ends(run, CheckOutcome::Failed);
+        fs::write(project.join("a.txt"), "2").unwrap();
+        f.ch('g');
+        f.app.open_review(run, true, &mut launcher);
+        let summary = launcher.renders.last().unwrap().1.checks.clone().unwrap();
+        assert!(summary.starts_with("Resultado DESATUALIZADO"), "{summary}");
+        assert!(f.check_run(run).unwrap().stale);
+    }
+
+    /// A result the database refused is never a pass.
+    #[test]
+    fn a_result_not_stored_never_opens_the_review() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.app
+            .db
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER t BEFORE INSERT ON check_results \
+                 BEGIN SELECT RAISE(ABORT, 'disco cheio'); END;",
+            )
+            .unwrap();
+        assert_eq!(f.suite_ends(run, CheckOutcome::Passed), Action::None);
+        let stored = f.check_run(run).unwrap();
+        assert_eq!(stored.outcome, checks::RunOutcome::Error);
+        assert!(f.app.agents.is_empty());
+    }
+
+    /// The running suite wakes the loop once a second, and an ended one no more.
+    #[test]
+    fn a_running_suite_is_drawn_once_a_second() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let now = Instant::now();
+        assert!(!f.app.tick_checks(now));
+        let run = f.review_after_suite(&mut launcher);
+        assert!(f.app.tick_checks(now));
+        assert!(!f.app.tick_checks(now));
+        assert!(f.app.next_wake().unwrap() <= now + std::time::Duration::from_secs(1));
+        assert!(f.app.tick_checks(now + std::time::Duration::from_secs(1)));
+        f.suite_ends(run, CheckOutcome::Failed);
+        assert!(!f.app.tick_checks(now + std::time::Duration::from_secs(9)));
     }
 }

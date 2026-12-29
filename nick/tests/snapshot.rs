@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use common::git::{git, git_out, isolated};
 use nick::snapshot::{
-    Git, Outcome, Round, TIME_LIMIT_MESSAGE, capture_with, create_reference, reference, saved_with,
+    CodeVersion, Git, Outcome, Round, TIME_LIMIT_MESSAGE, VersionError, capture_with, code_version,
+    create_reference, reference, saved_with,
 };
 
 const KEY: &str = "NS-7";
@@ -533,4 +534,131 @@ fn an_index_with_a_conflict_is_not_a_failure() {
     let outcome = capture(&g, &root, 1);
     assert!(show(&root, saved_ref(&outcome), "README.md").contains("<<<<<<<"));
     assert_eq!(state(&root), before);
+}
+
+// ---- the version of the code (NS-96) ----
+
+fn version(g: &Git, project: &Path) -> CodeVersion {
+    code_version(g, project).unwrap()
+}
+
+/// The files of the object database of `root`, sorted.
+fn objects(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join(".git/objects")];
+    let mut found = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The same content has the same tree, whatever its state in git; an edit of a tracked file, a
+/// new untracked one and a deleted one change it. Nothing of the project is written, not even an
+/// object of git.
+#[test]
+fn the_version_changes_with_the_code_and_only_with_it() {
+    let (_tmp, root, g) = repo();
+    let clean = version(&g, &root);
+    assert!(!clean.dirty);
+    assert_eq!(clean.branch.as_deref(), Some("main"));
+    assert_eq!(
+        clean.head.as_deref(),
+        Some(git(&root, &["rev-parse", "HEAD"]).trim())
+    );
+    assert_eq!(version(&g, &root), clean, "the same twice");
+    write(&root, "src/main.rs", "fn main() { a(); }\n");
+    let edited = version(&g, &root);
+    assert!(edited.dirty);
+    assert_ne!(edited.tree, clean.tree);
+    write(&root, "src/new.rs", "// new\n");
+    let added = version(&g, &root);
+    assert_ne!(added.tree, edited.tree);
+    fs::remove_file(root.join("src/old.rs")).unwrap();
+    let removed = version(&g, &root);
+    assert_ne!(removed.tree, added.tree);
+    let (before, stored) = (state(&root), objects(&root));
+    assert_eq!(version(&g, &root), removed);
+    assert_eq!(state(&root), before);
+    assert_eq!(objects(&root), stored, "no object left in the project");
+    assert_eq!(git(&root, &["for-each-ref", "refs/nick"]), "");
+    // Committed, the same code keeps its tree: only the commit changes.
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "segundo"]);
+    let committed = version(&g, &root);
+    assert_eq!(committed.tree, removed.tree);
+    assert!(!committed.dirty);
+    assert_ne!(committed.head, removed.head);
+    // Back to the first content, the first tree.
+    git(&root, &["checkout", "-q", "HEAD~1"]);
+    let detached = version(&g, &root);
+    assert_eq!(detached.tree, clean.tree);
+    assert_eq!(detached.branch, None, "HEAD detached");
+}
+
+/// The `.nick/` of the project (the logs of the suite, the review, the prints) and the ignored
+/// files are not code; a file that looks like a secret stays out too.
+#[test]
+fn the_version_ignores_the_nick_folder_the_ignored_and_the_secrets() {
+    let (_tmp, root, g) = repo();
+    // A project that versions the docs of the nick.
+    write(&root, ".nick/.gitignore", "");
+    write(&root, ".nick/docs/NS-7/plan.md", "plano\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "docs"]);
+    let before = version(&g, &root);
+    write(&root, ".nick/docs/NS-7/suite/1-1.log", "saída\n");
+    write(&root, ".nick/docs/NS-7/plan.md", "plano 2\n");
+    write_review(&root, "outro\n");
+    write(&root, "debug.log", "ignorado\n");
+    write(&root, ".env", "SENHA=1\n");
+    assert_eq!(version(&g, &root), before);
+    // Committed, the docs change the commit, never the version of the code.
+    git(&root, &["add", ".nick"]);
+    git(&root, &["commit", "-qm", "mais docs"]);
+    assert_eq!(version(&g, &root).tree, before.tree);
+    // Another folder with the same name, out of the root of the project, is code.
+    write(&root, "x/.nick/a.txt", "a\n");
+    assert_ne!(version(&g, &root).tree, before.tree);
+}
+
+/// A project in a folder of the repository: its own `.nick/` stays out.
+#[test]
+fn the_version_of_a_project_in_a_subfolder() {
+    let (_tmp, root, g) = repo();
+    let project = root.join("modulos/app");
+    write(&project, "lib.rs", "// lib\n");
+    let before = version(&g, &project);
+    write(&project, ".nick/docs/NS-7/suite/1-1.log", "saída\n");
+    assert_eq!(version(&g, &project), before);
+    write(&project, "lib.rs", "// lib 2\n");
+    assert_ne!(version(&g, &project).tree, before.tree);
+}
+
+#[test]
+fn the_version_without_a_commit_or_without_git() {
+    let (_tmp, root, g) = empty_repo();
+    write(&root, "a.txt", "a\n");
+    let first = version(&g, &root);
+    assert_eq!(first.head, None);
+    assert_eq!(first.branch.as_deref(), Some("main"));
+    assert!(first.dirty);
+    let outside = root.parent().unwrap().join("fora");
+    fs::create_dir_all(&outside).unwrap();
+    assert_eq!(code_version(&g, &outside), Err(VersionError::NotGit));
+    let broken = Git {
+        program: "/nao-existe/git".into(),
+        ..test_git()
+    };
+    assert!(matches!(
+        code_version(&broken, &root),
+        Err(VersionError::Failed(_))
+    ));
 }

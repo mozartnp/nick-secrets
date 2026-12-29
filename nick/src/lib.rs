@@ -10,6 +10,7 @@ pub mod agent_session;
 pub mod agents;
 pub mod app;
 pub mod bindings;
+pub mod checks;
 pub mod claude;
 pub mod codex;
 pub mod complexity;

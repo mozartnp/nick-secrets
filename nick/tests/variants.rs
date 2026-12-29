@@ -18,7 +18,10 @@ fn overrides() {
                 id: "id",
                 prompt: "p".into(),
             },
-            Session::Resume { id: "id" },
+            Session::Resume {
+                id: "id",
+                message: None,
+            },
         ] {
             let args = claude::args(
                 Stage::Po,
@@ -233,4 +236,88 @@ fn variant_metrics_across_engines() {
             .n,
         1
     );
+}
+
+/// NS-96: the done tickets whose Reviews got the result of the suite against the ones whose
+/// Reviews did not, by the engine of the Review; a ticket with both is only counted.
+#[test]
+fn the_suite_is_compared_by_what_the_reviews_received() {
+    use nick::{
+        checks::Purpose,
+        db::{Db, Owner},
+        tree::NodeId,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+    // The reviews of each ticket: whether each one received the result.
+    let tickets: [&[bool]; 8] = [
+        &[false],        // 1: without
+        &[true],         // 2: with
+        &[true, true],   // 3: with
+        &[true, false],  // 4: mixed
+        &[true],         // 5: with, but not done
+        &[true],         // 6: with, but its consumption is not whole
+        &[false, false], // 7: without
+        &[true],         // 8: with, but another agent of it was never read
+    ];
+    for (i, reviews) in tickets.iter().enumerate() {
+        let key = format!("NS-{}", i + 1);
+        let ticket = db
+            .insert_ticket(project.id, &key, false, "test", None)
+            .unwrap()
+            .id;
+        for (n, received) in reviews.iter().enumerate() {
+            let session = format!("s{ticket}-{n}");
+            let agent = db
+                .insert_agent(
+                    Owner::Ticket(ticket),
+                    "review",
+                    "codex",
+                    &session,
+                    "name",
+                    &key,
+                    None,
+                )
+                .unwrap();
+            let run = db
+                .insert_check_run(ticket, None, Purpose::Opening, None, None)
+                .unwrap();
+            db.record_opening(run.id, agent.id, *received).unwrap();
+        }
+    }
+    db.connection().execute_batch("UPDATE tickets SET stage='done' WHERE id!=5;
+ INSERT INTO usage_sessions(engine,session_id,usage_agent_id,project_name,project_path,owner_key,stage,attribution,status,reader_version,read_at)
+ SELECT engine,session_id,id,project_name,project_path,owner_key,stage,'agent',CASE WHEN ticket_id=6 THEN 'partial' ELSE 'ok' END,2,'now' FROM usage_agents;
+ INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,cache_read,output,subagent)
+ SELECT id,engine,session_id,'2020',10,0,0,2,0 FROM usage_sessions;").unwrap();
+    db.insert_agent(
+        Owner::Ticket(8),
+        "development",
+        "claude",
+        "unread",
+        "name",
+        "NS-8",
+        None,
+    )
+    .unwrap();
+    let report = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    assert!(report.variants.sections.is_empty(), "no draw");
+    assert_eq!(report.variants.suite.len(), 1);
+    let suite = &report.variants.suite["codex"];
+    assert_eq!(suite.mixed, 1);
+    assert_eq!(suite.section.baseline.n, 2);
+    assert_eq!(suite.section.baseline.ticket, Some(18.), "12 and 24");
+    assert_eq!(suite.section.groups.len(), 1);
+    assert_eq!(suite.section.groups[0].name, "com resumo");
+    assert_eq!(suite.section.groups[0].summary.n, 2);
+
+    // Without any delivery there is nothing to compare; a ticket has no section.
+    let ticket = db.usage_report(NodeId::Ticket(2), None).unwrap();
+    assert!(ticket.variants.suite.is_empty());
+    db.connection()
+        .execute("DELETE FROM check_deliveries", [])
+        .unwrap();
+    let report = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    assert!(report.variants.suite.is_empty());
 }

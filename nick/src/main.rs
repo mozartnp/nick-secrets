@@ -48,6 +48,8 @@ use signal_hook::iterator::Signals;
 const FRAME: Duration = Duration::from_millis(16);
 /// How long the input thread waits for an event before looking at its gate again.
 const INPUT_POLL: Duration = Duration::from_millis(100);
+/// How long the way out waits for the suites it cancelled (NS-96).
+const CHECKS_GRACE: Duration = Duration::from_secs(2);
 
 /// What reaches the main loop.
 enum LoopEvent {
@@ -58,6 +60,8 @@ enum LoopEvent {
     UsageDone(bool),
     Input(Event),
     Agent(AgentEvent),
+    /// NS-96: the suite before a Review.
+    Checks(nick::checks::Event),
     /// SIGTERM or SIGHUP (closing the window).
     Signal(i32),
 }
@@ -122,6 +126,11 @@ fn main() -> ExitCode {
     // config itself.
     .with_config_reader(Box::new(launcher::project_config))
     .with_prompt_logs(state_dir.clone())
+    // NS-96: the suite of a project, by the launcher too (the config and the jail).
+    .with_suite_reader({
+        let host = host.clone();
+        Box::new(move |project| launcher::review_suite(project, &host))
+    })
     .with_deps(deps);
     // The reserved shortcut of the database (NS-34): an invalid one, or an error, falls back
     // to the default with a message. The status has a single line: every message is joined
@@ -421,8 +430,10 @@ fn run(app: App, editor: Option<OsString>, host: Host) -> io::Result<Option<i32>
         exit_error: None,
         editor,
         host,
+        checks: Vec::new(),
     };
     let result = shell.event_loop(&mut guard, &gate, &rx);
+    shell.stop_checks();
     // The error of the database when the agents were ended on the way out goes to the normal
     // terminal, after it is restored (a row may be left active; its lock is gone, so the cleanup
     // of the next opening ends it).
@@ -452,6 +463,8 @@ struct Shell {
     editor: Option<OsString>,
     /// The environment the launcher reads (NS-81).
     host: Host,
+    /// The threads of the suites (NS-96), to wait for on the way out.
+    checks: Vec<thread::JoinHandle<()>>,
 }
 
 impl Shell {
@@ -489,6 +502,8 @@ impl Shell {
                     self.app.finish_usage(false);
                 }
             }
+            self.start_checks();
+            dirty |= self.app.tick_checks(Instant::now());
             // The cat Nick (NS-51) and the marquee of the selected node (NS-55) only redraw:
             // no PTY changes size, no mode of the outer terminal changes, so no
             // `after_change`. The marquee follows the selection here, before any draw: a key
@@ -537,6 +552,14 @@ impl Shell {
                         report.round,
                         &report.outcome,
                     );
+                    dirty = true;
+                }
+                LoopEvent::Checks(event) => {
+                    let action = self.app.check_event(event);
+                    if self.carry_out(action, guard, gate)? {
+                        return Ok(None);
+                    }
+                    self.after_change(guard)?;
                     dirty = true;
                 }
                 LoopEvent::Usage(item) => self.app.save_usage(&item),
@@ -630,6 +653,59 @@ impl Shell {
         }
     }
 
+    /// Starts the suites the App asked for (NS-96) and the comparison of the version of a run, each
+    /// in a thread that sends its events.
+    fn start_checks(&mut self) {
+        if let Some(job) = self.app.take_version_job() {
+            let tx = self.tx.clone();
+            let failed = job.answer(false);
+            let started = thread::Builder::new()
+                .name("checks-version".into())
+                .spawn(move || {
+                    let changed =
+                        nick::checks::version_changed(&job, &nick::snapshot::Git::default());
+                    let _ = tx.send(LoopEvent::Checks(job.answer(changed)));
+                });
+            // Not compared: the result is, when a Review gets it.
+            if started.is_err() {
+                let _ = self.tx.send(LoopEvent::Checks(failed));
+            }
+        }
+        while let Some(job) = self.app.take_check_job() {
+            let run = job.run;
+            let tx = self.tx.clone();
+            let host = self.host.clone();
+            let started = thread::Builder::new().name("checks".into()).spawn(move || {
+                nick::checks::execute(&job, &host, &nick::snapshot::Git::default(), &|event| {
+                    let _ = tx.send(LoopEvent::Checks(event));
+                });
+            });
+            self.checks.retain(|thread| !thread.is_finished());
+            match started {
+                Ok(thread) => self.checks.push(thread),
+                Err(err) => {
+                    let _ = self.tx.send(LoopEvent::Checks(nick::checks::Event::Done {
+                        run,
+                        outcome: nick::checks::RunOutcome::Error,
+                        duration: Duration::ZERO,
+                        after: nick::checks::After::Unknown,
+                        error: Some(format!("não consegui iniciar a suíte: {err}")),
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Cancels the running suites on the way out and waits a little for the end of their
+    /// processes; their runs stay as interrupted (NS-96).
+    fn stop_checks(&mut self) {
+        self.app.stop_checks();
+        let deadline = Instant::now() + CHECKS_GRACE;
+        while self.checks.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
+            thread::sleep(FRAME);
+        }
+    }
+
     /// A launcher for the runs outside the PTY (`--check` and `--render`): the size of a PTY is
     /// never asked.
     fn offline_launcher(&self) -> TerminalAgentLauncher<LoopEvent> {
@@ -688,6 +764,7 @@ impl Shell {
             self.mouse_mode = mouse;
         }
         let frame = self.frame_area(guard)?;
+        ui::keep_help_rows(&mut self.app, frame.width);
         for (id, session) in &mut self.sessions {
             let Some(agent) = self.app.agent(*id) else {
                 continue;
@@ -748,10 +825,10 @@ impl Shell {
         ))
     }
 
-    /// The session `launcher` started (an agent opened or resumed, now the shown one) joins the
-    /// sessions of the loop.
+    /// The session `launcher` started (an agent opened or resumed, the shown one unless the suite
+    /// opened it by itself, NS-96) joins the sessions of the loop.
     fn adopt_session(&mut self, launcher: &mut TerminalAgentLauncher<LoopEvent>) {
-        if let (Some(session), Some(id)) = (launcher.session.take(), self.app.shown()) {
+        if let Some((id, session)) = launcher.session.take() {
             let size = session.with_screen(|screen| screen.size());
             self.sizes.insert(id, size);
             self.sessions.push((id, session));
@@ -803,6 +880,7 @@ impl Shell {
                 engine,
                 log,
                 precheck,
+                checks,
             } => {
                 let mut launcher = self.pty_launcher(guard)?;
                 self.app.open_agent(
@@ -814,6 +892,7 @@ impl Shell {
                         kind,
                         engine,
                         log: &log,
+                        checks,
                     },
                     precheck,
                     &mut launcher,
@@ -935,6 +1014,30 @@ impl Shell {
                 // Its live agents first, then their records and the project (NS-38).
                 self.terminate_sessions(&agents);
                 self.app.remove_project_ending_agents(&project, &agents);
+            }
+            Action::OpenReview { run, front } => {
+                let mut launcher = self.pty_launcher(guard)?;
+                self.app.open_review(run, front, &mut launcher);
+                self.adopt_session(&mut launcher);
+            }
+            Action::PasteChecks {
+                run,
+                agent,
+                text,
+                front,
+            } => {
+                // Without the bracketed paste each line break would be an Enter: nothing is
+                // written then.
+                let session = self.sessions.iter_mut().find(|(id, _)| *id == agent);
+                let pasted = session.is_some_and(|(_, session)| {
+                    session.with_screen(|screen| screen.bracketed_paste()) && {
+                        session.scroll_to_bottom();
+                        session
+                            .write(&nick::keys::encode_paste(&text, true))
+                            .is_ok()
+                    }
+                });
+                self.app.round_pasted(run, agent, pasted, front);
             }
             Action::EndRejectedAgents { agents, message } => {
                 // NS-61, D6: the stage is already written; the live agents of the rejected ticket

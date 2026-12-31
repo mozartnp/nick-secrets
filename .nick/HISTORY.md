@@ -14,6 +14,11 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2026-12-29 NS-108 — o `b` da suíte passou a entregar
+- Decisão: o `b` do nó da suíte (NS-96) só gravava a decisão "devolvida ao Dev"; agora leva o resultado ao agente e só grava com a entrega feita.
+- Motivo: o registro dizia que o Dev tinha recebido algo que o operador ainda ia copiar à mão, e cancelar era impossível.
+- Onde vale hoje: docs/regras/devolucao.md
+
 ## 2026-12-29 NS-109 — "Abrir sem a suíte" virou um pedido ao agente
 - Decisão: abrir o Review sem a suíte do nick passou a pedir que o agente a rode; antes o prompt saía sem nada sobre ela.
 - Motivo: sem o pedido, o Review podia terminar sem ninguém ter rodado a suíte. A linha de base do `u` deixa de crescer.

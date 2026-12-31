@@ -268,7 +268,7 @@ pub enum Text {
     Filter(Filter, &'static str, &'static str),
     /// The `i` of a project (NS-94, D14): (without, with the alert of the cleanup).
     Instructions(&'static str, &'static str),
-    /// The `s` of an agent (NS-96), only on the help of a Review of a ticket.
+    /// The `s` (NS-96) and the `b` (NS-108) of an agent, only on the help of a Review of a ticket.
     Round(&'static str),
     /// Shown on every suite but one that passed (NS-109).
     NotPassed(&'static str),
@@ -728,6 +728,14 @@ pub const BINDINGS: &[Binding] = &[
         "suíte",
         letter!('s', Command::RunChecks),
     ),
+    // NS-108: the last failed suite and the last rejected round. Short: "devolver ao Dev" would
+    // take one row more of every terminal in 40 columns.
+    shown(
+        &[Place::Ticket],
+        "b",
+        "devolver",
+        letter!('b', Command::BackToDevelopment),
+    ),
     // NS-96: the suite before a Review, on its node and on the agent of a round.
     shown(&LIVE_AGENT_CHECKS_PLACES, "Enter", "ir ao terminal", ENTER),
     hidden(&STOPPED_AGENT_CHECKS_PLACES, "Enter/→", ENTER),
@@ -876,6 +884,13 @@ pub const BINDINGS: &[Binding] = &[
         label: "s",
         text: Text::Round("nova rodada"),
         keys: letter!('s', Command::NewRound),
+    },
+    // NS-108: the ticket of the Review goes back to its Development.
+    Binding {
+        context: Context::Places(&ROUND_PLACES),
+        label: "b",
+        text: Text::Round("devolver ao Dev"),
+        keys: letter!('b', Command::BackToDevelopment),
     },
     // NS-68, D9: `Delete apagar` after the last action of the node, on every agent it works
     // on (not on one active in another nick: refused).
@@ -1294,8 +1309,10 @@ mod tests {
             for m in [CTRL, ALT, SHIFT] {
                 assert_eq!(at(place, key(ch('q'), m)), None, "{place:?} q {m:?}");
             }
-            let back = WAITING_CHECKS_PLACES
-                .contains(&place)
+            // NS-108: on the ticket and on the agents too, which refuse the ones of no Review.
+            let back = (WAITING_CHECKS_PLACES.contains(&place)
+                || ROUND_PLACES.contains(&place)
+                || place == Place::Ticket)
                 .then_some(C::BackToDevelopment);
             assert_eq!(at(place, key(ch('b'), NONE)), back, "{place:?}");
             assert_eq!(at(place, key(KeyCode::Tab, NONE)), None, "{place:?}");
@@ -1341,12 +1358,14 @@ mod tests {
                     ('i', C::EditTicketId),
                     ('p', C::MoveTicket),
                     ('s', C::RunChecks),
+                    ('b', C::BackToDevelopment),
                 ],
             ),
             (
                 Place::LiveAgent,
                 &[
                     ('s', C::NewRound),
+                    ('b', C::BackToDevelopment),
                     ('x', C::EndAgent),
                     ('o', C::ArchiveAgent),
                 ],
@@ -1355,6 +1374,7 @@ mod tests {
                 Place::LiveAgentInJail,
                 &[
                     ('s', C::NewRound),
+                    ('b', C::BackToDevelopment),
                     ('x', C::EndAgent),
                     ('o', C::ArchiveAgent),
                     ('l', C::ToggleJail),
@@ -1364,6 +1384,7 @@ mod tests {
                 Place::LiveAgentReleased,
                 &[
                     ('s', C::NewRound),
+                    ('b', C::BackToDevelopment),
                     ('x', C::EndAgent),
                     ('o', C::ArchiveAgent),
                     ('l', C::ToggleJail),
@@ -1373,6 +1394,7 @@ mod tests {
                 Place::StoppedAgent,
                 &[
                     ('s', C::NewRound),
+                    ('b', C::BackToDevelopment),
                     ('r', C::ResumeAgent),
                     ('o', C::ArchiveAgent),
                 ],
@@ -1381,6 +1403,7 @@ mod tests {
                 Place::StoppedAgentInJail,
                 &[
                     ('s', C::NewRound),
+                    ('b', C::BackToDevelopment),
                     ('r', C::ResumeAgent),
                     ('o', C::ArchiveAgent),
                     ('l', C::ToggleJail),
@@ -1574,7 +1597,8 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "↑/↓", "Enter", "←", "x", "l", "s", "Delete", "atalho", "u", "f", "d", "v", "q"
+                "↑/↓", "Enter", "←", "x", "l", "s", "b", "Delete", "atalho", "u", "f", "d", "v",
+                "q"
             ]
         );
     }

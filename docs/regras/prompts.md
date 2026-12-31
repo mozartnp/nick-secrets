@@ -12,12 +12,14 @@ Markdown de prompt estão no `QUALITY.md` (seção "Templates Markdown de prompt
   (ex: `${SENTRY_BLOCK_TL}`) montada por `prompt::blocks` (`nick/src/prompt.rs`).
 - As variáveis de template são só as do `enum Variable`. Uma variável nova entra no `enum`
   (`ALL`, `name` e `value`), e o teste
-  `the_variables_of_the_templates_are_exactly_the_17_of_the_enum` cobra que os templates usem
+  `the_variables_of_the_templates_are_exactly_the_18_of_the_enum` cobra que os templates usem
   exatamente essas. Uma variável desconhecida fica literal no prompt.
 - `${CHECKS_BLOCK_REVIEW}` leva o resultado da suíte (`suite.md`) e manda não repeti-la inteira, ou
   o pedido para o agente rodá-la (`suite-agente.md`), conforme o `prompt::ReviewSuite`.
   Sem suíte é vazio, e o prompt do Review fica byte a byte igual ao de antes. A prévia mostra um
   marcador no lugar do resultado, que ainda não existe.
+- `${GIVEBACK_BLOCK_DEV}` leva ao Desenvolvimento novo o que volta para correção (`devolucao.md`);
+  sem devolução é vazio, e o prompt fica byte a byte igual ao de antes.
 - Um valor nunca é relido: uma descrição com `${TITLE}` chega ao prompt assim, literal.
 - Uma variável de outra etapa usada num template cuja etapa não a preenche é substituída por
   vazio sem erro. O `tech_leader_jira.md` nunca usa `${JIRA_ID}` (o ID só é conhecido depois que

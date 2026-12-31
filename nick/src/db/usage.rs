@@ -359,14 +359,14 @@ impl Db {
         for row in self
             .conn
             .prepare(&format!(
-                "SELECT project_path,owner_key,opened_at {DEVELOPMENTS}
-                 ORDER BY julianday(opened_at),id"
+                "SELECT project_path,owner_key,at {DEVELOPMENTS}
+                 ORDER BY julianday(at),id"
             ))?
             .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
         {
             // In the order of the instant: the last one wins.
-            let (owner, opened_at): ((String, String), String) = row?;
-            corrections.insert(owner, opened_at);
+            let (owner, at): ((String, String), String) = row?;
+            corrections.insert(owner, at);
         }
         Ok(Collection {
             corrections,
@@ -396,19 +396,23 @@ impl Db {
     }
 }
 
-/// NS-104, D7: the Development agents of tickets. Ordered by the instant they opened
-/// (`julianday`, never the text: the formats of RFC 3339 differ). From `usage_agents`, which
-/// outlives the removal of an agent (NS-90).
-const DEVELOPMENTS: &str = "FROM usage_agents WHERE stage='development' AND owner_type='ticket'";
+/// NS-104, D7: when a Development of a ticket may have started to change the code: the opening of
+/// each agent and, since the NS-108, each delivery to one. Ordered by the instant (`julianday`,
+/// never the text: the formats of RFC 3339 differ). From `usage_agents`, which outlives the removal
+/// of an agent (NS-90).
+const DEVELOPMENTS: &str = "FROM (SELECT u.id,u.project_path,u.owner_key,t.at FROM usage_agents u
+     JOIN (SELECT id AS agent,opened_at AS at FROM usage_agents
+           UNION ALL SELECT usage_agent_id,delivered_at FROM development_deliveries) t
+     ON t.agent=u.id WHERE u.stage='development' AND u.owner_type='ticket') WHERE true";
 
 impl Db {
-    /// NS-104, D7: the `opened_at` of the last Development agent of the ticket `key` of the
-    /// project at `path`.
+    /// NS-104, D7: when a Development last opened, or received something back (NS-108), for the
+    /// ticket `key` of the project at `path`.
     pub fn last_development(&self, path: &str, key: &str) -> Result<Option<String>> {
         self.conn
             .prepare(&format!(
-                "SELECT opened_at {DEVELOPMENTS} AND project_path=?1 AND owner_key=?2
-                 ORDER BY julianday(opened_at) DESC,id DESC LIMIT 1"
+                "SELECT at {DEVELOPMENTS} AND project_path=?1 AND owner_key=?2
+                 ORDER BY julianday(at) DESC,id DESC LIMIT 1"
             ))?
             .query_map([path, key], |r| r.get(0))?
             .next()

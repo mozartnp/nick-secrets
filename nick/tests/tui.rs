@@ -1054,11 +1054,7 @@ fn change_stage(nick: &mut common::Nick, label: &str) {
     nick.send("m");
     nick.wait_for("Para qual etapa?");
     nick.keep_screen("diálogo de mudar etapa");
-    while !nick.screen().contains(&format!("> {label}")) {
-        let before = nick.screen();
-        nick.send(DOWN);
-        nick.wait_until("the selection to move", || nick.screen() != before);
-    }
+    nick.choose_in_dialog(DOWN, label);
     nick.send(ENTER);
     nick.wait_for("(s/N)");
     nick.keep_screen("confirmação da mudança de etapa");
@@ -1126,11 +1122,7 @@ fn a_ticket_is_rejected_with_a_reason_and_leaves_rejected_by_m() {
     nick.wait_for("NS-7  [Aberto]  Corrigir o");
     nick.send("m");
     nick.wait_for("Para qual etapa?");
-    while !nick.screen().contains("> Rejeitado") {
-        let before = nick.screen();
-        nick.send(DOWN);
-        nick.wait_until("the selection to move", || nick.screen() != before);
-    }
+    nick.choose_in_dialog(DOWN, "Rejeitado");
     nick.keep_screen("diálogo de mudar etapa com Rejeitado");
     nick.send(ENTER);
     nick.wait_for("Motivo da rejeição (até 120 caracteres):");
@@ -1183,11 +1175,7 @@ fn a_ticket_is_rejected_with_a_reason_and_leaves_rejected_by_m() {
     // Out of Rejeitado by m, to Dev, with no reason (the dialog starts on Rejeitado, the last).
     nick.send("m");
     nick.wait_for("> Rejeitado (atual)");
-    while !nick.screen().contains("> Dev") {
-        let before = nick.screen();
-        nick.send(UP);
-        nick.wait_until("the selection to move", || nick.screen() != before);
-    }
+    nick.choose_in_dialog(UP, "Dev");
     nick.send(ENTER);
     nick.wait_for_flat("Mudar a etapa do ticket NS-7 de Rejeitado para Dev? (s/N)");
     nick.send("s");
@@ -1646,11 +1634,7 @@ fn a_ticket_leaving_done_in_a_done_epic_reopens_it_with_the_notice_on_the_bar() 
     // `m`, ↑ from Concluído (the last stage) to Review, Enter and `s`.
     nick.send("m");
     nick.wait_for("Para qual etapa?");
-    while !nick.screen().contains("> Review") {
-        let before = nick.screen();
-        nick.send(common::UP);
-        nick.wait_until("the selection to move", || nick.screen() != before);
-    }
+    nick.choose_in_dialog(common::UP, "Review");
     nick.send(ENTER);
     nick.wait_for("(s/N)");
     nick.send("s");

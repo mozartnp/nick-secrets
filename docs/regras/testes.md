@@ -73,3 +73,8 @@ com `git status --short --ignored`) está no `AGENTS.md`. Aqui, o que a cópia l
 - Nos testes no PTY, depois de um `ESC` (ou de uma tecla que troca de tela), espere um texto que
   só exista no estado seguinte (o rodapé da tela nova, `wait_for_flat`), e não um que as duas
   telas mostrem: senão o teste segue antes da troca e falha por acaso.
+- Depois de retomar um agente, o "terminou." da barra pode ser o do agente anterior: espere o
+  estado `stopped` no banco (`World::agents`) antes de mandar uma tecla da lista.
+- Num diálogo com opções, ande com `Nick::choose_in_dialog`: comparar a tela inteira conta um
+  desenho pela metade como movimento. Um texto do quadro se espera com `wait_for_flat`, nunca se lê
+  uma vez só logo depois do título.

@@ -137,6 +137,9 @@ pub struct ReviewRound {
     pub severity: [i64; 3],
 }
 
+/// How the block of the rounds starts.
+const REVIEW_ROUNDS_START: &[u8] = b"<!-- nick-review";
+
 fn parse_review(bytes: &[u8]) -> Option<Vec<ReviewRound>> {
     let end = bytes.windows(3).position(|w| w == b"-->")?;
     let mut lines = std::str::from_utf8(&bytes[..end])
@@ -179,6 +182,30 @@ fn parse_review(bytes: &[u8]) -> Option<Vec<ReviewRound>> {
     (!rows.is_empty()).then_some(rows)
 }
 
+/// The rounds of the `review.md` whose bytes are `bytes`.
+fn review_rounds(bytes: &[u8]) -> ReviewSummary {
+    parse_review(bytes).map_or(ReviewSummary::Unreadable, ReviewSummary::Rounds)
+}
+
+/// The start of a `review.md`, up to the close of the block of its rounds, however many they are;
+/// past `MAX_PLAN_BYTES`, or in a report with no block, what was read has no close.
+fn read_review_block(mut file: impl Read) -> io::Result<Vec<u8>> {
+    const PART: u64 = 4096;
+    let mut bytes = Vec::new();
+    loop {
+        let read = file.by_ref().take(PART).read_to_end(&mut bytes)?;
+        // The close may be split between two parts.
+        let from = (bytes.len() - read).saturating_sub(2);
+        if read == 0
+            || bytes.len() >= MAX_PLAN_BYTES
+            || !bytes.trim_ascii_start().starts_with(REVIEW_ROUNDS_START)
+            || bytes[from..].windows(3).any(|w| w == b"-->")
+        {
+            return Ok(bytes);
+        }
+    }
+}
+
 pub fn review_summary(project: &Path, key: &str) -> io::Result<Option<(ReviewSummary, i64)>> {
     read_review(project, key, ReviewMode::All)
 }
@@ -206,19 +233,15 @@ pub(crate) fn read_review(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64;
-    let mut bytes = Vec::new();
-    file.take(4096).read_to_end(&mut bytes)?;
+    let bytes = read_review_block(file)?;
     // Legacy reports have no round marker. Their mtime cannot tell how many
     // reviews took place. Leave those sessions eligible for turn estimates.
     if matches!(mode, ReviewMode::RequireMarker)
-        && !bytes.trim_ascii_start().starts_with(b"<!-- nick-review")
+        && !bytes.trim_ascii_start().starts_with(REVIEW_ROUNDS_START)
     {
         return Ok(None);
     }
-    Ok(Some((
-        parse_review(&bytes).map_or(ReviewSummary::Unreadable, ReviewSummary::Rounds),
-        mtime,
-    )))
+    Ok(Some((review_rounds(&bytes), mtime)))
 }
 
 /// Keeps an unusually large plan from monopolizing the panel during engine selection.
@@ -233,6 +256,15 @@ pub fn read_plan(project: &Path, key: &str) -> io::Result<Vec<u8>> {
 /// past it; `InvalidInput` for a key that is not a Jira ID). The reader of `read_plan`, shared
 /// with `read_review_file` since the NS-104.
 fn read_capped(project: &Path, key: &str, name: &str, max: usize) -> io::Result<Vec<u8>> {
+    let (bytes, whole) = read_up_to(project, key, name, max)?;
+    if !whole {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// The first `max` bytes of the file `name` of the docs of `key`, and whether they are all of it.
+fn read_up_to(project: &Path, key: &str, name: &str, max: usize) -> io::Result<(Vec<u8>, bool)> {
     if !crate::tickets::jira_id_valid(key) {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -241,10 +273,9 @@ fn read_capped(project: &Path, key: &str, name: &str, max: usize) -> io::Result<
     std::fs::File::open(path)?
         .take(max as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > max {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
+    let whole = bytes.len() <= max;
+    bytes.truncate(max);
+    Ok((bytes, whole))
 }
 
 /// The folder of the logs of the suite (NS-96), in the docs of the ticket.
@@ -514,9 +545,19 @@ pub fn defects_document(key: &str, round: usize, declared: [i64; 3], defects: &[
 }
 
 /// The whole `review.md` of `key` (NS-104: the code saved when the Review rejects carries it),
-/// rejecting one larger than `MAX_PLAN_BYTES` (`read_review` reads only the block, 4 KiB).
+/// rejecting one larger than `MAX_PLAN_BYTES` (`read_review` reads only the block).
 pub fn read_review_file(project: &Path, key: &str) -> io::Result<Vec<u8>> {
     read_capped(project, key, REVIEW_FILE_NAME, MAX_PLAN_BYTES)
+}
+
+/// The rounds and the defects of the `review.md` of `key`, from one read (NS-108). Past
+/// `MAX_PLAN_BYTES` the rounds are still read, and the defects, which may be cut, are `None`.
+pub fn read_review_report(
+    project: &Path,
+    key: &str,
+) -> io::Result<(ReviewSummary, Option<Vec<Defect>>)> {
+    let (bytes, whole) = read_up_to(project, key, REVIEW_FILE_NAME, MAX_PLAN_BYTES)?;
+    Ok((review_rounds(&bytes), whole.then(|| review_defects(&bytes))))
 }
 
 /// `.nick/docs/<key>/review.md`, relative to the project.
@@ -989,7 +1030,44 @@ mod tests {
         );
     }
 
-    /// NS-104, F2: the whole review, past the 4 KiB of `read_review`, up to the limit of the plan.
+    /// NS-108: the block of the rounds is read to its end, however many they are and wherever its
+    /// close falls; without one it is unreadable.
+    #[test]
+    fn a_long_block_of_rounds_is_read_whole() {
+        let (_tmp, root) = project();
+        with_docs(&root, "NS-1");
+        let file = docs_dir(&root, "NS-1").join(REVIEW_FILE_NAME);
+        let rounds: String = (1..=200)
+            .map(|n| {
+                format!(
+                    "rodada: {n}\ngravada_em: 2026-12-20T10:00:00Z\nresultado: {}\nalta: 1\n\
+                     média: 0\nbaixa: 0\n",
+                    if n == 200 { "aprovado" } else { "reprovado" }
+                )
+            })
+            .collect();
+        let block = format!("<!-- nick-review\n{rounds}");
+        // Every place of the close around a multiple of 4 KiB, the size of a part read.
+        let to_the_edge = 4096 - block.len() % 4096;
+        for padding in to_the_edge - 4..=to_the_edge + 1 {
+            let block = format!("{block}{}-->", "\n".repeat(padding));
+            fs::write(&file, format!("{block}\n- (alta) x\n")).unwrap();
+            for mode in [ReviewMode::All, ReviewMode::RequireMarker] {
+                let read = read_review(&root, "NS-1", mode).unwrap().unwrap().0;
+                let ReviewSummary::Rounds(read) = read else {
+                    panic!("{padding}: unreadable");
+                };
+                assert_eq!((read.len(), read[199].approved), (200, true));
+            }
+        }
+        fs::write(&file, format!("<!-- nick-review\n{rounds}")).unwrap();
+        assert_eq!(
+            review_summary(&root, "NS-1").unwrap().unwrap().0,
+            ReviewSummary::Unreadable
+        );
+    }
+
+    /// NS-104, F2: the whole review, past the block of `read_review`, up to the limit of the plan.
     #[test]
     fn reads_the_whole_review_up_to_one_mib() {
         let (_tmp, root) = project();

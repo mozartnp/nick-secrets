@@ -125,6 +125,8 @@ pub struct RenderRequest {
     pub logs_dir: Option<PathBuf>,
     /// What a Review is told of the suite of the project (NS-96); `None` without one.
     pub checks: Option<ReviewSuite>,
+    /// What came back to a new Development (`prompt::giveback_body`, NS-108).
+    pub giveback: Option<String>,
 }
 
 /// What a successful render gave: the log with the prompt, read for the preview.

@@ -106,6 +106,7 @@ fn run_matrix(root: &Path) -> (usize, Vec<String>) {
                 answers: answers(kind),
                 logs_dir: Some(logs),
                 checks: None,
+                giveback: None,
             };
             let captured = repo()
                 .join("bin/tests/fixtures/prompts")

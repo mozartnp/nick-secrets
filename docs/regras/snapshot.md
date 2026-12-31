@@ -16,12 +16,14 @@ Vale para `nick/src/snapshot.rs` e para as refs `refs/nick/review/<ID>/<rodada>`
   variáveis de ambiente.
 - "Já guardado" é a própria ref: a criação usa `update-ref <ref> <commit> ""`, então duas
   capturas ao mesmo tempo não se sobrescrevem.
-- Se um agente de Desenvolvimento do ticket foi aberto depois do `gravada_em` da rodada, a captura
-  é pulada. A comparação é de instantes (`snapshot::opened_after`), nunca de texto; um horário
-  inválido conta como "depois". O horário vem de `usage_agents` (sobrevive à exclusão do agente).
-- Gatilhos: a coleta em segundo plano que lê o `review.md` e o `App::open_agent` antes de abrir um
-  Desenvolvimento de ticket (síncrono, antes do `agents::open` e do `spawn`), os dois por
-  `snapshot::capture_last`. Na abertura, a mensagem da captura vem antes de qualquer outra.
+- Se um agente de Desenvolvimento do ticket foi aberto, ou recebeu uma devolução (`devolucao.md`),
+  depois do `gravada_em` da rodada, a captura é pulada. A comparação é de instantes (`snapshot::opened_after`), nunca de texto; um horário
+  inválido conta como "depois". O horário vem de `usage_agents` e de
+  `development_deliveries` (sobrevivem à exclusão do agente).
+- Gatilhos, todos por `snapshot::capture_last`: a coleta em segundo plano que lê o `review.md`; o
+  `App::open_agent` antes de abrir um Desenvolvimento de ticket (síncrono, antes do `agents::open`
+  e do `spawn`); e a devolução, antes da colagem e da retomada. Fora da coleta, a mensagem da
+  captura vem antes de qualquer outra.
 - `snapshot::code_version` dá a versão do código que a suíte antes do Review verificou (commit,
   branch, mudanças locais e o hash da árvore), pelos mesmos passos da captura num índice
   temporário, com os objetos também numa pasta temporária: não cria ref nem escreve no projeto. O

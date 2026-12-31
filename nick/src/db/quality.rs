@@ -13,6 +13,8 @@ struct TicketData {
     quality: Quality,
     done: bool,
     consumption: BTreeMap<String, Totals>,
+    /// The Development after the first Review of the ticket, as `usage::Motor::corrections`.
+    corrections: Option<Totals>,
 }
 use crate::variants::{Arm, Group, Sample, Section, SuiteSection, VariantReport, group};
 #[derive(Default)]
@@ -120,6 +122,7 @@ impl Db {
                     let mut samples = self.samples("p.id=?1", project)?;
                     self.variant_samples(project, &mut samples)?;
                     self.suite_samples(project, &mut samples)?;
+                    self.giveback_samples(project, &mut samples)?;
                     samples.into()
                 })
                 .clone(),
@@ -140,7 +143,9 @@ impl Db {
         );
         let sql = format!(
             "{scope}
-          SELECT scope.engine,ticket,stage,c.at,c.input_new,c.cache_write,c.cache_read,c.output
+          SELECT scope.engine,ticket,stage,c.at,c.input_new,c.cache_write,c.cache_read,c.output,
+          stage='development' AND
+          c.at>min(CASE WHEN stage='review' THEN c.at END) OVER (PARTITION BY ticket)
           FROM scope JOIN usage_calls c ON c.usage_session_id=sid
           WHERE done AND (cutoff IS NULL OR c.at<=cutoff)"
         );
@@ -148,12 +153,7 @@ impl Db {
         let mut rows = stmt.query([id])?;
         while let Some(r) = rows.next()? {
             let engine: String = r.get(0)?;
-            let totals = data
-                .entry((engine.clone(), r.get(1)?))
-                .or_default()
-                .consumption
-                .entry(r.get(2)?)
-                .or_default();
+            let ticket = data.entry((engine.clone(), r.get(1)?)).or_default();
             let call = Call {
                 at: r.get(3)?,
                 input_new: r.get(4)?,
@@ -164,6 +164,12 @@ impl Db {
                 context: None,
                 subagent: false,
             };
+            // NULL: the ticket has no Review.
+            if r.get::<_, Option<bool>>(8)? == Some(true) {
+                let corrections = ticket.corrections.get_or_insert_default();
+                corrections.add(&call, &engine, false);
+            }
+            let totals = ticket.consumption.entry(r.get(2)?).or_default();
             totals.add(&call, &engine, false);
         }
         let sql = format!(
@@ -493,8 +499,83 @@ impl Db {
             .collect();
         Ok(())
     }
+
+    /// NS-108: the comparison of the corrections, only in a project where some round went back: the
+    /// done tickets with a rejected round, by whether all of those rounds were delivered, or none.
+    /// Its `stage` is the consumption of the corrections, by the engine that made them. As in
+    /// `suite_samples`, a ticket with an agent not read whole is out.
+    fn giveback_samples(&self, project: i64, data: &mut Samples) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH given AS (
+                 SELECT u.ticket_id id,count(DISTINCT d.review_at) n
+                 FROM development_deliveries d JOIN usage_agents u ON u.id=d.usage_agent_id
+                 JOIN tickets t ON t.id=u.ticket_id
+                 WHERE t.project_id=?1 AND d.review_at IS NOT NULL GROUP BY u.ticket_id)
+             SELECT t.id,coalesce(g.n,0),
+                    (SELECT count(*) FROM ticket_stage_changes
+                     WHERE ticket_id=t.id AND {REOPENING}),
+                    EXISTS(SELECT 1 FROM usage_agents u WHERE u.ticket_id=t.id
+                           AND NOT EXISTS(SELECT 1 FROM usage_sessions s
+                                          WHERE s.usage_agent_id=u.id AND s.status='ok'))
+             FROM tickets t LEFT JOIN given g ON g.id=t.id
+             WHERE t.project_id=?1 AND t.stage='done' AND EXISTS(SELECT 1 FROM given)
+             ORDER BY t.id"
+        ))?;
+        let mut rows = stmt.query([project])?;
+        let mut engines: BTreeMap<String, (BTreeMap<Option<i64>, Arm>, usize)> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let (id, given): (i64, i64) = (r.get(0)?, r.get(1)?);
+            let of = |engine: crate::agents::Engine| {
+                data.metrics
+                    .get(&(engine.key().into(), id))
+                    .map(|metrics| (engine.key(), metrics))
+            };
+            let rejected = crate::agents::Engine::ALL
+                .into_iter()
+                .filter_map(of)
+                .flat_map(|(_, metrics)| &metrics.quality.rounds)
+                .filter(|round| round.approved == Some(false))
+                .count() as i64;
+            if rejected == 0 {
+                continue;
+            }
+            for (engine, metrics) in crate::agents::Engine::ALL.into_iter().filter_map(of) {
+                let Some(corrections) = &metrics.corrections else {
+                    continue;
+                };
+                let (arms, mixed) = engines.entry(engine.into()).or_default();
+                let arm = match given {
+                    0 => None,
+                    all if all == rejected => Some(GIVEN_BACK),
+                    _ => {
+                        *mixed += 1;
+                        continue;
+                    }
+                };
+                if r.get::<_, bool>(3)? {
+                    continue;
+                }
+                let sample = ticket_sample(&data.metrics, id, "development", engine, r.get(2)?);
+                if let Some((sample, stage)) = sample.zip(tokens(corrections)) {
+                    let sample = Sample { stage, ..sample };
+                    arms.entry(arm).or_default().samples.push(sample);
+                }
+            }
+        }
+        data.project.givebacks = engines
+            .into_iter()
+            .map(|(engine, (mut arms, mixed))| {
+                arms.entry(Some(GIVEN_BACK)).or_default().name = "com entrega".into();
+                let section = Section::compare(arms);
+                (engine, SuiteSection { section, mixed })
+            })
+            .collect();
+        Ok(())
+    }
 }
 
+/// The group of the tickets whose rejected rounds all went back to the Development.
+const GIVEN_BACK: i64 = 1;
 /// The groups of the suite before the Review, in the order they are shown.
 const WITH_RESULT: i64 = 1;
 const BY_AGENT: i64 = 2;

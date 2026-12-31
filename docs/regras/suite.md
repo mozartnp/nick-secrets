@@ -81,8 +81,8 @@ resumo que o Review recebe.
   começar.
 - Aprovada, a suíte segue sozinha (abre o Review ou cola a nova rodada) sem mudar o foco nem a
   seleção. Só o `g` do operador traz o foco.
-- Sem aprovação, o nó espera: `g` segue para o Review com o resultado; `b` devolve ao Dev, só
-  como decisão registrada (o Review não recebe a suíte); `x` descarta; `a` pede que o agente a
+- Sem aprovação, o nó espera: `g` segue para o Review com o resultado; `b` devolve ao Dev
+  (`devolucao.md`) e só registra a decisão com a entrega feita; `x` descarta; `a` pede que o agente a
   rode (`suite-agente.md`).
 - `x` pede `(s/N)`. Antes de o agente existir, a execução, os resultados e os logs são excluídos;
   numa nova rodada, a execução fica como cancelada e o agente não é tocado.

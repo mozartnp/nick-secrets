@@ -49,7 +49,8 @@ NICK_KEYS_SNAPSHOT=/caminho/antes.txt cargo test --lib snapshot_of_every_key_on_
 
 - As teclas da suíte antes do Review (`g`, `a`, `b`, `x`, `r` no nó; `s` no ticket e no agente de
   Review) têm lugares próprios por estado (`Place`): cada nó só mostra as que valem nele
-  (`suite.md`).
+  (`suite.md`). O `b` vale também no ticket e no agente de Review (`devolucao.md`); a ajuda de um
+  agente só mostra `s` e `b` se ele for de Review.
 - Atalho de letra não diferencia maiúscula de minúscula nas telas de lista, de escolha e de
   confirmação: `keys::shortcut_key(key)` é o ponto só, chamado uma vez em `App::handle_key`
   antes do `match self.dialog.take()`, a menos que o diálogo receba texto

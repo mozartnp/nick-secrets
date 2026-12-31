@@ -423,3 +423,145 @@ fn the_suite_run_by_the_agent_is_a_group_of_its_own() {
     assert_eq!(shape(&suite), (1, vec![with(1)], 0));
     assert!(report(&[&[Nothing]]).is_none());
 }
+
+/// NS-108: the done tickets with a rejected round, by how many of those rounds went back to the
+/// Development; what they are measured by is the consumption of the corrections.
+#[test]
+fn the_corrections_are_compared_by_what_went_back() {
+    use nick::{
+        db::{Db, NewDelivery, Owner},
+        giveback::{Delivery, Round},
+        tree::NodeId,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::open(&tmp.path().join("db")).unwrap();
+    let project = db.insert_project("auto_scrum", "p", "/p").unwrap();
+    // The rounds of each ticket (`r`ejected or `a`pproved), and the ones delivered.
+    let tickets: [(&str, &[u32]); 9] = [
+        ("ra", &[]),      // 1: without
+        ("ra", &[1]),     // 2: with
+        ("rra", &[1, 2]), // 3: with
+        ("rra", &[1]),    // 4: mixed
+        ("a", &[]),       // 5: nothing rejected
+        ("ra", &[1]),     // 6: with, but not done
+        ("ra", &[1]),     // 7: with, but its consumption is not whole
+        ("rra", &[1, 1]), // 8: the same round twice: mixed
+        ("ra", &[1]),     // 9: with, but another agent of it was never read
+    ];
+    let conn = db.connection();
+    for (i, (rounds, given)) in tickets.iter().enumerate() {
+        let key = format!("NS-{}", i + 1);
+        let owner = Owner::Ticket(
+            db.insert_ticket(project.id, &key, false, "test", None)
+                .unwrap()
+                .id,
+        );
+        let dev = format!("dev{}", i + 1);
+        let rev = format!("rev{}", i + 1);
+        let agent = db
+            .insert_agent(owner, "development", "claude", &dev, "name", &key, None)
+            .unwrap();
+        db.insert_agent(owner, "review", "codex", &rev, "name", &key, None)
+            .unwrap();
+        for number in *given {
+            db.insert_development_delivery(&NewDelivery {
+                agent: agent.id,
+                kind: Delivery::Pasted,
+                run: None,
+                review: Some(&Round {
+                    number: *number as _,
+                    at: format!("2026-01-01T0{number}:30:00Z"),
+                    severity: [1, 0, 0],
+                }),
+                context: None,
+            })
+            .unwrap();
+        }
+        let status = if i + 1 == 7 { "partial" } else { "ok" };
+        for (session, stage, engine) in [(&dev, "development", "claude"), (&rev, "review", "codex")]
+        {
+            conn.execute(
+                "INSERT INTO usage_sessions(engine,session_id,usage_agent_id,project_name,
+                 project_path,owner_key,stage,attribution,status,reader_version,read_at)
+                 SELECT ?3,?1,id,'p','/p',?4,?2,'agent',?5,2,'now' FROM usage_agents
+                 WHERE session_id=?1",
+                rusqlite::params![session, stage, engine, key, status],
+            )
+            .unwrap();
+        }
+        let call = |session: &str, at: String, tokens: i64| {
+            conn.execute(
+                "INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,
+                 cache_read,output,subagent)
+                 SELECT id,engine,session_id||?2,?2,?3,0,0,0,0 FROM usage_sessions WHERE session_id=?1",
+                rusqlite::params![session, at, tokens],
+            )
+            .unwrap();
+        };
+        // The first Development is no correction; the one after each round is.
+        call(&dev, "2026-01-01T00:00:00Z".into(), 1000);
+        for (n, result) in rounds.chars().enumerate() {
+            let n = n + 1;
+            let at = format!("2026-01-01T0{n}:00:00Z");
+            call(&rev, at.clone(), 10);
+            let result = if result == 'r' {
+                "rejected"
+            } else {
+                "approved"
+            };
+            conn.execute(
+                "INSERT INTO usage_turns(usage_session_id,at,kind)
+                 SELECT id,?2,'prompt' FROM usage_sessions WHERE session_id=?1",
+                rusqlite::params![rev, at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO review_rounds(usage_session_id,turn_at,result,high,medium,low,status,
+                 file_mtime,recorded_at)
+                 SELECT id,?2,?3,1,0,0,'ok',1,'now' FROM usage_sessions WHERE session_id=?1",
+                rusqlite::params![rev, at, result],
+            )
+            .unwrap();
+            if result == "rejected" {
+                call(&dev, format!("2026-01-01T0{n}:40:00Z"), 100);
+            }
+        }
+    }
+    conn.execute_batch("UPDATE tickets SET stage='done' WHERE id!=6;")
+        .unwrap();
+    db.insert_agent(
+        Owner::Ticket(9),
+        "development",
+        "claude",
+        "unread",
+        "name",
+        "NS-9",
+        None,
+    )
+    .unwrap();
+
+    let report = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    assert_eq!(report.variants.givebacks.len(), 1);
+    let section = &report.variants.givebacks["claude"];
+    assert_eq!(section.mixed, 2);
+    let base = &section.section.baseline;
+    assert_eq!((base.n, base.stage, base.rounds), (1, Some(100.), Some(2.)));
+    assert_eq!(base.ticket, Some(1120.));
+    let group = &section.section.groups[0];
+    assert_eq!((group.name.as_str(), group.summary.n), ("com entrega", 2));
+    assert_eq!(group.summary.stage, Some(150.), "100 and 200");
+    // The same number the ticket shows as its corrections.
+    for (ticket, tokens) in [(1, 100), (3, 200)] {
+        let report = db.usage_report(NodeId::Ticket(ticket), None).unwrap();
+        assert_eq!(report.motors["claude"].corrections.input, Some(tokens));
+        assert!(report.variants.givebacks.is_empty());
+    }
+
+    // No round went back in the project: no section, whatever suite did.
+    conn.execute_batch(
+        "UPDATE development_deliveries SET has_checks=1,review_round=NULL,review_at=NULL",
+    )
+    .unwrap();
+    let report = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    assert!(report.variants.givebacks.is_empty());
+}

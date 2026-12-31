@@ -19,7 +19,7 @@ regras dele.
 
 Confirme que está na branch ${JIRA_ID} antes de começar; se não estiver, avise antes de
 prosseguir.
-${TDD_BLOCK_DEV}
+${TDD_BLOCK_DEV}${GIVEBACK_BLOCK_DEV}
 
 Salve os prints de validação deste ticket (e outros artefatos que comprovem o trabalho) em .nick/docs/${JIRA_ID}/.
 

@@ -39,6 +39,7 @@ use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{NodeId, Visible};
 use crate::version;
 
+mod giveback;
 mod suite;
 
 /// The widest the list gets beside an agent (NS-34); never more than half the window.
@@ -793,6 +794,8 @@ fn dialog_keys(dialog: &Dialog) -> &'static str {
         Dialog::ConfirmDropChecks { running: false, .. } => {
             "s descartar · qualquer outra tecla volta"
         }
+        Dialog::ConfirmStaleGiveBack { .. } => "s devolver · qualquer outra tecla cancela",
+        Dialog::GiveBack { .. } => "↑/↓ escolher · Enter confirmar · Esc cancelar",
         Dialog::AgentError { .. } => "Enter/Esc fechar",
         Dialog::ConfirmEndAgent { .. } => "s encerrar · qualquer outra tecla cancela",
         Dialog::ConfirmJailToggle { release: true, .. } => {
@@ -2779,6 +2782,16 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 None,
             )
         }
+        Dialog::ConfirmStaleGiveBack { view, choice } => (
+            " Devolver ao Dev ",
+            vec![giveback::stale_line(view, *choice)],
+            None,
+        ),
+        Dialog::GiveBack { view, index } => (
+            " Devolver ao Dev ",
+            giveback::dialog_lines(view, *index),
+            None,
+        ),
         Dialog::ConfirmDropChecks {
             key,
             running,
@@ -3632,12 +3645,22 @@ fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String
         ));
         section_lines(section, SectionText::Variants, lines, width);
     }
-    // NS-96: the suite before the Review, by what each Review received.
-    for (engine, suite) in &report.suite {
-        lines.push(format!("Suíte antes do Review · {}", motor_label(engine)));
-        section_lines(&suite.section, SectionText::Suite, lines, width);
-        if suite.mixed > 0 {
-            lines.push(format!("mistos: {} (fora da comparação)", suite.mixed));
+    // NS-96: the suite before the Review, by what each Review received. NS-108: the corrections,
+    // by whether the rejected rounds went back.
+    for (title, text, sections) in [
+        ("Suíte antes do Review", SectionText::Suite, &report.suite),
+        (
+            "Correções devolvidas ao Dev",
+            SectionText::GiveBack,
+            &report.givebacks,
+        ),
+    ] {
+        for (engine, of) in sections {
+            lines.push(format!("{title} · {}", motor_label(engine)));
+            section_lines(&of.section, text, lines, width);
+            if of.mixed > 0 {
+                lines.push(format!("mistos: {} (fora da comparação)", of.mixed));
+            }
         }
     }
 }
@@ -3648,6 +3671,8 @@ enum SectionText {
     Variants,
     /// NS-96: nothing is drawn nor refused.
     Suite,
+    /// NS-108: the same, with the consumption of the corrections in the place of the stage.
+    GiveBack,
 }
 
 /// The baseline of `section` and each group against it: the ratios with their interval, the small
@@ -3662,6 +3687,11 @@ fn section_lines(
     let (baseline, in_base) = match text {
         SectionText::Variants => ("padrão", "no padrão"),
         SectionText::Suite => ("sem resumo", "sem resumo"),
+        SectionText::GiveBack => ("sem entrega", "sem entrega"),
+    };
+    let measured = match text {
+        SectionText::Variants | SectionText::Suite => "etapa",
+        SectionText::GiveBack => "correções",
     };
     let number = |n: Option<f64>| {
         n.map_or_else(
@@ -3677,7 +3707,7 @@ fn section_lines(
     let summary = |lines: &mut Vec<String>, name: &str, s: &Summary| {
         lines.push(format!("{} · {} tickets", printable(name), s.n));
         lines.push(format!(
-            "ticket {} · etapa {}",
+            "ticket {} · {measured} {}",
             number(s.ticket),
             number(s.stage)
         ));
@@ -3704,11 +3734,11 @@ fn section_lines(
     for group in &section.groups {
         summary(lines, &group.name, &group.summary);
         lines.push(format!("ticket {}", ratio(group.ticket)));
-        lines.push(format!("etapa {}", ratio(group.stage)));
+        lines.push(format!("{measured} {}", ratio(group.stage)));
         if section.baseline.n.min(group.summary.n) < VARIANT_MIN_TICKETS {
             let in_group = match text {
                 SectionText::Variants => "na variante",
-                SectionText::Suite => &group.name,
+                SectionText::Suite | SectionText::GiveBack => &group.name,
             };
             lines.push(format!(
                 "amostra pequena: {} de {VARIANT_MIN_TICKETS} {in_base}, \
@@ -3952,6 +3982,36 @@ mod tests {
                         );
                         if before {
                             line = line.replace("u uso · ", "");
+                        }
+                        wrap_words(&line, width).len()
+                    })
+                    .max()
+                    .unwrap()
+            };
+            assert_eq!(rows(false), rows(true), "{width} columns");
+        }
+    }
+
+    /// NS-108: the `b` of the ticket and of a Review takes no row from the terminals.
+    #[test]
+    fn the_way_back_fits_the_help_of_before() {
+        let f = fixture();
+        for width in [40, 80, 120] {
+            let rows = |before: bool| {
+                HELP_STATES
+                    .iter()
+                    .map(|&state| {
+                        let marks = Marks {
+                            alert: true,
+                            review: true,
+                            passed: false,
+                        };
+                        let count = Some("9, 9 com saída nova".to_string());
+                        let mut line = help_text_for(&f.app, state, false, None, count, marks);
+                        if before && !crate::bindings::WAITING_CHECKS_PLACES.contains(&state.0) {
+                            line = line
+                                .replace("b devolver ao Dev · ", "")
+                                .replace("b devolver · ", "");
                         }
                         wrap_words(&line, width).len()
                     })
@@ -7602,7 +7662,7 @@ mod tests {
             help_text(&f.app),
             "↑/↓ mover · →/Enter abrir · ← fechar/subir · e editar título · \
              o ocultar/restaurar · g abrir agente · m etapa · i ID · p épico · \
-             s suíte · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
+             s suíte · b devolver · u uso · f mostrar ocultos · d esconder concluídos · v agentes ativos · q sair"
         );
         // A history, oldest first, with the date as AAAA-MM-DD HH:MM UTC (raw when odd).
         let detail = f.app.ticket_detail.as_mut().unwrap();
@@ -11536,6 +11596,172 @@ mod tests {
         }
     }
 
+    // ---- the way back to the Development (NS-108) ----
+
+    use crate::app::{GiveBack, Recipient};
+    use crate::giveback::{Pending, Round};
+
+    /// The text of the dialog with the title "Devolver ao Dev", and the help of the screen, without
+    /// spaces nor borders.
+    fn give_back_text(buffer: &Buffer) -> String {
+        let (top, at) = find(buffer, "Devolver ao Dev").expect("the dialog");
+        // Two columns after the corner: `┌ Devolver`.
+        let left = at - 2;
+        let width = buffer.area.width;
+        let right = (left + 1..width)
+            .find(|&x| ["┐", "┓", "╮", "╗"].contains(&buffer[(x, top)].symbol()))
+            .expect("its corner");
+        let mut text = String::new();
+        for y in top..buffer.area.height {
+            for x in left..=right {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        text.retain(|c| !c.is_whitespace() && !('\u{2500}'..='\u{257f}').contains(&c));
+        text
+    }
+
+    fn give_back(live: Option<bool>, context: Option<i64>) -> GiveBack {
+        let review = |stale_review| Pending {
+            run: Some(7),
+            review: Some(Round {
+                number: 2,
+                at: "2026-12-29T10:00:00Z".into(),
+                severity: [1, 2, 0],
+            }),
+            stale_review,
+            unreadable: false,
+        };
+        GiveBack {
+            ticket: 1,
+            key: "NS-1".into(),
+            agent: live.map(|live| Recipient {
+                id: 1,
+                name: "proj · Dev · NS-1".into(),
+                live,
+                context,
+            }),
+            pending: review(false),
+            fresh: review(false),
+            suite: Some("falhou, 1 de 3".into()),
+            limit: 100_000,
+            invalid_limit: false,
+        }
+    }
+
+    /// The dialog says what goes, to whom and the size of its context, in 40 and 80 columns, with
+    /// every option on the screen.
+    #[test]
+    fn the_dialog_of_the_way_back() {
+        let shown = |view: &GiveBack, index: usize, width: u16| {
+            let (mut f, _) = with_tree();
+            f.app.dialog = Some(Dialog::GiveBack {
+                view: Box::new(view.clone()),
+                index,
+            });
+            let buffer = render_at(&f.app, width, 24, None);
+            give_back_text(&buffer)
+        };
+        let new = "AbrirumDesenvolvimentonovocomamensagem";
+        for width in [40, 80] {
+            let live = give_back(Some(true), Some(40_000));
+            let text = shown(&live, 0, width);
+            for part in [
+                "DevolveraoDev",
+                "Suíte:falhou,1de3",
+                "Review:rodada2,alta1,média2,baixa0",
+                "Agente:proj·Dev·NS-1(rodando)",
+                "Contexto:40.000tokens(limite100.000)",
+                ">Colarnoterminaldeproj·Dev·NS-1",
+                new,
+            ] {
+                assert!(text.contains(part), "{width} {part}: {text}");
+            }
+            assert!(!text.contains("mesmocódigo"));
+
+            let big = give_back(Some(true), Some(298_000));
+            let text = shown(&big, 1, width);
+            for part in [
+                "Contexto:298.000tokens·GRANDE(limite100.000)",
+                "Elecontinuaaberto:osdoisficamnomesmocódigo.",
+                &format!(">{new}"),
+            ] {
+                assert!(text.contains(part), "{width} {part}: {text}");
+            }
+
+            let mut off = give_back(Some(true), Some(298_000));
+            off.limit = 0;
+            let text = shown(&off, 0, width);
+            assert!(text.contains("Contexto:298.000tokens"), "{width}: {text}");
+            assert!(
+                !text.contains("GRANDE") && !text.contains("limite"),
+                "{text}"
+            );
+
+            let mut stopped = give_back(Some(false), None);
+            stopped.invalid_limit = true;
+            let text = shown(&stopped, 0, width);
+            for part in [
+                "(parado)",
+                "Contexto:semdados",
+                "CONTEXT_LIMITinválido:valeopadrão.",
+                ">Retomarproj·Dev·NS-1comamensagem",
+            ] {
+                assert!(text.contains(part), "{width} {part}: {text}");
+            }
+
+            let mut none = give_back(None, None);
+            none.fresh.review = None;
+            none.fresh.unreadable = true;
+            let text = shown(&none, 0, width);
+            for part in [
+                "ONS-1nãotemagentedeDesenvolvimento.",
+                "OrelatóriodoReviewnãopôdeserlido:elenãovai.",
+                &format!(">{new}"),
+            ] {
+                assert!(text.contains(part), "{width} {part}: {text}");
+            }
+            assert!(!text.contains("Contexto:"));
+        }
+    }
+
+    /// What is listed is what the selected option gives: a new agent gets the suite the old one
+    /// already has.
+    #[test]
+    fn the_dialog_lists_what_the_option_gives() {
+        let mut view = give_back(Some(true), None);
+        view.pending.run = None;
+        view.fresh.stale_review = true;
+        let text = |index: usize| {
+            giveback::dialog_lines(&view, index)
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!text(0).contains("Suíte:") && text(1).contains("Suíte: falhou"));
+        assert!(!text(0).contains("mais novo") && text(1).contains("mais novo"));
+    }
+
+    #[test]
+    fn the_question_of_a_stale_round() {
+        // Before the dialog, and after the choice of a new agent, the only one to get the round.
+        let mut only_new = give_back(Some(true), None);
+        only_new.pending.review = None;
+        for (view, choice) in [(give_back(None, None), None), (only_new, Some(1))] {
+            let (mut f, _) = with_tree();
+            f.app.dialog = Some(Dialog::ConfirmStaleGiveBack {
+                view: Box::new(view),
+                choice,
+            });
+            let buffer = render_at(&f.app, 40, 24, None);
+            let text = give_back_text(&buffer);
+            assert!(text.contains("maisnovoquearodada2gravada"), "{text}");
+            assert!(text.contains("Devolverassimmesmo?(s/N)"), "{text}");
+            assert_has(&buffer, "s devolver");
+        }
+    }
+
     /// The last results by the room: none, the count, the count with the newest, and, when they
     /// fit exactly, all of them with no count.
     #[test]
@@ -11953,5 +12179,29 @@ mod tests {
                 ],
             )
         );
+
+        // NS-108: what is measured is the consumption of the corrections, not of the stage.
+        report.suite.clear();
+        report.givebacks.insert(
+            "claude".into(),
+            SuiteSection {
+                section: section("com entrega"),
+                mixed: 2,
+            },
+        );
+        let of_corrections: Vec<String> = expected(
+            &["Correções devolvidas ao Dev · Claude"],
+            "sem entrega",
+            "com entrega",
+            &[
+                "amostra pequena: 5 de 8 sem entrega, 5 de 8 com entrega",
+                "Veredito sugerido: testar mais. Amostra pequena.",
+                "mistos: 2 (fora da comparação)",
+            ],
+        )
+        .iter()
+        .map(|line| line.replace("etapa", "correções"))
+        .collect();
+        assert_eq!(lines_of(&report), of_corrections);
     }
 }

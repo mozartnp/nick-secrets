@@ -699,6 +699,7 @@ pub fn render(project: &Path, request: &RenderRequest, host: &Host) -> Result<Re
             plan_path,
             review_path,
             checks_summary: request.checks.clone(),
+            giveback: request.giveback.clone(),
         },
         &prompt::Flags {
             stack_description: values.get("STACK_DESCRIPTION").to_vec(),
@@ -1953,6 +1954,7 @@ mod tests {
             answers: answers.iter().map(|(f, v)| (*f, v.to_string())).collect(),
             logs_dir: Some(world.root.join("logs")),
             checks: None,
+            giveback: None,
         }
     }
 

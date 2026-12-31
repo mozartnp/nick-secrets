@@ -81,7 +81,8 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   o desligado fosse quase sempre um erro (a suíte de um projeto com venv, sem ela, falha).
 - A nota da chave existe só quando o texto genérico enganaria (hoje `PRODUCTION_ENABLED`,
   `TDD_ENABLED`, `REVIEW_CHECKS_VENV_ENABLED`, `ALERT_FACTOR`, `ALERT_MIN_TICKETS`,
-  `INSTRUCTIONS_CLEANUP_DAYS`, `INSTRUCTIONS_CLEANUP_GROWTH` e `REVIEW_CHECKS_TIMEOUT`). Nas de
+  `INSTRUCTIONS_CLEANUP_DAYS`, `INSTRUCTIONS_CLEANUP_GROWTH`, `REVIEW_CHECKS_TIMEOUT` e
+  `CONTEXT_LIMIT`). Nas de
   número, a nota começa com "vazio usa o padrão N:", e um teste confere que N é o padrão que o
   código usa.
 - Um projeto com `nick.conf` sem a chave nova fica em vermelho na árvore

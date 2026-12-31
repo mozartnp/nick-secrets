@@ -36,14 +36,9 @@ pub fn context_limit(value: &[u8]) -> (i64, bool) {
 
 /// The `context_limit` of the project at `project`, from its config of now.
 pub fn project_context_limit(project: &Path) -> (i64, bool) {
-    let bytes = fs::read(project.join(config::CWD_FILE_NAME)).unwrap_or_default();
-    config::load(config::CWD_FILE_NAME.as_bytes(), &bytes)
-        .values
-        .iter()
-        .find(|(key, _)| *key == CONTEXT_LIMIT_KEY)
-        .map_or((DEFAULT_CONTEXT_LIMIT, false), |(_, value)| {
-            context_limit(value)
-        })
+    config::project_value(project, CONTEXT_LIMIT_KEY)
+        .as_deref()
+        .map_or((DEFAULT_CONTEXT_LIMIT, false), context_limit)
 }
 
 /// Whether all candidate records in a session could be read.

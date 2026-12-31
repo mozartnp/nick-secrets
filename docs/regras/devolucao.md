@@ -58,7 +58,7 @@ agente de Desenvolvimento do ticket.
 
 - O corpo é um só (`prompt::giveback_body`) na colagem, na retomada e no prompt novo: do Review, o
   caminho, as contagens e a lista de defeitos (até `GIVEBACK_DEFECTS_BYTES`), nunca o texto inteiro;
-  da suíte, o resumo (`suite.md`). O que vem do projeto vai marcado como dado.
+  da suíte, o resumo (`suite-resumo.md`). O que vem do projeto vai marcado como dado.
 - No agente novo, ela entra por `${GIVEBACK_BLOCK_DEV}` e aparece na prévia. Se ela mudou até a
   confirmação, a prévia volta atualizada. Um template de variante sem a variável não leva a
   mensagem: o nick avisa, e nada é gravado como entregue. Vale o bloco inteiro com o corpo

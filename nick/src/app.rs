@@ -20565,6 +20565,33 @@ pub(crate) mod tests {
 
         /// The end of the run `run`, with a single command ended as `outcome`.
         fn suite_ends(&mut self, run: i64, outcome: CheckOutcome) -> Action {
+            self.finish_suite(run, outcome, None)
+        }
+
+        fn logged_failure(&mut self, run: i64) {
+            use std::io::Write;
+            let (mut file, path) =
+                docs::create_check_log(&self.project_path(), "NS-1", run, 1).unwrap();
+            writeln!(
+                file,
+                "{}ERR_PNPM\n{}FAIL middle\n{}footer",
+                "ok\n".repeat(20),
+                "ok\n".repeat(20),
+                "ok\n".repeat(60)
+            )
+            .unwrap();
+            assert_eq!(
+                self.finish_suite(run, CheckOutcome::Failed, Some(path)),
+                Action::None
+            );
+        }
+
+        fn finish_suite(
+            &mut self,
+            run: i64,
+            outcome: CheckOutcome,
+            output_path: Option<String>,
+        ) -> Action {
             self.app
                 .check_event(checks::Event::Started { run, position: 1 });
             let step = self.app.check_event(checks::Event::Step {
@@ -20575,10 +20602,10 @@ pub(crate) mod tests {
                     outcome,
                     exit_code: Some(i32::from(outcome != CheckOutcome::Passed)),
                     duration: Some(std::time::Duration::from_secs(1)),
-                    logged: false,
+                    logged: output_path.is_some(),
                     truncated: false,
                 },
-                output_path: None,
+                output_path,
             });
             assert_eq!(step, Action::None);
             self.app.check_event(checks::Event::Done {
@@ -20817,6 +20844,96 @@ pub(crate) mod tests {
             assert_eq!(f.stage_of_ns1(), stage, "the stage never changes");
             assert!(f.app.agents.is_empty());
         }
+    }
+
+    #[test]
+    fn failure_excerpts_reach_review_and_development_but_never_a_request() {
+        let (mut f, mut launcher) = with_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.logged_failure(run);
+        assert!(matches!(f.ch('g'), Action::OpenReview { .. }));
+        f.app
+            .open_review(run, Handover::Result, true, &mut launcher);
+        let summary = last_summary(&launcher);
+        assert!(summary.contains("FAIL middle") && summary.contains("footer"));
+        assert!(!summary.contains("ERR_PNPM"));
+
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_dev(&mut launcher);
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        let run = f.started();
+        f.logged_failure(run);
+        let dev_summary = f.app.checks_summary(run).unwrap();
+        f.select(NodeId::ReviewChecks(run));
+        f.ch('b');
+        let (_, text) = f.paste_give_back();
+        assert!(text.contains(&dev_summary), "{text}");
+        assert_eq!(
+            dev_summary.split_once("Comandos:").unwrap().1,
+            summary.split_once("Comandos:").unwrap().1
+        );
+
+        let (mut f, mut launcher) = with_suite("make test");
+        f.live_review(&mut launcher);
+        f.ch('s');
+        let run = f.started();
+        f.logged_failure(run);
+        let round_summary = f.app.checks_summary(run).unwrap();
+        let Action::PasteChecks { text, .. } = f.ch('g') else {
+            panic!()
+        };
+        assert!(text.contains(&round_summary), "{text}");
+        assert_eq!(
+            round_summary.split_once("Comandos:").unwrap().1,
+            summary.split_once("Comandos:").unwrap().1
+        );
+
+        let (mut f, mut launcher) = with_agent_suite("make test");
+        let run = f.review_after_suite(&mut launcher);
+        f.logged_failure(run);
+        assert!(matches!(
+            f.ch('a'),
+            Action::OpenReview {
+                handover: Handover::Request,
+                ..
+            }
+        ));
+        f.app
+            .open_review(run, Handover::Request, true, &mut launcher);
+        assert_eq!(last_request(&launcher), Some(asks_for("make test")));
+    }
+
+    #[test]
+    fn changing_project_signals_refreshes_the_preview_and_keeps_default_signals() {
+        let (mut f, mut launcher) = with_suite("make test");
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        let run = f.started();
+        f.logged_failure(run);
+        f.select(NodeId::ReviewChecks(run));
+        f.g(&mut launcher);
+        f.key(KeyCode::Enter);
+        f.key(KeyCode::Enter);
+        assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        assert!(!last_summary(&launcher).contains("ERR_PNPM"));
+        fs::write(
+            f.project_path().join(config::CWD_FILE_NAME),
+            "REVIEW_CHECKS_SIGNALS=\"ERR_\"",
+        )
+        .unwrap();
+        assert_eq!(f.ch('s'), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        let text = last_summary(&launcher);
+        assert!(text.contains("ERR_PNPM") && text.contains("FAIL middle"));
+        assert!(matches!(
+            f.ch('s'),
+            Action::OpenAgent {
+                checks: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

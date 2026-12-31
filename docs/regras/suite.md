@@ -49,10 +49,7 @@ resumo que o Review recebe.
   continua com 20 MiB.
 - Uma falha ao ler a saída ou ao gravar o log é erro da suíte, mesmo que o comando tenha passado.
 - O log só é lido se for arquivo regular, sem seguir link e sem bloquear (um FIFO travaria a TUI).
-- O resumo (`checks::summary`) tem cada comando com resultado e duração, o início, a branch e a
-  versão do código e, de cada comando que não passou, o código de saída, as últimas 40 linhas e o
-  caminho do log. As saídas dividem um orçamento de `SUMMARY_BYTES`; os controles são trocados, e
-  o texto do projeto vai marcado como dado, não como instrução.
+- O resumo para o Review e o Desenvolvimento segue `suite-resumo.md`.
 - A versão do código é a de `snapshot::code_version` (commit, branch, mudanças locais, árvore),
   tirada antes e conferida depois da suíte, de novo na confirmação da prévia (se o resultado
   mudou, a prévia volta atualizada antes de abrir) e na entrega. No painel, a última execução é

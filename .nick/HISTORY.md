@@ -14,6 +14,12 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2026-12-31 NS-112 — Falhas no meio do log
+- Decisão: o resumo mostrava só as últimas 40 linhas de cada comando que não passou.
+- Motivo: no NS-108, as suítes seguintes empurraram a falha para fora do resumo. Os trechos
+  numerados recuperam o teste e a asserção dentro do mesmo limite de saída.
+- Onde vale hoje: `docs/regras/suite-resumo.md`
+
 ## 2026-12-31 NS-110 — escolha do Desenvolvimento na devolução
 - Decisão: o `b` deixou de limitar a entrega ao último Desenvolvimento não arquivado.
 - Motivo: abrir outro agente impedia o anterior de receber as próximas rodadas. Agora o

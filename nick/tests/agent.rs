@@ -7503,6 +7503,42 @@ fn with_development(nick: &mut Nick) {
     nick.wait_for_flat("g abrir agente");
 }
 
+#[test]
+fn give_back_to_the_other_development() {
+    let (world, proj) = world_with_suite("exit 1\n");
+    let mut nick = spawn(&world, "paste", &[]);
+    with_development(&mut nick);
+    let db = nick::db::Db::open(&world.db_path()).unwrap();
+    let second = db
+        .insert_agent(
+            nick::db::Owner::Ticket(1),
+            "development",
+            "codex",
+            "second",
+            "proj · Dev · NS-1",
+            "NS-1",
+            None,
+        )
+        .unwrap();
+    db.stop_agent(second.id).unwrap();
+    write_rounds(&proj, &[("reprovado", 1)]);
+    let (_, changes) = delivered(&world);
+    nick.send("b");
+    nick.wait_for("> Retomar");
+    nick.wait_for_flat("Colar no terminal de");
+    nick.keep_screen("NS-110: Dev mais novo parado");
+    nick.choose_in_dialog(DOWN, "Colar no terminal de");
+    nick.keep_screen("NS-110: Dev anterior escolhido");
+    nick.send(ENTER);
+    nick.wait_for("terminou.");
+    assert_eq!(
+        delivered(&world),
+        (vec![(1, "pasted".into(), None, Some(1))], changes)
+    );
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}
+
 /// The whole cycle: the failed suite is pasted in the live Development, which is resumed later
 /// with the rejected round alone; an approved round goes back to nobody. No stage changes.
 #[test]

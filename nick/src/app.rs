@@ -58,7 +58,7 @@ use crate::tree::{LiveAgent, NodeId, Tree, TreeData, Visible};
 mod giveback;
 mod suite;
 
-pub use giveback::{GiveBack, Handed, Recipient};
+pub use giveback::{GiveBack, Handed, Recipient, RecipientState, StaleChoice};
 pub use suite::{CheckNode, Handover, LiveCheck, ReviewChecks, SuiteReader};
 
 /// What the column on the left shows.
@@ -463,13 +463,11 @@ pub enum Dialog {
         round: bool,
     },
     /// NS-108: the `(s/N)` of giving back a round older than the last request to the Review.
-    /// `choice`: the option of `GiveBack` already chosen; `None` before that dialog.
     ConfirmStaleGiveBack {
         view: Box<GiveBack>,
-        choice: Option<usize>,
+        choice: StaleChoice,
     },
-    /// NS-108: what goes back to the Development, and where: to its agent (0) or to a new one (1,
-    /// or the only option without an agent).
+    /// The selected Development, or the new one after the list.
     GiveBack { view: Box<GiveBack>, index: usize },
     /// Why no agent was opened (the launcher is missing, or its check failed).
     AgentError { message: String },
@@ -21958,13 +21956,13 @@ pub(crate) mod tests {
         f.ch('b');
         let (view, index) = f.give_back();
         assert_eq!(index, 0);
-        let agent = view.agent.as_ref().unwrap();
+        let agent = &view.agents[0];
         assert_eq!(
-            (agent.id, agent.live, agent.context),
+            (agent.id, agent.state == RecipientState::Live, agent.context),
             (dev, true, Some(40_000))
         );
         assert_eq!(view.suite.as_deref(), Some("falhou, 1 de 1"));
-        assert_eq!(view.pending.review.as_ref().unwrap().number, 2);
+        assert_eq!(view.content(0).unwrap().review.as_ref().unwrap().number, 2);
         assert_eq!(f.check_run(run).unwrap().decision, None);
 
         let (handed, text) = f.paste_give_back();
@@ -22094,7 +22092,7 @@ pub(crate) mod tests {
             f.app.refresh_tree();
             f.select(NodeId::Agent(ids[2]));
             f.ch('b');
-            let agent = f.give_back().0.agent.as_ref().map(|agent| agent.id);
+            let agent = f.give_back().0.agents.first().map(|agent| agent.id);
             assert_eq!(agent, expected);
             f.key(KeyCode::Esc);
             if let Some(id) = expected {
@@ -22127,7 +22125,7 @@ pub(crate) mod tests {
         f.select(f.tnode("NS-1"));
         f.ch('b');
         assert!(
-            matches!(&f.app.dialog, Some(Dialog::GiveBack { view, .. }) if view.agent.is_none()),
+            matches!(&f.app.dialog, Some(Dialog::GiveBack { view, .. }) if view.agents.is_empty()),
             "{:?}",
             f.app.dialog
         );
@@ -22169,11 +22167,11 @@ pub(crate) mod tests {
         f.live_dev(&mut launcher);
         f.suite_apart(CheckOutcome::Failed);
         f.ch('b');
-        assert_eq!(f.give_back().0.pending.review, None);
+        assert_eq!(f.give_back().0.content(0).unwrap().review, None);
         let p = f.project_path();
         write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
         assert_eq!(f.key(KeyCode::Enter), Action::None);
-        assert!(f.give_back().0.pending.review.is_some());
+        assert!(f.give_back().0.content(0).unwrap().review.is_some());
         assert!(f.status().unwrap().contains("mudou"));
         // Approved meanwhile: there is nothing to give any more.
         write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", true)]);
@@ -22183,6 +22181,113 @@ pub(crate) mod tests {
             f.status(),
             Some("O Review aprovou a última rodada do NS-1: não há o que devolver.")
         );
+    }
+
+    #[test]
+    fn give_back_asks_only_for_the_agent_taking_the_stale_round() {
+        let (mut f, mut l) = with_givebacks();
+        let old = f.live_dev(&mut l);
+        let new = f.live_dev(&mut l);
+        write_review_rounds(&f.project_path(), "NS-1", &[(ROUND_AT, false)]);
+        f.ch('b');
+        let (handed, _) = f.paste_give_back();
+        assert_eq!(handed.agent(), new);
+        f.app.give_back_pasted(handed, true);
+        f.app.focus = Focus::List;
+        f.live_review(&mut l);
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        let run = f.started();
+        f.suite_ends(run, CheckOutcome::Failed);
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert_eq!(f.paste_give_back().0.agent(), new);
+        f.ch('b');
+        f.ch('j');
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ConfirmStaleGiveBack { .. })
+        ));
+        assert!(matches!(f.ch('s'), Action::PasteGiveBack { handed, .. } if handed.agent() == old));
+    }
+
+    #[test]
+    fn give_back_keeps_the_choice_through_a_stale_question() {
+        let (mut f, mut launcher) = with_givebacks();
+        let old = f.live_dev(&mut launcher);
+        let new = f.live_dev(&mut launcher);
+        write_review_rounds(&f.project_path(), "NS-1", &[(ROUND_AT, false)]);
+        f.ch('b');
+        f.ch('j');
+        f.app
+            .db
+            .insert_agent(
+                Owner::Ticket(f.tnode_id("NS-1")),
+                "review",
+                "claude",
+                "later",
+                "Review",
+                "NS-1",
+                None,
+            )
+            .unwrap();
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ConfirmStaleGiveBack { .. })
+        ));
+        f.ch('s');
+        assert_eq!(f.give_back().1, 1);
+        assert_eq!(f.paste_give_back().0.agent(), old);
+        f.ch('b');
+        f.ch('s');
+        f.ch('j');
+        f.ch('j');
+        f.context(new, 100_001);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        f.ch('s');
+        assert_eq!(f.give_back().1, 2);
+    }
+
+    #[test]
+    fn give_back_saves_the_round_only_once() {
+        use crate::docs::test_support::git;
+        let (mut f, mut l) = with_givebacks();
+        let p = f.project_path();
+        git_project(&p);
+        let a = f.live_dev(&mut l);
+        let b = f.live_dev(&mut l);
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+        let reference = crate::snapshot::reference("NS-1", 1);
+        let saved = || git(&p, &["rev-parse", &reference]);
+        f.ch('b');
+        let (first, _) = f.paste_give_back();
+        assert_eq!(first.agent(), b);
+        let before = saved();
+        f.app.give_back_pasted(first, true);
+        fs::write(p.join("a.rs"), "changed").unwrap();
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        f.ch('j');
+        let (second, _) = f.paste_give_back();
+        assert_eq!(second.agent(), a);
+        assert_eq!(saved(), before);
+        f.app.give_back_pasted(second, true);
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(f.status().unwrap().contains("já recebeu"));
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        assert_eq!(f.give_back().1, 1);
+        f.key(KeyCode::Esc);
+        f.app.agent_ended(a, 0);
+        agents::archive(&f.app.db, &f.app.db.get_agent(a).unwrap().unwrap()).unwrap();
+        f.ch('b');
+        assert_eq!(f.give_back().0.last_receiver, Some(b));
     }
 
     /// F6: a Review asked for after the round asks `(s/N)` first; any other key cancels.
@@ -22203,7 +22308,17 @@ pub(crate) mod tests {
         assert_eq!(f.app.dialog, None);
         f.ch('b');
         f.ch('s');
-        assert_eq!(f.give_back().0.pending.review.as_ref().unwrap().number, 1);
+        assert_eq!(
+            f.give_back()
+                .0
+                .content(0)
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .number,
+            1
+        );
         f.key(KeyCode::Esc);
         f.reviews_are_old();
         f.ch('b');
@@ -22233,7 +22348,7 @@ pub(crate) mod tests {
         for answer in ['n', 's'] {
             f.ch('b');
             let view = f.give_back().0;
-            assert!(!view.pending.stale_review && view.fresh.stale_review);
+            assert!(!view.content(0).unwrap().stale_review && view.fresh.stale_review);
             f.key(KeyCode::Down);
             assert_eq!(f.key(KeyCode::Enter), Action::None);
             assert!(
@@ -22296,8 +22411,8 @@ pub(crate) mod tests {
                 assert!(f.status().unwrap().contains("aprovou a última rodada"));
             } else {
                 let view = f.give_back().0;
-                assert!(!view.pending.unreadable);
-                assert_eq!(view.pending.review.as_ref().unwrap().number, 61);
+                assert!(!view.content(0).unwrap().unreadable);
+                assert_eq!(view.content(0).unwrap().review.as_ref().unwrap().number, 61);
             }
         }
     }
@@ -22317,7 +22432,7 @@ pub(crate) mod tests {
         assert!(f.status().unwrap().contains("Não consegui ler as rodadas"));
         f.suite_apart(CheckOutcome::Failed);
         f.ch('b');
-        let pending = &f.give_back().0.pending;
+        let pending = &f.give_back().0.content(0).unwrap();
         assert!(pending.unreadable && pending.review.is_none());
     }
 
@@ -22339,7 +22454,7 @@ pub(crate) mod tests {
                 assert_eq!(f.app.dialog, None, "{at}");
                 assert!(f.status().unwrap().contains("aprovou a última rodada"));
             } else {
-                let pending = &f.give_back().0.pending;
+                let pending = &f.give_back().0.content(0).unwrap();
                 assert_eq!((pending.run, &pending.review), (Some(run), &None));
                 assert!(!pending.unreadable, "the approval was read");
             }
@@ -22375,8 +22490,8 @@ pub(crate) mod tests {
         let run = f.suite_apart(CheckOutcome::Failed);
         f.ch('b');
         let view = f.give_back().0;
-        assert!(view.pending.unreadable && view.pending.run == Some(run));
-        assert_eq!(view.agent, None);
+        assert!(view.content(0).unwrap().unreadable && view.content(0).unwrap().run == Some(run));
+        assert!(view.agents.is_empty());
         f.key(KeyCode::Esc);
 
         // A suite of the ticket that runs.
@@ -22440,7 +22555,7 @@ pub(crate) mod tests {
         let run = f.suite_apart(CheckOutcome::Failed);
         write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
         f.ch('b');
-        assert!(!f.give_back().0.agent.as_ref().unwrap().live);
+        assert_eq!(f.give_back().0.agents[0].state, RecipientState::Stopped);
         let Action::CheckResume {
             project,
             agent,
@@ -22623,7 +22738,7 @@ pub(crate) mod tests {
             let run = f.suite_apart(CheckOutcome::Failed);
             write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
             f.ch('b');
-            assert_eq!(f.give_back().0.agent, None);
+            assert!(f.give_back().0.agents.is_empty());
             launcher.renders_giveback = true;
             f.new_development(&mut launcher);
             let body = launcher.renders.last().unwrap().1.giveback.clone().unwrap();
@@ -22659,7 +22774,10 @@ pub(crate) mod tests {
         write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
         f.ch('b');
         let view = f.give_back().0;
-        assert_eq!((view.pending.run, view.fresh.run), (None, Some(run)));
+        assert_eq!(
+            (view.content(0).unwrap().run, view.fresh.run),
+            (None, Some(run))
+        );
         f.key(KeyCode::Down);
         launcher.renders_giveback = true;
         f.new_development(&mut launcher);
@@ -22670,11 +22788,148 @@ pub(crate) mod tests {
             f.given().last().unwrap(),
             &(Some(new), "opening".into(), Some(run), Some(1), None)
         );
-        // Now the new one is the one that has it.
         f.app.focus = Focus::List;
         f.select(f.tnode("NS-1"));
         f.ch('b');
+        assert_eq!(f.give_back().0.last_receiver, Some(new));
+        assert_eq!(f.give_back().1, 0);
+        assert!(f.give_back().0.content(0).is_none());
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.give_back().1, 0);
         assert!(f.status().unwrap().contains("já recebeu"));
+        f.ch('k');
+        assert!(f.status().unwrap().contains("já recebeu"));
+        f.ch('j');
+        assert_eq!(f.give_back().1, 1);
+        assert!(f.give_back().0.content(1).is_some());
+        assert_eq!(f.status(), None);
+        f.key(KeyCode::Esc);
+        write_review_rounds(
+            &p,
+            "NS-1",
+            &[
+                ("2099-01-01T00:00:00Z", false),
+                ("2099-01-02T00:00:00Z", false),
+            ],
+        );
+        f.ch('b');
+        f.ch('j');
+        let (handed, text) = f.paste_give_back();
+        assert!(!text.contains("make test"));
+        f.app.give_back_pasted(handed, true);
+        assert_eq!(
+            f.given()[2],
+            (Some(old), "pasted".into(), None, Some(2), None)
+        );
+    }
+
+    #[test]
+    fn give_back_keeps_the_selected_id() {
+        let (mut f, mut l) = with_givebacks();
+        let a = f.live_dev(&mut l);
+        let b = f.live_dev(&mut l);
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        assert_eq!(
+            f.give_back()
+                .0
+                .agents
+                .iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            [b, a]
+        );
+        for (key, expected) in [('k', 0), ('j', 1), ('j', 2), ('j', 2), ('k', 1)] {
+            f.ch(key);
+            assert_eq!(f.give_back().1, expected);
+        }
+        let ticket = f.tnode_id("NS-1");
+        let c = f
+            .app
+            .db
+            .insert_agent(
+                Owner::Ticket(ticket),
+                "development",
+                "claude",
+                "third",
+                "third",
+                "NS-1",
+                None,
+            )
+            .unwrap();
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.give_back().1, 2);
+        f.context(a, 500);
+        let (handed, _) = f.paste_give_back();
+        assert_eq!(handed.agent(), a);
+        f.app.give_back_pasted(handed, true);
+        f.app.focus = Focus::List;
+        let d = f.live_dev(&mut l);
+        f.context(d, 200000);
+        f.ch('b');
+        assert_eq!(f.give_back().1, 3);
+        assert!(f.give_back().0.content(3).is_none());
+        assert!(f.give_back().0.content(2).is_some());
+        f.key(KeyCode::Esc);
+        f.context(a, 200000);
+        f.ch('b');
+        assert_eq!(f.give_back().1, 4);
+        f.key(KeyCode::Up);
+        f.app.agent_ended(a, 0);
+        agents::archive(&f.app.db, &f.app.db.get_agent(a).unwrap().unwrap()).unwrap();
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.give_back().1, 3);
+        assert_eq!(f.give_back().0.agents[1].id, c.id);
+    }
+
+    #[test]
+    fn give_back_skips_a_locked_development() {
+        let (mut f, mut l) = with_givebacks();
+        f.suite_apart(CheckOutcome::Failed);
+        let ticket = f.tnode_id("NS-1");
+        let insert = |f: &Fixture, session: &str| {
+            f.app
+                .db
+                .insert_agent(
+                    Owner::Ticket(ticket),
+                    "development",
+                    "claude",
+                    session,
+                    session,
+                    "NS-1",
+                    None,
+                )
+                .unwrap()
+        };
+        insert(&f, "locked");
+        let mut child = agents::test_support::hold_lock(&f.agents_dir().join("locked.lock"));
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(f.status().unwrap().contains("outro nick"));
+        let local = f.live_dev(&mut l);
+        f.ch('b');
+        f.ch('j');
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.give_back().1, 1);
+        assert!(f.status().unwrap().contains("outro nick"));
+        f.ch('k');
+        assert_eq!(f.paste_give_back().0.agent(), local);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn give_back_resumes_the_older_agent() {
+        let (mut f, mut l) = with_givebacks();
+        let old = f.live_dev(&mut l);
+        f.app.agent_ended(old, 0);
+        f.live_dev(&mut l);
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        f.ch('j');
+        assert!(
+            matches!(f.key(KeyCode::Enter),Action::CheckResume { agent, .. } if agent.id == old)
+        );
     }
 
     /// A template without the variable gives nothing: the preview says so and nothing is stored.

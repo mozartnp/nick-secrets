@@ -15,12 +15,8 @@ agente de Desenvolvimento do ticket.
   ambiente. Se ela é a última conclusiva, nenhuma suíte volta, nem uma anterior.
 - A identidade de uma rodada é o `gravada_em`, não o número. Os instantes são comparados como
   instantes, nunca como texto.
-- Rodada desatualizada: o último pedido ao Review (abertura, entrega de suíte ou pedido de suíte) é
-  mais novo que ela. O nick pergunta `(s/N)` antes do diálogo ou, se só a opção escolhida leva a
-  rodada, no `Enter`. Se o pedido chega com a prévia aberta, ela volta com o aviso e pede outra
-  confirmação.
-- Cada verificação lê o `review.md` uma vez (`Source`): as contagens, os defeitos e os dois
-  destinatários saem da mesma versão.
+- Cada verificação lê o `review.md` uma vez (`Source`). As contagens, os defeitos e os pendentes
+  de todos os destinatários saem da mesma versão.
 - Acima de 1 MiB, só as rodadas são lidas: uma aprovação ainda barra a suíte anterior a ela, e uma
   reprovação conta como relatório que não pode ser lido.
 - Um `review.md` que não pode ser lido não impede a suíte de voltar, e o diálogo diz que ele não
@@ -28,18 +24,35 @@ agente de Desenvolvimento do ticket.
 
 ## Destino
 
-- `b` vale no ticket, no agente de Review e no nó da suíte. O destino é o último Desenvolvimento não
-  arquivado do ticket: vivo, a mensagem é colada; parado, ele é retomado com ela. A outra opção, e a
-  única sem agente, é um Desenvolvimento novo.
-- Um agente novo não recebeu nada: leva tudo o que vale agora, também o que o anterior já tinha. O
-  diálogo lista o que vai na opção marcada.
-- O diálogo mostra o tamanho atual do contexto (`Db::agent_context`: a última chamada fora de
-  subagente, nunca o pico) ou "sem dados", também quando essa chamada não tem a medida. Estritamente acima de `CONTEXT_LIMIT`, diz `GRANDE` e
-  marca de início o agente novo; a escolha é do operador. `CONTEXT_LIMIT="0"` desliga a sugestão.
-- Recusas: ticket fechado ou oculto (as de abrir agente), suíte rodando no ticket, agente ativo em
-  outro nick, nada pendente.
-- No `Enter`, o pendente é lido de novo. Se algo que o operador viu mudou, o diálogo volta
-  atualizado e nada é entregue.
+- `b` vale no ticket, no agente de Review e no nó da suíte. Lista todos os Desenvolvimentos não
+  arquivados do ticket em ordem decrescente de ID, seguidos da opção de abrir um novo. Sem agentes,
+  só aparece essa opção. Cada agente mostra motor, abertura, estado e contexto.
+- A sugestão é o agente da última entrega entre os listados (maior `development_deliveries.id`,
+  inclusive `opening`). Sem entregas, é o último aberto. A sugestão vale mesmo se ele já recebeu
+  tudo ou está em outro nick.
+- O contexto vem da última chamada fora de subagente, entre todas as sessões (`Db::agent_contexts`).
+  Sem medida nessa chamada, aparece "sem dados". Estritamente acima de `CONTEXT_LIMIT`, aparece
+  `GRANDE`. Só quando o sugerido passa do limite a marca inicial vai para o novo. Zero desliga
+  esse aviso e essa troca.
+- `↑`/`↓` ou `k`/`j` mudam a escolha sem dar a volta. O alto mostra só o que falta ao escolhido.
+  O novo leva tudo o que vale agora. A janela mantém a opção marcada inteira e indica quantas
+  ficaram acima e abaixo. `Esc` cancela.
+- Um agente em outro nick, sem pendências ou só com relatório ilegível continua na lista se
+  outro pode receber. Nele, `Enter` explica o motivo e mantém o diálogo. Se há agentes e nenhum
+  pode receber, o nick recusa antes do diálogo, mesmo que o novo pudesse receber. Se todos estão
+  em outro nick, vale o aviso do mais novo. Também impedem a abertura um ticket fechado ou oculto,
+  uma suíte rodando ou a falta de resultado para devolver.
+- `Enter` relê a lista, os estados e os pendentes. Se algo mudou, o diálogo volta sem entregar.
+  O tamanho do contexto só conta quando cruza o limite. A escolha permanece pelo ID ou na opção
+  de abrir um novo. Se o escolhido saiu, volta a sugestão.
+
+## Rodada desatualizada
+
+- A rodada está desatualizada se o último pedido ao Review (abertura, entrega de suíte ou pedido
+  de suíte) é mais novo que ela. Se o novo e todos os agentes aptos levam essa rodada, o nick
+  pergunta `(s/N)` antes do diálogo. Caso contrário, pergunta só no `Enter` de quem a leva.
+  O `s` mantém a escolha e qualquer outra tecla cancela.
+- Se o pedido chega com a prévia aberta, ela volta com o aviso e pede outra confirmação.
 
 ## Mensagem
 
@@ -75,6 +88,6 @@ agente de Desenvolvimento do ticket.
 
 - A colagem é gravada mesmo que o operador não aperte Enter. O mesmo agente não a recebe de novo pelo
   `b`: peça que ele leia o `review.md`.
-- Abrir um Desenvolvimento novo não encerra o antigo: os dois ficam no mesmo código, e o diálogo só
-  avisa.
+- Todos os Desenvolvimentos usam o mesmo código. Se outro está rodando aqui ou em outro nick,
+  o diálogo avisa. A entrega não encerra nem arquiva os demais.
 - A captura do código é síncrona: a tela pode parar por até 15 s.

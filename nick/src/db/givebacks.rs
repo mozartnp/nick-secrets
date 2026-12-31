@@ -2,6 +2,7 @@
 //! rule of `giveback.rs` reads.
 
 use rusqlite::{OptionalExtension, Result, params};
+use std::collections::BTreeMap;
 
 use super::Db;
 use super::checks::one_row;
@@ -54,37 +55,47 @@ impl Db {
             .optional()
     }
 
-    /// What the agent `agent` already received.
-    pub fn development_received(&self, agent: i64) -> Result<Received> {
+    /// Receipts and last delivery ID per surviving agent of this ticket.
+    pub fn development_received_by_agent(
+        &self,
+        ticket: i64,
+    ) -> Result<BTreeMap<i64, (Received, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT d.run_id, d.review_at FROM development_deliveries d \
-             JOIN usage_agents u ON u.id = d.usage_agent_id WHERE u.agent_id = ?1",
+            "SELECT a.id, d.id, d.run_id, d.review_at FROM development_deliveries d
+             JOIN usage_agents u ON u.id = d.usage_agent_id
+             JOIN agents a ON a.id = u.agent_id WHERE a.ticket_id = ?1",
         )?;
-        let mut rows = stmt.query([agent])?;
-        let mut received = Received::default();
+        let mut rows = stmt.query([ticket])?;
+        let mut result = BTreeMap::new();
         while let Some(row) = rows.next()? {
-            received.runs.extend(row.get::<_, Option<i64>>(0)?);
-            received.reviews.extend(row.get::<_, Option<String>>(1)?);
+            let delivery: i64 = row.get(1)?;
+            let (received, last) = result
+                .entry(row.get(0)?)
+                .or_insert_with(|| (Received::default(), delivery));
+            *last = delivery.max(*last);
+            received.runs.extend(row.get::<_, Option<i64>>(2)?);
+            received.reviews.extend(row.get::<_, Option<String>>(3)?);
         }
-        Ok(received)
+        Ok(result)
     }
 
-    /// The size of the context of the agent `agent` now, in tokens: the one of its last call out
-    /// of a subagent, in all its sessions; `None` when that one has no size. As old as the last
-    /// collection of the usage.
-    pub fn agent_context(&self, agent: i64) -> Result<Option<i64>> {
-        self.conn
-            .query_row(
-                "SELECT c.context FROM usage_calls c \
-                 JOIN usage_sessions s ON s.id = c.usage_session_id \
-                 JOIN usage_agents u ON u.id = s.usage_agent_id \
-                 WHERE u.agent_id = ?1 AND c.subagent = 0 \
-                 ORDER BY julianday(c.at) DESC, c.id DESC LIMIT 1",
-                [agent],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(Option::flatten)
+    /// Only the latest main call across sessions counts, even when its size is unknown.
+    pub fn agent_contexts(&self, ticket: i64) -> Result<BTreeMap<i64, i64>> {
+        let mut stmt = self.conn.prepare(
+            "WITH calls AS (
+                 SELECT a.id, c.context, ROW_NUMBER() OVER (
+                     PARTITION BY a.id ORDER BY julianday(c.at) DESC, c.id DESC
+                 ) AS position
+                 FROM usage_calls c
+                 JOIN usage_sessions s ON s.id = c.usage_session_id
+                 JOIN usage_agents u ON u.id = s.usage_agent_id
+                 JOIN agents a ON a.id = u.agent_id
+                 WHERE a.ticket_id = ?1 AND c.subagent = 0
+             )
+             SELECT id, context FROM calls WHERE position = 1 AND context IS NOT NULL",
+        )?;
+        stmt.query_map([ticket], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
     }
 
     /// The message `delivery` reached its agent: it is stored with the decision of its run, unless
@@ -252,15 +263,28 @@ mod tests {
         let w = world();
         let (a, b) = (w.agent("development", "a"), w.agent("development", "b"));
         let run = w.run(RunOutcome::Failed);
-        assert_eq!(w.db.development_received(a).unwrap(), Received::default());
+        assert_eq!(
+            w.db.development_received_by_agent(w.ticket.id)
+                .unwrap()
+                .len(),
+            0
+        );
         w.give(a, Some(run), Some(&round(2, "2026-12-29T10:00:00Z")))
             .unwrap();
         let received = Received {
             runs: [run].into(),
             reviews: ["2026-12-29T10:00:00Z".to_string()].into(),
         };
-        assert_eq!(w.db.development_received(a).unwrap(), received);
-        assert_eq!(w.db.development_received(b).unwrap(), Received::default());
+        assert_eq!(
+            w.db.development_received_by_agent(w.ticket.id).unwrap()[&a].0,
+            received
+        );
+        assert!(
+            !w.db
+                .development_received_by_agent(w.ticket.id)
+                .unwrap()
+                .contains_key(&b)
+        );
         let decision = w.db.check_run(run).unwrap().unwrap().decision;
         assert_eq!(decision, Some(Decision::Development));
 
@@ -274,6 +298,41 @@ mod tests {
         assert_eq!(w.text(row), after("-"));
         w.sql("DELETE FROM usage_agents");
         assert_eq!(w.text(COUNT), "0");
+    }
+
+    #[test]
+    fn receipts_follow_delivery_order_per_ticket() {
+        let w = world();
+        let a = w.agent("development", "a");
+        let b = w.agent("development", "b");
+        let ticket =
+            w.db.insert_ticket_reopening(w.ticket.project_id, "NS-2", false, "t", None)
+                .unwrap()
+                .0;
+        let c =
+            w.db.insert_agent(
+                Owner::Ticket(ticket.id),
+                "development",
+                "claude",
+                "c",
+                "n",
+                "NS-2",
+                None,
+            )
+            .unwrap()
+            .id;
+        for (n, id) in [a, b, a, c].into_iter().enumerate() {
+            w.give(id, None, Some(&round(n, &n.to_string()))).unwrap();
+        }
+        let read = || w.db.development_received_by_agent(w.ticket.id).unwrap();
+        let rows = read();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[&a].0.reviews, ["0".into(), "2".into()].into());
+        assert_eq!(rows[&b].0.reviews, ["1".into()].into());
+        assert!(rows[&a].1 > rows[&b].1);
+        w.sql(&format!("DELETE FROM agents WHERE id={a}"));
+        assert_eq!(read().len(), 1);
+        assert!(read().contains_key(&b));
     }
 
     /// A run already decided keeps its decision; a delivery that cannot be stored leaves nothing.
@@ -301,8 +360,11 @@ mod tests {
     fn the_context_of_an_agent_is_the_one_of_its_last_call() {
         let w = world();
         let dev = w.agent("development", "dev");
-        w.agent("development", "other");
-        assert_eq!(w.db.agent_context(dev).unwrap(), None);
+        let other = w.agent("development", "other");
+        assert_eq!(
+            w.db.agent_contexts(w.ticket.id).unwrap().get(&dev).copied(),
+            None
+        );
         w.sql(
             "INSERT INTO usage_sessions(id,engine,session_id,usage_agent_id,project_name,
              project_path,attribution,status,reader_version,read_at)
@@ -316,14 +378,22 @@ mod tests {
              (2,'claude','d','2026-12-29T11:00:00Z',7,1),
              (3,'claude','f','2026-12-29T13:00:00Z',5,0);",
         );
-        assert_eq!(w.db.agent_context(dev).unwrap(), Some(40_000));
+        assert_eq!(
+            w.db.agent_contexts(w.ticket.id).unwrap().get(&dev).copied(),
+            Some(40_000)
+        );
+        assert_eq!(w.db.agent_contexts(w.ticket.id).unwrap()[&other], 5);
+        assert!(w.db.agent_contexts(w.ticket.id + 1).unwrap().is_empty());
         // A last call with no size is no data: never the size of an older one.
         w.sql(
             "INSERT INTO usage_calls(usage_session_id,engine,call_key,at,context,subagent) VALUES
              (1,'claude','g','2026-12-29T11:30:00Z',298000,0),
              (2,'claude','e','2026-12-29T12:00:00Z',NULL,0);",
         );
-        assert_eq!(w.db.agent_context(dev).unwrap(), None);
+        assert_eq!(
+            w.db.agent_contexts(w.ticket.id).unwrap().get(&dev).copied(),
+            None
+        );
     }
 
     /// F5: the last time the code may have changed for a ticket is the opening of a Development or
@@ -413,10 +483,10 @@ mod tests {
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.check_run(3).unwrap(), before);
-        assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket));
+        assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
         assert_eq!(
-            db.development_received(agent.id).unwrap(),
-            Received::default()
+            db.development_received_by_agent(ticket.id).unwrap().len(),
+            0
         );
         assert_eq!(db.get_agent(agent.id).unwrap(), Some(agent));
         let conn = db.connection();

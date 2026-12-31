@@ -11,25 +11,63 @@ use crate::db::NewDelivery;
 use crate::giveback::{self, Delivery, Input, Pending, Received, Refusal, Round};
 use crate::{prompt, usage};
 
-/// The Development agent of the ticket: the last one not archived.
+/// The selected index survives the stale-round question at either step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleChoice {
+    BeforeDialog(usize),
+    BeforeDelivery(usize),
+}
+
+/// Where the message can go: a local terminal, a resumed session or neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecipientState {
+    Live,
+    Stopped,
+    /// The refusal shown when another nick holds the agent.
+    Elsewhere(String),
+}
+
+/// A non-archived Development and what it has yet to receive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
     pub id: i64,
     pub name: String,
-    /// Whether it runs in this nick; otherwise it is stopped.
-    pub live: bool,
-    /// The size of its context, in tokens; `None` without data.
+    pub engine: Engine,
+    pub opened_at: String,
+    pub state: RecipientState,
     pub context: Option<i64>,
+    pub pending: Result<Pending, Refusal>,
 }
 
-/// What the dialog of the way back shows.
+impl Recipient {
+    pub fn can_receive(&self) -> bool {
+        !matches!(self.state, RecipientState::Elsewhere(_)) && self.pending.is_ok()
+    }
+
+    fn refusal(&self, key: &str) -> Option<String> {
+        if let RecipientState::Elsewhere(message) = &self.state {
+            return Some(message.clone());
+        }
+        self.pending
+            .as_ref()
+            .err()
+            .map(|reason| refusal_text(*reason, key, Some(&self.name)))
+    }
+
+    pub fn is_big(&self, limit: i64) -> bool {
+        limit > 0 && self.context.is_some_and(|tokens| tokens > limit)
+    }
+}
+
+/// The options and results shown together, rechecked before delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GiveBack {
     pub ticket: i64,
     pub key: String,
-    pub agent: Option<Recipient>,
-    /// What `agent` did not receive yet; without one, the same as `fresh`.
-    pub pending: Pending,
+    /// Newest first, by descending agent ID.
+    pub agents: Vec<Recipient>,
+    /// Among the listed agents, the one with the highest delivery ID, including openings.
+    pub last_receiver: Option<i64>,
     /// All that is valid now, for a new agent, which received nothing.
     pub fresh: Pending,
     /// The state of the suite: `falhou, 1 de 3`.
@@ -40,38 +78,74 @@ pub struct GiveBack {
 }
 
 impl GiveBack {
-    pub fn is_big(&self) -> bool {
-        self.agent
-            .as_ref()
-            .and_then(|agent| agent.context)
-            .is_some_and(|tokens| self.limit > 0 && tokens > self.limit)
-    }
-
-    /// Whether the option `index` is the new Development: the second one, or the only one.
+    /// The option after the last agent opens a new Development.
     pub fn opens_new(&self, index: usize) -> bool {
-        self.agent.is_none() || index == 1
+        index == self.agents.len()
     }
 
-    /// What goes with the option `index`.
-    pub fn content(&self, index: usize) -> &Pending {
+    pub fn selected(&self, index: usize) -> Option<&Recipient> {
+        self.agents.get(index)
+    }
+
+    /// Only what the selection can receive, or `None` if delivery is blocked.
+    pub fn content(&self, index: usize) -> Option<&Pending> {
         if self.opens_new(index) {
-            &self.fresh
+            return Some(&self.fresh);
+        }
+        self.selected(index)
+            .filter(|agent| agent.can_receive())?
+            .pending
+            .as_ref()
+            .ok()
+    }
+
+    fn base(&self) -> usize {
+        self.agents
+            .iter()
+            .position(|a| Some(a.id) == self.last_receiver)
+            .unwrap_or(0)
+    }
+
+    fn suggestion(&self) -> usize {
+        let base = self.base();
+        if self.selected(base).is_some_and(|a| a.is_big(self.limit)) {
+            self.agents.len()
         } else {
-            &self.pending
+            base
         }
     }
 
-    /// Whether `now` asks the operator the same: the size of the context grows while the agent
-    /// works, and only passing the limit counts.
-    fn asks_the_same(&self, now: &GiveBack) -> bool {
-        let without_size = |view: &GiveBack| {
+    /// Keep the new option or match by agent ID. Only a missing agent needs a new suggestion.
+    fn keep_choice(&self, shown: &Self, index: usize) -> usize {
+        match shown.selected(index) {
+            None => self.agents.len(),
+            Some(old) => self
+                .agents
+                .iter()
+                .position(|a| a.id == old.id)
+                .unwrap_or_else(|| self.suggestion()),
+        }
+    }
+
+    fn all_take_stale(&self) -> bool {
+        self.fresh.stale_review
+            && self
+                .agents
+                .iter()
+                .filter(|a| a.can_receive())
+                .all(|a| a.pending.as_ref().is_ok_and(|p| p.stale_review))
+    }
+
+    /// Context growth matters only when it crosses the limit.
+    fn asks_the_same(&self, now: &Self) -> bool {
+        let normalized = |view: &Self| {
             let mut view = view.clone();
-            if let Some(agent) = &mut view.agent {
-                agent.context = None;
+            for agent in &mut view.agents {
+                agent.context = agent.is_big(view.limit).then_some(view.limit);
             }
             view
         };
-        self.is_big() == now.is_big() && without_size(self) == without_size(now)
+        normalized(self) == normalized(now)
     }
 }
 
@@ -190,59 +264,68 @@ impl App {
         }
         self.status = None;
         match self.give_back_of(ticket) {
-            Ok((view, _)) => self.ask_give_back(view),
+            Ok((view, _)) => self.ask_give_back(view, None),
             Err(message) => self.status = Some(one_line(&message)),
         }
     }
 
-    fn ask_give_back(&mut self, view: GiveBack) {
+    fn ask_give_back(&mut self, view: GiveBack, choice: Option<usize>) {
+        let index = choice.unwrap_or_else(|| view.suggestion());
         let view = Box::new(view);
-        self.dialog = Some(if view.pending.stale_review {
-            Dialog::ConfirmStaleGiveBack { view, choice: None }
+        self.dialog = Some(if view.all_take_stale() {
+            Dialog::ConfirmStaleGiveBack {
+                view,
+                choice: StaleChoice::BeforeDialog(index),
+            }
         } else {
-            give_back_dialog(view)
+            Dialog::GiveBack { view, index }
         });
     }
 
-    /// The `s` of "Devolver assim mesmo?", which goes on with `choice`; any other key cancels.
     pub(super) fn key_stale_give_back(
         &mut self,
         key: KeyEvent,
         view: Box<GiveBack>,
-        choice: Option<usize>,
+        choice: StaleChoice,
     ) -> Action {
-        match choice {
-            _ if !is_yes(key) => {}
-            Some(index) => return self.confirm_give_back(&view, index, true),
-            None => self.dialog = Some(give_back_dialog(view)),
+        if !is_yes(key) {
+            return Action::None;
         }
-        Action::None
+        match choice {
+            StaleChoice::BeforeDelivery(index) => self.confirm_give_back(&view, index, true),
+            StaleChoice::BeforeDialog(index) => {
+                self.dialog = Some(Dialog::GiveBack { view, index });
+                Action::None
+            }
+        }
     }
 
     pub(super) fn key_give_back(
         &mut self,
         key: KeyEvent,
         view: Box<GiveBack>,
-        mut index: usize,
+        index: usize,
     ) -> Action {
-        let last = usize::from(view.agent.is_some());
-        match key.code {
+        let last = view.agents.len();
+        let next = match key.code {
             KeyCode::Esc => {
                 self.status = None;
                 return Action::None;
             }
-            KeyCode::Up | KeyCode::Char('k') => index = 0,
-            KeyCode::Down | KeyCode::Char('j') => index = last,
+            KeyCode::Up | KeyCode::Char('k') => index.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (index + 1).min(last),
             KeyCode::Enter => return self.confirm_give_back(&view, index, false),
-            _ => {}
+            _ => index,
+        };
+        if next != index {
+            self.status = None;
         }
-        self.dialog = Some(Dialog::GiveBack { view, index });
+        self.dialog = Some(Dialog::GiveBack { view, index: next });
         Action::None
     }
 
     /// The Enter of the dialog: what waits is read again, and goes only when it is what the
-    /// operator saw. A round out of date that only the option `index` takes was not asked about
-    /// before the dialog: it is now, unless `stale_accepted`.
+    /// operator saw. If only some recipients take a stale round, ask at delivery time.
     fn confirm_give_back(
         &mut self,
         shown: &GiveBack,
@@ -257,22 +340,34 @@ impl App {
             }
         };
         if !shown.asks_the_same(&view) {
-            self.ask_give_back(view);
+            let choice = view.keep_choice(shown, index);
+            self.ask_give_back(view, Some(choice));
             self.status =
                 Some("O que havia para devolver mudou: confira de novo antes de seguir.".into());
             return Action::None;
         }
         self.status = None;
-        if view.content(index).stale_review && !view.pending.stale_review && !stale_accepted {
-            self.dialog = Some(Dialog::ConfirmStaleGiveBack {
+        if let Some(message) = view.selected(index).and_then(|a| a.refusal(&view.key)) {
+            self.status = Some(one_line(&message));
+            self.dialog = Some(Dialog::GiveBack {
                 view: Box::new(view),
-                choice: Some(index),
+                index,
             });
             return Action::None;
         }
-        let given = match &view.agent {
-            Some(agent) if !view.opens_new(index) => self.give_to(&view, &source, agent),
-            _ => self.give_to_a_new_one(&view, &source),
+        if !stale_accepted
+            && !view.all_take_stale()
+            && view.content(index).is_some_and(|p| p.stale_review)
+        {
+            self.dialog = Some(Dialog::ConfirmStaleGiveBack {
+                view: Box::new(view),
+                choice: StaleChoice::BeforeDelivery(index),
+            });
+            return Action::None;
+        }
+        let given = match view.selected(index) {
+            Some(agent) => self.give_to(&view, &source, agent),
+            None => self.give_to_a_new_one(&view, &source),
         };
         given.unwrap_or_else(|message| {
             self.status = Some(one_line(&message));
@@ -321,14 +416,23 @@ impl App {
         })
     }
 
-    /// The way back of the ticket `id`, as it is now, and what it was read from. `Err`: why there
-    /// is none.
-    fn give_back_of(&self, id: i64) -> Result<(GiveBack, Source), String> {
-        let (ticket, _, project) = self.give_back_ticket(id)?;
-        if let Some(refusal) = self.suite_refusal(None, Some(id)) {
-            return Err(refusal);
+    fn recipient_state(&self, agent: &Agent) -> RecipientState {
+        if self.agent(agent.id).is_some() {
+            RecipientState::Live
+        } else if agent.state == AgentState::Active.key()
+            && self
+                .agents_dir
+                .as_deref()
+                .is_some_and(|dir| agents::held_elsewhere(dir, &agent.session_id))
+        {
+            RecipientState::Elsewhere(agents::elsewhere_message(agent))
+        } else {
+            RecipientState::Stopped
         }
-        let agent = self
+    }
+
+    fn developments(&self, id: i64) -> Result<Vec<(Agent, RecipientState)>, String> {
+        let mut developers: Vec<_> = self
             .db
             .list_ticket_agents(id)
             .map_err(db_error)?
@@ -337,52 +441,80 @@ impl App {
                 agent.stage == agents::Stage::Development.key()
                     && agent.state != AgentState::Archived.key()
             })
-            .max_by_key(|agent| agent.id);
-        if let Some(agent) = &agent
-            && agent.state == AgentState::Active.key()
-            && self.agent(agent.id).is_none()
-            && self
-                .agents_dir
-                .as_deref()
-                .is_some_and(|dir| agents::held_elsewhere(dir, &agent.session_id))
-        {
-            return Err(agents::elsewhere_message(agent));
-        }
-        let source = self.give_back_source(&ticket, &project)?;
-        let fresh = source.pending(&Received::default());
-        let pending = match &agent {
-            Some(agent) => {
-                let received = self.db.development_received(agent.id).map_err(db_error)?;
-                source.pending(&received)
-            }
-            None => fresh.clone(),
-        };
-        let name = agent.as_ref().map(|agent| agent.name.as_str());
-        let refused = |refusal| refusal_text(refusal, &ticket.key, name);
-        let (pending, fresh) = (pending.map_err(refused)?, fresh.map_err(refused)?);
-        let agent = agent
             .map(|agent| {
-                Ok::<_, rusqlite::Error>(Recipient {
-                    id: agent.id,
-                    live: self.agent(agent.id).is_some(),
-                    context: self.db.agent_context(agent.id)?,
-                    name: agent.name,
-                })
+                let state = self.recipient_state(&agent);
+                (agent, state)
             })
-            .transpose()
+            .collect();
+        developers.sort_by_key(|(a, _)| std::cmp::Reverse(a.id));
+        if let Some((_, RecipientState::Elsewhere(message))) = developers.first()
+            && developers
+                .iter()
+                .all(|(_, state)| matches!(state, RecipientState::Elsewhere(_)))
+        {
+            return Err(message.clone());
+        }
+        Ok(developers)
+    }
+
+    /// The way back of the ticket `id`, as it is now, and what it was read from. `Err`: why there
+    /// is none.
+    fn give_back_of(&self, id: i64) -> Result<(GiveBack, Source), String> {
+        let (ticket, _, project) = self.give_back_ticket(id)?;
+        if let Some(refusal) = self.suite_refusal(None, Some(id)) {
+            return Err(refusal);
+        }
+        let developers = self.developments(id)?;
+        let source = self.give_back_source(&ticket, &project)?;
+        let empty = Received::default();
+        let fresh = source
+            .pending(&empty)
+            .map_err(|reason| refusal_text(reason, &ticket.key, None))?;
+        let receipts = self
+            .db
+            .development_received_by_agent(id)
             .map_err(db_error)?;
+        let contexts = self.db.agent_contexts(id).map_err(db_error)?;
+        let last_receiver = developers
+            .iter()
+            .filter_map(|(a, _)| receipts.get(&a.id).map(|(_, delivery)| (*delivery, a.id)))
+            .max()
+            .map(|(_, id)| id);
+        let agents = developers
+            .into_iter()
+            .map(|(agent, state)| Recipient {
+                id: agent.id,
+                engine: agent.engine(),
+                name: agent.name,
+                opened_at: agent.opened_at,
+                state,
+                context: contexts.get(&agent.id).copied(),
+                pending: source.pending(
+                    receipts
+                        .get(&agent.id)
+                        .map_or(&empty, |(received, _)| received),
+                ),
+            })
+            .collect();
         let suite = fresh.run.map(|run| self.suite_state(run)).transpose()?;
         let (limit, invalid_limit) = usage::project_context_limit(&project);
         let view = GiveBack {
             ticket: id,
             key: ticket.key,
-            agent,
-            pending,
+            agents,
+            last_receiver,
             fresh,
             suite,
             limit,
             invalid_limit,
         };
+        if !view.agents.iter().any(Recipient::can_receive)
+            && let Some(reason) = view
+                .selected(view.base())
+                .and_then(|a| a.refusal(&view.key))
+        {
+            return Err(reason);
+        }
         Ok((view, source))
     }
 
@@ -432,18 +564,22 @@ impl App {
         agent: &Recipient,
     ) -> Result<Action, String> {
         let (_, holder, project) = self.give_back_ticket(view.ticket)?;
-        let body = self.give_back_body(&view.key, source, &view.pending)?;
+        let pending = agent
+            .pending
+            .as_ref()
+            .map_err(|reason| refusal_text(*reason, &view.key, Some(&agent.name)))?;
+        let body = self.give_back_body(&view.key, source, pending)?;
         let text = prompt::giveback_message(&view.key, &body);
         let mut handed = Handed {
             agent: agent.id,
             name: agent.name.clone(),
             kind: Delivery::Pasted,
-            run: view.pending.run,
-            review: view.pending.review.clone(),
+            run: pending.run,
+            review: pending.review.clone(),
             context: agent.context,
             snapshot: None,
         };
-        if agent.live {
+        if agent.state == RecipientState::Live {
             handed.snapshot = self.snapshot_before_development(&project, &holder);
             return Ok(Action::PasteGiveBack { handed, text });
         }
@@ -671,10 +807,4 @@ fn is_approved(review: &docs::ReviewSummary) -> bool {
         docs::ReviewSummary::Unreadable => false,
         docs::ReviewSummary::Rounds(rounds) => rounds.last().is_some_and(|round| round.approved),
     }
-}
-
-/// The dialog, on the option suggested: a new agent when the context is big.
-fn give_back_dialog(view: Box<GiveBack>) -> Dialog {
-    let index = usize::from(view.is_big());
-    Dialog::GiveBack { view, index }
 }

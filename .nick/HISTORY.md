@@ -14,6 +14,12 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2026-12-31 NS-110 — escolha do Desenvolvimento na devolução
+- Decisão: o `b` deixou de limitar a entrega ao último Desenvolvimento não arquivado.
+- Motivo: abrir outro agente impedia o anterior de receber as próximas rodadas. Agora o
+  operador escolhe o destino e o nick sugere quem recebeu a última devolução.
+- Onde vale hoje: docs/regras/devolucao.md
+
 ## 2026-12-29 NS-108 — o `b` da suíte passou a entregar
 - Decisão: o `b` do nó da suíte (NS-96) só gravava a decisão "devolvida ao Dev"; agora leva o resultado ao agente e só grava com a entrega feita.
 - Motivo: o registro dizia que o Dev tinha recebido algo que o operador ainda ia copiar à mão, e cancelar era impossível.

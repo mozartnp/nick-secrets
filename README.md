@@ -96,12 +96,16 @@ terminal dele, e você confere e envia com `Enter`. A saída completa fica em
 ## Devolver ao Desenvolvimento
 
 Quando a suíte falha ou o Review reprova, pressione `b` no ticket, no agente de Review ou no nó da
-suíte. O nick mostra o que volta e o tamanho do contexto do agente de Desenvolvimento, e você
-escolhe: colar a mensagem no terminal dele (confira e envie com `Enter`), retomá-lo com ela, se
-estiver parado, ou abrir um Desenvolvimento novo com a mensagem no prompt. O mesmo agente não
-recebe duas vezes o mesmo resultado, e a etapa do ticket não muda. Acima do limite de **Contexto
-grande** da configuração do projeto, o nick sugere o agente novo; `0` desliga a sugestão. O agente
-antigo nunca é encerrado nem arquivado por isso.
+suíte. Use `↑` e `↓` para escolher um dos Desenvolvimentos não arquivados do ticket ou abrir um
+novo. Confira o motor, a data de abertura e o contexto. O diálogo mostra o que o escolhido ainda
+não recebeu. Se ele estiver rodando, confira a mensagem colada e envie com `Enter`. Se estiver
+parado, o nick retoma a conversa com a mensagem. Um agente aberto em outro nick não pode recebê-la
+aqui. A devolução não muda a etapa do ticket.
+
+O nick sugere quem recebeu a última devolução ou, na primeira vez, o último agente aberto. Se o
+contexto desse agente ultrapassar o limite de **Contexto grande**, o nick sugere um novo. Use `0`
+para desligar essa sugestão. Os demais agentes continuam no mesmo código. Se todos já receberam o
+resultado, use `g` para abrir um Desenvolvimento sem devolução.
 
 ## Onde ficam seus dados
 

@@ -2782,14 +2782,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 None,
             )
         }
-        Dialog::ConfirmStaleGiveBack { view, choice } => (
-            " Devolver ao Dev ",
-            vec![giveback::stale_line(view, *choice)],
-            None,
-        ),
+        Dialog::ConfirmStaleGiveBack { view, .. } => {
+            (" Devolver ao Dev ", vec![giveback::stale_line(view)], None)
+        }
         Dialog::GiveBack { view, index } => (
             " Devolver ao Dev ",
-            giveback::dialog_lines(view, *index),
+            giveback::dialog_lines(view, *index, inner_width, area.height.saturating_sub(2)),
             None,
         ),
         Dialog::ConfirmDropChecks {
@@ -11598,7 +11596,7 @@ mod tests {
 
     // ---- the way back to the Development (NS-108) ----
 
-    use crate::app::{GiveBack, Recipient};
+    use crate::app::{GiveBack, Recipient, RecipientState, StaleChoice};
     use crate::giveback::{Pending, Round};
 
     /// The text of the dialog with the title "Devolver ao Dev", and the help of the screen, without
@@ -11635,13 +11633,23 @@ mod tests {
         GiveBack {
             ticket: 1,
             key: "NS-1".into(),
-            agent: live.map(|live| Recipient {
-                id: 1,
-                name: "proj · Dev · NS-1".into(),
-                live,
-                context,
-            }),
-            pending: review(false),
+            last_receiver: None,
+            agents: live
+                .map(|live| Recipient {
+                    id: 1,
+                    name: "proj · Dev · NS-1".into(),
+                    engine: crate::agents::Engine::Claude,
+                    opened_at: "2026-12-29T10:15:00Z".into(),
+                    state: if live {
+                        RecipientState::Live
+                    } else {
+                        RecipientState::Stopped
+                    },
+                    context,
+                    pending: Ok(review(false)),
+                })
+                .into_iter()
+                .collect(),
             fresh: review(false),
             suite: Some("falhou, 1 de 3".into()),
             limit: 100_000,
@@ -11670,7 +11678,7 @@ mod tests {
                 "DevolveraoDev",
                 "Suíte:falhou,1de3",
                 "Review:rodada2,alta1,média2,baixa0",
-                "Agente:proj·Dev·NS-1(rodando)",
+                "Claude·abertoem2026-12-2910:15UTC·rodando",
                 "Contexto:40.000tokens(limite100.000)",
                 ">Colarnoterminaldeproj·Dev·NS-1",
                 new,
@@ -11683,7 +11691,7 @@ mod tests {
             let text = shown(&big, 1, width);
             for part in [
                 "Contexto:298.000tokens·GRANDE(limite100.000)",
-                "Elecontinuaaberto:osdoisficamnomesmocódigo.",
+                "HáoutroDesenvolvimentorodando:elesficamnomesmocódigo.",
                 &format!(">{new}"),
             ] {
                 assert!(text.contains(part), "{width} {part}: {text}");
@@ -11702,7 +11710,7 @@ mod tests {
             stopped.invalid_limit = true;
             let text = shown(&stopped, 0, width);
             for part in [
-                "(parado)",
+                "UTC·parado",
                 "Contexto:semdados",
                 "CONTEXT_LIMITinválido:valeopadrão.",
                 ">Retomarproj·Dev·NS-1comamensagem",
@@ -11725,15 +11733,139 @@ mod tests {
         }
     }
 
+    #[test]
+    fn give_back_indents_results_and_separates_sections_when_space_allows() {
+        let (mut f, _) = with_tree();
+        f.app.dialog = Some(Dialog::GiveBack {
+            view: Box::new(give_back(Some(true), Some(40_000))),
+            index: 1,
+        });
+        let buffer = render_at(&f.app, 80, 24, None);
+        let (_, left) = find(&buffer, "O NS-1 volta").unwrap();
+        let (review, column) = find(&buffer, "Review: rodada").unwrap();
+        assert_eq!(column, left + 2);
+        assert_eq!(find(&buffer, "Suíte: falhou"), Some((review - 1, left + 2)));
+        let (first, _) = find(&buffer, "Colar no terminal").unwrap();
+        let (last, _) = find(&buffer, "> Abrir um Desenvolvimento").unwrap();
+        let (warning, _) = find(&buffer, "Há outro Desenvolvimento").unwrap();
+        assert_eq!(first, review + 2);
+        assert_eq!(warning, last + 2);
+        for row in [first - 1, warning - 1] {
+            assert!((left..buffer.area.width - left).all(|x| buffer[(x, row)].symbol() == " "));
+        }
+    }
+
+    #[test]
+    fn give_back_window_keeps_every_selected_option_whole() {
+        let (mut f, _) = with_tree();
+        let mut view = give_back(Some(true), Some(100000));
+        let first = view.agents[0].clone();
+        view.agents = (0..6)
+            .map(|id| Recipient {
+                id,
+                name: format!("Dev-{id}"),
+                context: Some(100000 + id),
+                ..first.clone()
+            })
+            .collect();
+        for width in [40, 80] {
+            for index in 0..=6 {
+                f.app.dialog = Some(Dialog::GiveBack {
+                    view: Box::new(view.clone()),
+                    index,
+                });
+                let text = give_back_text(&render_at(&f.app, width, 24, None));
+                if index == 6 {
+                    assert!(
+                        text.contains(">AbrirumDesenvolvimentonovocomamensagem"),
+                        "{text}"
+                    );
+                } else {
+                    let big = if index == 0 { "" } else { "·GRANDE" };
+                    let option = format!(
+                        ">ColarnoterminaldeDev-{index}Claude·abertoem2026-12-2910:15UTC·rodando\
+                         Contexto:100.00{index}tokens{big}(limite100.000)"
+                    );
+                    assert!(text.contains(&option), "{text}");
+                }
+                assert!(text.contains("mesmocódigo"), "{text}");
+                let start = (0..6)
+                    .find(|i| text.contains(&format!("Dev-{i}")))
+                    .unwrap_or(6);
+                let end = if text.contains("AbrirumDesenvolvimento") {
+                    7
+                } else {
+                    (0..6)
+                        .rfind(|i| text.contains(&format!("Dev-{i}")))
+                        .unwrap()
+                        + 1
+                };
+                assert_eq!(text.contains("↑mais"), start > 0, "{text}");
+                assert_eq!(text.contains("↓mais"), end < 7, "{text}");
+                if start > 0 {
+                    assert!(text.contains(&format!("↑mais{start}")));
+                }
+                if end < 7 {
+                    assert!(text.contains(&format!("↓mais{}", 7 - end)));
+                }
+            }
+        }
+        render_at(&f.app, 5, 3, None);
+    }
+
+    #[test]
+    fn give_back_explains_disabled_choices() {
+        use crate::giveback::Refusal;
+        let (mut f, _) = with_tree();
+        for (state, reason, detail, header) in [
+            (
+                RecipientState::Stopped,
+                Refusal::AlreadyDelivered,
+                "járecebeu",
+                "Esteagentejárecebeuoúltimoresultado.",
+            ),
+            (
+                RecipientState::Stopped,
+                Refusal::Unreadable,
+                "nãolido",
+                "OrelatóriodoReviewnãopôdeserlido.",
+            ),
+            (
+                RecipientState::Elsewhere("busy".into()),
+                Refusal::AlreadyDelivered,
+                "emoutronick",
+                "Esteagenteestáabertoemoutronick.",
+            ),
+        ] {
+            let mut view = give_back(Some(true), None);
+            view.agents.push(view.agents[0].clone());
+            view.agents[0].state = state;
+            view.agents[0].pending = Err(reason);
+            f.app.dialog = Some(Dialog::GiveBack {
+                view: Box::new(view),
+                index: 0,
+            });
+            for width in [40, 80] {
+                let text = give_back_text(&render_at(&f.app, width, 24, None));
+                assert!(
+                    text.contains(header)
+                        && text.contains(">proj·Dev·NS-1Claude")
+                        && text.split(">proj").nth(1).unwrap().contains(detail),
+                    "{text}"
+                );
+            }
+        }
+    }
+
     /// What is listed is what the selected option gives: a new agent gets the suite the old one
     /// already has.
     #[test]
     fn the_dialog_lists_what_the_option_gives() {
         let mut view = give_back(Some(true), None);
-        view.pending.run = None;
+        view.agents[0].pending.as_mut().unwrap().run = None;
         view.fresh.stale_review = true;
         let text = |index: usize| {
-            giveback::dialog_lines(&view, index)
+            giveback::dialog_lines(&view, index, 76, 22)
                 .iter()
                 .map(|line| line.to_string())
                 .collect::<Vec<_>>()
@@ -11747,8 +11879,11 @@ mod tests {
     fn the_question_of_a_stale_round() {
         // Before the dialog, and after the choice of a new agent, the only one to get the round.
         let mut only_new = give_back(Some(true), None);
-        only_new.pending.review = None;
-        for (view, choice) in [(give_back(None, None), None), (only_new, Some(1))] {
+        only_new.agents[0].pending.as_mut().unwrap().review = None;
+        for (view, choice) in [
+            (give_back(None, None), StaleChoice::BeforeDialog(0)),
+            (only_new, StaleChoice::BeforeDelivery(1)),
+        ] {
             let (mut f, _) = with_tree();
             f.app.dialog = Some(Dialog::ConfirmStaleGiveBack {
                 view: Box::new(view),

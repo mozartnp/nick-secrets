@@ -1,7 +1,7 @@
 //! Consumption records. Keep conversation data out of the channel and database.
 use crate::{
     agents::{Engine, Stage},
-    claude, codex,
+    claude, codex, config,
     db::Project,
     launcher::{self, Host},
 };
@@ -13,6 +13,38 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+
+/// The key of the `nick.conf` with the size a context is big above (NS-108).
+pub const CONTEXT_LIMIT_KEY: &str = "CONTEXT_LIMIT";
+/// The limit of a project that sets none, in tokens.
+pub const DEFAULT_CONTEXT_LIMIT: i64 = 100_000;
+
+/// The size a context is big above, in `value` (`CONTEXT_LIMIT`, whole tokens); empty is the
+/// default and 0 turns the suggestion off. Another value is the default too, with `true`: the
+/// caller warns.
+pub fn context_limit(value: &[u8]) -> (i64, bool) {
+    let value = value.trim_ascii();
+    if value.is_empty() {
+        return (DEFAULT_CONTEXT_LIMIT, false);
+    }
+    let limit = std::str::from_utf8(value)
+        .ok()
+        .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<i64>().ok());
+    (limit.unwrap_or(DEFAULT_CONTEXT_LIMIT), limit.is_none())
+}
+
+/// The `context_limit` of the project at `project`, from its config of now.
+pub fn project_context_limit(project: &Path) -> (i64, bool) {
+    let bytes = fs::read(project.join(config::CWD_FILE_NAME)).unwrap_or_default();
+    config::load(config::CWD_FILE_NAME.as_bytes(), &bytes)
+        .values
+        .iter()
+        .find(|(key, _)| *key == CONTEXT_LIMIT_KEY)
+        .map_or((DEFAULT_CONTEXT_LIMIT, false), |(_, value)| {
+            context_limit(value)
+        })
+}
 
 /// Whether all candidate records in a session could be read.
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
@@ -737,6 +769,32 @@ fn linked_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NS-108: only a whole number is a limit, and 0 turns it off; anything else is the default,
+    /// told apart from the empty one. The note of the key says the default.
+    #[test]
+    fn the_limit_of_the_context() {
+        for (value, expected) in [
+            ("", (100_000, false)),
+            ("  ", (100_000, false)),
+            ("1", (1, false)),
+            (" 250000 ", (250_000, false)),
+            ("0", (0, false)),
+            ("-5", (100_000, true)),
+            ("+5", (100_000, true)),
+            ("100.000", (100_000, true)),
+            ("muito", (100_000, true)),
+            ("99999999999999999999", (100_000, true)),
+        ] {
+            assert_eq!(context_limit(value.as_bytes()), expected, "{value:?}");
+        }
+        let key = crate::config::NICK_KEYS
+            .iter()
+            .find(|key| key.name == CONTEXT_LIMIT_KEY)
+            .expect("the key");
+        let start = format!("vazio usa o padrão {DEFAULT_CONTEXT_LIMIT}:");
+        assert!(key.note.starts_with(&start), "{}", key.note);
+    }
 
     /// NS-94, D13: the consumption of a ticket, by engine, as the panel says it; `None` while
     /// the collection has no call of it.

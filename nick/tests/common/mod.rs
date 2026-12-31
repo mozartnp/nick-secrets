@@ -643,6 +643,8 @@ impl Nick {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
+        // Read before the kill, which makes the nick leave the TUI and empties the screen.
+        eprintln!("the nick did not exit. Screen:\n{}", self.screen());
         let _ = self.child.kill();
         let _ = self.child.wait();
         None
@@ -695,6 +697,31 @@ impl Nick {
     /// The row of the tree with the selection (`> ` on it), and its index in `tree_rows`.
     pub fn selected_row(&self) -> Option<(usize, String)> {
         selected_row_of(self.parser().screen())
+    }
+
+    /// The option selected (`> `) in the dialog on the screen: the row inside its thick border.
+    fn dialog_choice(&self) -> Option<String> {
+        self.screen().lines().find_map(|row| {
+            let (_, inside) = row.split_once("┃> ")?;
+            Some(inside.split('┃').next()?.trim_end().to_string())
+        })
+    }
+
+    /// Sends `key` (↑ or ↓) in the dialog until the option that starts with `label` is selected.
+    /// Each key waits for the selection to move: any other change of the screen, as a frame half
+    /// drawn, would send one key too many and pass the option.
+    pub fn choose_in_dialog(&mut self, key: &str, label: &str) {
+        self.wait_until("an option selected", || self.dialog_choice().is_some());
+        loop {
+            let before = self.dialog_choice();
+            if before.as_ref().is_some_and(|row| row.starts_with(label)) {
+                return;
+            }
+            self.send(key);
+            self.wait_until("the selection to move", || {
+                self.dialog_choice().is_some_and(|row| Some(row) != before)
+            });
+        }
     }
 
     /// Moves the selection of the tree with ↓ (then ↑) until its row contains `label`. Each key

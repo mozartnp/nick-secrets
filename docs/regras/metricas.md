@@ -23,8 +23,8 @@ Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.r
 ## Qualidade e alertas
 
 - O Review mantém no topo do `review.md` o comentário HTML `nick-review` acumulado (`rodada`,
-  `gravada_em` em UTC, `resultado`, `alta`, `média`, `baixa`); o leitor limita o bloco aos
-  primeiros 4 KiB. O texto das conversas e dos problemas não entra nas tabelas.
+  `gravada_em` em UTC, `resultado`, `alta`, `média`, `baixa`); o leitor vai até o
+  fechamento do bloco, no máximo 1 MiB. O texto das conversas e dos problemas não entra nas tabelas.
 - O alerta exige valor estritamente acima de `ALERT_FACTOR` (padrão 2, maior que 1) vezes a
   mediana de pelo menos `ALERT_MIN_TICKETS` (padrão 8, mínimo 3) outros tickets concluídos do
   projeto, por etapa e motor (retrabalho: motor de Review e pelo menos duas rodadas). Mediana
@@ -67,3 +67,15 @@ Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.r
 - As contas, o mínimo de oito tickets e o veredito são os das variantes (`Section::compare`,
   `ui::section_lines`), sem sorteio nem recusa. Não há sorteio entre os lados: a comparação indica,
   não prova. A seção só aparece num projeto com alguma entrega ou pedido.
+
+## Correções devolvidas ao Dev
+
+- No `u` do projeto, "Correções devolvidas ao Dev" compara, por motor de Desenvolvimento, os tickets
+  concluídos com pelo menos uma rodada reprovada: "com entrega" (todas as reprovadas gravadas foram
+  devolvidas, `devolucao.md`) contra "sem entrega" (nenhuma foi; a linha de base, que inclui o
+  histórico). Os outros são mistos: fora da comparação e contados.
+- Mede o consumo das correções no lugar do da etapa: as chamadas de Desenvolvimento depois da
+  primeira do Review do ticket, até a conclusão, a mesma definição do `corrections` do ticket (um
+  teste compara os dois). Consumo incompleto fica fora.
+- Uma entrega só de suíte não conta como rodada devolvida. A seção só aparece num projeto com
+  alguma entrega de Review.

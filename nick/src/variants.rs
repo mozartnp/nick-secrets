@@ -489,10 +489,14 @@ pub struct VariantReport {
     pub labels: BTreeMap<(String, String), String>,
     /// NS-96: the suite before the Review, by the engine of the Review (project).
     pub suite: BTreeMap<String, SuiteSection>,
+    /// NS-108: the rejected rounds that went back to the Development, by its engine (project).
+    pub givebacks: BTreeMap<String, SuiteSection>,
 }
 /// The done tickets whose Reviews all got the result of the suite, and the ones whose Reviews were
 /// all asked to run it (NS-109, only when there is any), against the ones whose Reviews got nothing
-/// (the baseline), and how many are of no group (`mixed`, out of it).
+/// (the baseline), and how many are of no group (`mixed`, out of it). Of the corrections (NS-108):
+/// the done tickets by whether all their rejected rounds went back, with the consumption of the
+/// corrections in the place of the one of the stage.
 #[derive(Debug, Default, Clone)]
 pub struct SuiteSection {
     pub section: Section,

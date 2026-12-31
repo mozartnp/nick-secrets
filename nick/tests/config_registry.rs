@@ -72,7 +72,8 @@ fn the_skeleton_is_read_with_no_warning() {
     // The skeleton has the defaults the bash tests asserted.
     assert!(skeleton.contains("\nTDD_ENABLED=\"true\"\n"));
     assert!(skeleton.contains("\nJAIL_ENABLED=\"false\"\n"));
-    assert!(skeleton.ends_with("REVIEW_CHECKS_VENV_ENABLED=\"true\"\n"));
+    assert!(skeleton.contains("\nREVIEW_CHECKS_VENV_ENABLED=\"true\"\n"));
+    assert!(skeleton.ends_with("CONTEXT_LIMIT=\"\"\n"));
 }
 
 /// Every toggle key of the skeleton (`"true"`/`"false"`) is checked by the reader, and no text
@@ -225,6 +226,12 @@ fn the_keys_of_the_jail_and_the_jira_url_in_the_reader() {
             "REVIEW_CHECKS_TIMEOUT",
             "vazio usa o padrão 30: a suíte é interrompida e marcada como travada depois de 30 \
              minutos.",
+        ),
+        // NS-108.
+        (
+            "CONTEXT_LIMIT",
+            "vazio usa o padrão 100000: acima disso o nick sugere um Desenvolvimento novo ao \
+             devolver. 0 desliga a sugestão.",
         ),
     ] {
         let (_, warnings) = read(&without(key));

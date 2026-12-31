@@ -522,11 +522,7 @@ fn a_codex_agent_with_a_relative_codex_home_is_refused() {
     open_tickets(&mut nick, "proj");
     open_codex_dev(&mut nick);
     nick.wait_for("Agente não aberto");
-    let flat = nick.flat_screen();
-    assert!(
-        flat.contains("o CODEX_HOME é relativo ('codex-home')"),
-        "{flat}"
-    );
+    nick.wait_for_flat("o CODEX_HOME é relativo ('codex-home')");
     assert!(!codex_log.exists(), "codex never runs");
     // A refusal of the launcher ends the row it opened (NS-81, `spawn_failed`), as for claude.
     let states: Vec<String> = world.agents().into_iter().map(|agent| agent.3).collect();
@@ -855,13 +851,9 @@ fn a_failing_check_shows_the_jail_error_and_opens_nothing() {
         before,
         "nothing written in the project"
     );
-    let flat = nick.flat_screen();
-    assert!(flat.contains("ai-jail não encontrado no PATH."), "{flat}");
-    assert!(flat.contains("Nada foi aberto."), "{flat}");
-    assert!(
-        flat.contains(&format!("{}/.nick/nick.conf", proj.display())),
-        "{flat}"
-    );
+    nick.wait_for_flat("ai-jail não encontrado no PATH.");
+    nick.wait_for_flat("Nada foi aberto.");
+    nick.wait_for_flat(&format!("{}/.nick/nick.conf", proj.display()));
     assert_eq!(world.agents(), []);
     assert!(!logs(&world).claude.exists(), "claude never ran");
     nick.send(ENTER);
@@ -4366,11 +4358,7 @@ fn rejecting_a_ticket_with_a_live_agent_warns_and_ends_it() {
     nick.wait_for("Etapa atual: PO");
     nick.send("m");
     nick.wait_for("Para qual etapa?");
-    while !nick.screen().contains("> Rejeitado") {
-        let before = nick.screen();
-        nick.send(DOWN);
-        nick.wait_until("the selection to move", || nick.screen() != before);
-    }
+    nick.choose_in_dialog(DOWN, "Rejeitado");
     nick.send(ENTER);
     nick.wait_for("Motivo da rejeição (até 120 caracteres):");
     nick.send("duplicado do NS-2");
@@ -4409,11 +4397,7 @@ fn rejecting_a_ticket_with_a_live_agent_warns_and_ends_it() {
     nick.select("NS-1  [✗ Rejeitado]");
     nick.send("m");
     nick.wait_for("> Rejeitado (atual)");
-    while !nick.screen().contains("> PO") {
-        let before = nick.screen();
-        nick.send(common::UP);
-        nick.wait_until("the selection to move", || nick.screen() != before);
-    }
+    nick.choose_in_dialog(common::UP, "PO");
     nick.send(ENTER);
     nick.wait_for("(s/N)");
     nick.send("s");
@@ -5038,7 +5022,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 
@@ -5880,12 +5864,17 @@ fn only_codex_opens_resumes_and_links_with_or_without_jail() {
                 nick.send("r");
             }
             nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+            // Not the text of the bar: "terminou." may still be the one of the agent before the
+            // resume, and a `q` with this one alive goes to its terminal.
+            nick.wait_until("the end of the resumed agent", || {
+                world.agents().iter().all(|agent| agent.3 == "stopped")
+            });
             nick.wait_for_flat("terminou.");
             nick.keep_screen(&format!("NS-87 Codex retomado jail={jail} vínculo={link}"));
             assert_eq!(engines(&world), ["codex"]);
             assert_eq!(logs(&world).jail.exists(), jail);
             nick.send("q");
-            assert_eq!(nick.wait_exit(), Some(0));
+            assert_eq!(nick.wait_exit(), Some(0), "jail={jail} vínculo={link}");
         }
     }
 }
@@ -7449,4 +7438,252 @@ fn a_suite_uses_the_venv_and_runs_nothing_of_it_out_of_the_jail() {
     }
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
+}
+
+// ---- the way back to the Development (NS-108) ----
+
+/// The kinds, the runs and the rounds of the deliveries stored, and the changes of stage.
+type Delivered = (Vec<(i64, String, Option<i64>, Option<i64>)>, i64);
+
+fn delivered(world: &World) -> Delivered {
+    let db = rusqlite::Connection::open(world.db_path()).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT u.agent_id, d.kind, d.run_id, d.review_round
+             FROM development_deliveries d JOIN usage_agents u ON u.id = d.usage_agent_id
+             ORDER BY d.id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let changes = db
+        .query_row("SELECT count(*) FROM ticket_stage_changes", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    (rows, changes)
+}
+
+/// The review.md of the NS-1 with `rounds` (the result and the high problems of each one).
+fn write_rounds(proj: &Path, rounds: &[(&str, i64)]) {
+    let blocks: Vec<String> = rounds
+        .iter()
+        .zip(1..)
+        .map(|((result, high), n)| {
+            format!(
+                "rodada: {n}\ngravada_em: 2099-01-0{n}T00:00:00.000Z\nresultado: {result}\n\
+                 alta: {high}\nmédia: 0\nbaixa: 0\n"
+            )
+        })
+        .collect();
+    let dir = proj.join(".nick/docs/NS-1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("review.md"),
+        format!(
+            "<!-- nick-review\n{}-->\n\n# Review\n\n- [ ] **(alta)** DEFEITO-DA-RODADA-{}\n",
+            blocks.join("\n"),
+            rounds.len()
+        ),
+    )
+    .unwrap();
+}
+
+/// A Development open on the ticket, the focus back on the tree and the ticket selected.
+fn with_development(nick: &mut Nick) {
+    open_tickets(nick, "proj");
+    open_agent(nick, 2);
+    nick.wait_for_panel("READY");
+    nick.send(SHORTCUT);
+    nick.wait_for_flat("x encerrar");
+    nick.send(LEFT);
+    nick.wait_for_flat("g abrir agente");
+}
+
+/// The whole cycle: the failed suite is pasted in the live Development, which is resumed later
+/// with the rejected round alone; an approved round goes back to nobody. No stage changes.
+#[test]
+fn what_failed_goes_back_to_the_same_development() {
+    let (world, proj) = world_with_suite("[ -e ../ok ] || { echo ERRO-GRAVE; exit 3; }\n");
+    let (mut nick, config) = {
+        let config = world.home().join("claude config");
+        fs::create_dir_all(config.join("projects")).unwrap();
+        let env = config.display().to_string();
+        (
+            spawn(&world, "paste", &[("CLAUDE_CONFIG_DIR", env.as_str())]),
+            config,
+        )
+    };
+    with_development(&mut nick);
+    let (_, changes) = delivered(&world);
+    nick.send("b");
+    nick.wait_for_flat("não tem suíte com falha nem Review reprovado para devolver.");
+
+    nick.send("s");
+    nick.wait_for_tree("suíte falhou");
+    nick.send("b");
+    nick.wait_for("Suíte: falhou, 1 de 1");
+    nick.wait_for("> Colar no terminal de");
+    nick.keep_screen("NS-108: devolver a suíte ao Desenvolvimento vivo");
+    nick.send(ENTER);
+    // The fake ends at the end marker of the paste: nothing was typed after it.
+    nick.wait_for("terminou.");
+    assert_eq!(
+        delivered(&world),
+        (vec![(1, "pasted".into(), Some(1), None)], changes)
+    );
+
+    // It ended, and has the suite already.
+    nick.send(LEFT);
+    nick.wait_for_flat("g abrir agente");
+    nick.send("b");
+    nick.wait_for_flat("já recebeu o último resultado do NS-1.");
+
+    // The suite passes, and the Review rejects: only the round goes.
+    fs::write(proj.parent().unwrap().join("ok"), "").unwrap();
+    nick.send("s");
+    nick.wait_until("the second suite", || {
+        let db = nick::db::Db::open(&world.db_path()).unwrap();
+        let run = db.last_check_run(1).unwrap().unwrap();
+        run.id == 2 && run.outcome == nick::checks::RunOutcome::Passed
+    });
+    write_rounds(&proj, &[("reprovado", 1)]);
+    let session = world.agents()[0].0.clone();
+    keep_conversation_in(&world, &proj, &config, &session);
+    nick.send("b");
+    nick.wait_for("Review: rodada 1, alta 1, média 0, baixa 0");
+    assert!(!nick.screen().contains("Suíte: falhou, 1 de 1"));
+    nick.wait_for("> Retomar");
+    nick.keep_screen("NS-108: devolver o Review ao Desenvolvimento parado");
+    nick.send(ENTER);
+    // The dialog was the question: no second one.
+    nick.wait_for_flat("Ele recebeu a devolução.");
+    nick.wait_for_panel("READY");
+    nick.keep_screen("NS-108: Desenvolvimento retomado com a devolução");
+    nick.wait_until("the argv of the resume", || {
+        read(&logs(&world).claude).contains("DEFEITO-DA-RODADA-1")
+    });
+    let argv = read(&logs(&world).claude);
+    assert!(argv.contains("--resume"), "{argv}");
+    assert!(!argv.contains("ERRO-GRAVE"), "only what is new: {argv}");
+    assert_eq!(
+        delivered(&world),
+        (
+            vec![
+                (1, "pasted".into(), Some(1), None),
+                (1, "resumed".into(), None, Some(1)),
+            ],
+            changes
+        )
+    );
+
+    write_rounds(&proj, &[("reprovado", 1), ("aprovado", 0)]);
+    nick.send(SHORTCUT);
+    nick.wait_for_flat("x encerrar");
+    nick.send(LEFT);
+    nick.wait_for_flat("g abrir agente");
+    nick.send("b");
+    nick.wait_for_flat("O Review aprovou a última rodada do NS-1: não há o que devolver.");
+    assert_eq!(delivered(&world).0.len(), 2);
+    kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+    assert_eq!(nick.wait_exit(), Some(143));
+}
+
+/// A terminal without the bracketed paste gets nothing, and nothing is stored; the new Development
+/// gets the message in its prompt.
+#[test]
+fn a_refused_paste_leaves_the_way_to_a_new_development() {
+    let (world, _) = world_with_suite("echo ERRO-GRAVE\nexit 3\n");
+    let mut nick = spawn(&world, "sleep", &[]);
+    with_development(&mut nick);
+    let (_, changes) = delivered(&world);
+    nick.send("s");
+    nick.wait_for_tree("suíte falhou");
+    nick.send("b");
+    nick.wait_for("> Colar no terminal de");
+    nick.send(ENTER);
+    nick.wait_for_flat("não aceitou a colagem");
+    assert_eq!(delivered(&world), (vec![], changes));
+
+    // Now with a big context: the new one is the suggestion.
+    let db = rusqlite::Connection::open(world.db_path()).unwrap();
+    db.execute_batch(
+        "INSERT INTO usage_sessions(engine,session_id,usage_agent_id,project_name,project_path,
+             attribution,status,reader_version,read_at)
+         SELECT engine,'read',id,project_name,project_path,'agent','ok',2,'now' FROM usage_agents;
+         INSERT INTO usage_calls(usage_session_id,engine,call_key,at,context,subagent)
+         SELECT id,engine,'c','2026-12-29T10:00:00Z',298000,0 FROM usage_sessions
+         WHERE session_id='read';",
+    )
+    .unwrap();
+    nick.send("b");
+    nick.wait_for("Contexto: 298.000 tokens · GRANDE (limite 100.000)");
+    nick.wait_for("> Abrir um Desenvolvimento novo");
+    nick.keep_screen("NS-108: devolver a um Desenvolvimento novo");
+    nick.send(ENTER);
+    nick.wait_for("Qual motor vai rodar o agente?");
+    nick.send(ENTER);
+    nick.wait_for("> Sessão nova");
+    nick.send(ENTER);
+    nick.wait_for("Arquivo do plano");
+    nick.send(ENTER);
+    nick.wait_for("Confirma o envio para o claude? (s/N)");
+    nick.send("s");
+    nick.wait_for_flat("A devolução foi no prompt dele.");
+    nick.wait_until("the prompt of the new one", || {
+        read(&logs(&world).claude).contains("ERRO-GRAVE")
+    });
+    nick.keep_screen("NS-108: Desenvolvimento novo aberto com a devolução");
+    assert_eq!(world.agents().len(), 2);
+    assert_eq!(
+        delivered(&world),
+        (vec![(2, "opening".into(), Some(1), None)], changes)
+    );
+    kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+    assert_eq!(nick.wait_exit(), Some(143));
+}
+
+/// The comparison of the corrections reaches the `u` of the project.
+#[test]
+fn the_usage_of_the_project_compares_the_corrections() {
+    let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
+    let db = rusqlite::Connection::open(world.db_path()).unwrap();
+    db.execute_batch(
+        "UPDATE tickets SET stage='done';
+         INSERT INTO usage_agents(id,ticket_id,session_id,engine,stage,project_name,project_path,
+             owner_type,owner_key,name,opened_at)
+         SELECT n,t.id,s,e,g,p.name,p.path,'ticket',t.key,'n','2026-01-01T00:00:00Z'
+         FROM tickets t JOIN projects p ON p.id=t.project_id,
+             (SELECT 91 n,'dv' s,'claude' e,'development' g
+              UNION ALL SELECT 92,'rv','codex','review')
+         WHERE t.key='NS-1';
+         INSERT INTO usage_sessions(id,engine,session_id,usage_agent_id,project_name,project_path,
+             owner_key,stage,attribution,status,reader_version,read_at)
+         SELECT id,engine,session_id,id,project_name,project_path,owner_key,stage,'agent','ok',2,
+             'now' FROM usage_agents;
+         INSERT INTO usage_calls(usage_session_id,engine,call_key,at,input_new,cache_write,
+             cache_read,output,subagent)
+         VALUES (92,'codex','r1','2026-01-01T01:00:00Z',10,0,0,0,0),
+                (91,'claude','d1','2026-01-01T02:00:00Z',100,0,0,0,0);
+         INSERT INTO usage_turns VALUES (92,'2026-01-01T01:00:00Z','prompt');
+         INSERT INTO review_rounds VALUES (92,'2026-01-01T01:00:00Z','rejected',1,0,0,'ok',1,'n');
+         INSERT INTO development_deliveries(usage_agent_id,kind,has_checks,review_round,review_at,
+             delivered_at)
+         VALUES (91,'pasted',0,1,'2026-01-01T01:30:00Z','2026-01-01T01:40:00Z');",
+    )
+    .unwrap();
+    let mut nick = spawn(&world, "sleep", &[]);
+    nick.wait_for_flat("proj");
+    nick.open_project("proj");
+    nick.send("u");
+    nick.wait_for("Correções devolvidas ao Dev · Claude");
+    nick.send("\x1b[F"); // End
+    nick.wait_for("com entrega · 1 tickets");
+    nick.wait_for("ticket 110 · correções 100");
+    nick.keep_screen("NS-108: a comparação no u do projeto");
+    kill(Pid::from_raw(nick.pid()), Signal::SIGTERM).unwrap();
+    assert_eq!(nick.wait_exit(), Some(143));
 }

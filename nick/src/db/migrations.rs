@@ -717,6 +717,28 @@ CREATE TABLE check_requests (       -- a Review was asked to run the suite
 CREATE INDEX check_requests_agent ON check_requests(usage_agent_id);
 ";
 
+/// NS-108: what each Development agent received back, a failed suite, a rejected round or both.
+/// `has_checks` stays when the run is deleted; `review_at` (the `gravada_em` of the round) is what
+/// identifies the round, whose number repeats when the `review.md` is written anew. The list of
+/// the CHECK of `kind` is the `key()` of `giveback::Delivery`.
+pub const MIGRATION_26: &str = "\
+CREATE TABLE development_deliveries (
+    id INTEGER PRIMARY KEY,
+    usage_agent_id INTEGER NOT NULL REFERENCES usage_agents(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('opening','pasted','resumed')),
+    has_checks INTEGER NOT NULL CHECK (has_checks IN (0, 1)),
+    run_id INTEGER REFERENCES check_runs(id) ON DELETE SET NULL,
+    review_round INTEGER,
+    review_at TEXT,
+    context INTEGER,          -- tokens of the agent then; NULL: no data, or a new agent
+    delivered_at TEXT NOT NULL,
+    CHECK ((review_round IS NULL) = (review_at IS NULL)),
+    CHECK (has_checks = 1 OR review_at IS NOT NULL)
+);
+CREATE INDEX development_deliveries_agent ON development_deliveries(usage_agent_id);
+CREATE INDEX development_deliveries_run ON development_deliveries(run_id);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -744,4 +766,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_23,
     MIGRATION_24,
     MIGRATION_25,
+    MIGRATION_26,
 ];

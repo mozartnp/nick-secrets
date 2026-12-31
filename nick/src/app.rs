@@ -55,8 +55,10 @@ use crate::suggestion::{self, Suggestion};
 use crate::tickets::{self, Ticket, TicketStage};
 use crate::tree::{LiveAgent, NodeId, Tree, TreeData, Visible};
 
+mod giveback;
 mod suite;
 
+pub use giveback::{GiveBack, Handed, Recipient};
 pub use suite::{CheckNode, Handover, LiveCheck, ReviewChecks, SuiteReader};
 
 /// What the column on the left shows.
@@ -460,6 +462,15 @@ pub enum Dialog {
         running: bool,
         round: bool,
     },
+    /// NS-108: the `(s/N)` of giving back a round older than the last request to the Review.
+    /// `choice`: the option of `GiveBack` already chosen; `None` before that dialog.
+    ConfirmStaleGiveBack {
+        view: Box<GiveBack>,
+        choice: Option<usize>,
+    },
+    /// NS-108: what goes back to the Development, and where: to its agent (0) or to a new one (1,
+    /// or the only option without an agent).
+    GiveBack { view: Box<GiveBack>, index: usize },
     /// Why no agent was opened (the launcher is missing, or its check failed).
     AgentError { message: String },
     /// The `(s/N)` confirmation of ending the agent `id` (`x` on its node, NS-38).
@@ -560,6 +571,8 @@ impl Dialog {
             | Dialog::AskChecks { .. }
             | Dialog::ConfirmResumeChecks { .. }
             | Dialog::ConfirmDropChecks { .. }
+            | Dialog::GiveBack { .. }
+            | Dialog::ConfirmStaleGiveBack { .. }
             | Dialog::ConfirmDeleteAgent { .. }
             | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
@@ -637,6 +650,8 @@ impl Dialog {
             | Dialog::AskChecks { .. }
             | Dialog::ConfirmResumeChecks { .. }
             | Dialog::ConfirmDropChecks { .. }
+            | Dialog::GiveBack { .. }
+            | Dialog::ConfirmStaleGiveBack { .. }
             | Dialog::ConfirmDeleteAgent { .. }
             | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
@@ -696,6 +711,8 @@ impl Dialog {
             | Dialog::AskChecks { .. }
             | Dialog::ConfirmResumeChecks { .. }
             | Dialog::ConfirmDropChecks { .. }
+            | Dialog::GiveBack { .. }
+            | Dialog::ConfirmStaleGiveBack { .. }
             | Dialog::ConfirmQuit
             | Dialog::CaptureShortcut { .. }
             | Dialog::ChooseTicketStage { .. }
@@ -746,6 +763,8 @@ impl Dialog {
             | Dialog::AskChecks { .. }
             | Dialog::ConfirmResumeChecks { .. }
             | Dialog::ConfirmDropChecks { .. }
+            | Dialog::GiveBack { .. }
+            | Dialog::ConfirmStaleGiveBack { .. }
             | Dialog::ConfirmDeleteAgent { .. }
             | Dialog::ConfirmDeleteAgentAgain { .. }
             | Dialog::ConfirmQuit
@@ -940,6 +959,12 @@ pub enum Action {
         text: String,
         handover: Handover,
         front: bool,
+    },
+    /// NS-108: paste `text`, what goes back, in the terminal of the live agent of `handed`, with no
+    /// Enter: the loop writes it and calls `give_back_pasted`.
+    PasteGiveBack {
+        handed: Handed,
+        text: String,
     },
     /// The ticket was rejected (its stage already written, NS-61, D6) and these live `agents` of it
     /// run in this nick: the loop terminates their sessions and calls `end_agents_of_rejected`
@@ -1151,6 +1176,7 @@ pub struct App {
     marquee: Marquee,
     /// The suites before a Review (NS-96, app/suite.rs).
     suite: suite::State,
+    giveback: giveback::State,
 }
 
 impl App {
@@ -1206,6 +1232,7 @@ impl App {
             palette: Palette::new(false),
             marquee: Marquee::new(Instant::now()),
             suite: suite::State::default(),
+            giveback: giveback::State::default(),
         };
         app.refresh_tree();
         app
@@ -2165,6 +2192,10 @@ impl App {
                 }
                 Action::None
             }
+            Some(Dialog::ConfirmStaleGiveBack { view, choice }) => {
+                self.key_stale_give_back(key, view, choice)
+            }
+            Some(Dialog::GiveBack { view, index }) => self.key_give_back(key, view, index),
             Some(Dialog::AgentError { message }) => self.key_agent_error(key, message),
             Some(Dialog::ConfirmEndAgent { id, .. }) => confirmed(key, Action::EndAgent(id)),
             Some(Dialog::ConfirmJailToggle { id, name, release }) => {
@@ -2281,6 +2312,10 @@ impl App {
         // but when it closes, whatever closed it.
         if self.dialog.is_none() && self.screen == Screen::Tree {
             self.refresh_tree();
+        }
+        // NS-108: a flow given up, at any step, takes its message with it.
+        if self.dialog.is_none() && action == Action::None {
+            self.drop_give_back();
         }
         action
     }
@@ -4122,6 +4157,7 @@ impl App {
             return Action::None;
         };
         self.suite.flow = suite::FlowChecks::Ask;
+        self.drop_give_back();
         Action::CheckAgent { project, holder }
     }
 
@@ -4163,6 +4199,16 @@ impl App {
                         holder.clone(),
                         precheck,
                         StageType::Review,
+                    );
+                    return;
+                }
+                // NS-108: what goes back is for a Development.
+                if self.has_give_back_flow() && types.contains(&StageType::Development) {
+                    self.open_engine_step(
+                        project.to_path_buf(),
+                        holder.clone(),
+                        precheck,
+                        StageType::Development,
                     );
                     return;
                 }
@@ -4480,7 +4526,7 @@ impl App {
                 return;
             }
         };
-        let with_checks = self.resume_message(agent.id);
+        let with = self.resume_message(agent.id);
         let launch = Launch::Resume {
             reads: &reads,
             variant: applied.as_ref(),
@@ -4490,7 +4536,7 @@ impl App {
             holder_key: holder_key(&holder),
             jail_off: jail == ResumeJail::Off,
             last_jail: record.agent.last_jail,
-            message: with_checks.as_ref().map(|with| with.message.as_bytes()),
+            message: with.as_ref().map(|with| with.message.as_bytes()),
         };
         let id = record.agent.id;
         let name = record.agent.name.clone();
@@ -4546,8 +4592,8 @@ impl App {
         if let Err(err) = jail_write {
             self.append_status(&projects::db_error_message(&err));
         }
-        if let Some(with) = with_checks {
-            self.round_resumed(&with);
+        if let Some(with) = with {
+            self.resumed_with(&with);
         }
     }
 
@@ -4592,6 +4638,7 @@ impl App {
                 } else {
                     self.status = None;
                     self.suite.flow = suite::FlowChecks::Ask;
+                    self.drop_give_back();
                     self.open_type_menu(project, holder, precheck, types);
                 }
             }
@@ -4978,6 +5025,11 @@ impl App {
             }
             KeyCode::Enter => {
                 self.status = None;
+                // NS-108: a linked session has no prompt to take the message.
+                if self.has_give_back_flow() {
+                    self.drop_give_back();
+                    self.status = Some("A sessão vinculada não recebe a devolução.".into());
+                }
                 self.dialog = Some(Dialog::LinkSession {
                     engine,
                     suggestion,
@@ -5334,16 +5386,21 @@ impl App {
                     kind,
                     engine,
                     ..
-                }) if let Some(shown) = self.preview_again() => (
-                    variant,
-                    suggestion,
-                    project,
-                    holder,
-                    precheck,
-                    kind,
-                    engine,
-                    shown.answers,
-                ),
+                }) if let Some(shown) = self
+                    .preview_again()
+                    .or_else(|| self.give_back_preview_again()) =>
+                {
+                    (
+                        variant,
+                        suggestion,
+                        project,
+                        holder,
+                        precheck,
+                        kind,
+                        engine,
+                        shown.answers,
+                    )
+                }
                 _ => return,
             };
         // NS-96: the result of the suite, or where it will be.
@@ -5359,10 +5416,12 @@ impl App {
             answers,
             logs_dir: self.prompt_logs_of(&holder),
             checks,
+            giveback: self.flow_give_back(kind),
         };
         self.keep_request(&request);
         match launcher.render(&project, &request) {
             Ok(rendered) => {
+                self.give_back_previewed(request, &rendered.prompt);
                 self.dialog = Some(Dialog::ConfirmPrompt {
                     variant,
                     suggestion,
@@ -5403,14 +5462,17 @@ impl App {
     ) -> Action {
         if is_yes(key) {
             // NS-96: what opens is what the preview showed; a result that changed is shown first.
-            match self.preview_outdated(of.kind, &of.project) {
-                Ok(false) => {}
-                Ok(true) => {
-                    self.status = Some(
-                        "O que a prévia mostrava da suíte mudou (o código ou os comandos?): confira \
-                         de novo e confirme."
-                            .into(),
-                    );
+            const SUITE_CHANGED: &str = "O que a prévia mostrava da suíte mudou (o código ou os \
+                                         comandos?): confira de novo e confirme.";
+            let outdated = match self.preview_outdated(of.kind, &of.project) {
+                Ok(false) => self.give_back_outdated(of.kind),
+                Ok(true) => Ok(Some(SUITE_CHANGED.into())),
+                Err(message) => Err(message),
+            };
+            match outdated {
+                Ok(None) => {}
+                Ok(Some(message)) => {
+                    self.status = Some(message);
                     self.dialog = Some(Dialog::ConfirmPrompt {
                         variant: of.variant,
                         suggestion: of.suggestion,
@@ -5448,6 +5510,7 @@ impl App {
                 suite::FlowChecks::ByAgent { run, .. } => Some(given(run, Handover::Request)),
                 suite::FlowChecks::Ask | suite::FlowChecks::Run { request: None, .. } => None,
             };
+            self.confirm_give_back_flow(&rendered.prompt);
             return Action::OpenAgent {
                 checks,
                 variant: of.variant,
@@ -5512,14 +5575,16 @@ impl App {
         check: Precheck,
         launcher: &mut dyn AgentLauncher,
     ) {
-        // NS-61, D7: the ticket read now; rejected meanwhile, nothing is stored nor launched.
-        if self.rejected_now(holder.owner) {
-            return;
-        }
         let stage = match opening {
             Opening::Prompt { kind, .. } => kind.stage(),
             Opening::Linked { stage, .. } => stage,
         };
+        // NS-108: taken whatever happens, so no later agent gets it.
+        let give_back = self.take_give_back_opening(holder.owner, stage);
+        // NS-61, D7: the ticket read now; rejected meanwhile, nothing is stored nor launched.
+        if self.rejected_now(holder.owner) {
+            return;
+        }
         // NS-104, D8 (b): the code of a rejected round, saved before the PTY starts; its message
         // goes before every other of the opening, at each way out (`put_first`). It never keeps
         // the agent from opening (D10).
@@ -5686,6 +5751,10 @@ impl App {
         let jail_write = jail_write.map_err(|err| projects::db_error_message(&err));
         for message in [linked, jail_write].into_iter().filter_map(Result::err) {
             self.append_status(&message);
+        }
+        if let Some(pending) = give_back {
+            self.give_back_opened(id, &name, pending);
+            self.refresh_tree();
         }
         self.put_first(snapshot);
     }
@@ -8398,6 +8467,8 @@ pub(crate) mod tests {
         conversation_engines: Vec<Engine>,
         check: Result<Precheck, String>,
         render: Result<Rendered, String>,
+        /// Whether the prompt has the block of what came back, with the body asked for.
+        renders_giveback: bool,
         conversation: Result<bool, String>,
         /// The session the conversation went on in (NS-50), when found; None: the session asked.
         latest: Option<String>,
@@ -8454,6 +8525,7 @@ pub(crate) mod tests {
                     warning: None,
                 }),
                 render: Ok(rendered(3)),
+                renders_giveback: false,
                 conversation: Ok(true),
                 latest: None,
                 link_checks: Vec::new(),
@@ -8475,7 +8547,11 @@ pub(crate) mod tests {
 
         fn render(&mut self, project: &Path, request: &RenderRequest) -> Result<Rendered, String> {
             self.renders.push((project.to_path_buf(), request.clone()));
-            self.render.clone()
+            let mut rendered = self.render.clone()?;
+            if self.renders_giveback {
+                rendered.prompt = prompt_with_giveback(request.giveback.as_deref());
+            }
+            Ok(rendered)
         }
 
         fn has_conversation(
@@ -9576,7 +9652,8 @@ pub(crate) mod tests {
                         kind,
                         answers: expected,
                         logs_dir: Some(f.root.join(format!("state/logs/proj-{}", f.pid("proj")))),
-                        checks: None
+                        checks: None,
+                        giveback: None,
                     }
                 )],
                 "{kind:?}"
@@ -20718,7 +20795,7 @@ pub(crate) mod tests {
         assert_eq!(f.app.focus, Focus::Terminal, "asked for now");
     }
 
-    /// A failed suite opens nothing; `b` records the way back and touches nothing else.
+    /// A failed suite opens nothing; `b` only asks, and its Esc keeps the suite waiting.
     #[test]
     fn a_failed_suite_waits_for_the_choice() {
         for outcome in [
@@ -20732,17 +20809,13 @@ pub(crate) mod tests {
             assert_eq!(f.suite_ends(run, outcome), Action::None, "{outcome:?}");
             assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
             assert!(launcher.spawns.is_empty());
+            // NS-108: `b` asks where it goes, and only the delivery decides the run.
             f.ch('b');
-            assert_eq!(f.app.selected, f.tnode("NS-1"));
-            assert_eq!(
-                f.status(),
-                Some(
-                    "Review do NS-1 não aberto: a suíte foi devolvida ao Dev. Logs em \
-                     .nick/docs/NS-1/suite/."
-                )
-            );
-            let stored = f.check_run(run).unwrap();
-            assert_eq!(stored.decision, Some(checks::Decision::Development));
+            assert!(matches!(f.app.dialog, Some(Dialog::GiveBack { .. })));
+            f.key(KeyCode::Esc);
+            assert_eq!(f.app.selected, NodeId::ReviewChecks(run));
+            assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
+            assert_eq!(f.check_run(run).unwrap().decision, None);
             assert_eq!(f.stage_of_ns1(), stage, "the stage never changes");
             assert!(f.app.agents.is_empty());
         }
@@ -21762,5 +21835,914 @@ pub(crate) mod tests {
             .open_review(run, Handover::Result, true, &mut launcher);
         assert!(!last_summary(&launcher).starts_with("Resultado DESATUALIZADO"));
         assert!(!mark.exists(), "{}", fs::read_to_string(&mark).unwrap());
+    }
+
+    // ---- what goes back to the Development (NS-108) ----
+
+    /// A round of the past, rejected or approved.
+    const ROUND_AT: &str = "2026-12-20T10:00:00Z";
+
+    /// The rows of `development_deliveries`: agent, kind, run, round, context.
+    type GivenRow = (Option<i64>, String, Option<i64>, Option<i64>, Option<i64>);
+
+    impl Fixture {
+        fn project_path(&self) -> PathBuf {
+            self.app.rows[0].project.path.clone()
+        }
+
+        fn given(&self) -> Vec<GivenRow> {
+            let db = self.app.db.connection();
+            let mut stmt = db
+                .prepare(
+                    "SELECT u.agent_id, d.kind, d.run_id, d.review_round, d.context \
+                     FROM development_deliveries d JOIN usage_agents u ON u.id = d.usage_agent_id \
+                     ORDER BY d.id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        }
+
+        /// The last request to the Review goes to before every round of the tests.
+        fn reviews_are_old(&self) {
+            self.app
+                .db
+                .connection()
+                .execute_batch(
+                    "UPDATE usage_agents SET opened_at='2026-01-01T00:00:00Z' WHERE stage='review'",
+                )
+                .unwrap();
+        }
+
+        /// A live Development of NS-1, with the selection back on the ticket.
+        fn live_dev(&mut self, launcher: &mut FakeLauncher) -> i64 {
+            self.select(self.tnode("NS-1"));
+            self.open_agent(2, launcher);
+            let id = *launcher.ids.last().unwrap();
+            self.app.focus = Focus::List;
+            self.select(self.tnode("NS-1"));
+            id
+        }
+
+        /// The size of the context of `agent`, as the collection stores it.
+        fn context(&self, agent: i64, tokens: i64) {
+            self.app
+                .db
+                .connection()
+                .execute_batch(&format!(
+                    "INSERT OR IGNORE INTO usage_sessions(engine,session_id,usage_agent_id,\
+                     project_name,project_path,attribution,status,reader_version,read_at) \
+                     SELECT 'claude','c{agent}',id,'p','/p','agent','ok',2,'t' FROM usage_agents \
+                     WHERE agent_id={agent}; \
+                     INSERT INTO usage_calls(usage_session_id,engine,call_key,at,context,subagent) \
+                     SELECT id,'claude','k'||(SELECT count(*) FROM usage_calls),\
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','+'||(SELECT count(*) FROM usage_calls)\
+                     ||' seconds'),{tokens},0 FROM usage_sessions WHERE session_id='c{agent}';"
+                ))
+                .unwrap();
+        }
+
+        /// The dialog of the way back, and its option.
+        fn give_back(&self) -> (&GiveBack, usize) {
+            match &self.app.dialog {
+                Some(Dialog::GiveBack { view, index }) => (view, *index),
+                other => panic!("no way back: {other:?} {:?}", self.app.status),
+            }
+        }
+
+        fn paste_give_back(&mut self) -> (Handed, String) {
+            match self.key(KeyCode::Enter) {
+                Action::PasteGiveBack { handed, text } => (handed, text),
+                other => panic!("{other:?} {:?} {:?}", self.app.dialog, self.app.status),
+            }
+        }
+    }
+
+    /// `with_suite`, whose render has the block of what came back.
+    fn with_givebacks() -> (Fixture, FakeLauncher) {
+        let (f, mut launcher) = with_suite("make test");
+        launcher.render = Ok(rendered(1));
+        (f, launcher)
+    }
+
+    /// The prompt of a Development with the block of `body`.
+    fn prompt_with_giveback(body: Option<&str>) -> String {
+        let answers = crate::prompt::Answers {
+            giveback: body.map(String::from),
+            ..Default::default()
+        };
+        let prompt = crate::prompt::render(StageType::Development, &answers, &Default::default());
+        String::from_utf8(prompt).unwrap()
+    }
+
+    /// F6: a failed suite and a rejected round go together to the terminal of the live agent, with
+    /// no Enter; only the delivery is stored, and it is not given again.
+    #[test]
+    fn the_suite_and_the_round_are_pasted_in_the_live_development() {
+        let (mut f, mut launcher) = with_givebacks();
+        let p = f.project_path();
+        git_project(&p);
+        let dev = f.live_dev(&mut launcher);
+        let changes = f.stage_of_ns1();
+        let run = f.suite_apart(CheckOutcome::Failed);
+        write_review_rounds(
+            &p,
+            "NS-1",
+            &[(ROUND_AT, true), ("2099-01-01T00:00:00Z", false)],
+        );
+        f.context(dev, 40_000);
+        f.ch('b');
+        let (view, index) = f.give_back();
+        assert_eq!(index, 0);
+        let agent = view.agent.as_ref().unwrap();
+        assert_eq!(
+            (agent.id, agent.live, agent.context),
+            (dev, true, Some(40_000))
+        );
+        assert_eq!(view.suite.as_deref(), Some("falhou, 1 de 1"));
+        assert_eq!(view.pending.review.as_ref().unwrap().number, 2);
+        assert_eq!(f.check_run(run).unwrap().decision, None);
+
+        let (handed, text) = f.paste_give_back();
+        assert!(
+            text.starts_with("[nick] O NS-1 voltou para correção."),
+            "{text}"
+        );
+        assert!(text.contains("- (alta) Falta validar"), "{text}");
+        assert!(text.contains("make test — falhou"), "{text}");
+        assert!(f.given().is_empty(), "not before the terminal takes it");
+        // The code of the round is saved before the paste.
+        assert_eq!(crate::snapshot::saved(&p, "NS-1", 2), Some(true));
+
+        f.app.give_back_pasted(handed, true);
+        assert_eq!(
+            f.given(),
+            [(Some(dev), "pasted".into(), Some(run), Some(2), Some(40_000))]
+        );
+        assert_eq!(
+            f.check_run(run).unwrap().decision,
+            Some(checks::Decision::Development)
+        );
+        assert_eq!(
+            (f.app.selected, f.app.focus),
+            (NodeId::Agent(dev), Focus::Terminal)
+        );
+        assert_eq!(f.app.check_node(run), None, "the node is gone");
+        let status = f.status().unwrap();
+        assert!(
+            status.starts_with("Código revisado de NS-1 (rodada 2)"),
+            "{status}"
+        );
+        assert!(status.contains("confira e aperte Enter"), "{status}");
+        assert_eq!(f.stage_of_ns1(), changes);
+
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some("O agente proj · Dev · NS-1 já recebeu o último resultado do NS-1.")
+        );
+    }
+
+    /// F6: a terminal that did not take the message leaves everything as it was.
+    #[test]
+    fn a_refused_paste_stores_nothing() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_dev(&mut launcher);
+        let run = f.suite_apart(CheckOutcome::TimedOut);
+        f.ch('b');
+        let (handed, _) = f.paste_give_back();
+        f.app.give_back_pasted(handed, false);
+        assert!(f.given().is_empty());
+        assert_eq!(f.check_run(run).unwrap().decision, None);
+        assert_eq!(f.app.place(), Place::ReviewChecksWaiting);
+        assert!(f.status().unwrap().contains("não aceitou a colagem"));
+        assert_eq!(f.app.focus, Focus::List);
+        f.ch('b');
+        assert_eq!(f.give_back().1, 0, "and it can be tried again");
+    }
+
+    /// F6: a message given whose record the database refused is only recorded by the next `b`.
+    #[test]
+    fn a_delivery_not_recorded_is_only_recorded_again() {
+        let (mut f, mut launcher) = with_givebacks();
+        let dev = f.live_dev(&mut launcher);
+        let run = f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        let (handed, _) = f.paste_give_back();
+        let sql = |f: &Fixture, sql: &str| f.app.db.connection().execute_batch(sql).unwrap();
+        sql(
+            &f,
+            "CREATE TEMP TRIGGER no BEFORE INSERT ON development_deliveries \
+             BEGIN SELECT RAISE(ABORT, 'cheio'); END",
+        );
+        f.app.give_back_pasted(handed, true);
+        assert!(f.status().unwrap().contains("cheio"));
+        assert!(f.given().is_empty());
+        sql(&f, "DROP TRIGGER no");
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert_eq!(f.app.dialog, None, "nothing is pasted again");
+        assert!(
+            f.status()
+                .unwrap()
+                .contains("agora a entrega está registrada")
+        );
+        assert_eq!(f.given().len(), 1);
+        assert_eq!((f.given()[0].0, f.given()[0].2), (Some(dev), Some(run)));
+    }
+
+    /// F6: from the agent of the Review too, to the last Development that is not archived; with
+    /// only archived ones, to a new one.
+    #[test]
+    fn the_way_back_from_a_review_goes_to_the_last_development() {
+        let (mut f, _) = with_givebacks();
+        let NodeId::Ticket(ticket) = f.tnode("NS-1") else {
+            panic!("a ticket");
+        };
+        // Before the Review exists: with one, the suite would be a new round of it.
+        f.suite_apart(CheckOutcome::Failed);
+        let ids = ["development", "development", "review"].map(|stage| {
+            let session = format!(
+                "{stage}-{}",
+                f.app.db.list_ticket_agents(ticket).unwrap().len()
+            );
+            let owner = Owner::Ticket(ticket);
+            let agent = f
+                .app
+                .db
+                .insert_agent(owner, stage, "claude", &session, &session, "NS-1", None)
+                .unwrap();
+            f.app.db.stop_agent(agent.id).unwrap();
+            agent.id
+        });
+        let archive = |f: &Fixture, id: i64| {
+            f.app
+                .db
+                .connection()
+                .execute("UPDATE agents SET state='archived' WHERE id=?1", [id])
+                .unwrap();
+        };
+        for expected in [Some(ids[1]), Some(ids[0]), None] {
+            f.app.refresh_tree();
+            f.select(NodeId::Agent(ids[2]));
+            f.ch('b');
+            let agent = f.give_back().0.agent.as_ref().map(|agent| agent.id);
+            assert_eq!(agent, expected);
+            f.key(KeyCode::Esc);
+            if let Some(id) = expected {
+                archive(&f, id);
+            }
+        }
+    }
+
+    /// F6: the record can't be stored any more when its agent was deleted: `b` goes on with what
+    /// waits, instead of refusing for ever.
+    #[test]
+    fn the_record_of_a_deleted_agent_is_given_up() {
+        let (mut f, mut launcher) = with_givebacks();
+        let dev = f.live_dev(&mut launcher);
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        let (handed, _) = f.paste_give_back();
+        let sql = |f: &Fixture, sql: &str| f.app.db.connection().execute_batch(sql).unwrap();
+        sql(
+            &f,
+            "CREATE TEMP TRIGGER no BEFORE INSERT ON development_deliveries \
+             BEGIN SELECT RAISE(ABORT, 'cheio'); END",
+        );
+        f.app.give_back_pasted(handed, true);
+        sql(&f, "DROP TRIGGER no");
+        f.app.agent_ended(dev, 0);
+        sql(&f, "DELETE FROM agents");
+        f.app.refresh_tree();
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(
+            matches!(&f.app.dialog, Some(Dialog::GiveBack { view, .. }) if view.agent.is_none()),
+            "{:?}",
+            f.app.dialog
+        );
+    }
+
+    /// F6: the first option, but the new agent when the context is above the limit: never at it,
+    /// nor without data. The limit is the one of the config, or the default with a warning; 0 never
+    /// suggests it.
+    #[test]
+    fn a_big_context_suggests_a_new_development() {
+        for (config, tokens, index, limit, invalid) in [
+            ("", None, 0, 100_000, false),
+            ("", Some(100_000), 0, 100_000, false),
+            ("", Some(100_001), 1, 100_000, false),
+            ("CONTEXT_LIMIT=\"50000\"\n", Some(50_001), 1, 50_000, false),
+            ("CONTEXT_LIMIT=\"grande\"\n", Some(50_001), 0, 100_000, true),
+            ("CONTEXT_LIMIT=\"0\"\n", Some(900_000), 0, 0, false),
+        ] {
+            let (mut f, mut launcher) = with_givebacks();
+            fs::write(projects::config_file(&f.project_path()), config).unwrap();
+            let dev = f.live_dev(&mut launcher);
+            f.suite_apart(CheckOutcome::Failed);
+            if let Some(tokens) = tokens {
+                // The peak does not count: only the last call.
+                f.context(dev, 900_000);
+                f.context(dev, tokens);
+            }
+            f.ch('b');
+            let (view, at) = f.give_back();
+            assert_eq!((at, view.limit), (index, limit), "{config} {tokens:?}");
+            assert_eq!(view.invalid_limit, invalid);
+        }
+    }
+
+    /// F6: what waits changed with the dialog open: nothing goes, and the operator sees the new.
+    #[test]
+    fn what_changed_under_the_dialog_is_shown_first() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_dev(&mut launcher);
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        assert_eq!(f.give_back().0.pending.review, None);
+        let p = f.project_path();
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert!(f.give_back().0.pending.review.is_some());
+        assert!(f.status().unwrap().contains("mudou"));
+        // Approved meanwhile: there is nothing to give any more.
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", true)]);
+        assert_eq!(f.key(KeyCode::Enter), Action::None);
+        assert_eq!(f.app.dialog, None);
+        assert_eq!(
+            f.status(),
+            Some("O Review aprovou a última rodada do NS-1: não há o que devolver.")
+        );
+    }
+
+    /// F6: a Review asked for after the round asks `(s/N)` first; any other key cancels.
+    #[test]
+    fn a_stale_round_asks_first() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_dev(&mut launcher);
+        let p = f.project_path();
+        write_review_rounds(&p, "NS-1", &[(ROUND_AT, false)]);
+        let review = f.live_review(&mut launcher);
+        f.select(NodeId::Agent(review));
+        f.ch('b');
+        assert!(matches!(
+            f.app.dialog,
+            Some(Dialog::ConfirmStaleGiveBack { .. })
+        ));
+        f.ch('n');
+        assert_eq!(f.app.dialog, None);
+        f.ch('b');
+        f.ch('s');
+        assert_eq!(f.give_back().0.pending.review.as_ref().unwrap().number, 1);
+        f.key(KeyCode::Esc);
+        f.reviews_are_old();
+        f.ch('b');
+        f.give_back();
+    }
+
+    /// Review 1: the old Development already has the round, so only the new one would get it out of
+    /// date: the option asks `(s/N)`, and the `s` goes on with it.
+    #[test]
+    fn a_stale_round_asks_before_a_new_development_too() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_dev(&mut launcher);
+        write_review_rounds(&f.project_path(), "NS-1", &[(ROUND_AT, false)]);
+        f.ch('b');
+        let (handed, _) = f.paste_give_back();
+        f.app.give_back_pasted(handed, true);
+        f.app.focus = Focus::List;
+        f.live_review(&mut launcher);
+
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        // The suite of a ticket with a Review has no node of its own.
+        f.ch('s');
+        let run = f.started();
+        f.suite_ends(run, CheckOutcome::Failed);
+        f.select(f.tnode("NS-1"));
+        for answer in ['n', 's'] {
+            f.ch('b');
+            let view = f.give_back().0;
+            assert!(!view.pending.stale_review && view.fresh.stale_review);
+            f.key(KeyCode::Down);
+            assert_eq!(f.key(KeyCode::Enter), Action::None);
+            assert!(
+                matches!(f.app.dialog, Some(Dialog::ConfirmStaleGiveBack { .. })),
+                "{:?}",
+                f.app.dialog
+            );
+            let action = f.ch(answer);
+            assert_eq!(f.app.dialog, None);
+            assert_eq!(
+                matches!(action, Action::CheckAgent { .. }),
+                answer == 's',
+                "{action:?}"
+            );
+            assert_eq!(f.app.has_give_back_flow(), answer == 's');
+        }
+    }
+
+    /// Review 1: a Review asked for while the preview is open changes no text of it, and is still
+    /// told before the opening; the choices of the flow are kept.
+    #[test]
+    fn a_round_gone_stale_under_the_preview_is_told() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_review(&mut launcher);
+        f.reviews_are_old();
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        write_review_rounds(&f.project_path(), "NS-1", &[(ROUND_AT, false)]);
+        f.ch('b');
+        launcher.renders_giveback = true;
+        f.new_development(&mut launcher);
+        f.app
+            .db
+            .connection()
+            .execute_batch(
+                "UPDATE usage_agents SET opened_at='2026-12-21T00:00:00Z' WHERE stage='review'",
+            )
+            .unwrap();
+        assert_eq!(f.ch('s'), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        let status = f.status().unwrap();
+        assert!(status.contains("mais novo que a rodada 1"), "{status}");
+        f.confirm_development(&mut launcher);
+        assert_eq!(f.given()[0].3, Some(1));
+    }
+
+    /// Review 2: with a history past 4 KiB the last round still counts, rejected or approved.
+    #[test]
+    fn a_long_history_of_rounds_is_read_to_its_end() {
+        for approved in [false, true] {
+            let (mut f, _) = with_givebacks();
+            f.suite_apart(CheckOutcome::Failed);
+            let mut rounds = vec![(ROUND_AT, false); 60];
+            rounds.push(("2099-01-01T00:00:00Z", approved));
+            write_review_rounds(&f.project_path(), "NS-1", &rounds);
+            f.select(f.tnode("NS-1"));
+            f.ch('b');
+            if approved {
+                assert_eq!(f.app.dialog, None);
+                assert!(f.status().unwrap().contains("aprovou a última rodada"));
+            } else {
+                let view = f.give_back().0;
+                assert!(!view.pending.unreadable);
+                assert_eq!(view.pending.review.as_ref().unwrap().number, 61);
+            }
+        }
+    }
+
+    /// Review 5: a report that can't be read whole is unreadable, never a round with no defect.
+    #[test]
+    fn a_report_too_big_is_unreadable() {
+        let (mut f, _) = with_givebacks();
+        let p = f.project_path();
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+        let file = p.join(docs::review_path("NS-1"));
+        let mut text = fs::read(&file).unwrap();
+        text.resize(1024 * 1024 + 1, b'x');
+        fs::write(&file, text).unwrap();
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(f.status().unwrap().contains("Não consegui ler as rodadas"));
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        let pending = &f.give_back().0.pending;
+        assert!(pending.unreadable && pending.review.is_none());
+    }
+
+    /// Review 6: the rounds of a report too big are still read, so an approval closes a suite that
+    /// failed before it, and only that one.
+    #[test]
+    fn an_approval_in_a_report_too_big_closes_what_came_before() {
+        for (at, closed) in [("2099-01-01T00:00:00Z", true), (ROUND_AT, false)] {
+            let (mut f, _) = with_givebacks();
+            let p = f.project_path();
+            write_review_rounds(&p, "NS-1", &[(at, true)]);
+            let file = p.join(docs::review_path("NS-1"));
+            let mut text = fs::read(&file).unwrap();
+            text.resize(1024 * 1024 + 1, b'x');
+            fs::write(&file, text).unwrap();
+            let run = f.suite_apart(CheckOutcome::Failed);
+            f.ch('b');
+            if closed {
+                assert_eq!(f.app.dialog, None, "{at}");
+                assert!(f.status().unwrap().contains("aprovou a última rodada"));
+            } else {
+                let pending = &f.give_back().0.pending;
+                assert_eq!((pending.run, &pending.review), (Some(run), &None));
+                assert!(!pending.unreadable, "the approval was read");
+            }
+        }
+    }
+
+    /// The refusals, each with its text.
+    #[test]
+    fn the_way_back_says_why_not() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert_eq!(
+            f.status(),
+            Some("O NS-1 não tem suíte com falha nem Review reprovado para devolver.")
+        );
+        let p = f.project_path();
+        let review = p.join(docs::review_path("NS-1"));
+        fs::create_dir_all(review.parent().unwrap()).unwrap();
+        fs::write(&review, "sem bloco").unwrap();
+        f.ch('b');
+        assert_eq!(
+            f.status(),
+            Some(
+                format!(
+                    "Não consegui ler as rodadas de {}.",
+                    docs::review_path("NS-1")
+                )
+                .as_str()
+            )
+        );
+        // With a suite, it goes alone, and the dialog says the review could not be read.
+        let run = f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        let view = f.give_back().0;
+        assert!(view.pending.unreadable && view.pending.run == Some(run));
+        assert_eq!(view.agent, None);
+        f.key(KeyCode::Esc);
+
+        // A suite of the ticket that runs.
+        f.ch('x');
+        f.ch('s');
+        f.select(f.tnode("NS-1"));
+        f.ch('s');
+        f.started();
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(
+            f.status()
+                .unwrap()
+                .contains("Há uma suíte rodando no ticket NS-1")
+        );
+
+        // On an agent that is no Review.
+        let (mut f, _) = {
+            let (mut f, mut l) = with_givebacks();
+            let dev = f.live_dev(&mut l);
+            f.select(NodeId::Agent(dev));
+            (f, l)
+        };
+        f.ch('b');
+        assert_eq!(
+            f.status(),
+            Some("Devolver ao Dev é no ticket ou no agente de Review.")
+        );
+        let _ = &mut launcher;
+    }
+
+    /// NS-109: a suite the operator handed to the agent of the Review never goes back, nor an
+    /// older failure behind it.
+    #[test]
+    fn a_suite_handed_to_the_agent_never_goes_back() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.live_dev(&mut launcher);
+        f.suite_apart(CheckOutcome::Failed);
+        f.app
+            .db
+            .connection()
+            .execute_batch("UPDATE check_runs SET decision='review', by_agent_at='t'")
+            .unwrap();
+        f.app.refresh_tree();
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(f.status().unwrap().contains("não tem suíte com falha"));
+    }
+
+    // F7
+
+    /// A stopped agent is resumed with the message as its first one, once.
+    #[test]
+    fn the_stopped_development_is_resumed_with_the_message() {
+        let (mut f, mut launcher) = with_givebacks();
+        let p = f.project_path();
+        git_project(&p);
+        let dev = f.live_dev(&mut launcher);
+        f.app.agent_ended(dev, 0);
+        f.app.refresh_tree();
+        let run = f.suite_apart(CheckOutcome::Failed);
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+        f.ch('b');
+        assert!(!f.give_back().0.agent.as_ref().unwrap().live);
+        let Action::CheckResume {
+            project,
+            agent,
+            jail,
+        } = f.key(KeyCode::Enter)
+        else {
+            panic!("{:?}", f.app.status);
+        };
+        assert!(f.given().is_empty());
+        launcher.probe = Some(("NS-1".into(), 1));
+        f.app.check_resume(&project, &agent, jail, &mut launcher);
+        assert_eq!(launcher.probed, [Some(true)], "the code is saved before");
+        let message = launcher.messages.last().unwrap().clone().unwrap();
+        assert!(message.starts_with("[nick] O NS-1 voltou para correção."));
+        assert_eq!(
+            f.given(),
+            [(Some(dev), "resumed".into(), Some(run), Some(1), None)]
+        );
+        let status = f.status().unwrap();
+        assert!(status.starts_with("Código revisado de NS-1"), "{status}");
+        assert!(status.contains("Ele recebeu a devolução."), "{status}");
+
+        // A common resume carries nothing.
+        f.app.agent_ended(dev, 0);
+        f.app.refresh_tree();
+        f.select(NodeId::Agent(dev));
+        let Action::CheckResume {
+            project,
+            agent,
+            jail,
+        } = f.ch('r')
+        else {
+            panic!("no CheckResume");
+        };
+        f.app.check_resume(&project, &agent, jail, &mut launcher);
+        assert_eq!(launcher.messages.last(), Some(&None));
+        assert_eq!(f.given().len(), 1);
+    }
+
+    /// A resume that does not happen stores nothing, and `b` is still there.
+    #[test]
+    fn a_resume_that_fails_stores_nothing() {
+        for case in ["check", "conversation", "lost", "spawn"] {
+            let (mut f, mut launcher) = with_givebacks();
+            let dev = f.live_dev(&mut launcher);
+            f.app.agent_ended(dev, 0);
+            f.app.refresh_tree();
+            let run = f.suite_apart(CheckOutcome::Failed);
+            f.ch('b');
+            let Action::CheckResume {
+                project,
+                agent,
+                jail,
+            } = f.key(KeyCode::Enter)
+            else {
+                panic!("{case}: {:?}", f.app.status);
+            };
+            match case {
+                "check" => launcher.check = Err("x".into()),
+                "conversation" => launcher.conversation = Err("x".into()),
+                "lost" => launcher.conversation = Ok(false),
+                _ => launcher.spawn = Err(SpawnError::Refused("x".into())),
+            }
+            f.app.check_resume(&project, &agent, jail, &mut launcher);
+            assert!(f.given().is_empty(), "{case}");
+            assert_eq!(f.check_run(run).unwrap().decision, None, "{case}");
+            f.app.dialog = None;
+            f.app.refresh_tree();
+            f.select(f.tnode("NS-1"));
+            f.ch('b');
+            f.give_back();
+        }
+    }
+
+    /// Codex too: its message is the one of the resume.
+    #[test]
+    fn a_stopped_codex_development_gets_the_message() {
+        let (mut f, mut launcher) = with_givebacks();
+        let dev = f.live_dev(&mut launcher);
+        f.app.agent_ended(dev, 0);
+        f.app
+            .db
+            .connection()
+            .execute_batch("UPDATE agents SET engine='codex', resume_session_id='thread'")
+            .unwrap();
+        f.app.refresh_tree();
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        let Action::CheckResume {
+            project,
+            agent,
+            jail,
+        } = f.key(KeyCode::Enter)
+        else {
+            panic!("{:?}", f.app.status);
+        };
+        f.app.check_resume(&project, &agent, jail, &mut launcher);
+        assert_eq!(launcher.engines.last(), Some(&Engine::Codex));
+        assert!(launcher.messages.last().unwrap().is_some());
+        assert_eq!(f.given()[0].1, "resumed");
+    }
+
+    // F8
+
+    impl Fixture {
+        /// The Enter on "Abrir um Desenvolvimento novo", up to its preview.
+        fn new_development(&mut self, launcher: &mut FakeLauncher) {
+            let action = self.key(KeyCode::Enter);
+            let Action::CheckAgent { project, holder } = action else {
+                panic!("{action:?} {:?}", self.app.status);
+            };
+            self.app.check_agent(&project, &holder, launcher);
+            assert!(
+                matches!(
+                    self.app.dialog,
+                    Some(Dialog::ChooseEngine {
+                        kind: StageType::Development,
+                        ..
+                    })
+                ),
+                "straight to the engine: {:?}",
+                self.app.dialog
+            );
+            self.key(KeyCode::Enter);
+            self.key(KeyCode::Enter);
+            assert_eq!(self.fill_and_enter(), Action::RenderPrompt);
+            self.app.render_prompt(launcher);
+        }
+
+        /// The `s` of the preview, and the opening.
+        fn confirm_development(&mut self, launcher: &mut FakeLauncher) -> i64 {
+            let Action::OpenAgent {
+                variant,
+                suggestion,
+                project,
+                holder,
+                kind,
+                engine,
+                log,
+                precheck,
+                checks,
+            } = self.ch('s')
+            else {
+                panic!("no OpenAgent: {:?} {:?}", self.app.dialog, self.app.status);
+            };
+            assert_eq!(kind, StageType::Development);
+            self.app.open_agent(
+                &project,
+                &holder,
+                Opening::Prompt {
+                    variant: &variant,
+                    suggestion: suggestion.as_ref(),
+                    kind,
+                    engine,
+                    log: &log,
+                    checks,
+                },
+                precheck,
+                launcher,
+            );
+            *launcher.ids.last().unwrap()
+        }
+    }
+
+    /// Without a Development, or with only archived ones, a new one opens with the message in its
+    /// prompt, which the preview shows.
+    #[test]
+    fn a_new_development_opens_with_the_message() {
+        for archived in [false, true] {
+            let (mut f, mut launcher) = with_givebacks();
+            let p = f.project_path();
+            git_project(&p);
+            if archived {
+                let dev = f.live_dev(&mut launcher);
+                f.app.agent_ended(dev, 0);
+                let agent = f.app.db.get_agent(dev).unwrap().unwrap();
+                agents::archive(&f.app.db, &agent).unwrap();
+                f.app.refresh_tree();
+            }
+            let run = f.suite_apart(CheckOutcome::Failed);
+            write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+            f.ch('b');
+            assert_eq!(f.give_back().0.agent, None);
+            launcher.renders_giveback = true;
+            f.new_development(&mut launcher);
+            let body = launcher.renders.last().unwrap().1.giveback.clone().unwrap();
+            assert!(body.contains("- (alta) Falta validar") && body.contains("make test — falhou"));
+            assert!(f.given().is_empty(), "nothing before it opens");
+            launcher.probe = Some(("NS-1".into(), 1));
+            let id = f.confirm_development(&mut launcher);
+            assert_eq!(launcher.probed, [Some(true)]);
+            assert_eq!(
+                f.given(),
+                [(Some(id), "opening".into(), Some(run), Some(1), None)]
+            );
+            assert_eq!(
+                f.check_run(run).unwrap().decision,
+                Some(checks::Decision::Development)
+            );
+        }
+    }
+
+    /// The new agent gets all that is valid now, what the old one had included; the old one is
+    /// not touched.
+    #[test]
+    fn a_new_development_gets_what_the_old_one_had_too() {
+        let (mut f, mut launcher) = with_givebacks();
+        let p = f.project_path();
+        let old = f.live_dev(&mut launcher);
+        let run = f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        let (handed, _) = f.paste_give_back();
+        f.app.give_back_pasted(handed, true);
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+        f.ch('b');
+        let view = f.give_back().0;
+        assert_eq!((view.pending.run, view.fresh.run), (None, Some(run)));
+        f.key(KeyCode::Down);
+        launcher.renders_giveback = true;
+        f.new_development(&mut launcher);
+        let new = f.confirm_development(&mut launcher);
+        assert_ne!(new, old);
+        assert!(f.app.agent(old).is_some(), "still running");
+        assert_eq!(
+            f.given().last().unwrap(),
+            &(Some(new), "opening".into(), Some(run), Some(1), None)
+        );
+        // Now the new one is the one that has it.
+        f.app.focus = Focus::List;
+        f.select(f.tnode("NS-1"));
+        f.ch('b');
+        assert!(f.status().unwrap().contains("já recebeu"));
+    }
+
+    /// A template without the variable gives nothing: the preview says so and nothing is stored.
+    #[test]
+    fn a_template_without_the_block_gives_nothing() {
+        // Review 3: nor one with the first words of the block written in it.
+        for prompt in [String::new(), prompt_with_giveback(Some(""))] {
+            let (mut f, mut launcher) = with_givebacks();
+            launcher.render = Ok(Rendered {
+                prompt,
+                ..rendered(1)
+            });
+            let run = f.suite_apart(CheckOutcome::Failed);
+            f.ch('b');
+            f.new_development(&mut launcher);
+            assert!(f.status().unwrap().contains("a devolução não vai"));
+            f.confirm_development(&mut launcher);
+            assert!(f.given().is_empty());
+            assert_eq!(f.check_run(run).unwrap().decision, None);
+        }
+    }
+
+    /// Given up at any step, the message never reaches a Development opened afterwards.
+    #[test]
+    fn a_message_given_up_never_reaches_another_agent() {
+        // How many of the steps (engine, session, form, preview) are passed before the Esc.
+        for steps in 0..4 {
+            let (mut f, mut launcher) = with_givebacks();
+            f.suite_apart(CheckOutcome::Failed);
+            f.ch('b');
+            launcher.renders_giveback = true;
+            let Action::CheckAgent { project, holder } = f.key(KeyCode::Enter) else {
+                panic!("{:?}", f.app.status);
+            };
+            f.app.check_agent(&project, &holder, &mut launcher);
+            for step in 0..steps {
+                if step == 2 {
+                    assert_eq!(f.fill_and_enter(), Action::RenderPrompt);
+                    f.app.render_prompt(&mut launcher);
+                } else {
+                    f.key(KeyCode::Enter);
+                }
+            }
+            f.key(KeyCode::Esc);
+            assert_eq!(f.app.dialog, None, "{steps}");
+            assert!(!f.app.has_give_back_flow(), "{steps}");
+            f.select(f.tnode("NS-1"));
+            f.open_agent(2, &mut launcher);
+            assert_eq!(launcher.renders.last().unwrap().1.giveback, None, "{steps}");
+            assert!(f.given().is_empty(), "{steps}");
+        }
+    }
+
+    /// What the preview showed changed: it is shown again before anything opens.
+    #[test]
+    fn a_preview_whose_message_changed_is_shown_again() {
+        let (mut f, mut launcher) = with_givebacks();
+        f.suite_apart(CheckOutcome::Failed);
+        f.ch('b');
+        launcher.renders_giveback = true;
+        f.new_development(&mut launcher);
+        let p = f.project_path();
+        write_review_rounds(&p, "NS-1", &[("2099-01-01T00:00:00Z", false)]);
+        assert_eq!(f.ch('s'), Action::RenderPrompt);
+        f.app.render_prompt(&mut launcher);
+        let body = launcher.renders.last().unwrap().1.giveback.clone().unwrap();
+        assert!(body.contains("Falta validar"));
+        f.confirm_development(&mut launcher);
+        assert_eq!(f.given()[0].3, Some(1));
     }
 }

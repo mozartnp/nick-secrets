@@ -87,11 +87,21 @@ eles rodam com ela, e o painel diz qual; para desligar, use `REVIEW_CHECKS_VENV_
 
 Ao abrir um Review em sessão nova, escolha rodar a suíte e confirme a prévia. A suíte roda em
 segundo plano, e você pode usar os outros agentes. Se tudo passar, o Review abre sozinho; se não,
-o nó espera: `g` segue para o Review com o resultado, `b` registra a devolução ao Dev e `x`
+o nó espera: `g` segue para o Review com o resultado, `b` devolve ao Dev e `x`
 descarta. Se a suíte falhou por causa do ambiente, e não do código, `a` pede que o próprio agente
 de Review a rode, sem citar a falha; "Abrir sem a suíte" faz o mesmo pedido. Para uma nova rodada, pressione `s` no agente de Review: o resultado é colado no
 terminal dele, e você confere e envia com `Enter`. A saída completa fica em
 `.nick/docs/<ID>/suite/`, e a da suíte rodada pelo agente, em `.nick/docs/<ID>/suite-agente/`.
+
+## Devolver ao Desenvolvimento
+
+Quando a suíte falha ou o Review reprova, pressione `b` no ticket, no agente de Review ou no nó da
+suíte. O nick mostra o que volta e o tamanho do contexto do agente de Desenvolvimento, e você
+escolhe: colar a mensagem no terminal dele (confira e envie com `Enter`), retomá-lo com ela, se
+estiver parado, ou abrir um Desenvolvimento novo com a mensagem no prompt. O mesmo agente não
+recebe duas vezes o mesmo resultado, e a etapa do ticket não muda. Acima do limite de **Contexto
+grande** da configuração do projeto, o nick sugere o agente novo; `0` desliga a sugestão. O agente
+antigo nunca é encerrado nem arquivado por isso.
 
 ## Onde ficam seus dados
 

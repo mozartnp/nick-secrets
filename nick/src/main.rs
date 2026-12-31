@@ -1033,18 +1033,12 @@ impl Shell {
                 handover,
                 front,
             } => {
-                // Without the bracketed paste each line break would be an Enter: nothing is
-                // written then.
-                let session = self.sessions.iter_mut().find(|(id, _)| *id == agent);
-                let pasted = session.is_some_and(|(_, session)| {
-                    session.with_screen(|screen| screen.bracketed_paste()) && {
-                        session.scroll_to_bottom();
-                        session
-                            .write(&nick::keys::encode_paste(&text, true))
-                            .is_ok()
-                    }
-                });
+                let pasted = self.paste(agent, &text);
                 self.app.round_pasted(run, agent, handover, pasted, front);
+            }
+            Action::PasteGiveBack { handed, text } => {
+                let pasted = self.paste(handed.agent(), &text);
+                self.app.give_back_pasted(handed, pasted);
             }
             Action::EndRejectedAgents { agents, message } => {
                 // NS-61, D6: the stage is already written; the live agents of the rejected ticket
@@ -1054,6 +1048,18 @@ impl Shell {
             }
         }
         Ok(false)
+    }
+
+    /// Pastes `text` in the terminal of the live `agent`, with no Enter: whether it took it.
+    /// Without the bracketed paste each line break would be an Enter: nothing is written then.
+    fn paste(&mut self, agent: i64, text: &str) -> bool {
+        let session = self.sessions.iter_mut().find(|(id, _)| *id == agent);
+        session.is_some_and(|(_, session)| {
+            session.with_screen(|screen| screen.bracketed_paste()) && {
+                session.scroll_to_bottom();
+                session.write(&nick::keys::encode_paste(text, true)).is_ok()
+            }
+        })
     }
 
     /// The check and the conversation out of the PTY, then the PTY of the resume (NS-39), with

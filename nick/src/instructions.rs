@@ -335,7 +335,7 @@ fn sized(bytes: u64) -> String {
 }
 
 /// `52 310`: a number with its thousands apart, as the messages say it.
-fn thousands(number: u64) -> String {
+pub(crate) fn thousands(number: u64) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (at, digit) in digits.chars().enumerate() {

@@ -63,7 +63,7 @@ fn run_from_row(row: &Row) -> Result<Run> {
 }
 
 /// A write that has to change exactly one row: anything else is an error.
-fn one_row(changed: usize) -> Result<()> {
+pub(super) fn one_row(changed: usize) -> Result<()> {
     match changed {
         1 => Ok(()),
         other => Err(rusqlite::Error::StatementChangedRows(other)),
@@ -268,7 +268,7 @@ impl Db {
         self.one_check_run("WHERE agent_id = ?1 ORDER BY id DESC LIMIT 1", agent)
     }
 
-    fn one_check_run(&self, filter: &str, id: i64) -> Result<Option<Run>> {
+    pub(super) fn one_check_run(&self, filter: &str, id: i64) -> Result<Option<Run>> {
         self.conn
             .query_row(
                 &format!("SELECT {RUN_COLUMNS} FROM check_runs {filter}"),
@@ -493,7 +493,7 @@ mod tests {
             .connection()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
         assert_eq!(db.get_agent(agent.id).unwrap(), Some(agent));
         assert_eq!(db.last_check_run(ticket.id).unwrap(), None);

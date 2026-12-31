@@ -51,6 +51,8 @@ macro_rules! keyed {
     };
 }
 
+pub(crate) use keyed;
+
 /// One command of the suite: its text, as the operator wrote it, and its argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
@@ -286,7 +288,7 @@ const SUMMARY_LINES: usize = 40;
 const MAX_LINE: usize = 500;
 /// The most bytes of all the outputs of a summary together: the prompt and the message of a round
 /// go in one argument of the engine, and Linux refuses one past 128 KiB.
-const SUMMARY_BYTES: usize = 48 * 1024;
+pub(crate) const SUMMARY_BYTES: usize = 48 * 1024;
 /// The bytes kept of the end of an output.
 const TAIL_CAP: usize = 64 * 1024;
 /// What a cut log says before the end of the output.

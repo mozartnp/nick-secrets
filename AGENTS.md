@@ -68,6 +68,8 @@ Leia o arquivo do assunto só quando a tarefa tocar nele.
 - Ao mexer em `nick/src/checks.rs`, `nick/src/db/checks.rs`, `nick/src/app/suite.rs` ou
   `nick/src/ui/suite.rs`, leia `docs/regras/suite.md`; na venv da suíte, no `a` ou no pedido ao
   agente, leia também `docs/regras/suite-agente.md`.
+- Ao mexer em `nick/src/giveback.rs`, `nick/src/db/givebacks.rs`, `nick/src/app/giveback.rs` ou
+  `nick/src/ui/giveback.rs`, leia `docs/regras/devolucao.md`.
 - Ao mexer em `nick/src/claude/`, leia `docs/regras/claude.md`.
 - Ao mexer em `nick/src/codex/`, leia `docs/regras/codex.md`.
 - Ao mexer em `nick/src/agents.rs`, `agent_session.rs`, `terminal.rs` ou `launch.rs`, leia

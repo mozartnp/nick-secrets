@@ -59,7 +59,8 @@ Vale para `nick/src/stages.rs`, `tickets.rs`, `suggestion.rs`, `complexity.rs`,
 ## Etapa do ticket
 
 - No Review de um projeto com `REVIEW_CHECKS`, a suíte roda antes de o agente abrir (`suite.md`).
-  Rodá-la, repeti-la, cancelá-la ou devolver o resultado ao Dev nunca muda a etapa.
+  Rodá-la, repeti-la, cancelá-la ou devolver ao Dev a suíte ou o Review (`devolucao.md`) nunca muda a
+  etapa por si; um Desenvolvimento novo aberto pela devolução segue a regra abaixo.
 - A etapa avança na abertura de agente por `tickets::advance_on_agent_opening`, chamado só pelo
   `App::open_agent`, depois do `launcher.spawn` com sucesso e só para agente de ticket. Ele relê
   o ticket do banco (outro nick pode ter mudado a etapa) e só grava quando a etapa do agente é

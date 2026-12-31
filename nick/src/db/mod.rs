@@ -5,11 +5,14 @@
 //! refused without being written.
 
 mod checks;
+mod givebacks;
 pub mod migrations;
 mod quality;
 pub mod repetition;
 mod usage;
 mod variants;
+
+pub use givebacks::NewDelivery;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1718,7 +1721,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         let db = Db::open(&path).unwrap();
         assert!(path.is_file());
-        assert_eq!(user_version(db.connection()), 25);
+        assert_eq!(user_version(db.connection()), 26);
         assert_eq!(
             modules(db.connection()),
             [("auto_scrum".to_string(), "auto_scrum".to_string())]
@@ -1727,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_has_exactly_the_version_25_tables() {
+    fn the_schema_has_exactly_the_version_26_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("nick.db")).unwrap();
         assert_eq!(
@@ -1738,6 +1741,7 @@ mod tests {
                 "check_requests",
                 "check_results",
                 "check_runs",
+                "development_deliveries",
                 "epics",
                 "instruction_cleanups",
                 "modules",
@@ -1773,7 +1777,7 @@ mod tests {
             .insert_project("auto_scrum", "p", "/p")
             .unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 25);
+        assert_eq!(user_version(db.connection()), 26);
         assert_eq!(modules(db.connection()).len(), 1);
         assert_eq!(db.list_projects("auto_scrum").unwrap().len(), 1);
     }
@@ -1811,7 +1815,7 @@ mod tests {
         let path = tmp.path().join("nick.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 26;")
+            conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 27;")
                 .unwrap();
         }
         let before = std::fs::read(&path).unwrap();
@@ -1820,7 +1824,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 26, mais nova que a deste nick (25). \
+                "Erro: o banco {} está na versão 27, mais nova que a deste nick (26). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2009,7 +2013,7 @@ INSERT INTO tickets (project_id, key, is_provisional, title, created_at)
     fn migration_1_is_pinned() {
         assert_eq!(
             MIGRATIONS.len(),
-            25,
+            26,
             "a new migration also pins its own text here"
         );
         assert_eq!(
@@ -2465,13 +2469,13 @@ ALTER TABLE agents ADD COLUMN last_jail INTEGER
         let path = tmp.path().join("nick.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 26;")
+            .execute_batch("PRAGMA user_version = 27;")
             .unwrap();
         let err = Db::open(&path).err().expect("a newer database is refused");
         assert_eq!(
             err.to_string(),
             format!(
-                "Erro: o banco {} está na versão 26, mais nova que a deste nick (25). \
+                "Erro: o banco {} está na versão 27, mais nova que a deste nick (26). \
                  Atualize o nick.",
                 path.display()
             )
@@ -2914,7 +2918,7 @@ CREATE TABLE repetition_decisions (
             .unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 25);
+        assert_eq!(user_version(db.connection()), 26);
         assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
         assert!(!db.is_instruction_ticket(ticket.id).unwrap());
         assert_eq!(db.open_instruction_ticket(project.id).unwrap(), None);
@@ -2948,7 +2952,7 @@ ALTER TABLE instruction_cleanups ADD COLUMN after_check TEXT;"
             .unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 25);
+        assert_eq!(user_version(db.connection()), 26);
         assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
         assert_eq!(
             db.instruction_kind(ticket.id).unwrap(),
@@ -2984,7 +2988,7 @@ ALTER TABLE instruction_cleanups ADD COLUMN after_check TEXT;"
             ("c".into(), "b".into(), "f".into(), "a".into(), None, None)
         );
         let empty = Db::open(&tmp.path().join("empty")).unwrap();
-        assert_eq!(user_version(empty.connection()), 25);
+        assert_eq!(user_version(empty.connection()), 26);
         assert!(
             empty
                 .connection()
@@ -7402,7 +7406,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         populated_v10(&path);
         Db::open_with(&path, &MIGRATIONS[..13]).unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(user_version(db.connection()), 25);
+        assert_eq!(user_version(db.connection()), 26);
         let unknown: i64 = db
             .connection()
             .query_row(
@@ -7427,7 +7431,7 @@ CREATE TRIGGER tickets_epic_of_the_project_update BEFORE UPDATE OF epic_id ON ti
         Db::open_with(&path, &MIGRATIONS[..12]).unwrap();
         let db = Db::open(&path).unwrap();
         let conn = db.connection();
-        assert_eq!(user_version(conn), 25);
+        assert_eq!(user_version(conn), 26);
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM agents WHERE suggested_engine IS NULL

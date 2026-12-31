@@ -15,6 +15,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use nick::docs::{Defect, Severity};
+use nick::giveback::Round;
 use nick::prompt::{self, Answers, Flags, ReviewSuite};
 use nick::stages::StageType;
 
@@ -234,6 +236,53 @@ fn fixtures() -> Vec<Fixture> {
             flags: flags("Bash e Rust", "true", "true", "true", tdd),
         });
     }
+    // NS-108: a new Development with what came back, the suite, the round or both.
+    let round = Round {
+        number: 2,
+        at: "2026-12-26T15:00:00Z".into(),
+        severity: [1, 1, 0],
+    };
+    let defects = [
+        Defect {
+            severity: Severity::High,
+            text: "Falta validar a entrada em src/a.rs.".into(),
+        },
+        Defect {
+            severity: Severity::Medium,
+            text: "O erro não diz o arquivo.".into(),
+        },
+    ];
+    let review = Some((&round, &defects[..]));
+    for (name, review, suite, tdd) in [
+        (
+            "development_devolucao_suite",
+            None,
+            Some(CHECKS_FAILED),
+            "true",
+        ),
+        ("development_devolucao_review", review, None, "true"),
+        (
+            "development_devolucao_os_dois",
+            review,
+            Some(CHECKS_FAILED),
+            "true",
+        ),
+        (
+            "development_devolucao_sem_tdd",
+            review,
+            Some(CHECKS_FAILED),
+            "false",
+        ),
+    ] {
+        let mut answers = stages_answers(StageType::Development, "NS-1", line_link);
+        answers.giveback = Some(prompt::giveback_body("NS-1", review, suite));
+        all.push(Fixture {
+            dir: name.into(),
+            kind: StageType::Development,
+            answers,
+            flags: flags("Bash e Rust", "true", "true", "true", tdd),
+        });
+    }
     all
 }
 
@@ -266,8 +315,8 @@ fn each_captured_prompt_is_what_prompt_render_gives() {
     let all = fixtures();
     assert_eq!(
         all.len(),
-        63,
-        "41 of the matrix, 18 of stages.rs and 4 of the suite"
+        67,
+        "41 of the matrix, 18 of stages.rs, 4 of the suite and 4 of what comes back"
     );
     for fixture in &all {
         let captured = std::fs::read(fixture.path())

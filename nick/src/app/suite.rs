@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use super::*;
 use crate::checks::{
-    self, After, CheckResult, Decision, Delivery, JailPolicy, Job, Purpose, Run, RunOutcome, Suite,
-    Tail, Venv, VersionJob,
+    self, After, CheckResult, Delivery, JailPolicy, Job, Purpose, Run, RunOutcome, Suite, Tail,
+    Venv, VersionJob,
 };
 use crate::prompt::{self, ReviewSuite};
 use crate::snapshot::{self, Git, VersionError};
@@ -155,12 +155,19 @@ pub struct ReviewChecks {
     pub front: bool,
 }
 
-/// The message of the run `run` to give to `agent` when it resumes.
+/// The message `agent` gets when it resumes, and what it carries.
 pub(super) struct ResumeWith {
-    pub run: i64,
     pub agent: i64,
-    pub handover: Handover,
     pub message: String,
+    pub carries: Carries,
+}
+
+/// What the message of a resume is, to store it once the agent has it.
+pub(super) enum Carries {
+    /// A new round of a Review, with the run `run`.
+    Round { run: i64, handover: Handover },
+    /// What goes back to a Development (NS-108).
+    GiveBack(Handed),
 }
 
 /// What the Review `agent` already has of a run, as it opened or in a new round, whose record the
@@ -242,7 +249,7 @@ impl State {
     }
 }
 
-fn db_error(err: rusqlite::Error) -> String {
+pub(super) fn db_error(err: rusqlite::Error) -> String {
     projects::db_error_message(&err)
 }
 
@@ -354,7 +361,7 @@ impl App {
     }
 
     /// The run of the selected node: its own, or the round of the agent.
-    fn selected_run(&self) -> Option<i64> {
+    pub(super) fn selected_run(&self) -> Option<i64> {
         match self.selected {
             NodeId::ReviewChecks(run) => Some(run),
             NodeId::Agent(id) => self.agent_checks(id).map(|node| node.run.id),
@@ -848,7 +855,7 @@ impl App {
 
     /// Whether the Review already has what it was given of the run `run`, only not recorded:
     /// records it, with nothing pasted, opened or decided again.
-    fn record_again(&mut self, run: i64) -> bool {
+    pub(super) fn record_again(&mut self, run: i64) -> bool {
         let Some(given) = self.suite.given.get(&run).copied() else {
             return false;
         };
@@ -1010,11 +1017,26 @@ impl App {
             self.append_status(&db_error(err));
         }
         if front {
-            self.reveal_and_select(NodeId::Agent(agent));
-            self.show(agent);
-            self.focus = Focus::Terminal;
+            self.go_to_terminal(agent);
         }
         self.refresh_tree();
+    }
+
+    /// The live `agent` is selected and shown, with the focus on its terminal.
+    pub(super) fn go_to_terminal(&mut self, agent: i64) {
+        self.reveal_and_select(NodeId::Agent(agent));
+        self.show(agent);
+        self.focus = Focus::Terminal;
+    }
+
+    /// The run `run` went somewhere else: no Review opens with it any more.
+    pub(super) fn forget_pending_review(&mut self, run: i64) {
+        self.suite.pending.remove(&run);
+    }
+
+    /// The resume just asked for (`ask_resume_with`) carries `with`.
+    pub(super) fn resume_carrying(&mut self, with: ResumeWith) {
+        self.suite.resume = Some(with);
     }
 
     /// The message a resume of `agent` carries, taken once.
@@ -1025,18 +1047,23 @@ impl App {
             .filter(|resume| resume.agent == agent)
     }
 
-    /// No resume carries a message, but the one asked with it (`confirm_resume_checks`).
+    /// No resume carries a message, but the one asked with it (`resume_carrying`).
     pub(super) fn clear_resume_message(&mut self) {
         self.suite.resume = None;
     }
 
-    /// The agent resumed `with` a message of the suite, for the bar.
-    pub(super) fn round_resumed(&mut self, with: &ResumeWith) {
-        self.append_status(&format!("Ele recebeu o {} da suíte.", with.handover.noun()));
-        if let Err(err) = self.round_delivered(with.run, with.agent, with.handover) {
-            self.append_status(&db_error(err));
+    /// The agent resumed `with` a message, for the bar.
+    pub(super) fn resumed_with(&mut self, with: &ResumeWith) {
+        match &with.carries {
+            Carries::Round { run, handover } => {
+                self.append_status(&format!("Ele recebeu o {} da suíte.", handover.noun()));
+                if let Err(err) = self.round_delivered(*run, with.agent, *handover) {
+                    self.append_status(&db_error(err));
+                }
+                self.refresh_tree();
+            }
+            Carries::GiveBack(handed) => self.give_back_resumed(handed),
         }
-        self.refresh_tree();
     }
 
     /// The `s` of "Retomar com o resultado da suíte?", or with the request.
@@ -1055,11 +1082,10 @@ impl App {
         };
         let action = self.ask_resume_with(agent, ResumeJail::AsConfig);
         if matches!(action, Action::CheckResume { .. }) {
-            self.suite.resume = Some(ResumeWith {
-                run,
+            self.resume_carrying(ResumeWith {
                 agent,
-                handover,
                 message,
+                carries: Carries::Round { run, handover },
             });
         }
         action
@@ -1420,35 +1446,6 @@ impl App {
         action
     }
 
-    /// `b` on a result that waits: it goes back to the developer. Only recorded; the stage of
-    /// the ticket does not change.
-    pub(super) fn back_to_development_key(&mut self) {
-        let Some(node) = self.selected_run().and_then(|run| self.check_node(run)) else {
-            return;
-        };
-        let (run, agent, ticket) = (node.run.id, node.run.agent_id, node.run.ticket_id);
-        if self.record_again(run) {
-            return;
-        }
-        if let Err(err) = self.db.decide_check_run(run, Decision::Development) {
-            self.status = Some(db_error(err));
-            return;
-        }
-        self.suite.pending.remove(&run);
-        let key = self.ticket_key(ticket).to_string();
-        let what = match agent {
-            None => format!("Review do {key} não aberto"),
-            Some(_) => format!("O Review do {key} não recebeu o resultado"),
-        };
-        self.status = Some(format!(
-            "{what}: a suíte foi devolvida ao Dev. Logs em {}.",
-            docs::check_logs_text(&key)
-        ));
-        if agent.is_none() {
-            self.select(NodeId::Ticket(ticket));
-        }
-    }
-
     /// `r` on an interrupted suite: only the suite starts again, in the place of the old one; the
     /// one of a round, for the same agent.
     pub(super) fn restart_checks_key(&mut self) {
@@ -1546,11 +1543,11 @@ impl App {
 }
 
 /// `message` in one line, for the bar.
-fn one_line(message: &str) -> String {
+pub(super) fn one_line(message: &str) -> String {
     message.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `agent` is a Review of a ticket.
-fn is_review(agent: &Agent) -> bool {
+pub(super) fn is_review(agent: &Agent) -> bool {
     agent.stage == agents::Stage::Review.key() && matches!(agent.owner, Owner::Ticket(_))
 }

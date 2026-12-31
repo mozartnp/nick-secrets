@@ -85,6 +85,8 @@ separados por `;` (ex: `REVIEW_CHECKS="cargo test; npm run lint"`). Os comandos 
 com a jail ligada, dentro dela. Se a raiz do projeto tem uma venv do Python (`.venv/` ou `venv/`),
 eles rodam com ela, e o painel diz qual; para desligar, use `REVIEW_CHECKS_VENV_ENABLED="false"`.
 
+Para cada comando que não passou, o resumo mostra os trechos com sinais de falha e o fim da saída.
+
 Ao abrir um Review em sessão nova, escolha rodar a suíte e confirme a prévia. A suíte roda em
 segundo plano, e você pode usar os outros agentes. Se tudo passar, o Review abre sozinho; se não,
 o nó espera: `g` segue para o Review com o resultado, `b` devolve ao Dev e `x`

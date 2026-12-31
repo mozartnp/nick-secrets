@@ -73,6 +73,7 @@ fn the_skeleton_is_read_with_no_warning() {
     assert!(skeleton.contains("\nTDD_ENABLED=\"true\"\n"));
     assert!(skeleton.contains("\nJAIL_ENABLED=\"false\"\n"));
     assert!(skeleton.contains("\nREVIEW_CHECKS_VENV_ENABLED=\"true\"\n"));
+    assert!(skeleton.contains("\nREVIEW_CHECKS_SIGNALS=\"\"\n"));
     assert!(skeleton.ends_with("CONTEXT_LIMIT=\"\"\n"));
 }
 

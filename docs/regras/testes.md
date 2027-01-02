@@ -75,6 +75,12 @@ com `git status --short --ignored`) está no `AGENTS.md`. Aqui, o que a cópia l
   telas mostrem: senão o teste segue antes da troca e falha por acaso.
 - Depois de retomar um agente, o "terminou." da barra pode ser o do agente anterior: espere o
   estado `stopped` no banco (`World::agents`) antes de mandar uma tecla da lista.
-- Num diálogo com opções, ande com `Nick::choose_in_dialog`: comparar a tela inteira conta um
-  desenho pela metade como movimento. Um texto do quadro se espera com `wait_for_flat`, nunca se lê
-  uma vez só logo depois do título.
+- A tela do PTY vai até o último quadro completo (`frames::complete_len`). Use o parser de
+  `Nick`, nunca monte outro `vt100` com a saída bruta. Em cada condição, leia a tela uma só vez.
+- Num diálogo com opções, ande com `Nick::choose_in_dialog`. Uma mudança em outra parte da
+  tela não garante que a seleção mudou. Espere o texto desejado com `wait_for_flat`.
+- Para conferir na tela o texto de um programa falso que termina sozinho, passe `FAKE_HOLD`
+  com o caminho de `World::hold_path`, espere o texto, chame `release_fake` e espere o fim.
+  Dois agentes que esperam ao mesmo tempo precisam de caminhos distintos.
+- Quem segura uma trava para o teste avisa quando já a tomou e é o único dono do descritor.
+  Nenhum filho pode conservar uma cópia depois que o teste mata e colhe o dono.

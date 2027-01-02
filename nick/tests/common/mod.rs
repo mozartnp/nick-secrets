@@ -15,6 +15,7 @@ use nick::mascot::MASCOT_COLS;
 use nick::ui::{MODULE_ICON, PROJECT_ICON};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+pub mod frames;
 pub mod git;
 pub mod menu;
 pub mod snapshot;
@@ -94,6 +95,14 @@ impl World {
         let root = fs::canonicalize(tmp.path()).unwrap();
         fs::create_dir_all(root.join("home")).unwrap();
         World { _tmp: tmp, root }
+    }
+
+    pub fn hold_path(&self) -> String {
+        self.root.join("release").display().to_string()
+    }
+
+    pub fn release_fake(&self) {
+        fs::write(self.hold_path(), []).unwrap();
     }
 
     pub fn home(&self) -> PathBuf {
@@ -436,9 +445,15 @@ impl Nick {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
     }
 
+    fn pending_bytes(&self) -> usize {
+        let out = self.output.lock().unwrap();
+        out.len() - frames::complete_len(&out)
+    }
+
     fn parser(&self) -> vt100::Parser {
         let mut parser = vt100::Parser::new(self.size.0, self.size.1, 0);
-        parser.process(&self.output.lock().unwrap());
+        let out = self.output.lock().unwrap();
+        parser.process(&out[..frames::complete_len(&out)]);
         parser
     }
 
@@ -478,7 +493,11 @@ impl Nick {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("{what} never happened. Screen:\n{}", self.screen());
+        panic!(
+            "{what} never happened. Screen ({} pending bytes):\n{}",
+            self.pending_bytes(),
+            self.screen()
+        );
     }
 
     /// The rows of the screen with a half block of the cat Nick (NS-51) in her columns of the
@@ -605,7 +624,11 @@ impl Nick {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        panic!("{needle:?} never showed up. Screen:\n{}", self.screen());
+        panic!(
+            "{needle:?} never showed up. Screen ({} pending bytes):\n{}",
+            self.pending_bytes(),
+            self.screen()
+        );
     }
 
     /// Waits until `needle` is on the screen read as one line (`flat_screen`): a wrapped help
@@ -625,7 +648,11 @@ impl Nick {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        panic!("{needle:?} never in the output:\n{:?}", self.raw());
+        panic!(
+            "{needle:?} never in the output ({} pending bytes):\n{:?}",
+            self.pending_bytes(),
+            self.raw()
+        );
     }
 
     /// Waits for the exit and returns the code (None if it never ended: then it is killed).
@@ -644,7 +671,11 @@ impl Nick {
             std::thread::sleep(Duration::from_millis(30));
         }
         // Read before the kill, which makes the nick leave the TUI and empties the screen.
-        eprintln!("the nick did not exit. Screen:\n{}", self.screen());
+        eprintln!(
+            "the nick did not exit. Screen ({} pending bytes):\n{}",
+            self.pending_bytes(),
+            self.screen()
+        );
         let _ = self.child.kill();
         let _ = self.child.wait();
         None
@@ -708,8 +739,8 @@ impl Nick {
     }
 
     /// Sends `key` (↑ or ↓) in the dialog until the option that starts with `label` is selected.
-    /// Each key waits for the selection to move: any other change of the screen, as a frame half
-    /// drawn, would send one key too many and pass the option.
+    /// Wait for the selection itself to move. An unrelated animation could otherwise cause
+    /// an extra key press and skip the option.
     pub fn choose_in_dialog(&mut self, key: &str, label: &str) {
         self.wait_until("an option selected", || self.dialog_choice().is_some());
         loop {
@@ -779,7 +810,11 @@ impl Nick {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        panic!("{what} never happened. Screen:\n{}", self.screen());
+        panic!(
+            "{what} never happened. Screen ({} pending bytes):\n{}",
+            self.pending_bytes(),
+            self.screen()
+        );
     }
 }
 

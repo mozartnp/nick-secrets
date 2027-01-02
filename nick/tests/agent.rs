@@ -224,7 +224,14 @@ fn wait_dead(nick: &Nick, pid: i32) {
 #[test]
 fn an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends() {
     let (world, proj) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "3")]);
+    let mut nick = spawn(
+        &world,
+        "echo",
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", "3"),
+        ],
+    );
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 2);
     // The header, in the panel beside the list: wrapped there (NS-34), so read as one line.
@@ -246,6 +253,7 @@ fn an_agent_out_of_the_jail_runs_claude_in_the_project_and_ends() {
     nick.send("á");
     nick.send("\x03");
     nick.wait_for("GOT c3 a1 03");
+    world.release_fake();
     nick.wait_for("O agente proj · Dev · NS-1 terminou.");
     // Decision 10 of NS-38: the selection stays on the node of the agent, now ended, with the
     // focus on the tree.
@@ -357,7 +365,14 @@ fn the_agent_gets_the_pwd_of_the_project_and_nothing_of_the_shell_of_the_nick() 
 #[test]
 fn ctrl_z_never_reaches_claude_and_the_status_says_so() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "1")]);
+    let mut nick = spawn(
+        &world,
+        "echo",
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", "1"),
+        ],
+    );
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
     nick.wait_for("READY");
@@ -369,6 +384,7 @@ fn ctrl_z_never_reaches_claude_and_the_status_says_so() {
     nick.send("x");
     nick.wait_for("GOT 78");
     nick.keep_screen("depois do x: o claude falso recebeu só 78");
+    world.release_fake();
     wait_flat(&nick, "O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -550,6 +566,7 @@ fn a_codex_agent_out_of_the_jail_runs_codex_with_its_rules() {
         &world,
         "",
         &[
+            ("FAKE_HOLD", &world.hold_path()),
             ("FAKE_CODEX_LOG", codex_log.to_str().unwrap()),
             ("CODEX_HOME", codex_home.to_str().unwrap()),
         ],
@@ -557,6 +574,7 @@ fn a_codex_agent_out_of_the_jail_runs_codex_with_its_rules() {
     open_tickets(&mut nick, "proj");
     open_codex_dev(&mut nick);
     nick.wait_for("OK-CODEX");
+    world.release_fake();
     nick.wait_for("O agente proj · Dev · NS-1 terminou.");
     nick.keep_screen("NS-70: o agente Codex aberto fora da jail e terminado");
     let (session_id, stage, name, state) = world.agents()[0].clone();
@@ -600,10 +618,11 @@ fn a_codex_agent_out_of_the_jail_runs_codex_with_its_rules() {
 #[test]
 fn a_codex_agent_in_the_jail_goes_through_ai_jail_with_its_rules_mapped() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"true\""]);
-    let mut nick = spawn(&world, "", &[]);
+    let mut nick = spawn(&world, "", &[("FAKE_HOLD", &world.hold_path())]);
     open_tickets(&mut nick, "proj");
     open_codex_dev(&mut nick);
     nick.wait_for("OK-CODEX");
+    world.release_fake();
     nick.wait_for("O agente proj · Dev · NS-1 terminou.");
     let jail = read(&logs(&world).jail);
     let lines: Vec<&str> = jail.lines().collect();
@@ -767,6 +786,7 @@ fn codex_session_can_be_linked_from_its_index() {
         &world,
         "",
         &[
+            ("FAKE_HOLD", &world.hold_path()),
             ("FAKE_CODEX_LOG", argv.to_str().unwrap()),
             ("CODEX_HOME", home.to_str().unwrap()),
         ],
@@ -789,6 +809,7 @@ fn codex_session_can_be_linked_from_its_index() {
     nick.keep_screen("NS-85: confirmação de vínculo recente");
     nick.send("s");
     nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+    world.release_fake();
     nick.wait_for_flat("terminou.");
     assert!(read(&argv).contains("regras de permissão do nick (deny e ask)"));
     assert_eq!(engines(&world), ["codex"]);
@@ -1308,7 +1329,7 @@ fn a_copy_of_the_agent_reaches_the_outer_terminal() {
 #[test]
 fn a_paste_reaches_claude_with_a_single_end_marker() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let mut nick = spawn(&world, "paste", &[]);
+    let mut nick = spawn(&world, "paste", &[("FAKE_HOLD", &world.hold_path())]);
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
     nick.wait_for("READY");
@@ -1316,6 +1337,7 @@ fn a_paste_reaches_claude_with_a_single_end_marker() {
     // must not reach claude, so the pasted text can't close the bracket early.
     nick.send("\x1b[200~x\x1b\x1b[201~");
     nick.wait_for("GOT 1b 5b 32 30 30 7e 78 1b 5b 32 30 31 7e");
+    world.release_fake();
     nick.wait_for("terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -1572,7 +1594,14 @@ fn two_agents_of_two_projects_run_at_once_each_with_its_cwd_and_config() {
 #[test]
 fn the_shortcut_toggles_the_focus_and_never_reaches_claude() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "2")]);
+    let mut nick = spawn(
+        &world,
+        "echo",
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", "2"),
+        ],
+    );
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
     nick.wait_for("READY");
@@ -1596,6 +1625,7 @@ fn the_shortcut_toggles_the_focus_and_never_reaches_claude() {
     nick.wait_for("Ctrl+\\ voltar à lista");
     nick.send("z");
     nick.wait_for("GOT 71 7a");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -1866,7 +1896,14 @@ fn only_the_copy_of_the_shown_agent_reaches_the_outer_terminal() {
 #[test]
 fn a_shortcut_saved_in_the_settings_works_right_away_and_at_the_next_opening() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "1")]);
+    let mut nick = spawn(
+        &world,
+        "echo",
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", "1"),
+        ],
+    );
     nick.wait_for(" Navegação ");
     nick.send("c");
     nick.wait_for_tree("Atalho para alternar entre a lista e o terminal: Ctrl+\\ (padrão)");
@@ -1900,6 +1937,7 @@ fn a_shortcut_saved_in_the_settings_works_right_away_and_at_the_next_opening() {
     nick.wait_for("Ctrl+] voltar à lista");
     nick.send(SHORTCUT);
     nick.wait_for("GOT 1c");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -2101,6 +2139,7 @@ fn a_hidden_agent_that_floods_does_not_block_the_shown_one() {
     let mut nick = spawn_two(
         &world,
         &[
+            ("FAKE_HOLD", &world.hold_path()),
             ("FAKE_CLAUDE_MODE_alfa", "flood_on_trigger"),
             ("FAKE_CLAUDE_MODE_beta", "echo"),
             ("FAKE_CLAUDE_READ_BYTES", "2"),
@@ -2115,6 +2154,7 @@ fn a_hidden_agent_that_floods_does_not_block_the_shown_one() {
     nick.send("b");
     nick.wait_for_panel("GOT 61 62");
     assert!(!nick.panel().contains("xxx"), "{}", nick.panel());
+    world.release_fake();
     nick.wait_for("O agente beta · Dev · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -3796,7 +3836,14 @@ fn open_ticket_screen(nick: &mut Nick) {
 #[test]
 fn a_live_agent_opens_from_the_ticket_screen_whatever_the_stage() {
     let (world, _) = world_with(&["JAIL_ENABLED=\"false\""]);
-    let mut nick = spawn(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "1")]);
+    let mut nick = spawn(
+        &world,
+        "echo",
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", "1"),
+        ],
+    );
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
     nick.wait_for("READY");
@@ -3823,6 +3870,7 @@ fn a_live_agent_opens_from_the_ticket_screen_whatever_the_stage() {
     nick.wait_for("Ctrl+\\ voltar à lista");
     nick.send("x");
     nick.wait_for("GOT 78");
+    world.release_fake();
     wait_flat(&nick, "O agente proj · PO · NS-1 terminou.");
     nick.wait_for("PO  parado");
     assert_eq!(
@@ -5394,7 +5442,10 @@ fn echo_agent(keyboard: Keyboard, bytes: &str) -> (World, Nick) {
     let mut nick = spawn_as(
         &world,
         "echo",
-        &[("FAKE_CLAUDE_READ_BYTES", bytes)],
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", bytes),
+        ],
         keyboard,
     );
     open_tickets(&mut nick, "proj");
@@ -5406,10 +5457,11 @@ fn echo_agent(keyboard: Keyboard, bytes: &str) -> (World, Nick) {
 /// Sends `keys` to the echo agent and waits for the fake claude to get exactly `bytes`, then
 /// quits.
 fn assert_claude_gets(keyboard: Keyboard, keys: &str, bytes: &[u8]) {
-    let (_world, mut nick) = echo_agent(keyboard, &bytes.len().to_string());
+    let (world, mut nick) = echo_agent(keyboard, &bytes.len().to_string());
     nick.send(keys);
     let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     nick.wait_for(&format!("GOT {}", hex.join(" ")));
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0), "{keys:?}");
@@ -5420,11 +5472,12 @@ fn assert_claude_gets(keyboard: Keyboard, keys: &str, bytes: &[u8]) {
 /// Shift), after the Alt+Enter, on the real screen at 100 columns.
 #[test]
 fn the_terminal_help_shows_shift_click_to_copy_and_paste() {
-    let (_world, mut nick) = echo_agent(Keyboard::Legacy, "1");
+    let (world, mut nick) = echo_agent(Keyboard::Legacy, "1");
     nick.wait_for("Ctrl+\\ voltar à lista · Alt+Enter nova linha · Shift+clique: copiar/colar");
     nick.keep_screen("o terminal do agente, com o Shift+clique (copiar e colar) na ajuda");
     nick.send("x");
     nick.wait_for("GOT 78");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5432,12 +5485,13 @@ fn the_terminal_help_shows_shift_click_to_copy_and_paste() {
 
 #[test]
 fn shift_enter_reaches_claude_as_alt_enter() {
-    let (_world, mut nick) = echo_agent(Keyboard::Kitty, "2");
+    let (world, mut nick) = echo_agent(Keyboard::Kitty, "2");
     nick.wait_for("Ctrl+\\ voltar à lista · Alt+Enter nova linha");
     nick.keep_screen("modo kitty: o terminal do agente, com o Alt+Enter na ajuda");
     nick.send(KITTY_SHIFT_ENTER);
     nick.wait_for("GOT 1b 0d");
     nick.keep_screen("Shift+Enter (ESC[13;2u) chega ao claude falso como ESC CR (1b 0d)");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5476,7 +5530,7 @@ fn with_the_keyboard_mode_on_alt_shift_keys_reach_claude_as_before() {
 
 #[test]
 fn with_the_keyboard_mode_on_the_default_shortcut_toggles_the_focus() {
-    let (_world, mut nick) = echo_agent(Keyboard::Kitty, "1");
+    let (world, mut nick) = echo_agent(Keyboard::Kitty, "1");
     nick.wait_for("Ctrl+\\ voltar à lista");
     nick.send("\x1b[92;5u");
     wait_flat(&nick, "v agentes ativos (1)");
@@ -5485,6 +5539,7 @@ fn with_the_keyboard_mode_on_the_default_shortcut_toggles_the_focus() {
     // The shortcut never reached claude: its first byte is the x.
     nick.send("x");
     nick.wait_for("GOT 78");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5497,7 +5552,14 @@ fn with_the_keyboard_mode_on_a_shortcut_of_the_settings_toggles_the_focus() {
         .unwrap()
         .set_setting("reserved_shortcut", "ctrl+]")
         .unwrap();
-    let mut nick = spawn_kitty(&world, "echo", &[("FAKE_CLAUDE_READ_BYTES", "1")]);
+    let mut nick = spawn_kitty(
+        &world,
+        "echo",
+        &[
+            ("FAKE_HOLD", &world.hold_path()),
+            ("FAKE_CLAUDE_READ_BYTES", "1"),
+        ],
+    );
     open_tickets(&mut nick, "proj");
     open_agent(&mut nick, 0);
     nick.wait_for("READY");
@@ -5508,6 +5570,7 @@ fn with_the_keyboard_mode_on_a_shortcut_of_the_settings_toggles_the_focus() {
     nick.wait_for("Ctrl+] voltar à lista");
     nick.send("x");
     nick.wait_for("GOT 78");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5535,12 +5598,13 @@ fn with_the_keyboard_mode_on_esc_and_the_letters_work_on_the_list() {
 
 #[test]
 fn with_the_keyboard_mode_on_ctrl_z_never_reaches_claude() {
-    let (_world, mut nick) = echo_agent(Keyboard::Kitty, "1");
+    let (world, mut nick) = echo_agent(Keyboard::Kitty, "1");
     nick.send("\x1b[122;5u");
     wait_flat(&nick, "O Ctrl+Z não tem efeito dentro do nick.");
     assert!(!nick.screen().contains("GOT"), "{}", nick.screen());
     nick.send("x");
     nick.wait_for("GOT 78");
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5608,6 +5672,7 @@ fn the_fast_cat_neither_takes_the_focus_nor_breaks_the_typing_on_the_terminal() 
         &world,
         "echo",
         &[
+            ("FAKE_HOLD", &world.hold_path()),
             ("FAKE_CLAUDE_READ_BYTES", bytes.as_str()),
             ("NICK_TEST_MASCOT", "fast"),
         ],
@@ -5628,6 +5693,7 @@ fn the_fast_cat_neither_takes_the_focus_nor_breaks_the_typing_on_the_terminal() 
     nick.send(rest);
     let hex: String = typed.bytes().map(|b| format!(" {b:02x}")).collect();
     nick.wait_for(&format!("GOT{hex}"));
+    world.release_fake();
     nick.wait_for("O agente proj · Dev · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5687,6 +5753,7 @@ fn the_fast_marquee_neither_takes_the_focus_nor_breaks_the_typing_on_the_termina
         &world,
         "echo",
         &[
+            ("FAKE_HOLD", &world.hold_path()),
             ("FAKE_CLAUDE_READ_BYTES", bytes.as_str()),
             ("NICK_TEST_MARQUEE", "fast"),
         ],
@@ -5706,6 +5773,7 @@ fn the_fast_marquee_neither_takes_the_focus_nor_breaks_the_typing_on_the_termina
     nick.send(rest);
     let hex: String = typed.bytes().map(|b| format!(" {b:02x}")).collect();
     nick.wait_for(&format!("GOT{hex}"));
+    world.release_fake();
     nick.wait_for("O agente proj · PO · NS-1 terminou.");
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
@@ -5822,7 +5890,11 @@ fn only_codex_opens_resumes_and_links_with_or_without_jail() {
             let mut nick = spawn(
                 &world,
                 "",
-                &[("PATH", &path), ("CODEX_HOME", home.to_str().unwrap())],
+                &[
+                    ("FAKE_HOLD", &world.hold_path()),
+                    ("PATH", &path),
+                    ("CODEX_HOME", home.to_str().unwrap()),
+                ],
             );
             nick.wait_for(" Navegação ");
             assert!(!nick.flat_screen().to_lowercase().contains("claude"));
@@ -5848,13 +5920,14 @@ fn only_codex_opens_resumes_and_links_with_or_without_jail() {
             } else {
                 nick.send(ENTER);
                 nick.wait_until("Dev form", || {
-                    nick.screen().contains("Tipo: Desenvolvimento")
-                        && !nick.screen().contains("Motor: Codex")
+                    let screen = nick.screen();
+                    screen.contains("Tipo: Desenvolvimento") && !screen.contains("Motor: Codex")
                 });
                 nick.send(ENTER);
                 nick.wait_for("Confirma o envio para o codex? (s/N)");
                 nick.send("s");
                 nick.wait_for("OK-CODEX");
+                world.release_fake();
                 nick.wait_for_flat("terminou.");
                 keep_codex_conversation(
                     &project,
@@ -5864,6 +5937,7 @@ fn only_codex_opens_resumes_and_links_with_or_without_jail() {
                 nick.send("r");
             }
             nick.wait_for_panel(&format!("RESUMED {CODEX_SESSION}"));
+            world.release_fake();
             // Not the text of the bar: "terminou." may still be the one of the agent before the
             // resume, and a `q` with this one alive goes to its terminal.
             nick.wait_until("the end of the resumed agent", || {

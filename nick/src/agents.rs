@@ -714,24 +714,31 @@ pub(crate) mod test_support {
         matches!(file.try_lock(), Err(TryLockError::WouldBlock))
     }
 
-    /// A child process holding the flock of `path` (another nick) until it is killed, through
-    /// bash (the only program the nick runs with Command: structural of the NS-33). With `-o`
-    /// the lock stays with flock only, so killing it releases the lock: without it, the `sleep`
-    /// would inherit the lock and keep it after the kill.
+    /// Bash announces the lock after flock exits, then becomes sleep. Only that process
+    /// owns descriptor 9, so killing and reaping it releases the lock immediately.
     pub(crate) fn hold_lock(path: &Path) -> std::process::Child {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
         create_agents_dir(path.parent().unwrap()).unwrap();
-        let child = std::process::Command::new("bash")
-            .args(["-c", "exec flock -o \"$0\" sleep 30"])
+        let mut child = Command::new("bash")
+            .args(["-ec", r#"exec 9>>"$0"; flock 9; echo held; exec sleep 30"#])
             .arg(path)
+            .stdout(Stdio::piped())
             .spawn()
             .expect("flock");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !locked(path) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the child never took the lock"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        let pipe = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let ready = BufReader::new(pipe).read_line(&mut line).is_ok() && line == "held\n";
+            let _ = tx.send(ready);
+        });
+        if rx.recv_timeout(Duration::from_secs(5)) != Ok(true) || !locked(path) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the child never took the lock");
         }
         child
     }
@@ -768,7 +775,10 @@ mod tests {
     fn lock_is_free(path: &Path) -> bool {
         let file = File::open(path).unwrap();
         match file.try_lock() {
-            Ok(()) => true,
+            Ok(()) => {
+                file.unlock().unwrap();
+                true
+            }
             Err(TryLockError::WouldBlock) => false,
             Err(TryLockError::Error(err)) => panic!("{err}"),
         }
@@ -1616,12 +1626,29 @@ mod tests {
     }
 
     #[test]
+    fn killing_the_holder_immediately_releases_the_lock() {
+        let f = fixture();
+        let path = lock_path(&f.dir, "held");
+        let mut failures = 0;
+        for _ in 0..150 {
+            let mut child = test_support::hold_lock(&path);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            if !lock_is_free(&path) {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 0);
+    }
+
+    #[test]
     fn held_elsewhere_says_whether_another_nick_holds_the_lock() {
         let f = fixture();
         assert!(!held_elsewhere(&f.dir, "s-1"), "no lock at all");
         assert!(!lock_path(&f.dir, "s-1").exists(), "nothing left behind");
         let other = held_by_another(&f, "s-1");
         assert!(held_elsewhere(&f.dir, "s-1"));
+        other.unlock().unwrap();
         drop(other);
         assert!(
             !held_elsewhere(&f.dir, "s-1"),

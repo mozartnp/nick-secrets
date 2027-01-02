@@ -1770,3 +1770,71 @@ fn with_the_still_marquee_the_selected_row_does_not_move() {
     nick.send("q");
     assert_eq!(nick.wait_exit(), Some(0));
 }
+
+#[test]
+fn only_whole_frames_at_every_byte() {
+    use common::frames::complete_len;
+    let mut output = Vec::new();
+    for part in [
+        "shell",
+        ALT_ON,
+        "ação\x1b[?25l",
+        "\rnovo\x1b[?25h\x1b[2;12H",
+        ALT_OFF,
+        "editor",
+        ALT_ON,
+        "fim\x1b[?25l",
+    ] {
+        let start = output.len();
+        for byte in part.bytes() {
+            output.push(byte);
+            let expected = if part == ALT_ON
+                || part == "shell"
+                || part == "editor"
+                || output.len() == start + part.len()
+            {
+                output.len()
+            } else {
+                start
+            };
+            assert_eq!(
+                complete_len(&output),
+                expected,
+                "{part:?} at {}",
+                output.len() - start
+            );
+        }
+    }
+}
+
+#[test]
+fn real_navigation_ends_at_a_frame_boundary() {
+    let world = World::new();
+    let mut nick = world.spawn(&world.root, &[]);
+    nick.wait_for(" Navegação ");
+    let wait_for_boundary = |nick: &common::Nick, cursor: &str| {
+        nick.wait_until("a complete frame with the expected cursor", || {
+            let raw = nick.raw();
+            let Some((_, tail)) = raw.rsplit_once(cursor) else {
+                return false;
+            };
+            let expected = if cursor == CURSOR_ON {
+                tail.starts_with("\x1b[") && tail.ends_with('H') && !tail[2..].contains('\x1b')
+            } else {
+                tail.is_empty()
+            };
+            expected && common::frames::complete_len(raw.as_bytes()) == raw.len()
+        });
+    };
+    wait_for_boundary(&nick, "\x1b[?25l");
+    nick.keep_screen("NS-113 navegação");
+    open_projects(&mut nick);
+    nick.send("a");
+    nick.wait_for("Caminho da pasta do projeto:");
+    wait_for_boundary(&nick, CURSOR_ON);
+    nick.keep_screen("NS-113 formulário");
+    nick.send(ESC);
+    nick.wait_for_flat("a adicionar projeto");
+    nick.send("q");
+    assert_eq!(nick.wait_exit(), Some(0));
+}

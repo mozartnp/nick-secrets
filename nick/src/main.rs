@@ -469,6 +469,16 @@ struct Shell {
     checks: Vec<thread::JoinHandle<()>>,
 }
 
+/// Draw first even under continuous input, then service one queued event before another
+/// animation tick can make a frame due. The shell itself keeps a sender alive.
+fn draw_frame(
+    rx: &Receiver<LoopEvent>,
+    draw: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<LoopEvent>> {
+    draw()?;
+    Ok(rx.try_recv().ok())
+}
+
 impl Shell {
     fn event_loop(
         &mut self,
@@ -517,15 +527,17 @@ impl Shell {
             let event = if dirty && !terminal::panicking() {
                 let wait = (last_draw + FRAME).saturating_duration_since(Instant::now());
                 if wait.is_zero() {
-                    self.draw(guard)?;
+                    let pending = draw_frame(rx, || self.draw(guard))?;
                     last_draw = Instant::now();
                     dirty = false;
-                    continue;
-                }
-                match rx.recv_timeout(wait) {
-                    Ok(event) => event,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                    let Some(event) = pending else { continue };
+                    event
+                } else {
+                    match rx.recv_timeout(wait) {
+                        Ok(event) => event,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                    }
                 }
             } else {
                 match terminal::idle_wait(self.app.next_wake(), Instant::now()) {
@@ -1214,5 +1226,29 @@ fn agent_test_hook(running: usize) {
             thread::sleep(Duration::from_millis(500));
             panic!("NICK_TEST_PANIC: panic de teste com um agente aberto");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_due_frame_draws_and_takes_one_pending_event() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(LoopEvent::Input(Event::Resize(120, 40))).unwrap();
+        tx.send(LoopEvent::Signal(SIGTERM)).unwrap();
+        let mut draws = 0;
+        let pending = draw_frame(&rx, || {
+            draws += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(draws, 1);
+        assert!(matches!(
+            pending,
+            Some(LoopEvent::Input(Event::Resize(120, 40)))
+        ));
+        assert!(matches!(rx.try_recv(), Ok(LoopEvent::Signal(SIGTERM))));
     }
 }

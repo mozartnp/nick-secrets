@@ -38,6 +38,7 @@
 # is the mode of the agent whose cwd is named <name> (the basename of the project, only when it
 # is a valid variable name), in place of FAKE_CLAUDE_MODE; and with $FAKE_CLAUDE_LOG_DIR set,
 # the argv and the environment also go to <dir>/<name>.argv and <dir>/<name>.env.
+# FAKE_HOLD replaces the final half-second delay with a one-shot release file.
 set -euo pipefail
 
 project="$(basename "$PWD")"
@@ -77,6 +78,15 @@ wait_file() {
   done
 }
 
+hold_output() {
+  if [ -n "${FAKE_HOLD:-}" ]; then
+    wait_file "$FAKE_HOLD"
+    rm -- "$FAKE_HOLD"
+  else
+    sleep 0.5
+  fi
+}
+
 flood() {
   head -c 1048576 /dev/zero | tr '\0' 'x'
   printf '\r\nFIM-DO-FLOOD\r\n'
@@ -88,22 +98,21 @@ case "$mode" in
     printf 'READY\r\n'
     got="$(dd bs=1 count="${FAKE_CLAUDE_READ_BYTES:-1}" 2> /dev/null | od -An -tx1 | tr -s ' \n' ' ')"
     printf 'GOT%s\r\n' "$got"
-    sleep 0.5
+    hold_output
     ;;
   paste)
     stty raw -echo
     printf '\033[?2004hREADY\r\n'
-    got=""
-    while :; do
-      byte="$(dd bs=1 count=1 2> /dev/null | od -An -tx1 | tr -d ' \n')"
-      [ -n "$byte" ] || break
-      got="$got $byte"
-      case "$got" in
-        *" 1b 5b 32 30 31 7e") break ;;
+    pasted=""
+    while IFS= LC_ALL=C read -r -N 1 byte; do
+      pasted+="$byte"
+      case "$pasted" in
+        *$'\033[201~') break ;;
       esac
     done
-    printf 'GOT%s\r\n' "$got"
-    sleep 0.5
+    got="$(printf '%s' "$pasted" | od -An -v -tx1 | tr -s ' \n' ' ')"
+    printf 'GOT%s\r\n' "${got% }"
+    hold_output
     ;;
   winsize)
     # Ends on the Ctrl+C (cooked mode) for sure: without the trap, a SIGINT that arrives as

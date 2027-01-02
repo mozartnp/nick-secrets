@@ -157,6 +157,7 @@ mod tests {
             rounds
                 .iter()
                 .map(|(at, approved)| ReviewRound {
+                    origins: None,
                     at: (*at).into(),
                     approved: *approved,
                     severity: [1, 2, 0],

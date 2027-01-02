@@ -55,7 +55,7 @@ Leia o arquivo do assunto só quando a tarefa tocar nele.
 - Ao mexer em `nick/Cargo.toml`, `nick/Cargo.lock`, `nick/deny.toml` ou `LICENSE`, leia
   `docs/regras/dependencias.md`.
 - Ao mexer em `install/`, leia `docs/regras/instalador.md`.
-- Ao mexer em `nick/src/config.rs`, `docs.rs`, `paths.rs` ou `projects.rs`, leia
+- Ao mexer em `nick/src/config.rs`, `stage_models.rs`, `docs.rs`, `paths.rs` ou `projects.rs`, leia
   `docs/regras/configuracao.md`; no leitor do `nick.conf` (`config::load`, `locate`, `update`),
   leia também `docs/regras/configuracao-leitor.md`.
 - Ao mexer em `auto_scrum/templates/` ou `nick/src/prompt.rs`, leia `docs/regras/prompts.md`.

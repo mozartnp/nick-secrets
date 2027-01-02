@@ -301,7 +301,7 @@ fn layout_for(app: &App, area: Rect, agent: Option<&RunningAgent>) -> Areas {
     );
     let mut areas = split(area, status_rows, help_rows);
     if let Some(agent) = agent.filter(|_| !areas.panel.is_empty()) {
-        areas.terminal = terminal_in_panel(areas.panel, &header_name(app, agent));
+        areas.terminal = terminal_in_panel(areas.panel, &header_name(app, agent, areas.panel));
         areas.header = header_in_panel(areas.panel, areas.terminal);
     } else {
         areas.terminal = areas.panel;
@@ -310,11 +310,51 @@ fn layout_for(app: &App, area: Rect, agent: Option<&RunningAgent>) -> Areas {
 }
 
 /// The name of the agent on its panel, with `· Variante: <label>` when it had a draw (NS-91).
-fn header_name(app: &App, agent: &RunningAgent) -> String {
-    match app.variant_labels.get(&agent.id) {
-        Some(label) => format!("{} · Variante: {label}", agent.name),
-        None => agent.name.clone(),
+fn header_name(app: &App, agent: &RunningAgent, panel: Rect) -> String {
+    panel_name(
+        panel,
+        &agent.name,
+        app.variant_labels.get(&agent.id).map(String::as_str),
+        app.run_settings.get(&agent.id),
+    )
+}
+
+/// The PTY and its panel use the same header, including before the run is stored.
+pub fn spawn_terminal(
+    panel: Rect,
+    name: &str,
+    label: Option<&str>,
+    run: Option<&crate::variants::Applied>,
+) -> Rect {
+    terminal_in_panel(panel, &panel_name(panel, name, label, run))
+}
+
+fn panel_name(
+    panel: Rect,
+    name: &str,
+    label: Option<&str>,
+    run: Option<&crate::variants::Applied>,
+) -> String {
+    let mut name = match label {
+        Some(label) => format!("{name} · Variante: {label}"),
+        None => name.to_owned(),
+    };
+    if let Some(run) = run {
+        // Reserve the full warning even in jail so toggling it never resizes the PTY.
+        let inner = Block::bordered().inner(panel);
+        for (key, value) in [("modelo", &run.model), ("esforço", &run.effort)] {
+            if value.is_empty() {
+                continue;
+            }
+            let candidate = format!("{name} · {key} {value}");
+            if header_lines(&candidate, false, inner.width).len()
+                <= usize::from(header_limit(inner))
+            {
+                name = candidate;
+            }
+        }
     }
+    name
 }
 
 /// The header of the panel: inside its border, from the top down to `terminal`.
@@ -396,7 +436,7 @@ pub fn draw_with_terminal(frame: &mut Frame, app: &App, terminal: Option<&vt100:
         draw_agent(
             frame,
             areas.panel,
-            &header_name(app, agent),
+            &header_name(app, agent, areas.panel),
             app.agent_title(agent),
             agent.jail,
             focused(app) == Focused::Terminal,
@@ -1107,6 +1147,10 @@ fn styled_header(start: &str, jail: bool, width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn header_limit(panel: Rect) -> u16 {
+    (panel.height / 3).max(1).min(panel.height)
+}
+
 /// The rows of the header of an agent in `panel`: the lines it wraps into, up to a third of
 /// the panel (at least one). NS-57, D11 (decision of the user): the most of its version in the
 /// jail and of its version out of it (in practice, the one out of it), so the height does not
@@ -1123,8 +1167,7 @@ fn header_rows(name: &str, panel: Rect) -> u16 {
         .unwrap_or(1);
     u16::try_from(lines)
         .unwrap_or(u16::MAX)
-        .min((panel.height / 3).max(1))
-        .min(panel.height)
+        .min(header_limit(panel))
 }
 
 /// The panel of an agent in `area`: its border (`pane_block`, thick and cyan when `focused`),
@@ -1624,6 +1667,12 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 frame.render_widget(block, area);
                 return;
             };
+            let run = app.run_settings.get(&id);
+            let setting = |value: Option<&str>| match value {
+                None => "sem registro".into(),
+                Some("") => "padrão do motor".into(),
+                Some(value) => printable(value),
+            };
             let state = agent_state(app, agent);
             let mut lines = vec![
                 Line::from(format!("Nome: {}", printable(&agent.name))),
@@ -1633,6 +1682,14 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 )),
                 // NS-70: the engine of the agent.
                 Line::from(format!("Motor: {}", agent.engine().label())),
+                Line::from(format!(
+                    "Modelo: {}",
+                    setting(run.map(|a| a.model.as_str()))
+                )),
+                Line::from(format!(
+                    "Esforço: {}",
+                    setting(run.map(|a| a.effort.as_str()))
+                )),
                 Line::from(match AgentState::from_key(&agent.state) {
                     None if app.agent(agent.id).is_none() => {
                         format!("Estado: desconhecido ({})", printable(&agent.state))
@@ -1645,7 +1702,7 @@ fn draw_node_panel(frame: &mut Frame, app: &App, area: Rect) {
                 Line::from(format!("Sessão: {}", printable(agent.effective_session()))),
             ];
             if let Some(label) = app.variant_labels.get(&id) {
-                lines.insert(3, Line::from(format!("Variante: {}", printable(label))));
+                lines.insert(5, Line::from(format!("Variante: {}", printable(label))));
             }
             if agent.resume_session_id.is_some() {
                 lines.push(Line::from(format!(
@@ -3511,6 +3568,23 @@ fn quality_panel(report: &crate::usage::Report, width: u16) -> Vec<String> {
     lines
 }
 
+fn escape_rate(counts: crate::quality::Origins) -> String {
+    let escaped = counts.escaped;
+    let marked = escaped.saturating_add(counts.introduced);
+    let rate = if marked == 0 {
+        "sem dados".into()
+    } else {
+        format!(
+            "{:.0}% ({escaped} de {marked})",
+            100. * escaped as f64 / marked as f64
+        )
+    };
+    let mut line = format!("Taxa de escape: {rate}");
+    if counts.unmarked > 0 {
+        line.push_str(&format!(" · sem marca {}", counts.unmarked));
+    }
+    line
+}
 fn quality_lines(app: &App, lines: &mut Vec<String>) {
     let report = &app.usage;
     if matches!(app.selected(), NodeId::Project(_)) {
@@ -3548,6 +3622,8 @@ fn quality_lines(app: &App, lines: &mut Vec<String>) {
         return;
     }
     lines.push("Qualidade".into());
+    let rounds =
+        crate::quality::ordered_rounds(report.motors.values().flat_map(|m| &m.quality.rounds));
     if !matches!(app.selected(), NodeId::Agent(_)) {
         lines.push(format!("Reaberturas: {}", report.reopened));
     }
@@ -3572,8 +3648,16 @@ fn quality_lines(app: &App, lines: &mut Vec<String>) {
                     None if r.estimated => "sem dados (estimado)",
                     None => "sem dados",
                 };
+                let marks = match r.origins {
+                    Some([a, b])
+                        if rounds.first().is_some_and(|first| !std::ptr::eq(*first, r)) =>
+                    {
+                        format!(" · escapou {a}, correção {b}")
+                    }
+                    _ => String::new(),
+                };
                 lines.push(format!(
-                    "{} · {} · {status} · {}",
+                    "{} · {} · {status} · {}{marks}",
                     i + 1,
                     short_date(&r.at),
                     severity_text(r.severity)
@@ -3600,6 +3684,7 @@ fn quality_lines(app: &App, lines: &mut Vec<String>) {
         }
     }
     if matches!(app.selected(), NodeId::Ticket(_)) {
+        lines.push(escape_rate(crate::quality::later_problems(&rounds).1));
         lines.push("Alertas".into());
         if report.motors.values().all(|m| m.quality.alerts.is_empty()) {
             lines.push("sem dados".into());
@@ -3648,6 +3733,11 @@ fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String
     for (title, text, sections) in [
         ("Suíte antes do Review", SectionText::Suite, &report.suite),
         (
+            "Origem dos problemas do Review",
+            SectionText::Origins,
+            &report.origins,
+        ),
+        (
             "Correções devolvidas ao Dev",
             SectionText::GiveBack,
             &report.givebacks,
@@ -3666,6 +3756,7 @@ fn variant_lines(report: &crate::variants::VariantReport, lines: &mut Vec<String
 /// What a comparison is of, for its words.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SectionText {
+    Origins,
     Variants,
     /// NS-96: nothing is drawn nor refused.
     Suite,
@@ -3684,11 +3775,12 @@ fn section_lines(
     use crate::variants::{Interval, Summary, VARIANT_MIN_TICKETS, Verdict, biased};
     let (baseline, in_base) = match text {
         SectionText::Variants => ("padrão", "no padrão"),
+        SectionText::Origins => ("sem marcas", "sem marcas"),
         SectionText::Suite => ("sem resumo", "sem resumo"),
         SectionText::GiveBack => ("sem entrega", "sem entrega"),
     };
     let measured = match text {
-        SectionText::Variants | SectionText::Suite => "etapa",
+        SectionText::Variants | SectionText::Origins | SectionText::Suite => "etapa",
         SectionText::GiveBack => "correções",
     };
     let number = |n: Option<f64>| {
@@ -3721,6 +3813,15 @@ fn section_lines(
             number(s.interventions),
             number(s.reopened)
         ));
+        if text == SectionText::Origins {
+            lines.push(format!(
+                "Problemas depois da 1ª rodada · mediana {}",
+                number(s.later)
+            ));
+            if name != baseline {
+                lines.push(escape_rate(s.origins));
+            }
+        }
     };
     let ratio = |i: Option<Interval>| {
         i.map_or_else(
@@ -3736,7 +3837,7 @@ fn section_lines(
         if section.baseline.n.min(group.summary.n) < VARIANT_MIN_TICKETS {
             let in_group = match text {
                 SectionText::Variants => "na variante",
-                SectionText::Suite | SectionText::GiveBack => &group.name,
+                SectionText::Origins | SectionText::Suite | SectionText::GiveBack => &group.name,
             };
             lines.push(format!(
                 "amostra pequena: {} de {VARIANT_MIN_TICKETS} {in_base}, \
@@ -4077,6 +4178,7 @@ mod tests {
             approved: Some(true),
             severity: Some([0, 1, 0]),
             estimated: false,
+            origins: None,
         });
         m.quality
             .stages
@@ -4126,6 +4228,88 @@ mod tests {
             .clear();
         f.app.dialog = None;
         assert!(!text(&render_sized(&f.app, 80, 30)).contains("Alerta:"));
+    }
+    #[test]
+    fn origin_metrics_at_both_widths() {
+        for width in [40, 80] {
+            let mut f = quality_fixture();
+            f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+            let mut lines = Vec::new();
+            quality_lines(&f.app, &mut lines);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l == "Taxa de escape: sem dados · sem marca 1")
+            );
+            let second = f
+                .app
+                .usage
+                .motors
+                .get_mut("claude")
+                .unwrap()
+                .quality
+                .rounds
+                .pop()
+                .unwrap();
+            f.app
+                .usage
+                .motors
+                .entry("codex".into())
+                .or_default()
+                .quality
+                .rounds
+                .push(crate::quality::Round {
+                    origins: Some([2, 3]),
+                    severity: Some([6, 0, 0]),
+                    ..second
+                });
+            let b = render_sized(&f.app, width, 70);
+            println!("{}", text(&b));
+            let mut lines = Vec::new();
+            quality_lines(&f.app, &mut lines);
+            assert!(lines.iter().any(|l| l.ends_with("escapou 2, correção 3")));
+            for word in ["escapou", "40%", "correção 3"] {
+                assert_has(&b, word);
+            }
+            let mut f = fixture();
+            f.app.select(NodeId::Project(1));
+            f.app.dialog = Some(Dialog::Usage { scroll: 0 });
+            use crate::variants::{Arm, Sample, Section};
+            let mut marked = Arm {
+                name: "com marcas".into(),
+                ..Default::default()
+            };
+            marked.samples.push(Sample {
+                later: Some(6),
+                origins: crate::quality::Origins {
+                    escaped: 2,
+                    introduced: 3,
+                    unmarked: 1,
+                },
+                ..Default::default()
+            });
+            let section = f
+                .app
+                .usage
+                .variants
+                .origins
+                .entry("codex".into())
+                .or_default();
+            section.mixed = 1;
+            section.section = Section::compare([(Some(1), marked)].into());
+            let b = render_sized(&f.app, width, 70);
+            println!("{}", text(&b));
+            for word in [
+                "Origem dos",
+                "sem marcas",
+                "com marcas",
+                "mediana 6",
+                "40%",
+                "mistos",
+            ] {
+                assert_has(&b, word);
+            }
+        }
     }
     #[test]
     fn quality_ticket_at_both_widths() {
@@ -6145,7 +6329,11 @@ mod tests {
     use std::path::Path;
 
     /// Spawns nothing (the jail comes in the precheck given to `open_agent`).
-    struct NoSpawn;
+    #[derive(Default)]
+    struct NoSpawn {
+        panel: Option<Rect>,
+        born: Option<Rect>,
+    }
 
     impl AgentLauncher for NoSpawn {
         fn check(&mut self, _: &Path) -> Result<Precheck, String> {
@@ -6187,9 +6375,13 @@ mod tests {
             _: &Path,
             _: i64,
             _: &str,
-            _: &str,
-            _: crate::launch::Launch,
+            name: &str,
+            label: Option<&str>,
+            launch: crate::launch::Launch,
         ) -> Result<Vec<String>, crate::launch::SpawnError> {
+            self.born = self
+                .panel
+                .map(|panel| spawn_terminal(panel, name, label, launch.variant()));
             Ok(vec![])
         }
     }
@@ -6226,7 +6418,7 @@ mod tests {
                     checks: None,
                 },
                 precheck(!name.starts_with("fora")),
-                &mut NoSpawn,
+                &mut NoSpawn::default(),
             );
         }
         (f, root)
@@ -6659,44 +6851,87 @@ mod tests {
     /// it is open.
     #[test]
     fn a_new_agent_is_born_with_the_size_of_its_panel() {
+        use crate::variants::Choice;
         for names in [&["proj"][..], &["proj", "fora"][..], &["fora", "proj"][..]] {
-            let (mut f, root) = with_running(&names[..names.len() - 1]);
-            let area = Rect::new(0, 0, 100, 30);
-            f.app.focus = Focus::List;
-            f.app.status = Some("palavra ".repeat(30));
-            let panel = new_agent_panel(&f.app, area);
-            let last = names[names.len() - 1];
-            let jail = !last.starts_with("fora");
-            let name = format!("{last} · Dev · NS-1");
-            let expected = terminal_in_panel(panel, &name);
-            // Open it as with_running does.
-            let db = Db::open(&root.join("nick.db")).unwrap();
-            let dir = root.join(last);
-            std::fs::create_dir_all(&dir).unwrap();
-            let p = db
-                .insert_project("auto_scrum", last, dir.to_str().unwrap())
-                .unwrap();
-            let t = db.insert_ticket(p.id, "NS-1", false, "t", None).unwrap();
-            let _ = p;
-            f.app.refresh_tree();
-            f.app.open_agent(
-                &dir,
-                &(&t).into(),
-                crate::app::Opening::Prompt {
-                    variant: &Default::default(),
-                    suggestion: None,
-                    kind: StageType::Development,
-                    engine: crate::agents::Engine::Claude,
-                    log: Path::new("/log.md"),
-                    checks: None,
-                },
-                precheck(jail),
-                &mut NoSpawn,
-            );
-            let agent = f.app.shown_agent().unwrap();
-            assert_eq!(agent.name, name);
-            assert_eq!(agent_area(&f.app, area, agent), expected, "{names:?}");
+            check_pty_size(names, Rect::new(0, 0, 100, 30), "", &Choice::Outside);
         }
+        const EFFORT: &str = "STAGE_EFFORTS=\"development:claude=high\"\n";
+        let both = format!("{EFFORT}STAGE_MODELS=\"development:claude=gpt-6.3-astra\"\n");
+        for (width, height) in [(80, 24), (120, 30)] {
+            for config in [EFFORT, both.as_str()] {
+                for choice in [Choice::Outside, Choice::Default] {
+                    check_pty_size(&["proj"], Rect::new(0, 0, width, height), config, &choice);
+                }
+            }
+        }
+    }
+
+    fn check_pty_size(names: &[&str], area: Rect, config: &str, choice: &crate::variants::Choice) {
+        let (last, previous) = names.split_last().unwrap();
+        let (mut f, root) = with_running(previous);
+        let jail = !last.starts_with("fora");
+        let db = Db::open(&root.join("nick.db")).unwrap();
+        let dir = root.join(last);
+        std::fs::create_dir_all(dir.join(".nick")).unwrap();
+        std::fs::write(dir.join(".nick/nick.conf"), config).unwrap();
+        let project = db
+            .insert_project("auto_scrum", last, dir.to_str().unwrap())
+            .unwrap();
+        let ticket = db
+            .insert_ticket(project.id, "NS-1", false, "t", None)
+            .unwrap();
+        f.app.refresh_tree();
+        f.app.focus = Focus::List;
+        f.app.status = Some("palavra ".repeat(30));
+        let mut launcher = NoSpawn {
+            panel: Some(new_agent_panel(&f.app, area)),
+            born: None,
+        };
+        let check = |app: &App, launcher: &NoSpawn, phase: &str| {
+            let agent = app.shown_agent().unwrap();
+            assert_eq!(agent.name, format!("{last} · Dev · NS-1"));
+            let actual = agent_area(app, area, agent);
+            println!(
+                "{phase} {}x{} {config:?} {choice:?}: {:?} -> {actual:?}",
+                area.width, area.height, launcher.born
+            );
+            assert_eq!(launcher.born, Some(actual), "{names:?}");
+            if config.is_empty() {
+                assert_eq!(
+                    actual,
+                    terminal_in_panel(launcher.panel.unwrap(), &agent.name)
+                );
+            }
+            agent.id
+        };
+        f.app.open_agent(
+            &dir,
+            &(&ticket).into(),
+            crate::app::Opening::Prompt {
+                variant: choice,
+                suggestion: None,
+                kind: StageType::Development,
+                engine: crate::agents::Engine::Claude,
+                log: Path::new("/log.md"),
+                checks: None,
+            },
+            precheck(jail),
+            &mut launcher,
+        );
+        let id = check(&f.app, &launcher, "open");
+        f.app.agent_ended(id, 0);
+        let agent = db.get_agent(id).unwrap().unwrap();
+        launcher.panel = Some(new_agent_panel(&f.app, area));
+        launcher.born = None;
+        f.app.resume_agent(
+            &dir,
+            &agent,
+            &agent.session_id,
+            precheck(jail),
+            crate::app::ResumeJail::AsConfig,
+            &mut launcher,
+        );
+        assert_eq!(check(&f.app, &launcher, "resume"), id);
     }
 
     // ---- the stage on the list, the ticket screen and its dialogs (NS-36) ----
@@ -8017,7 +8252,7 @@ mod tests {
                     checks: None,
                 },
                 precheck(true),
-                &mut NoSpawn,
+                &mut NoSpawn::default(),
             );
             assert!(f.app.on_terminal(), "{width}");
             // `new_agent_panel` counts the state without a status message; the message of the
@@ -9490,7 +9725,7 @@ mod tests {
                 checks: None,
             },
             precheck(true),
-            &mut NoSpawn,
+            &mut NoSpawn::default(),
         );
         assert_eq!(f.app.shown_agent().unwrap().owner, Owner::Epic(epic.id));
         assert_has(
@@ -11067,6 +11302,78 @@ mod tests {
         }
     }
     #[test]
+    fn stage_settings_preserve_the_jail_warning() {
+        let (mut f, _) = with_running(&["proj"]);
+        let id = f.app.shown_agent().unwrap().id;
+        let warning = format!("{OFF_JAIL}.").replace(' ', "");
+        for model in ["gpt-6.3-astra".into(), "m".repeat(80)] {
+            f.app.run_settings.insert(
+                id,
+                crate::variants::Applied {
+                    model,
+                    effort: "high".into(),
+                },
+            );
+            for width in [40, 120] {
+                let area = Rect::new(0, 0, width, 30);
+                f.app.agents[0].jail = true;
+                let terminal = layout(&f.app, area).terminal;
+                f.app.agents[0].jail = false;
+                assert_eq!(layout(&f.app, area).terminal, terminal);
+                assert!(terminal.height > 0);
+                let buffer = render_sized(&f.app, width, 30);
+                println!("{}", text(&buffer));
+                let header = layout(&f.app, area).header;
+                let panel: String = header
+                    .rows()
+                    .flat_map(|row| (row.left()..row.right()).map(move |x| (x, row.y)))
+                    .map(|pos| buffer[pos].symbol())
+                    .filter(|s| *s != " ")
+                    .collect();
+                assert!(panel.contains(&warning), "{panel}");
+                if width == 120 {
+                    assert!(panel.contains(&format!(
+                        "modelo{}·esforçohigh",
+                        f.app.run_settings[&id].model
+                    )));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage_settings_panels() {
+        for width in [40, 80] {
+            let (mut f, _) = with_tree();
+            let id = f.app.owner_agents.values().flatten().next().unwrap().id;
+            f.app.select(NodeId::Agent(id));
+            assert_has(&render_sized(&f.app, width, 40), "registro");
+            f.app.run_settings.insert(id, Default::default());
+            let b = render_sized(&f.app, width, 40);
+            println!("{}", text(&b));
+            assert_has(&b, "Modelo:");
+            assert_has(&b, "Esforço:");
+            assert_has(&b, "padrão");
+            let model = "m".repeat(80);
+            f.app.run_settings.get_mut(&id).unwrap().model = model.clone();
+            let stopped = render_sized(&f.app, width, 40);
+            println!("{}", text(&stopped));
+            assert!(panel_text(&stopped).contains(&format!("Modelo:{model}Esforço:")));
+            let (mut f, _) = with_running(&["proj"]);
+            let id = f.app.shown_agent().unwrap().id;
+            f.app.run_settings.insert(
+                id,
+                crate::variants::Applied {
+                    model: "m".repeat(80),
+                    effort: "high".into(),
+                },
+            );
+            let areas = layout(&f.app, Rect::new(0, 0, width, 30));
+            assert!(areas.terminal.height > 0);
+            println!("{}", text(&render_sized(&f.app, width, 30)));
+        }
+    }
+    #[test]
     fn variants_reports_at_both_widths() {
         use crate::variants::{Comparison, Interval, Section, Summary, Verdict};
         for width in [40, 80] {
@@ -11082,6 +11389,7 @@ mod tests {
                 severity: Some([0.3, 0.2, 0.]),
                 interventions: Some(1.),
                 reopened: Some(0.),
+                ..Default::default()
             };
             let ratio = Interval {
                 point: 0.77,
@@ -12215,6 +12523,7 @@ mod tests {
             severity: Some([0.3, 0.2, 0.]),
             interventions: Some(1.),
             reopened: None,
+            ..Default::default()
         };
         let section = |name: &str| Section {
             baseline: summary.clone(),

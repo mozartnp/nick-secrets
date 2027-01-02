@@ -14,6 +14,17 @@ Consulte por trecho (ex: `grep -n -A5 'NS-41' .nick/HISTORY.md`), nunca o arquiv
 O texto completo das decisões até a migração para este padrão (NS-92) está em
 `git show 613543c:ABOUT.md`; busque nele pelo ID do ticket.
 
+## 2027-01-01 NS-111 — Campos vazios da variante
+- Decisão: um campo vazio da variante usava o padrão do motor.
+- Motivo: ao fixar o esforço por etapa, isso faria uma variante só de template mudar também
+  o esforço e distorcer a comparação.
+- Onde vale hoje: docs/regras/metricas.md
+
+## 2027-01-01 NS-111 — Alcance da correção
+- Decisão: a devolução pedia para corrigir só o que estava listado.
+- Motivo: ocorrências da mesma classe no código do ticket voltavam uma a uma no Review.
+- Onde vale hoje: docs/regras/devolucao.md
+
 ## 2026-12-31 NS-112 — Falhas no meio do log
 - Decisão: o resumo mostrava só as últimas 40 linhas de cada comando que não passou.
 - Motivo: no NS-108, as suítes seguintes empurraram a falha para fora do resumo. Os trechos

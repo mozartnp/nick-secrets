@@ -18,7 +18,7 @@ revisa o resultado. Você decide quando iniciar cada etapa.
 - Para abrir agentes, instale pelo menos um motor no PATH e faça login nele.
   Escolha [Claude Code](docs/motores.md#claude) ou [Codex CLI](docs/motores.md#codex).
   No módulo, pressione `c` para definir os motores ativos e o preferido em **Configurações**
-  para todos os projetos.
+  para todos os projetos. Em cada projeto, você pode definir [modelo e esforço por etapa](docs/motores.md#modelo-e-esforço-por-etapa).
 - Para preencher campos longos, o nick usa o editor de `$EDITOR` ou, se estiver vazio,
   o `nano`. O valor aceita argumentos, por exemplo `EDITOR="code -w"`.
 - Para isolar agentes por projeto, use o [sandbox ai-jail](#sandbox-ai-jail).

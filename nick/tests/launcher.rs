@@ -115,6 +115,10 @@ fn run_matrix(root: &Path) -> (usize, Vec<String>) {
             match render(&proj, &request, &host) {
                 Err(err) => failures.push(format!("{label}: {err}")),
                 Ok(rendered) => {
+                    if kind == StageType::Review && matches!(name, "tudo_ligado" | "tudo_desligado")
+                    {
+                        stage_argv(&proj, &rendered.log, &host);
+                    }
                     let log = fs::read(&rendered.log).unwrap();
                     if log != fs::read(&captured).unwrap() {
                         failures.push(format!("{label}: o log difere de {}", captured.display()));
@@ -169,4 +173,71 @@ fn the_log_of_render_is_the_captured_prompt_of_the_matrix() {
     let (cases, failures) = report.split_once('\n').unwrap();
     assert_eq!(failures, "", "falhas:\n{failures}");
     assert_eq!(cases, "41", "the 41 prompts of the matrix");
+}
+
+fn stage_argv(project: &Path, log: &Path, host: &Host) {
+    use nick::{
+        agents::{Engine, Stage},
+        launch::{HolderKey, Launch},
+        launcher::prepare,
+        stage_models,
+    };
+    for engine in Engine::ALL {
+        for resume in [false, true] {
+            let argv = |variant| {
+                let launch = if resume {
+                    Launch::Resume {
+                        reads: &[],
+                        variant,
+                        stage: Stage::Review,
+                        engine,
+                        opened_key: None,
+                        holder_key: HolderKey::Ticket("NS-1"),
+                        jail_off: false,
+                        last_jail: None,
+                        message: None,
+                    }
+                } else {
+                    Launch::New {
+                        reads: &[],
+                        variant,
+                        kind: StageType::Review,
+                        engine,
+                        prompt_file: log,
+                    }
+                };
+                prepare(
+                    project,
+                    launch,
+                    "11111111-1111-4111-8111-111111111111",
+                    "test",
+                    host,
+                )
+                .unwrap()
+                .argv()
+            };
+            let run = stage_models::project(project, Stage::Review, engine, None).unwrap();
+            assert!(run.is_none());
+            assert_eq!(argv(run.as_ref()), argv(None));
+            let settings = stage_models::applied(
+                b"review:claude=abc;review:codex=abc",
+                b"review:claude=high;review:codex=high",
+                Stage::Review,
+                engine,
+                None,
+            )
+            .unwrap();
+            let args = argv(Some(&settings));
+            let pairs = match engine {
+                Engine::Claude => [("--model", "abc"), ("--effort", "high")],
+                Engine::Codex => [
+                    ("-c", "model=\"abc\""),
+                    ("-c", "model_reasoning_effort=\"high\""),
+                ],
+            };
+            for (key, value) in pairs {
+                assert!(args.windows(2).any(|w| w[0] == key && w[1] == value));
+            }
+        }
+    }
 }

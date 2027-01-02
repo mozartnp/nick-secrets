@@ -281,6 +281,32 @@ fn review_history() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].severity, [1, 2, 0]);
     assert!(rows[1].approved);
+    assert_eq!(rows[0].origins, None);
+    assert_eq!(rows[1].origins, Some([0, 0]));
+    let marks = "\n- **(alta)** (ESCAPOU) a\n- (correcao) _(média)_ (escapou) b\n- (alta) texto (correção)\n- (correção) x\n- (escapou) (alta) x\n- (baixa) `(correção)` y";
+    for (report, expected) in [
+        (block.clone(), Some([2, 2])),
+        (format!("<!-- nick-review\n{first}\n-->"), Some([0, 0])),
+    ] {
+        for suffix in [vec![], vec![255], vec![b'x'; 1024 * 1024]] {
+            fs::write(
+                dir.path().join(docs::review_path("NS-1")),
+                [report.as_bytes(), marks.as_bytes(), &suffix].concat(),
+            )
+            .unwrap();
+            let ReviewSummary::Rounds(rows) = read().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                rows.last().unwrap().origins,
+                if suffix.is_empty() || rows.len() == 1 {
+                    expected
+                } else {
+                    None
+                }
+            );
+        }
+    }
     for bad in [
         "texto".into(),
         format!("texto{block}"),
@@ -322,7 +348,7 @@ INSERT INTO usage_calls(usage_session_id,engine,call_key,at,output,subagent) VAL
         ("usage_turns", "usage_session_id,at,kind"),
         (
             "review_rounds",
-            "usage_session_id,turn_at,result,high,medium,low,status,file_mtime,recorded_at",
+            "usage_session_id,turn_at,result,high,medium,low,status,file_mtime,recorded_at,escaped,introduced",
         ),
     ] {
         let cols: String = c
@@ -353,10 +379,37 @@ INSERT INTO usage_calls(usage_session_id,engine,call_key,at,output,subagent) VAL
         db.save_usage(&item).unwrap();
     }
     let round = |at: &str, approved| ReviewRound {
+        origins: None,
         at: at.into(),
         approved,
         severity: [1, 2, 3],
     };
+    let save = |marks| {
+        let mut second = round(&later, false);
+        second.origins = marks;
+        db.save_review(
+            "/p",
+            "NS-1",
+            &ReviewSummary::Rounds(vec![round(AT, true), second]),
+            1797864921000000000,
+        )
+        .unwrap();
+    };
+    let counts = || {
+        c.prepare("SELECT escaped, introduced FROM review_rounds ORDER BY turn_at")
+            .unwrap()
+            .query_map([], |r| {
+                Result::Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    // The first collection sees two rounds. Only the second has a body.
+    save(Some([2, 1]));
+    assert_eq!(counts(), [(None, None), (Some(2), Some(1))]);
+    // Start the incremental collection with no rounds recorded.
+    c.execute("DELETE FROM review_rounds", []).unwrap();
     for (mtime, rows) in [
         (1797864919000000000, vec![round(AT, false)]),
         (
@@ -371,6 +424,13 @@ INSERT INTO usage_calls(usage_session_id,engine,call_key,at,output,subagent) VAL
         db.save_review("/p", "NS-1", &ReviewSummary::Rounds(rows), mtime)
             .unwrap();
     }
+    assert_eq!(counts(), [(Some(0), Some(0)), (None, None)]);
+    save(Some([1, 1]));
+    let before = c.total_changes();
+    save(Some([1, 1]));
+    assert_eq!(before, c.total_changes());
+    save(Some([2, 0]));
+    assert_eq!(counts(), [(Some(0), Some(0)), (Some(2), Some(0))]);
     let changes = c.total_changes();
     db.save_usage(&item).unwrap();
     assert_eq!(changes, c.total_changes());

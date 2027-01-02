@@ -18,6 +18,13 @@ adaptação.
 Antes de escrever código, leia o `QUALITY.md` da raiz do projeto, se existir, e siga as
 regras dele.
 
+Se o plano tiver a seção `## Casos de borda`, implemente e verifique cada caso dela.
+
+Ao receber uma correção, trate a classe do problema, não só a linha apontada: procure as
+outras ocorrências no código deste ticket e corrija todas. No resumo, diga quais outras
+ocorrências encontrou e corrigiu, ou que não havia. Se achar a mesma classe em código que o
+ticket não tocou, só relate.
+
 Confirme que está na branch NS-1 antes de começar; se não estiver, avise antes de
 prosseguir.
 Siga a metodologia TDD e garanta que todos os critérios de aceite do plano sejam
@@ -29,7 +36,7 @@ passam.
 No final, traga um resumo do que foi feito, incluindo os testes criados/alterados.
 
 Este ticket voltou para correção: o trabalho já está na branch. Leia o plano como contexto,
-não o implemente de novo, e corrija só o que está abaixo.
+não o implemente de novo, e corrija o que está abaixo e as outras ocorrências da mesma classe no código do ticket.
 
 Suíte FALHOU: 1 de 2 comandos não passaram.
 Início: 2026-12-26T14:00:00Z · duração total: 3 min 12 s

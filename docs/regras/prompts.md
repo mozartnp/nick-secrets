@@ -12,7 +12,7 @@ Markdown de prompt estão no `QUALITY.md` (seção "Templates Markdown de prompt
   (ex: `${SENTRY_BLOCK_TL}`) montada por `prompt::blocks` (`nick/src/prompt.rs`).
 - As variáveis de template são só as do `enum Variable`. Uma variável nova entra no `enum`
   (`ALL`, `name` e `value`), e o teste
-  `the_variables_of_the_templates_are_exactly_the_18_of_the_enum` cobra que os templates usem
+  `the_variables_of_the_templates_are_exactly_the_19_of_the_enum` cobra que os templates usem
   exatamente essas. Uma variável desconhecida fica literal no prompt.
 - `${CHECKS_BLOCK_REVIEW}` leva o resultado da suíte (`suite.md`) e manda não repeti-la inteira, ou
   o pedido para o agente rodá-la (`suite-agente.md`), conforme o `prompt::ReviewSuite`.
@@ -34,7 +34,11 @@ Markdown de prompt estão no `QUALITY.md` (seção "Templates Markdown de prompt
 - Não entra num bloco compartilhado o que depende do dado de entrada daquele ponto de entrada,
   mesmo que pareça igual: a seção "DADOS DE ENTRADA" de cada template, ou a frase com o nome do
   arquivo do plano (`${JIRA_ID}` no `tech_leader.md`, texto literal no `tech_leader_jira.md`).
-- Papéis diferentes não compartilham bloco: o parágrafo que manda salvar os prints de validação
+- A única exceção ao isolamento entre papéis é a lista de nove classes de casos de borda
+  (`EDGE_CASES`). O plano do Tech Leader incorpora a lista e o Review a recebe por
+  `${EDGE_CASES_BLOCK_REVIEW}`, uma das 19 variáveis. Os trechos sobre a matriz e a correção
+  da classe inteira são iguais com a TDD ligada ou desligada.
+- Nos demais casos, papéis diferentes não compartilham bloco: o parágrafo que manda salvar os prints de validação
   em `.nick/docs/<ID>/` é literal em `development.md` e em `review.md`.
 
 ## Blocos condicionais (flags)

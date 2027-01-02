@@ -457,7 +457,7 @@ mod tests {
 
     /// The migration 26 over a database of the 25 with data: nothing there changes.
     #[test]
-    fn migration_26_is_additive_over_existing_data() {
+    fn migrations_26_and_27_are_additive_over_existing_data() {
         assert_eq!(MIGRATIONS[25], MIGRATION_26);
         for change in ["DROP ", "ALTER ", "UPDATE ", "INSERT "] {
             assert!(!MIGRATION_26.contains(change), "{change}");
@@ -481,6 +481,16 @@ mod tests {
             .unwrap();
         let before = db.check_run(3).unwrap();
         drop(db);
+        let db = Db::open_with(&path, &MIGRATIONS[..26]).unwrap();
+        db.connection()
+            .execute_batch(
+                "INSERT INTO usage_sessions(engine,session_id,project_name,project_path,
+                 attribution,status,reader_version,read_at)
+                 VALUES('codex','s','p','/p','none','ok',1,'t');
+                 INSERT INTO review_rounds VALUES(1,'t','approved',0,1,2,'ok',1,'n');",
+            )
+            .unwrap();
+        drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.check_run(3).unwrap(), before);
         assert_eq!(db.get_ticket(ticket.id).unwrap(), Some(ticket.clone()));
@@ -491,7 +501,19 @@ mod tests {
         assert_eq!(db.get_agent(agent.id).unwrap(), Some(agent));
         let conn = db.connection();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("PRAGMA user_version"), 26);
+        assert_eq!(count("PRAGMA user_version"), 27);
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM usage_agents WHERE session_id='s' AND run_model IS NULL AND run_effort IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM review_rounds WHERE low=2 AND escaped IS NULL AND introduced IS NULL"
+            ),
+            1
+        );
         assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         let ok: String = conn
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))

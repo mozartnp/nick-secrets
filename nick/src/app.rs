@@ -1155,6 +1155,7 @@ pub struct App {
     pub(crate) epics: HashMap<i64, Vec<Epic>>,
     /// The detail of the selected epic (NS-40).
     pub(crate) epic_detail: Option<EpicDetail>,
+    pub(crate) run_settings: HashMap<i64, crate::variants::Applied>,
     /// NS-91: the `Variante:` label of each agent with a draw, by agent id.
     pub(crate) variant_labels: HashMap<i64, String>,
     /// The agents (of every stage and state) of the tickets and epics of the open projects and of
@@ -1221,6 +1222,7 @@ impl App {
             tickets: HashMap::new(),
             epics: HashMap::new(),
             epic_detail: None,
+            run_settings: HashMap::new(),
             variant_labels: HashMap::new(),
             owner_agents: HashMap::new(),
             visible: Vec::new(),
@@ -2549,6 +2551,10 @@ impl App {
     /// The selection stays on its node, or goes to the next sibling, the previous one or the
     /// parent when its node is gone (decision 9).
     pub(crate) fn refresh_tree(&mut self) {
+        match self.db.run_settings() {
+            Ok(settings) => self.run_settings = settings,
+            Err(e) => self.status = Some(projects::db_error_message(&e)),
+        }
         match self.db.variant_labels() {
             Ok(labels) => self.variant_labels = labels,
             Err(e) => self.status = Some(projects::db_error_message(&e)),
@@ -4502,17 +4508,24 @@ impl App {
             self.status = Some(NO_LOCKS_DIR_MESSAGE.into());
             return;
         };
-        let (record, swap) = match agents::resume(&self.db, agents_dir, agent, latest) {
-            Ok(resumed) => resumed,
+        let (applied, label) = match self.db.agent_choice(agent.id) {
+            Ok(choice) => choice,
+            Err(e) => {
+                self.status = Some(projects::db_error_message(&e));
+                return;
+            }
+        };
+        let applied = match crate::stage_models::project(project, stage, agent.engine(), applied) {
+            Ok(run) => run,
             Err(message) => {
                 self.status = Some(message);
                 return;
             }
         };
-        let applied = match self.db.agent_choice(record.agent.id) {
-            Ok((a, _)) => a,
-            Err(e) => {
-                self.status = Some(projects::db_error_message(&e));
+        let (record, swap) = match agents::resume(&self.db, agents_dir, agent, latest) {
+            Ok(resumed) => resumed,
+            Err(message) => {
+                self.status = Some(message);
                 return;
             }
         };
@@ -4539,13 +4552,14 @@ impl App {
         let id = record.agent.id;
         let name = record.agent.name.clone();
         let session_id = record.agent.effective_session().to_string();
-        let warnings = match launcher.spawn(project, id, &session_id, &name, launch) {
-            Ok(w) => w,
-            Err(err) => {
-                self.spawn_failed(record, err);
-                return;
-            }
-        };
+        let warnings =
+            match launcher.spawn(project, id, &session_id, &name, label.as_deref(), launch) {
+                Ok(w) => w,
+                Err(err) => {
+                    self.spawn_failed(record, err);
+                    return;
+                }
+            };
         // Review NS-57, P2: the message of the jail it runs in now (the check of this resume),
         // not the one asked: back in a project whose jail is off now, it runs out of it.
         let project_jail = check.jail;
@@ -4556,6 +4570,7 @@ impl App {
             check,
             jail == ResumeJail::Off,
             None,
+            applied.as_ref(),
         );
         let mut message = match jail {
             ResumeJail::AsConfig => format!("O agente {name} foi retomado."),
@@ -5611,6 +5626,19 @@ impl App {
             self.status = Some(NO_LOCKS_DIR_MESSAGE.into());
             return self.put_first(snapshot);
         };
+        let (engine, variant, label) = match opening {
+            Opening::Prompt {
+                engine, variant, ..
+            } => (engine, variant.applied(), variant.label()),
+            Opening::Linked { engine, .. } => (engine, None, None),
+        };
+        let applied = match crate::stage_models::project(project, stage, engine, variant) {
+            Ok(run) => run,
+            Err(message) => {
+                self.status = Some(message);
+                return self.put_first(snapshot);
+            }
+        };
         let opened = match opening {
             Opening::Prompt {
                 engine,
@@ -5658,10 +5686,6 @@ impl App {
         // The session the PTY runs: the new one, or the effective one of the linked row (the last
         // of its chain, NS-50).
         let session_id = record.agent.effective_session().to_string();
-        let applied = match opening {
-            Opening::Prompt { variant, .. } => variant.applied(),
-            _ => None,
-        };
         let reads = match projects::read_links(&self.db, holder.project_id) {
             Ok(r) => r,
             Err(e) => {
@@ -5681,7 +5705,7 @@ impl App {
             },
             Opening::Linked { engine, .. } => Launch::Resume {
                 reads: &reads,
-                variant: None,
+                variant: applied.as_ref(),
                 stage,
                 engine,
                 opened_key: Some(&holder.key),
@@ -5691,13 +5715,14 @@ impl App {
                 message: None,
             },
         };
-        let warnings = match launcher.spawn(project, id, &session_id, &name, launch) {
-            Ok(w) => w,
-            Err(err) => {
-                self.spawn_failed(record, err);
-                return self.put_first(snapshot);
-            }
-        };
+        let warnings =
+            match launcher.spawn(project, id, &session_id, &name, label.as_deref(), launch) {
+                Ok(w) => w,
+                Err(err) => {
+                    self.spawn_failed(record, err);
+                    return self.put_first(snapshot);
+                }
+            };
         // A new agent of a later stage moves its ticket to it (NS-45, plan D4), before the
         // `start_running`, which reads the tree again and clears the bar. A failing advance ends
         // no agent: it already runs, and only the bar says so.
@@ -5716,7 +5741,15 @@ impl App {
         let behind = checks
             .filter(|checks| !checks.front)
             .and_then(|checks| checks.run);
-        let jail_write = self.start_running(record, name.clone(), holder, check, false, behind);
+        let jail_write = self.start_running(
+            record,
+            name.clone(),
+            holder,
+            check,
+            false,
+            behind,
+            applied.as_ref(),
+        );
         let advance = match advance {
             Ok(message) => message,
             Err(message) => Some(message),
@@ -5764,6 +5797,7 @@ impl App {
     /// jail of its project stays the one of the check. NS-96: `behind`, the run of the suite after
     /// which it opened by itself: the focus stays where it is, and so does the selection, but the
     /// one on the node of that suite, which is now the one of the agent.
+    #[allow(clippy::too_many_arguments)]
     fn start_running(
         &mut self,
         record: OpenAgent,
@@ -5772,6 +5806,7 @@ impl App {
         check: Precheck,
         jail_off: bool,
         behind: Option<i64>,
+        run: Option<&crate::variants::Applied>,
     ) -> rusqlite::Result<()> {
         let id = record.agent.id;
         let jail = check.jail && !jail_off;
@@ -5780,6 +5815,7 @@ impl App {
         } else {
             Ok(())
         };
+        let settings_write = self.db.save_run_settings(id, run);
         let project = self
             .project_of_holder(holder)
             .map_or(String::new(), |p| p.name.clone());
@@ -5805,7 +5841,7 @@ impl App {
             self.show(id);
             self.focus = Focus::Terminal;
         }
-        jail_write
+        jail_write.and(settings_write)
     }
 
     /// Takes the agent `id` out of the running ones. When it was the shown one, the agent
@@ -6524,16 +6560,36 @@ impl App {
         Action::None
     }
 
-    /// Salvar of the config form (NS-82): checks the answers of the text fields (D4: in Create
-    /// every one, otherwise the changed ones), then creates (`docs::create_config`, and registers
-    /// the project of the alert) or saves the changed lines (`docs::update_config`). A refusal or
-    /// a failure stays in the note of the form, which stays open; nothing is written then.
+    /// Salvar checks all text fields on creation and changed fields on edit (NS-82).
+    /// Always validate STAGE_MODELS and STAGE_EFFORTS because the file may have been edited
+    /// by hand. Create the file and register the project or update only the changed lines.
+    /// On failure the form stays open with an explanation and nothing is written.
     fn save_config(&mut self, mut form: ConfigForm) -> Action {
+        let original = config::load(config::CWD_FILE_NAME.as_bytes(), &form.expected);
         let mut answers: Vec<String> = Vec::with_capacity(form.values.len());
         for (i, key) in config::NICK_KEYS.iter().enumerate() {
             let value = &form.values[i];
-            let checked = config::is_toggle(key.name)
-                || (form.mode != ConfigMode::Create && *value == form.initial[i]);
+            let unchanged = form.mode != ConfigMode::Create && *value == form.initial[i];
+            let raw = if unchanged {
+                original
+                    .values
+                    .iter()
+                    .find(|(name, _)| *name == key.name)
+                    .map_or(value.as_bytes(), |(_, raw)| raw.as_slice())
+            } else {
+                value.as_bytes()
+            };
+            if matches!(
+                key.name,
+                crate::stage_models::MODELS_KEY | crate::stage_models::EFFORTS_KEY
+            ) && let Err(message) = crate::stage_models::parse(key.name, raw)
+            {
+                form.note = Some(message);
+                form.focus = i;
+                self.dialog = Some(Dialog::Config(Box::new(form)));
+                return Action::None;
+            }
+            let checked = config::is_toggle(key.name) || unchanged;
             if checked {
                 answers.push(value.clone());
                 continue;
@@ -8597,6 +8653,7 @@ pub(crate) mod tests {
             agent_id: i64,
             session_id: &str,
             name: &str,
+            _label: Option<&str>,
             launch: Launch,
         ) -> Result<Vec<String>, SpawnError> {
             self.reads.push(launch.reads().to_vec());
@@ -18430,8 +18487,17 @@ pub(crate) mod tests {
         let (mut f, p) = with_agents();
         let mut launcher = FakeLauncher::new(true);
         launcher.link = ready(LINK_ID, 600);
+        fs::write(
+            projects::config_file(&p),
+            "STAGE_MODELS=\"development:claude=new\"\n",
+        )
+        .unwrap();
         assert_eq!(f.stage_of("NS-1"), "open");
         f.link(StageType::Development, LINK_ID, &mut launcher);
+        assert_eq!(
+            launcher.variants.last().unwrap().as_ref().unwrap().model,
+            "new"
+        );
         let rows = crate::db::test_support::all_agents(&f.app.db);
         assert_eq!(rows.len(), 1);
         let agent = &rows[0];
@@ -20363,19 +20429,119 @@ pub(crate) mod tests {
         fs::write(path, lines.join("\n")).unwrap();
     }
     #[test]
+    fn stage_settings_refuse_before_open_or_resume() {
+        let (mut f, p) = with_agents();
+        let mut launcher = FakeLauncher::new(true);
+        let set = |v: &str| {
+            fs::write(
+                projects::config_file(&p),
+                format!("STAGE_EFFORTS=\"{v}\"\n"),
+            )
+            .unwrap()
+        };
+        set("review:claude=ultra");
+        f.open_kind(StageType::Development, &mut launcher);
+        assert!(
+            launcher.ids.is_empty() && crate::db::test_support::all_agents(&f.app.db).is_empty()
+        );
+        assert!(f.status().unwrap().contains("STAGE_EFFORTS"));
+        set("development:claude=high");
+        f.open_kind(StageType::Development, &mut launcher);
+        assert_eq!(launcher.variants[0].as_ref().unwrap().effort, "high");
+        let id = launcher.ids[0];
+        assert_eq!(f.app.run_settings[&id].effort, "high");
+        f.app.agent_ended(id, 0);
+        for value in ["bad", "development:claude=low", ""] {
+            set(value);
+            let agent = f.app.db.get_agent(id).unwrap().unwrap();
+            f.app
+                .check_resume(&p, &agent, ResumeJail::AsConfig, &mut launcher);
+            if value == "bad" {
+                assert_eq!(launcher.ids.len(), 1);
+                assert_eq!(f.app.db.get_agent(id).unwrap().unwrap().state, "stopped");
+                continue;
+            }
+            assert_eq!(
+                launcher
+                    .variants
+                    .last()
+                    .unwrap()
+                    .as_ref()
+                    .map(|a| a.effort.as_str()),
+                (!value.is_empty()).then_some("low")
+            );
+            assert_eq!(
+                f.app.run_settings[&id].effort,
+                if value.is_empty() { "" } else { "low" }
+            );
+            f.app.agent_ended(id, 0);
+        }
+    }
+    #[test]
+    fn stage_settings_write_error_keeps_agent() {
+        let (mut f, _) = with_agents();
+        f.app
+            .db
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE UPDATE OF run_model ON usage_agents
+                 BEGIN SELECT RAISE(ABORT,'run failure'); END;",
+            )
+            .unwrap();
+        f.open_kind(StageType::PoDiscussion, &mut FakeLauncher::new(true));
+        assert_eq!(f.app.agents.len(), 1);
+        assert!(f.status().unwrap().contains("run failure"));
+    }
+    #[test]
+    fn stage_settings_invalid_bytes_in_form() {
+        let (mut f, p) = with_config("");
+        fs::write(
+            projects::config_file(&p),
+            b"STAGE_MODELS=\"review:codex=\xff\"\n",
+        )
+        .unwrap();
+        f.ch('c');
+        let Some(Dialog::Config(form)) = f.app.dialog.take() else {
+            panic!()
+        };
+        f.app.save_config(*form);
+        assert!(f.config_form().note.as_ref().unwrap().contains("codex=?"));
+    }
+    #[test]
+    fn stage_settings_checked_even_when_unchanged() {
+        for key in ["STAGE_MODELS", "STAGE_EFFORTS"] {
+            let (mut f, _) = with_config(&format!("{key}=\"bad\"\n"));
+            f.ch('c');
+            let Some(Dialog::Config(form)) = f.app.dialog.take() else {
+                panic!()
+            };
+            f.app.save_config(*form);
+            assert!(f.config_form().note.as_ref().unwrap().contains(key));
+        }
+    }
+    #[test]
     fn variants_after_new_session() {
         for mode in [
-            "outside", "accept", "default", "refuse", "link", "cancel", "invalid",
+            "outside", "accept", "partial", "default", "refuse", "link", "cancel", "invalid",
         ] {
+            let accepted = matches!(mode, "accept" | "partial");
             let (mut f, p) = with_agents();
             let mut launcher = FakeLauncher::new(true);
+            fs::write(
+                projects::config_file(&p),
+                "STAGE_MODELS=\"po:claude=other\"\nSTAGE_EFFORTS=\"po:claude=high\"\n",
+            )
+            .unwrap();
             let dir = p.join(".nick/variants/fast");
             if mode != "outside" {
                 std::fs::create_dir_all(&dir).unwrap();
+                let effort = if mode == "partial" { "" } else { "low" };
                 let conf = if mode == "invalid" {
-                    ""
+                    String::new()
                 } else {
-                    "ENGINE=\"claude\"\nSTAGES=\"po\"\nMODEL=\"abc\"\nEFFORT=\"low\"\nALTERNATE=\"true\"\n"
+                    format!(
+                        "ENGINE=\"claude\"\nSTAGES=\"po\"\nMODEL=\"abc\"\nEFFORT=\"{effort}\"\nALTERNATE=\"true\"\n"
+                    )
                 };
                 std::fs::write(dir.join("variant.conf"), conf).unwrap();
                 std::fs::write(
@@ -20428,7 +20594,7 @@ pub(crate) mod tests {
             f.app.render_prompt(&mut launcher);
             assert_eq!(
                 launcher.renders[0].1.template.as_deref(),
-                (mode == "accept").then_some(b"special".as_slice())
+                accepted.then_some(b"special".as_slice())
             );
             let Action::OpenAgent {
                 variant,
@@ -20460,20 +20626,29 @@ pub(crate) mod tests {
             );
             let id = launcher.ids[0];
             let (applied, label) = f.app.db.agent_choice(id).unwrap();
-            assert_eq!(launcher.variants[0], applied);
-            assert_eq!(applied.is_some(), mode == "accept");
+            assert_eq!(variant.label(), label);
+            let actual = launcher.variants[0].as_ref().unwrap();
+            assert_eq!(actual.model, if accepted { "abc" } else { "other" });
+            assert_eq!(actual.effort, if mode == "accept" { "low" } else { "high" });
+            assert_eq!(applied.is_some(), accepted);
             assert_eq!(
                 label.as_deref(),
                 match mode {
-                    "accept" => Some("fast"),
+                    "accept" | "partial" => Some("fast"),
                     "default" => Some("padrão (sorteado)"),
                     "refuse" => Some("padrão (recusou fast)"),
                     _ => None,
                 }
             );
-            if mode == "accept" {
+            if accepted {
                 std::fs::rename(&dir, p.join("removed")).unwrap();
                 for release in [true, false] {
+                    let effort = if release { "medium" } else { "max" };
+                    fs::write(
+                        projects::config_file(&p),
+                        format!("STAGE_EFFORTS=\"po:claude={effort}\"\n"),
+                    )
+                    .unwrap();
                     let Action::CheckResume {
                         project,
                         agent,
@@ -20483,7 +20658,12 @@ pub(crate) mod tests {
                         panic!()
                     };
                     f.app.check_resume(&project, &agent, jail, &mut launcher);
-                    assert_eq!(launcher.variants.last().unwrap(), &applied);
+                    let resumed = launcher.variants.last().unwrap().as_ref().unwrap();
+                    assert_eq!(resumed.model, "abc");
+                    assert_eq!(
+                        resumed.effort,
+                        if mode == "partial" { effort } else { "low" }
+                    );
                 }
                 assert_eq!(launcher.variants.len(), 3);
             }
@@ -22682,8 +22862,17 @@ pub(crate) mod tests {
             panic!("{:?}", f.app.status);
         };
         assert!(f.given().is_empty());
+        fs::write(
+            projects::config_file(&p),
+            "STAGE_MODELS=\"development:claude=new\"\n",
+        )
+        .unwrap();
         launcher.probe = Some(("NS-1".into(), 1));
         f.app.check_resume(&project, &agent, jail, &mut launcher);
+        assert_eq!(
+            launcher.variants.last().unwrap().as_ref().unwrap().model,
+            "new"
+        );
         assert_eq!(launcher.probed, [Some(true)], "the code is saved before");
         let message = launcher.messages.last().unwrap().clone().unwrap();
         assert!(message.starts_with("[nick] O NS-1 voltou para correção."));

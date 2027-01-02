@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{collections::BTreeMap, fs, path::Path};
 
-/// The model and the effort a variant gives to the engine (empty: the default of the engine),
+/// The model and the effort a variant gives to the engine (empty: inherit the stage setting),
 /// on the launch and on every resume (`claude::args`, `codex::args`, `codex::resume_args`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -39,7 +39,7 @@ const VARIANT_KEYS: &[Key] = &[
 /// The templates of a variant by type (`<tipo>.md`), replacing the embedded ones.
 type Templates = BTreeMap<StageType, Vec<u8>>;
 /// A valid variant: its folder `name`, the engine and the stages it applies to, the model and
-/// the effort (empty: the default of the engine), its templates and whether it enters the draw.
+/// the effort (empty: inherit the stage setting), its templates and whether it enters the draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
     pub name: String,
@@ -237,7 +237,26 @@ pub enum Choice {
     Accepted(Variant),
     Refused(Variant),
 }
+/// The `Variante:` label of an agent with a draw: the name of the variant that ran, `padrão
+/// (sorteado)` or `padrão (recusou <nome>)`.
+pub(crate) fn draw_label(draw: &str, name: Option<String>) -> String {
+    match (draw, name) {
+        ("refused", Some(n)) => format!("padrão (recusou {n})"),
+        (_, Some(n)) => n,
+        _ => "padrão (sorteado)".into(),
+    }
+}
+
 impl Choice {
+    pub(crate) fn label(&self) -> Option<String> {
+        match self {
+            Self::Outside => None,
+            Self::Default => Some(draw_label("accepted", None)),
+            Self::Accepted(v) => Some(v.name.clone()),
+            Self::Refused(v) => Some(draw_label("refused", Some(v.name.clone()))),
+        }
+    }
+
     /// The variant that runs: only an accepted one.
     pub fn selected(&self) -> Option<&Variant> {
         if let Self::Accepted(v) = self {
@@ -340,6 +359,8 @@ pub fn bootstrap(
 /// interventions and of the reopenings. `None`: no data.
 #[derive(Debug, Default, Clone)]
 pub struct Summary {
+    pub later: Option<f64>,
+    pub origins: crate::quality::Origins,
     pub n: usize,
     pub ticket: Option<f64>,
     pub stage: Option<f64>,
@@ -384,6 +405,8 @@ pub fn verdict(v: &Summary, b: &Summary, ticket: Option<Interval>) -> (Verdict, 
 /// The data of one done ticket of a group.
 #[derive(Debug, Default)]
 pub(crate) struct Sample {
+    pub later: Option<i64>,
+    pub origins: crate::quality::Origins,
     pub ticket: i64,
     pub stage: i64,
     pub rounds: Option<i64>,
@@ -423,7 +446,19 @@ impl Arm {
                     / n as f64
             })
         });
+        let mut origins = crate::quality::Origins::default();
+        for sample in &self.samples {
+            origins.add(sample.origins);
+        }
         Summary {
+            origins,
+            later: median(
+                &self
+                    .samples
+                    .iter()
+                    .filter_map(|s| s.later)
+                    .collect::<Vec<_>>(),
+            ),
             n,
             ticket: median(&self.values(|s| s.ticket)),
             stage: median(&self.values(|s| s.stage)),
@@ -489,6 +524,7 @@ pub struct VariantReport {
     pub labels: BTreeMap<(String, String), String>,
     /// NS-96: the suite before the Review, by the engine of the Review (project).
     pub suite: BTreeMap<String, SuiteSection>,
+    pub origins: BTreeMap<String, SuiteSection>,
     /// NS-108: the rejected rounds that went back to the Development, by its engine (project).
     pub givebacks: BTreeMap<String, SuiteSection>,
 }

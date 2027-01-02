@@ -23,6 +23,27 @@ que valem sempre nas instruções do projeto (o `AGENTS.md` ou, se ele não exis
 `CLAUDE.md`): trate como problema o código novo que quebra uma delas e cite a regra na
 sugestão de correção.
 
+Antes de listar problemas, confira no código cada caso da seção `## Casos de borda` do plano e
+complete o que faltar. Se o plano não tiver a seção, monte a sua. Percorra estas classes para
+cada entrada, campo, limite e estado que o diff toca:
+- vazio e ausente;
+- tamanho mínimo e máximo;
+- formato inválido, inclusive caracteres não ASCII;
+- limites numéricos e de data;
+- restrições do banco;
+- duplicidade e ordem;
+- concorrência e estado desatualizado;
+- falha de leitura e de escrita;
+- conteúdo que não cabe na tela.
+No relatório, cite os casos que você acrescentou.
+
+Ao achar um problema, procure a mesma classe em todo o diff antes de seguir. Escreva um item
+por classe, com todas as ocorrências (`arquivo:linha`) na mesma linha dele.
+
+Entregue tudo nesta rodada: um problema que já existia e só aparece numa rodada seguinte é
+falha do review, e cada rodada extra custa uma correção inteira. Da segunda rodada em diante,
+revise o diff das correções com o mesmo rigor da primeira.
+
 Liste claramente os problemas encontrados (se houver), com sugestão de correção — não
 corrija o código você mesmo, quem aplica a correção é o(a) desenvolvedor(a) numa
 próxima rodada. Se estiver tudo certo, diga explicitamente que está aprovado.
@@ -54,6 +75,19 @@ Marque cada problema com (alta), (média) ou (baixa).
 Alta indica quebra de comportamento, segurança ou critério de aceite.
 Média indica defeito real que não impede o uso.
 Baixa indica questão de estilo, manutenção ou oportunidade de melhoria.
+
+Da segunda rodada em diante, marque também a origem de cada problema novo, logo depois da
+gravidade, como em `- (alta) (escapou) ...`:
+- (escapou): já estava no código da rodada anterior;
+- (correção): veio do que mudou depois dela.
+Para decidir, compare com o código guardado pelo nick em
+`refs/nick/review/SC-2/<rodada anterior>`, se a ref existir e o `gravada_em` da mensagem
+do commit for o daquela rodada (`git log -1 <ref>` e `git show <ref>:<arquivo>`). Um problema
+do relatório anterior que não foi corrigido fica sem essa marca: diga de que rodada ele vem.
+Use as marcas de gravidade e de origem só nos itens de problema: o nick as conta.
+
+Termine o relatório com a seção `## Não verificado`: o que você não conseguiu verificar e por
+quê, ou "Nada".
 
 ## Troca de arquivos com o usuário
 

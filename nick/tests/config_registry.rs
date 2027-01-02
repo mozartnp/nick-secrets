@@ -74,7 +74,7 @@ fn the_skeleton_is_read_with_no_warning() {
     assert!(skeleton.contains("\nJAIL_ENABLED=\"false\"\n"));
     assert!(skeleton.contains("\nREVIEW_CHECKS_VENV_ENABLED=\"true\"\n"));
     assert!(skeleton.contains("\nREVIEW_CHECKS_SIGNALS=\"\"\n"));
-    assert!(skeleton.ends_with("CONTEXT_LIMIT=\"\"\n"));
+    assert!(skeleton.ends_with("STAGE_EFFORTS=\"\"\n"));
 }
 
 /// Every toggle key of the skeleton (`"true"`/`"false"`) is checked by the reader, and no text

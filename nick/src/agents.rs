@@ -28,7 +28,7 @@ use crate::tickets::{self, jira_id_valid};
 pub const AGENTS_DIR_NAME: &str = "agents";
 
 /// The stage of an agent: the same values as the `$TYPE` of the stages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     Po,
     TechLeader,
@@ -75,7 +75,7 @@ impl Stage {
 /// values of `agents.engine` (migration 12, with a CHECK, as `agents.stage`: a new engine is a
 /// decision of an epic, with a migration of its own). Chosen in the step "Motor" of "Abrir
 /// agente", after the type; Claude first, the default. An agent never changes its engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Engine {
     Claude,
     Codex,

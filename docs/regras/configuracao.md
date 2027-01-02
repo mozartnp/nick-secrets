@@ -87,3 +87,12 @@ projeto alvo. A leitura e os avisos do `nick.conf` estão em `docs/regras/config
   código usa.
 - Um projeto com `nick.conf` sem a chave nova fica em vermelho na árvore
   (`· atualizar configuração`) e no painel, e a tecla `c` acrescenta as que faltam.
+
+## Modelo e esforço por etapa
+
+- `STAGE_MODELS` e `STAGE_EFFORTS` usam `etapa:motor=valor` separado por `;`. Ignore espaços
+  ao redor e entradas vazias. Corte no primeiro `=`. A etapa e o motor são exatos.
+- `stage_models::parse` recusa par repetido, formato, UTF-8 ou valor inválido e controles.
+  Use a validação de modelo e esforço das variantes. Mostre chave, entrada segura e como
+  corrigir. Valide ambas as chaves ao salvar e antes de abrir, vincular ou retomar qualquer
+  agente, antes de gravar ou tomar a trava. A precedência está em `metricas.md`.

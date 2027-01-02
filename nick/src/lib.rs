@@ -38,6 +38,7 @@ pub mod quality;
 pub mod repetition;
 pub mod snapshot;
 pub mod stacks;
+pub mod stage_models;
 pub mod stages;
 pub mod suggestion;
 pub mod terminal;

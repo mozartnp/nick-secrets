@@ -44,14 +44,31 @@ Vale para `nick/src/usage.rs`, `quality.rs`, `variants.rs`, `nick/src/db/usage.r
 - Uma variante inválida fica fora do sorteio, com aviso uma vez por sessão do nick e texto próprio
   (a chave ausente de uma variante não vale o padrão).
 - O nick só valida o formato do esforço; um nível que o modelo não aceita é recusado pelo motor.
-  Esforço e modelo vazios usam os padrões do motor.
+  Cada campo vazio herda a configuração atual da etapa e, se ausente, o padrão do motor.
 - O sorteio vem depois da escolha de sessão nova, é uniforme entre o padrão e as definições
   ativas da etapa e do motor, ordenadas por nome. A recusa executa o padrão e conta como recusa.
-  Retomar ou trocar a jail usa os parâmetros gravados, mesmo sem a pasta.
+  Retomar ou trocar a jail preserva os campos preenchidos da variante gravada, mesmo sem a pasta.
 - A comparação é por etapa e motor; recusas, mistos e agentes fora do teste não entram na
   amostra; só contam tickets concluídos com consumo completo. Menos de oito tickets por grupo:
   testar mais. O intervalo de 90% usa 2.000 reamostragens com semente fixa. A sugestão nunca
   altera a configuração.
+
+## Origem dos problemas do Review
+
+- O bloco acumulado e o corpo vêm do mesmo arquivo aberto. Só a última rodada recebe as
+  contagens de `(escapou)` e `(correção)` adjacentes à gravidade. Regravar as anteriores
+  preserva suas contagens. Rodadas não observadas a tempo ficam NULL.
+- Se a última é a primeira e o bloco é válido, grave dois zeros mesmo com corpo inválido ou
+  acima de 1 MiB. Nas demais, esses corpos deixam a origem desconhecida. Bloco ilegível
+  nunca informa marcas.
+- Em `u`, a taxa divide os escapes pela soma das duas marcas depois da primeira rodada, na
+  ordem cronológica de todos os motores. Sem denominador, mostre “sem dados”. Problemas sem
+  marca ficam à parte.
+- Por motor de Review, compare pelo mesmo método da suíte os concluídos com todas as rodadas
+  conhecidas (inclusive aprovação de primeira) e os sem nenhuma conhecida. Conte os mistos
+  fora da amostra. A seção exige algum ticket com marcas no projeto. Compare as medianas de
+  problemas depois da primeira rodada e some as marcas do grupo antes de calcular a taxa.
+  Um item por classe pode reduzir as contagens por gravidade. Dê mais peso às rodadas e à taxa.
 
 ## Suíte antes do Review
 

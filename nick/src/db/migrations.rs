@@ -739,6 +739,13 @@ CREATE INDEX development_deliveries_agent ON development_deliveries(usage_agent_
 CREATE INDEX development_deliveries_run ON development_deliveries(run_id);
 ";
 
+pub const MIGRATION_27: &str = "
+ALTER TABLE usage_agents ADD COLUMN run_model TEXT;
+ALTER TABLE usage_agents ADD COLUMN run_effort TEXT;
+ALTER TABLE review_rounds ADD COLUMN escaped INTEGER CHECK(escaped>=0);
+ALTER TABLE review_rounds ADD COLUMN introduced INTEGER CHECK(introduced>=0);
+";
+
 /// Every migration, in order. The schema version of a fully migrated database is its length.
 pub const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
@@ -767,4 +774,5 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_24,
     MIGRATION_25,
     MIGRATION_26,
+    MIGRATION_27,
 ];

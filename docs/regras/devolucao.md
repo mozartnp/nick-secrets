@@ -91,3 +91,6 @@ agente de Desenvolvimento do ticket.
 - Todos os Desenvolvimentos usam o mesmo código. Se outro está rodando aqui ou em outro nick,
   o diálogo avisa. A entrega não encerra nem arquiva os demais.
 - A captura do código é síncrona: a tela pode parar por até 15 s.
+
+A mensagem pede a correção de todas as ocorrências da mesma classe no código do ticket,
+tanto no prompt novo quanto na colagem e na retomada.

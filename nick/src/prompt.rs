@@ -44,6 +44,16 @@ pub struct Blocks {
     pub tech_leader_plan_rules_block: Vec<u8>,
 }
 
+const EDGE_CASES: &str = "- vazio e ausente;
+- tamanho mínimo e máximo;
+- formato inválido, inclusive caracteres não ASCII;
+- limites numéricos e de data;
+- restrições do banco;
+- duplicidade e ordem;
+- concorrência e estado desatualizado;
+- falha de leitura e de escrita;
+- conteúdo que não cabe na tela.";
+
 /// Every block of the prompt from `flags`, in the order of the old `build_prompt_blocks`:
 /// PO_VALIDATION_BLOCK after the Sentry, permission and production blocks it embeds, and
 /// TECH_LEADER_PLAN_RULES_BLOCK after the TDD blocks it embeds (docs/regras/prompts.md).
@@ -183,6 +193,15 @@ comportamento anterior se manteve; inclua essa verificação nos critérios de a
         &b.tdd_block_tl,
         "
 
+Inclua no plano a seção `## Casos de borda`: uma tabela com cada entrada, campo, limite e
+estado que o ticket toca, o caso e o comportamento esperado. Percorra todas estas classes:
+"
+        .as_bytes(),
+        EDGE_CASES.as_bytes(),
+        "
+Diga quais classes não se aplicam e por quê. O tamanho da tabela acompanha o do ticket. Ela
+existe porque um caso de borda descoberto só no review custa uma rodada inteira de correção.
+
 O plano deve terminar com estas três seções, nesta ordem:
 ## Critérios de aceite
 Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
@@ -286,12 +305,13 @@ pub enum Variable {
     TechLeaderPlanRulesBlock,
     TddBlockDev,
     TddBlockReview,
+    EdgeCasesBlockReview,
     ChecksBlockReview,
     GivebackBlockDev,
 }
 
 impl Variable {
-    pub const ALL: [Variable; 18] = [
+    pub const ALL: [Variable; 19] = [
         Variable::Title,
         Variable::Description,
         Variable::JiraId,
@@ -308,6 +328,7 @@ impl Variable {
         Variable::TechLeaderPlanRulesBlock,
         Variable::TddBlockDev,
         Variable::TddBlockReview,
+        Variable::EdgeCasesBlockReview,
         Variable::ChecksBlockReview,
         Variable::GivebackBlockDev,
     ];
@@ -331,6 +352,7 @@ impl Variable {
             Variable::TechLeaderPlanRulesBlock => "TECH_LEADER_PLAN_RULES_BLOCK",
             Variable::TddBlockDev => "TDD_BLOCK_DEV",
             Variable::TddBlockReview => "TDD_BLOCK_REVIEW",
+            Variable::EdgeCasesBlockReview => "EDGE_CASES_BLOCK_REVIEW",
             Variable::ChecksBlockReview => "CHECKS_BLOCK_REVIEW",
             Variable::GivebackBlockDev => "GIVEBACK_BLOCK_DEV",
         }
@@ -355,6 +377,7 @@ impl Variable {
             Variable::TechLeaderPlanRulesBlock => &blocks.tech_leader_plan_rules_block,
             Variable::TddBlockDev => &blocks.tdd_block_dev,
             Variable::TddBlockReview => &blocks.tdd_block_review,
+            Variable::EdgeCasesBlockReview => EDGE_CASES.as_bytes(),
             Variable::ChecksBlockReview => &blocks.checks_block_review,
             Variable::GivebackBlockDev => &blocks.giveback_block_dev,
         }
@@ -501,7 +524,10 @@ pub fn has_agent_checks_block(prompt: &str) -> bool {
 pub fn checks_round_message(suite: &ReviewSuite, id: &str) -> String {
     format!(
         "[nick] Nova rodada do Review: o(a) desenvolvedor(a) fez ajustes. Revise de novo conforme \
-         as instruções do início desta conversa, mantendo o histórico do `review.md`.{}",
+         as instruções do início desta conversa, mantendo o histórico do `review.md`. \
+         Revise com o mesmo rigor da primeira rodada. Marque a origem de cada problema novo \
+         logo depois da gravidade, como em `- (alta) (escapou) ...`. O problema marcado com \
+         (escapou) já existia na rodada anterior. O marcado com (correção) veio do que mudou depois.{}",
         String::from_utf8_lossy(&checks_block(suite, id.as_bytes()))
     )
 }
@@ -573,10 +599,12 @@ fn review_text(id: &str, round: &Round, defects: &[Defect]) -> String {
     text
 }
 
+const CORRECTION_SCOPE: &str =
+    "o que está abaixo e as outras ocorrências da mesma classe no código do ticket";
 /// The message with `body` to an agent of the ticket `id` that already has its instructions.
 pub fn giveback_message(id: &str, body: &str) -> String {
     format!(
-        "[nick] O {id} voltou para correção. Corrija só o que está abaixo, seguindo as instruções \
+        "[nick] O {id} voltou para correção. Corrija {CORRECTION_SCOPE}, seguindo as instruções \
          do início desta conversa. Ao terminar, resuma o que mudou e espere: não faça commit sem \
          autorização.\n\n{body}"
     )
@@ -587,7 +615,7 @@ pub fn giveback_message(id: &str, body: &str) -> String {
 fn giveback_block(body: &str) -> String {
     format!(
         "\n\nEste ticket voltou para correção: o trabalho já está na branch. Leia o plano como contexto,
-não o implemente de novo, e corrija só o que está abaixo.\n\n{body}"
+não o implemente de novo, e corrija {CORRECTION_SCOPE}.\n\n{body}"
     )
 }
 
@@ -1183,6 +1211,20 @@ não presuma.
 
 {tdd}
 
+Inclua no plano a seção `## Casos de borda`: uma tabela com cada entrada, campo, limite e
+estado que o ticket toca, o caso e o comportamento esperado. Percorra todas estas classes:
+- vazio e ausente;
+- tamanho mínimo e máximo;
+- formato inválido, inclusive caracteres não ASCII;
+- limites numéricos e de data;
+- restrições do banco;
+- duplicidade e ordem;
+- concorrência e estado desatualizado;
+- falha de leitura e de escrita;
+- conteúdo que não cabe na tela.
+Diga quais classes não se aplicam e por quê. O tamanho da tabela acompanha o do ticket. Ela
+existe porque um caso de borda descoberto só no review custa uma rodada inteira de correção.
+
 O plano deve terminar com estas três seções, nesta ordem:
 ## Critérios de aceite
 Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie
@@ -1548,6 +1590,15 @@ ali, menos a configuração).
         let suite = by_agent(&["make test"]);
         let message = checks_round_message(&suite, "NS-7");
         assert!(message.starts_with("[nick] Nova rodada do Review: "));
+        for word in [
+            "mesmo rigor",
+            "logo depois da gravidade",
+            "`- (alta) (escapou) ...`",
+            "(escapou) já existia na rodada anterior",
+            "(correção) veio do que mudou depois",
+        ] {
+            assert!(message.contains(word));
+        }
         assert!(message.ends_with(text(&checks_block(&suite, b"NS-7"))));
         assert!(has_agent_checks_block(&message) && message.contains(".nick/docs/NS-7/"));
     }
@@ -1624,6 +1675,7 @@ ali, menos a configuração).
         texts
             .iter()
             .map(|text| Defect {
+                origin: None,
                 severity: Severity::High,
                 text: text.to_string(),
             })
@@ -1639,10 +1691,12 @@ ali, menos a configuração).
     fn the_body_has_the_review_and_then_the_suite() {
         let marked = [
             Defect {
+                origin: None,
                 severity: Severity::High,
                 text: "Falta ${JIRA_ID} em a.rs".into(),
             },
             Defect {
+                origin: None,
                 severity: Severity::Medium,
                 text: "Nome ruim".into(),
             },
@@ -1717,7 +1771,7 @@ ali, menos a configuração).
     fn the_message_to_an_agent_that_exists() {
         let message = giveback_message("NS-1", "CORPO");
         assert!(message.starts_with(
-            "[nick] O NS-1 voltou para correção. Corrija só o que está abaixo, seguindo as \
+            "[nick] O NS-1 voltou para correção. Corrija o que está abaixo e as outras ocorrências da mesma classe no código do ticket, seguindo as \
              instruções do início desta conversa."
         ));
         assert!(message.contains("não faça commit sem autorização."));
@@ -1761,7 +1815,7 @@ ali, menos a configuração).
             for rule in [
                 "já está na branch",
                 "como contexto",
-                "corrija só o que está abaixo",
+                "corrija o que está abaixo e as outras ocorrências da mesma classe no código do ticket",
             ] {
                 assert!(flat.contains(rule), "{rule}: {block}");
             }
@@ -1787,14 +1841,14 @@ ali, menos a configuração).
     }
 
     #[test]
-    fn the_variables_of_the_templates_are_exactly_the_18_of_the_enum() {
+    fn the_variables_of_the_templates_are_exactly_the_19_of_the_enum() {
         let mut used = std::collections::BTreeSet::new();
         for kind in StageType::ALL {
             used.extend(template_variables(template(kind)));
         }
         let mut listed: Vec<&str> = Variable::ALL.iter().map(|v| v.name()).collect();
         listed.sort_unstable();
-        assert_eq!(listed.len(), 18);
+        assert_eq!(listed.len(), 19);
         assert_eq!(used.into_iter().collect::<Vec<_>>(), listed);
     }
 
@@ -1819,7 +1873,7 @@ ali, menos a configuração).
             ),
             (
                 StageType::Review,
-                "CHECKS_BLOCK_REVIEW JIRA_ID PLAN_PATH REVIEW_PATH STACK_BLOCK_REVIEW \
+                "CHECKS_BLOCK_REVIEW EDGE_CASES_BLOCK_REVIEW JIRA_ID PLAN_PATH REVIEW_PATH STACK_BLOCK_REVIEW \
                  TDD_BLOCK_REVIEW",
             ),
         ];
@@ -2327,6 +2381,13 @@ ambiguidade ou faltar informação técnica pra implementar, pergunte antes de p
 
 {QUALITY_DEV}
 
+Se o plano tiver a seção `## Casos de borda`, implemente e verifique cada caso dela.
+
+Ao receber uma correção, trate a classe do problema, não só a linha apontada: procure as
+outras ocorrências no código deste ticket e corrija todas. No resumo, diga quais outras
+ocorrências encontrou e corrigiu, ou que não havia. Se achar a mesma classe em código que o
+ticket não tocou, só relate.
+
 Confirme que está na branch SC-20 antes de começar; se não estiver, avise antes de
 prosseguir.
 {dev}
@@ -2352,6 +2413,27 @@ estilo, performance (ex.: N+1), legibilidade, segurança, o que mais for relevan
 {REUSE_REVIEW}
 
 {PROJECT_RULES_REVIEW}
+
+Antes de listar problemas, confira no código cada caso da seção `## Casos de borda` do plano e
+complete o que faltar. Se o plano não tiver a seção, monte a sua. Percorra estas classes para
+cada entrada, campo, limite e estado que o diff toca:
+- vazio e ausente;
+- tamanho mínimo e máximo;
+- formato inválido, inclusive caracteres não ASCII;
+- limites numéricos e de data;
+- restrições do banco;
+- duplicidade e ordem;
+- concorrência e estado desatualizado;
+- falha de leitura e de escrita;
+- conteúdo que não cabe na tela.
+No relatório, cite os casos que você acrescentou.
+
+Ao achar um problema, procure a mesma classe em todo o diff antes de seguir. Escreva um item
+por classe, com todas as ocorrências (`arquivo:linha`) na mesma linha dele.
+
+Entregue tudo nesta rodada: um problema que já existia e só aparece numa rodada seguinte é
+falha do review, e cada rodada extra custa uma correção inteira. Da segunda rodada em diante,
+revise o diff das correções com o mesmo rigor da primeira.
 
 Liste claramente os problemas encontrados (se houver), com sugestão de correção — não
 corrija o código você mesmo, quem aplica a correção é o(a) desenvolvedor(a) numa
@@ -2384,6 +2466,19 @@ Marque cada problema com (alta), (média) ou (baixa).
 Alta indica quebra de comportamento, segurança ou critério de aceite.
 Média indica defeito real que não impede o uso.
 Baixa indica questão de estilo, manutenção ou oportunidade de melhoria.
+
+Da segunda rodada em diante, marque também a origem de cada problema novo, logo depois da
+gravidade, como em `- (alta) (escapou) ...`:
+- (escapou): já estava no código da rodada anterior;
+- (correção): veio do que mudou depois dela.
+Para decidir, compare com o código guardado pelo nick em
+`refs/nick/review/SC-20/<rodada anterior>`, se a ref existir e o `gravada_em` da mensagem
+do commit for o daquela rodada (`git log -1 <ref>` e `git show <ref>:<arquivo>`). Um problema
+do relatório anterior que não foi corrigido fica sem essa marca: diga de que rodada ele vem.
+Use as marcas de gravidade e de origem só nos itens de problema: o nick as conta.
+
+Termine o relatório com a seção `## Não verificado`: o que você não conseguiu verificar e por
+quê, ou \"Nada\".
 "
             ),
             _ => unreachable!("only the types of TDD"),

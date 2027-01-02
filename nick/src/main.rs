@@ -725,7 +725,7 @@ impl Shell {
     fn offline_launcher(&self) -> TerminalAgentLauncher<LoopEvent> {
         TerminalAgentLauncher::new(
             self.tx.clone(),
-            Box::new(|_: &str| (0, 0)),
+            Box::new(|_, _, _| (0, 0)),
             self.host.clone(),
         )
     }
@@ -828,13 +828,13 @@ impl Shell {
         guard: &mut TerminalGuard,
     ) -> io::Result<TerminalAgentLauncher<LoopEvent>> {
         let panel = ui::new_agent_panel(&self.app, self.frame_area(guard)?);
-        let size_of = move |name: &str| {
-            let area = ui::terminal_in_panel(panel, name);
+        let size_of: nick::launch::SizeOf = Box::new(move |name, label, run| {
+            let area = ui::spawn_terminal(panel, name, label, run);
             (area.height, area.width)
-        };
+        });
         Ok(TerminalAgentLauncher::new(
             self.tx.clone(),
-            Box::new(size_of),
+            size_of,
             self.host.clone(),
         ))
     }
@@ -1143,7 +1143,11 @@ impl Shell {
     }
 
     fn lookup_launcher(&self) -> TerminalAgentLauncher<LoopEvent> {
-        TerminalAgentLauncher::new(self.tx.clone(), Box::new(|_| (1, 1)), self.host.clone())
+        TerminalAgentLauncher::new(
+            self.tx.clone(),
+            Box::new(|_, _, _| (1, 1)),
+            self.host.clone(),
+        )
     }
 
     fn record_codex_session(&mut self, id: i64) {

@@ -4,6 +4,9 @@ Vale para `nick/src/repetition/`, `nick/src/db/repetition.rs`, `nick/src/exec.rs
 `docs/repeticao.md` (que entra no `DOC_SCOPE` do `tests/test_legacy_refs.sh`: não pode citar o
 que já saiu do repositório).
 
+A repetição e o juiz ignoram `STAGE_MODELS` e `STAGE_EFFORTS`. Isso mantém comparáveis as
+rodadas já executadas. Essas chaves valem para as sessões interativas.
+
 ## Rodada
 
 - `nick repeticao <projeto> [<caso>]` é uma das exceções à regra "tudo pela TUI" (`rust.md`).

@@ -132,6 +132,7 @@ pub enum ReviewSummary {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReviewRound {
+    pub origins: Option<[i64; 2]>,
     pub at: String,
     pub approved: bool,
     pub severity: [i64; 3],
@@ -174,6 +175,7 @@ fn parse_review(bytes: &[u8]) -> Option<Vec<ReviewRound>> {
             *n = value.parse().ok()?;
         }
         rows.push(ReviewRound {
+            origins: None,
             at: at.into(),
             approved,
             severity,
@@ -233,7 +235,8 @@ pub(crate) fn read_review(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64;
-    let bytes = read_review_block(file)?;
+    let mut file = file;
+    let mut bytes = read_review_block(&mut file)?;
     // Legacy reports have no round marker. Their mtime cannot tell how many
     // reviews took place. Leave those sessions eligible for turn estimates.
     if matches!(mode, ReviewMode::RequireMarker)
@@ -241,7 +244,20 @@ pub(crate) fn read_review(
     {
         return Ok(None);
     }
-    Ok(Some((review_rounds(&bytes), mtime)))
+    let mut summary = review_rounds(&bytes);
+    if let ReviewSummary::Rounds(rows) = &mut summary {
+        let first = rows.len() == 1;
+        if let Some(last) = rows.last_mut() {
+            last.origins = if first {
+                Some([0, 0])
+            } else {
+                file.take((MAX_PLAN_BYTES + 1 - bytes.len()) as u64)
+                    .read_to_end(&mut bytes)?;
+                origin_counts(&bytes)
+            };
+        }
+    }
+    Ok(Some((summary, mtime)))
 }
 
 /// Keeps an unusually large plan from monopolizing the panel during engine selection.
@@ -430,9 +446,47 @@ impl Severity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Escaped,
+    Introduced,
+}
+
+fn adjacent_origin(before: &str, after: &str) -> Option<Origin> {
+    let separator = |c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`');
+    let before = before.trim_end_matches(separator).to_lowercase();
+    let after = after.trim_start_matches(separator).to_lowercase();
+    let markers = [
+        ("(escapou)", Origin::Escaped),
+        ("(correção)", Origin::Introduced),
+        ("(correcao)", Origin::Introduced),
+    ];
+    markers
+        .iter()
+        .find(|(m, _)| before.ends_with(m))
+        .or_else(|| markers.iter().find(|(m, _)| after.starts_with(m)))
+        .map(|(_, origin)| *origin)
+}
+fn origin_counts(bytes: &[u8]) -> Option<[i64; 2]> {
+    if bytes.len() > MAX_PLAN_BYTES {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?;
+    let mut counts = [0, 0];
+    for defect in review_defects(bytes) {
+        match defect.origin {
+            Some(Origin::Escaped) => counts[0] += 1,
+            Some(Origin::Introduced) => counts[1] += 1,
+            None => (),
+        }
+    }
+    Some(counts)
+}
+
 /// A problem pointed by the Review, for the checklist of the saved code (NS-104, D1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defect {
+    pub origin: Option<Origin>,
     pub severity: Severity,
     pub text: String,
 }
@@ -502,6 +556,7 @@ pub fn review_defects(bytes: &[u8]) -> Vec<Defect> {
                 .collect::<Vec<_>>()
                 .join(" ");
             Some(Defect {
+                origin: adjacent_origin(&line[..range.start], &line[range.end..]),
                 severity,
                 text: text.chars().take(MAX_DEFECT_CHARS).collect(),
             })
@@ -545,7 +600,7 @@ pub fn defects_document(key: &str, round: usize, declared: [i64; 3], defects: &[
 }
 
 /// The whole `review.md` of `key` (NS-104: the code saved when the Review rejects carries it),
-/// rejecting one larger than `MAX_PLAN_BYTES` (`read_review` reads only the block).
+/// rejecting one larger than `MAX_PLAN_BYTES`.
 pub fn read_review_file(project: &Path, key: &str) -> io::Result<Vec<u8>> {
     read_capped(project, key, REVIEW_FILE_NAME, MAX_PLAN_BYTES)
 }
@@ -1098,6 +1153,7 @@ mod tests {
 
     fn defect(severity: Severity, text: &str) -> Defect {
         Defect {
+            origin: None,
             severity,
             text: text.into(),
         }

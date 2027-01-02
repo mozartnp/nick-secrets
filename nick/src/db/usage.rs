@@ -26,6 +26,35 @@ pub(super) fn save_quota(conn: &Connection, engine: &str, q: &QuotaSample) -> Re
 }
 
 impl Db {
+    pub fn save_run_settings(&self, id: i64, run: Option<&crate::variants::Applied>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE usage_agents SET run_model=?2,run_effort=?3 WHERE agent_id=?1",
+            params![
+                id,
+                run.map_or("", |a| a.model.as_str()),
+                run.map_or("", |a| a.effort.as_str())
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn run_settings(&self) -> Result<std::collections::HashMap<i64, crate::variants::Applied>> {
+        self.conn
+            .prepare(
+                "SELECT agent_id,run_model,run_effort FROM usage_agents
+                 WHERE agent_id IS NOT NULL AND run_model IS NOT NULL AND run_effort IS NOT NULL",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    crate::variants::Applied {
+                        model: r.get(1)?,
+                        effort: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect()
+    }
+
     pub fn save_usage(&self, item: &Import) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let engine = item.engine.key();
@@ -440,8 +469,8 @@ impl Db {
                 GROUP BY s.id)";
             let sql=format!("{WINDOWS},
                 active AS (SELECT id FROM windows WHERE julianday(?3) BETWEEN start AND finish)
-                INSERT INTO review_rounds
-                SELECT usage_session_id,at,?4,?5,?6,?7,?8,?9,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                INSERT INTO review_rounds(usage_session_id,turn_at,result,high,medium,low,status,file_mtime,recorded_at,escaped,introduced)
+                SELECT usage_session_id,at,?4,?5,?6,?7,?8,?9,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?11,?12
                 FROM usage_turns WHERE usage_session_id=(SELECT id FROM active)
                 AND EXISTS(SELECT 1 FROM windows WHERE julianday(?9 / 1e9,'unixepoch') BETWEEN start AND finish)
                 AND (SELECT count(*) FROM active)=1 AND kind!='interrupt'
@@ -449,17 +478,26 @@ impl Db {
                 ON CONFLICT(usage_session_id,turn_at) DO UPDATE SET result=excluded.result,
                 high=excluded.high,medium=excluded.medium,low=excluded.low,status=excluded.status,
                 file_mtime=excluded.file_mtime,
+                escaped=CASE WHEN ?10 THEN excluded.escaped ELSE escaped END,
+                introduced=CASE WHEN ?10 THEN excluded.introduced ELSE introduced END,
                 recorded_at=CASE WHEN (result,high,medium,low) IS (excluded.result,excluded.high,excluded.medium,excluded.low)
                     THEN recorded_at ELSE excluded.recorded_at END
                 WHERE excluded.file_mtime>=file_mtime AND ((result,high,medium,low)
                 IS NOT (excluded.result,excluded.high,excluded.medium,excluded.low)
-                OR (?10 AND file_mtime!=excluded.file_mtime))");
+                OR (?10 AND (file_mtime,escaped,introduced) IS NOT (excluded.file_mtime,excluded.escaped,excluded.introduced)))");
             let mut save = tx.prepare(&sql)?;
             let mut unreadable = matches!(summary, ReviewSummary::Unreadable);
             if let ReviewSummary::Rounds(rows) = summary {
                 for (index, row) in rows.iter().enumerate() {
                     let latest = index + 1 == rows.len();
                     let [h, m, l] = row.severity;
+                    let origins = if !latest {
+                        None
+                    } else if index == 0 {
+                        Some([0, 0])
+                    } else {
+                        row.origins
+                    };
                     let changed = save.execute(params![
                         path,
                         key,
@@ -470,7 +508,9 @@ impl Db {
                         l,
                         "ok",
                         mtime,
-                        latest
+                        latest,
+                        origins.map(|m| m[0]),
+                        origins.map(|m| m[1])
                     ])?;
                     if latest && changed == 0 {
                         // Only the latest entry can fall back to the current file time.
@@ -501,7 +541,9 @@ impl Db {
                     None::<i64>,
                     "unreadable",
                     mtime,
-                    true
+                    true,
+                    None::<i64>,
+                    None::<i64>
                 ])?;
             }
         }

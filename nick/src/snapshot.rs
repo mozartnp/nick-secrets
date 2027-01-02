@@ -319,7 +319,7 @@ pub fn opened_after(opened_at: &str, round_at: &str) -> bool {
 
 /// An RFC 3339 instant in UTC (`usage::utc_timestamp`) as a key that orders by time: the date and
 /// the time (fixed width) and the fraction in nanoseconds.
-fn instant(at: &str) -> Option<(&str, u64)> {
+pub(crate) fn instant(at: &str) -> Option<(&str, u64)> {
     let utc = crate::usage::utc_timestamp(at)?.strip_suffix('Z')?;
     let (base, fraction) = utc.split_once('.').unwrap_or((utc, ""));
     let nanos: String = fraction

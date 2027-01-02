@@ -1,7 +1,7 @@
 //! NS-91: the versions of the variants used or drawn (`variants`) and the choice of each agent.
 
 use super::Db;
-use crate::variants::{Applied, Choice, Variant, fingerprint};
+use crate::variants::{Applied, Choice, Variant, draw_label, fingerprint};
 use rusqlite::{Connection, Result, params};
 use std::collections::HashMap;
 
@@ -77,16 +77,6 @@ pub(crate) fn upsert(conn: &Connection, project_path: &str, v: &Variant) -> Resu
     )
 }
 
-/// The `Variante:` label of an agent with a draw: the name of the variant that ran, `padrão
-/// (sorteado)` or `padrão (recusou <nome>)`.
-fn label(draw: &str, name: Option<String>) -> String {
-    match (draw, name) {
-        ("refused", Some(n)) => format!("padrão (recusou {n})"),
-        (_, Some(n)) => n,
-        _ => "padrão (sorteado)".into(),
-    }
-}
-
 impl Db {
     /// The model and the effort the agent `id` ran with (for its resumes, even without the folder
     /// of the variant) and its `Variante:` label; `(None, None)` without a draw.
@@ -109,7 +99,7 @@ impl Db {
                         })
                     })
                     .transpose()?;
-                Ok((applied, Some(label(&draw, name))))
+                Ok((applied, Some(draw_label(&draw, name))))
             },
         )
     }
@@ -122,7 +112,7 @@ impl Db {
              WHERE a.draw IS NOT NULL",
         )?;
         stmt.query_map([], |r| {
-            Ok((r.get(0)?, label(&r.get::<_, String>(1)?, r.get(2)?)))
+            Ok((r.get(0)?, draw_label(&r.get::<_, String>(1)?, r.get(2)?)))
         })?
         .collect()
     }

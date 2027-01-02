@@ -17,6 +17,13 @@ adaptação.
 Antes de escrever código, leia o `QUALITY.md` da raiz do projeto, se existir, e siga as
 regras dele.
 
+Se o plano tiver a seção `## Casos de borda`, implemente e verifique cada caso dela.
+
+Ao receber uma correção, trate a classe do problema, não só a linha apontada: procure as
+outras ocorrências no código deste ticket e corrija todas. No resumo, diga quais outras
+ocorrências encontrou e corrigiu, ou que não havia. Se achar a mesma classe em código que o
+ticket não tocou, só relate.
+
 Confirme que está na branch SC-1 antes de começar; se não estiver, avise antes de
 prosseguir.
 Garanta que todos os critérios de aceite do plano sejam atendidos, verificando cada um

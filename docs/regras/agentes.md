@@ -35,11 +35,17 @@ o comando é montado só pelo launcher (`docs/regras/launcher.md`).
   primeiro com `…`; um item nunca sai cortado pela metade enquanto o primeiro couber.
 - A reserva de linhas da ajuda é pelo maior texto de `HELP_STATES` e tem sempre uma linha ou
   mais: trocar o foco nunca redimensiona os PTYs.
+- Depois de abrir o PTY, registre em `usage_agents` o modelo e o esforço enviados. O painel
+  parado distingue o padrão do motor (vazio) de “sem registro” (NULL). Em `header_name`,
+  acrescente ao nome, antes do título, só os campos definidos que couberem com o aviso
+  completo de fora da jail. Use o mesmo limite dentro da jail para preservar a altura do
+  terminal. Uma troca por `/model` não altera o registro.
 - O cabeçalho é `<projeto> · <Etapa> · <ID> · <título> · na jail` ou `... · FORA DA JAIL: o
   agente roda direto no seu shell.`; só o aviso fora da jail fica em vermelho e negrito. O aviso
   nunca é cortado (quebra por palavra, até um terço do painel, e o terminal encolhe); o título
-  nunca toma uma linha a mais. O tamanho do PTY sai só de `terminal_in_panel` (desenho, mouse e
-  spawn): editar o título nunca manda SIGWINCH.
+  nunca toma uma linha a mais. O desenho, o mouse e a abertura ou retomada usam o mesmo nome de
+  cabeçalho (`panel_name`), com rótulo de variante, modelo e esforço. Só `terminal_in_panel`
+  calcula o tamanho do PTY. Editar o título nunca manda SIGWINCH.
 
 ## Atalho reservado
 

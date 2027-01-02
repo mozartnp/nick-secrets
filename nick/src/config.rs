@@ -246,6 +246,22 @@ Maiúsculas e minúsculas contam. Exemplo: ERR_;Falhou. Vazio usa só os padrõe
 (tecla b) a suíte que falhou ou o resultado do Review: acima dele, o nick sugere abrir um Desenvolvimento
 novo. Vazio usa 100000; 0 desliga a sugestão.",
     },
+    Key {
+        name: crate::stage_models::MODELS_KEY,
+        default: "",
+        note: "",
+        label: "Modelos por etapa",
+        comment: "STAGE_MODELS: Modelo por etapa e motor. Exemplo: review:codex=gpt-6.3-astra.
+Use etapa:motor=valor, separado por ; (po, tech_leader, development, review e claude ou codex).",
+    },
+    Key {
+        name: crate::stage_models::EFFORTS_KEY,
+        default: "",
+        note: "",
+        label: "Esforços por etapa",
+        comment: "STAGE_EFFORTS: Esforço por etapa e motor. Níveis: low, medium, high, xhigh, max e, só no Codex, minimal e ultra.
+Use etapa:motor=valor, separado por ; (po, tech_leader, development, review e claude ou codex).",
+    },
 ];
 
 /// Whether `name` is a toggle ("true"/"false") key: its name ends in _ENABLED. The only place
@@ -809,6 +825,8 @@ mod tests {
                 "REVIEW_CHECKS_VENV_ENABLED",
                 "REVIEW_CHECKS_SIGNALS",
                 "CONTEXT_LIMIT",
+                "STAGE_MODELS",
+                "STAGE_EFFORTS",
             ]
         );
     }
@@ -956,6 +974,8 @@ mod tests {
                 ),
                 ("REVIEW_CHECKS_SIGNALS", "Sinais de falha da suíte"),
                 ("CONTEXT_LIMIT", "Contexto grande"),
+                ("STAGE_MODELS", "Modelos por etapa"),
+                ("STAGE_EFFORTS", "Esforços por etapa"),
             ]
         );
         for key in NICK_KEYS {
@@ -1127,6 +1147,8 @@ mod reader_tests {
             "REVIEW_CHECKS_SIGNALS=\"\"".into(),
             format!("# CONTEXT_LIMIT: {CONTEXT_NOTE}"),
             "CONTEXT_LIMIT=\"\"".into(),
+            "STAGE_MODELS=\"\"".into(),
+            "STAGE_EFFORTS=\"\"".into(),
         ]
     }
 
@@ -1160,7 +1182,7 @@ mod reader_tests {
         );
         let (values, warnings) = run(&text(&lines));
         assert_eq!(warnings, "");
-        assert_eq!(values.len(), 20, "every key, once");
+        assert_eq!(values.len(), 22, "every key, once");
         let names: Vec<&str> = values.iter().map(|(k, _)| k.as_str()).collect();
         let registry: Vec<&str> = NICK_KEYS.iter().map(|k| k.name).collect();
         assert_eq!(names, registry, "in the order of the registry");
@@ -1183,7 +1205,7 @@ mod reader_tests {
     fn command_lines_are_ignored_in_silence() {
         let (values, warnings) = run(&with(&[], &["echo executou", "touch /x/marker"]));
         assert_eq!(warnings, "");
-        assert_eq!(values.len(), 20);
+        assert_eq!(values.len(), 22);
     }
 
     #[test]
@@ -1204,7 +1226,7 @@ mod reader_tests {
         let file = with(&["STACK_DESCRIPTION"], &["STACK_DESCRIPTION=\"a\"b\""]);
         let (values, warnings) = run(&file);
         assert!(!values.iter().any(|(k, _)| k == "STACK_DESCRIPTION"));
-        assert_eq!(warnings, malformed(20, "STACK_DESCRIPTION"));
+        assert_eq!(warnings, malformed(22, "STACK_DESCRIPTION"));
         let file = with(
             &["SENTRY_ENABLED"],
             &["SENTRY_ENABLED=\"true\" # comentário"],
@@ -1241,7 +1263,7 @@ mod reader_tests {
         let (values, warnings) = run(&file);
         assert_eq!(warnings, "");
         assert!(values.iter().all(|(_, v)| v.is_empty()), "{values:?}");
-        assert_eq!(values.len(), 20);
+        assert_eq!(values.len(), 22);
     }
 
     #[test]
@@ -1270,7 +1292,7 @@ mod reader_tests {
             "export SENTRY_ENABLED \"true\"",
         ] {
             let (values, warnings) = run(&with(&["SENTRY_ENABLED"], &[line]));
-            assert_eq!(warnings, malformed(20, "SENTRY_ENABLED"), "{line}");
+            assert_eq!(warnings, malformed(22, "SENTRY_ENABLED"), "{line}");
             assert!(!values.iter().any(|(k, _)| k == "SENTRY_ENABLED"), "{line}");
         }
     }
@@ -1340,6 +1362,8 @@ mod reader_tests {
             "REVIEW_CHECKS_SIGNALS=\"\"",
             &format!("# CONTEXT_LIMIT: {CONTEXT_NOTE}"),
             "CONTEXT_LIMIT=\"\"",
+            "STAGE_MODELS=\"\"",
+            "STAGE_EFFORTS=\"\"",
         ]));
         assert_eq!(warnings, expected);
     }
@@ -1364,7 +1388,7 @@ mod reader_tests {
             for value in ["TRUE", "True", "sim"] {
                 let line = format!("{key}=\"{value}\"");
                 let (values, warnings) = run(&with(&[key], &[&line]));
-                assert_eq!(warnings, invalid(20, key, value, end), "{line}");
+                assert_eq!(warnings, invalid(22, key, value, end), "{line}");
                 assert!(!warnings.contains("Existe impacto em produção?"));
                 assert!(!warnings.contains("--init"));
                 assert!(values.contains(&(key.to_string(), value.as_bytes().to_vec())));
@@ -1397,7 +1421,7 @@ mod reader_tests {
     #[test]
     fn a_line_out_of_the_format_gets_no_value_warning() {
         let (_, warnings) = run(&with(&["JIRA_ENABLED"], &["JIRA_ENABLED=TRUE"]));
-        assert_eq!(warnings, malformed(20, "JIRA_ENABLED"));
+        assert_eq!(warnings, malformed(22, "JIRA_ENABLED"));
     }
 
     #[test]
@@ -1408,8 +1432,8 @@ mod reader_tests {
         );
         assert_eq!(
             run(&file).1,
-            invalid(21, "SENTRY_ENABLED", "TRUE", OFF)
-                + &invalid(22, "PERMISSION_ENABLED", "sim", OFF)
+            invalid(23, "SENTRY_ENABLED", "TRUE", OFF)
+                + &invalid(24, "PERMISSION_ENABLED", "sim", OFF)
         );
     }
 
@@ -1422,7 +1446,7 @@ mod reader_tests {
             &["TDD_ENABLED=\"false\" && touch /x/tdd"],
         ));
         assert!(!values.iter().any(|(k, _)| k == "TDD_ENABLED"));
-        assert_eq!(warnings, malformed(20, "TDD_ENABLED"));
+        assert_eq!(warnings, malformed(22, "TDD_ENABLED"));
         let (values, warnings) = run(&with(&["TDD_ENABLED"], &["# TDD_ENABLED=\"false\""]));
         assert!(!values.iter().any(|(k, _)| k == "TDD_ENABLED"));
         let tdd = tdd_note_line();
@@ -1439,7 +1463,7 @@ mod reader_tests {
         let raw = "a\u{1b}[31mb";
         let line = format!("SENTRY_ENABLED=\"{raw}\"");
         let (values, warnings) = run(&with(&["SENTRY_ENABLED"], &[&line]));
-        assert_eq!(warnings, invalid(20, "SENTRY_ENABLED", "a?[31mb", OFF));
+        assert_eq!(warnings, invalid(22, "SENTRY_ENABLED", "a?[31mb", OFF));
         assert!(!warnings.contains('\u{1b}'));
         assert!(values.contains(&("SENTRY_ENABLED".into(), raw.as_bytes().to_vec())));
     }
@@ -1447,7 +1471,7 @@ mod reader_tests {
     #[test]
     fn an_accented_value_is_intact_in_the_warning() {
         let (_, warnings) = run(&with(&["JIRA_ENABLED"], &["JIRA_ENABLED=\"não\""]));
-        assert_eq!(warnings, invalid(20, "JIRA_ENABLED", "não", OFF));
+        assert_eq!(warnings, invalid(22, "JIRA_ENABLED", "não", OFF));
     }
 
     // ---- the missing-key warning ----
@@ -1633,10 +1657,10 @@ mod reader_tests {
             &["SENTRY_ENABLED"],
             &["SENTRY_ENABLED=\"a\u{9b}b\u{85}c\u{2028}\""],
         );
-        assert_eq!(run(&file).1, invalid(20, "SENTRY_ENABLED", "a?b?c?", OFF));
+        assert_eq!(run(&file).1, invalid(22, "SENTRY_ENABLED", "a?b?c?", OFF));
         // U+3000 right after the name: a near form.
         let file = with(&["SENTRY_ENABLED"], &["SENTRY_ENABLED\u{3000}=\"true\""]);
-        assert_eq!(run(&file).1, malformed(20, "SENTRY_ENABLED"));
+        assert_eq!(run(&file).1, malformed(22, "SENTRY_ENABLED"));
     }
 
     /// A line that is not valid multibyte text makes bash match it byte by byte: then only the
@@ -1654,7 +1678,7 @@ mod reader_tests {
             "the valid line is trimmed; the invalid one is not, so it is no key line"
         );
         let expected = [
-            format!("Aviso: {FILE}:21: valor \"").into_bytes(),
+            format!("Aviso: {FILE}:23: valor \"").into_bytes(),
             b"\xc2\x9b?\xff".to_vec(),
             format!(
                 "\" inválido para SENTRY_ENABLED (valores aceitos: \"true\", \"false\" ou \"\") \

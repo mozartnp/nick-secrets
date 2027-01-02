@@ -244,10 +244,12 @@ fn fixtures() -> Vec<Fixture> {
     };
     let defects = [
         Defect {
+            origin: None,
             severity: Severity::High,
             text: "Falta validar a entrada em src/a.rs.".into(),
         },
         Defect {
+            origin: None,
             severity: Severity::Medium,
             text: "O erro não diz o arquivo.".into(),
         },

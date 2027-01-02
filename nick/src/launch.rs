@@ -191,17 +191,18 @@ pub trait AgentLauncher {
         agent_id: i64,
         session_id: &str,
         name: &str,
+        label: Option<&str>,
         launch: Launch,
     ) -> Result<Vec<String>, SpawnError>;
 }
 
-/// The size (rows, columns) of the PTY of an agent, from its name (its header, which wraps,
+/// The size (rows, columns) of the PTY of an agent, from its name, label and settings (the header
 /// takes rows from its terminal: ui.rs; NS-57, D11: whatever the jail).
-pub type SizeOf = Box<dyn Fn(&str) -> (u16, u16)>;
+pub type SizeOf = Box<dyn Fn(&str, Option<&str>, Option<&crate::variants::Applied>) -> (u16, u16)>;
 
 /// The real launcher: the functions of `crate::launcher` with the environment of the nick
 /// (`host`), and the launch in an `AgentSession` whose events go to `tx`, of the size `size_of`
-/// gives for its name (review NS-34, P2: the PTY is born with its final size). The loop takes the
+/// gives for its header (review NS-34, P2: the PTY is born with its final size). The loop takes the
 /// session from `session`.
 pub struct TerminalAgentLauncher<E> {
     tx: Sender<E>,
@@ -259,6 +260,7 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
         agent_id: i64,
         session_id: &str,
         name: &str,
+        label: Option<&str>,
         launch: Launch,
     ) -> Result<Vec<String>, SpawnError> {
         let mut command = launcher::prepare(project, launch, session_id, name, &self.host)
@@ -267,7 +269,7 @@ impl<E: From<AgentEvent> + Send + 'static> AgentLauncher for TerminalAgentLaunch
         let session = AgentSession::spawn(
             launcher::pty_command(command),
             agent_id,
-            (self.size_of)(name),
+            (self.size_of)(name, label, launch.variant()),
             self.tx.clone(),
         )
         .map_err(|err| SpawnError::Pty(err.to_string()))?;

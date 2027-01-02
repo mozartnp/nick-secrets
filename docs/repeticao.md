@@ -17,6 +17,9 @@ nick repeticao <projeto> <caso> resultado
 `<projeto>` é o caminho de um projeto com `.nick/nick.conf`. Ele não precisa estar cadastrado
 na TUI. A TUI pode ficar aberta durante a rodada, porque os dois usam o mesmo banco local.
 
+A repetição e o juiz ignoram `STAGE_MODELS` e `STAGE_EFFORTS`. Isso mantém comparáveis as
+rodadas já executadas. Essas chaves valem para as sessões interativas.
+
 ## O caso
 
 Cada caso fica numa pasta própria em `.nick/repeticao/<caso>/`. O `.gitignore` da pasta `.nick/`

@@ -541,6 +541,22 @@ fn the_corrections_are_compared_by_what_went_back() {
     .unwrap();
 
     let report = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    assert!(report.variants.origins.is_empty());
+    conn.execute_batch(
+ "UPDATE review_rounds SET escaped=CASE WHEN turn_at LIKE '%T01:%' THEN 0 ELSE 1 END,
+         introduced=0 WHERE usage_session_id IN
+         (SELECT id FROM usage_sessions WHERE session_id IN ('rev2','rev3','rev5','rev6','rev7','rev9'))
+         OR (usage_session_id=(SELECT id FROM usage_sessions WHERE session_id='rev4')
+             AND turn_at LIKE '%T01:%');").unwrap();
+    let updated = db.usage_report(NodeId::Project(project.id), None).unwrap();
+    let origins = &updated.variants.origins["codex"];
+    assert_eq!(origins.mixed, 1);
+    assert_eq!(origins.section.baseline.n, 2);
+    assert_eq!(origins.section.baseline.later, Some(1.5));
+    let marked = &origins.section.groups[0].summary;
+    assert_eq!(marked.n, 3);
+    assert_eq!(marked.later, Some(1.));
+    assert_eq!(marked.origins.escaped, 3);
     assert_eq!(report.variants.givebacks.len(), 1);
     let section = &report.variants.givebacks["claude"];
     assert_eq!(section.mixed, 2);

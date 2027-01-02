@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Debug, Clone)]
 pub struct Round {
+    pub origins: Option<[i64; 2]>,
     pub at: String,
     pub approved: Option<bool>,
     pub severity: Option<[i64; 3]>,
@@ -34,6 +35,46 @@ pub struct Alert {
     pub reason: String,
     pub factor: f64,
     pub kind: AlertKind,
+}
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Origins {
+    pub escaped: i64,
+    pub introduced: i64,
+    pub unmarked: i64,
+}
+impl Origins {
+    pub fn add(&mut self, other: Self) {
+        self.escaped = self.escaped.saturating_add(other.escaped);
+        self.introduced = self.introduced.saturating_add(other.introduced);
+        self.unmarked = self.unmarked.saturating_add(other.unmarked);
+    }
+}
+/// Chronology spans all engines of a ticket.
+pub fn ordered_rounds<'a>(rounds: impl Iterator<Item = &'a Round>) -> Vec<&'a Round> {
+    let mut rows: Vec<_> = rounds.collect();
+    rows.sort_by_cached_key(|r| crate::snapshot::instant(&r.at));
+    rows
+}
+pub fn later_problems(rows: &[&Round]) -> (Option<i64>, Origins) {
+    let mut total = Some(0i64);
+    let mut counts = Origins::default();
+    for r in rows.iter().skip(1) {
+        let [escaped, introduced] = r.origins.unwrap_or_default();
+        let problems = r
+            .severity
+            .map(|s| s.into_iter().fold(0i64, i64::saturating_add));
+        total = total.zip(problems).map(|(a, b)| a.saturating_add(b));
+        counts.add(Origins {
+            escaped,
+            introduced,
+            unmarked: problems
+                .unwrap_or_default()
+                .saturating_sub(escaped)
+                .saturating_sub(introduced)
+                .max(0),
+        });
+    }
+    (total, counts)
 }
 impl Quality {
     pub fn approved_at(&self) -> Option<usize> {
@@ -155,6 +196,24 @@ pub struct Baseline {
 mod tests {
     use super::*;
     #[test]
+    fn later_problems_follow_instants_across_engines() {
+        let first = Round {
+            at: "2026-01-01T00:00:00Z".into(),
+            severity: Some([9, 0, 0]),
+            origins: Some([0, 0]),
+            ..Default::default()
+        };
+        let next = Round {
+            at: "2026-01-01T00:00:00.001Z".into(),
+            severity: Some([0, 1, 0]),
+            origins: Some([2, 0]),
+            ..Default::default()
+        };
+        let rounds = ordered_rounds([&next, &first].into_iter());
+        let (later, counts) = later_problems(&rounds);
+        assert_eq!((later, counts.escaped, counts.unmarked), (Some(1), 2, 0));
+    }
+    #[test]
     fn limits_and_medians() {
         let limits = Limits::parse(b"");
         assert_eq!(
@@ -209,6 +268,7 @@ mod tests {
             approved: Some(true),
             severity: Some([1, 0, 0]),
             estimated: false,
+            origins: None,
         });
         assert_eq!(q.approved_at(), Some(1));
         q.rounds.push(Round {
@@ -216,6 +276,7 @@ mod tests {
             approved: Some(false),
             severity: Some([0, 1, 2]),
             estimated: false,
+            origins: None,
         });
         q.rounds.push(Round {
             at: "3".into(),

@@ -5070,7 +5070,7 @@ fn a_real_version_6_database_opens_migrated_with_the_tree_of_before() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 26);
+    assert_eq!(version, 27);
     assert_eq!(world.agents()[0].3, "stopped");
 }
 
@@ -6170,16 +6170,10 @@ fn the_jira_url_of_the_project_gives_the_link_of_the_panel_and_of_the_form() {
     nick.keep_screen("NS-53: formulário do Tech Leader com o link preenchido");
     nick.send(ENTER);
     nick.wait_for("Confirma o envio para o claude? (s/N)");
-    // The line of the link is below the first page: one row down at a time until it shows.
+    // The input data are on the last page, regardless of the length of the plan rules.
     let line = format!("Link do ticket no Jira: {link}");
     nick.wait_for("linhas 1–");
-    for row in 2..=60 {
-        if nick.flat_screen().contains(&line) {
-            break;
-        }
-        nick.send(DOWN);
-        nick.wait_for(&format!("linhas {row}–"));
-    }
+    nick.send("\x1b[F"); // End
     nick.wait_for_flat(&line);
     nick.keep_screen("NS-53: prévia com o link do Jira");
     let prompt = read(&only_log(&world));
@@ -7779,7 +7773,7 @@ fn the_usage_of_the_project_compares_the_corrections() {
          VALUES (92,'codex','r1','2026-01-01T01:00:00Z',10,0,0,0,0),
                 (91,'claude','d1','2026-01-01T02:00:00Z',100,0,0,0,0);
          INSERT INTO usage_turns VALUES (92,'2026-01-01T01:00:00Z','prompt');
-         INSERT INTO review_rounds VALUES (92,'2026-01-01T01:00:00Z','rejected',1,0,0,'ok',1,'n');
+         INSERT INTO review_rounds VALUES (92,'2026-01-01T01:00:00Z','rejected',1,0,0,'ok',1,'n',NULL,NULL);
          INSERT INTO development_deliveries(usage_agent_id,kind,has_checks,review_round,review_at,
              delivered_at)
          VALUES (91,'pasted',0,1,'2026-01-01T01:30:00Z','2026-01-01T01:40:00Z');",

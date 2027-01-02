@@ -35,6 +35,20 @@ comportamento anterior se manteve; inclua essa verificação nos critérios de a
 O plano deve ser pensado para ser executado usando a metodologia TDD. Quem vai executar o
 plano é um(a) desenvolvedor(a) IA em outra sessão — não é você.
 
+Inclua no plano a seção `## Casos de borda`: uma tabela com cada entrada, campo, limite e
+estado que o ticket toca, o caso e o comportamento esperado. Percorra todas estas classes:
+- vazio e ausente;
+- tamanho mínimo e máximo;
+- formato inválido, inclusive caracteres não ASCII;
+- limites numéricos e de data;
+- restrições do banco;
+- duplicidade e ordem;
+- concorrência e estado desatualizado;
+- falha de leitura e de escrita;
+- conteúdo que não cabe na tela.
+Diga quais classes não se aplicam e por quê. O tamanho da tabela acompanha o do ticket. Ela
+existe porque um caso de borda descoberto só no review custa uma rodada inteira de correção.
+
 O plano deve terminar com estas três seções, nesta ordem:
 ## Critérios de aceite
 Se o ticket já trouxer critérios de aceite na descrição, não copie cegamente: avalie

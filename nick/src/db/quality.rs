@@ -123,6 +123,7 @@ impl Db {
                     self.variant_samples(project, &mut samples)?;
                     self.suite_samples(project, &mut samples)?;
                     self.giveback_samples(project, &mut samples)?;
+                    self.origin_samples(project, &mut samples)?;
                     samples.into()
                 })
                 .clone(),
@@ -179,7 +180,7 @@ impl Db {
           FROM scope JOIN usage_calls c ON c.usage_session_id=sid GROUP BY sid)
           SELECT engine,ticket,stage,coalesce(done,0),scope.status!='ok' OR reader_version<2,
           first,last,u.at,u.kind,r.result,r.high,r.medium,r.low,
-          EXISTS(SELECT 1 FROM review_rounds WHERE usage_session_id=sid),sid,r.status IS NOT NULL
+          EXISTS(SELECT 1 FROM review_rounds WHERE usage_session_id=sid),sid,r.status IS NOT NULL,r.escaped,r.introduced
           FROM scope LEFT JOIN metrics USING(sid) LEFT JOIN usage_turns u ON u.usage_session_id=sid
           AND (cutoff IS NULL OR u.at<=cutoff)
           LEFT JOIN review_rounds r ON r.usage_session_id=sid AND r.turn_at=u.at AND u.kind!='interrupt'
@@ -215,6 +216,10 @@ impl Db {
             if stage == "review" && kind != "interrupt" && (estimated || r.get::<_, bool>(15)?) {
                 let approved = r.get::<_, Option<String>>(9)?.map(|s| s == "approved");
                 d.quality.rounds.push(Round {
+                    origins: r
+                        .get::<_, Option<i64>>(16)?
+                        .zip(r.get(17)?)
+                        .map(|(a, b)| [a, b]),
                     at: r.get(7)?,
                     approved,
                     severity: if approved.is_some() {
@@ -500,6 +505,70 @@ impl Db {
         Ok(())
     }
 
+    fn origin_samples(&self, project: i64, data: &mut Samples) -> Result<()> {
+        use crate::quality::{later_problems, ordered_rounds};
+        const MARKED: i64 = 1;
+        let mut engines: BTreeMap<String, (BTreeMap<Option<i64>, Arm>, usize)> = BTreeMap::new();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT t.id,
+                    (SELECT count(*) FROM ticket_stage_changes
+                     WHERE ticket_id=t.id AND {REOPENING}),
+                    EXISTS(SELECT 1 FROM usage_agents u WHERE u.ticket_id=t.id
+                           AND NOT EXISTS(SELECT 1 FROM usage_sessions s
+                                          WHERE s.usage_agent_id=u.id AND s.status='ok'))
+             FROM tickets t WHERE t.project_id=? AND t.stage='done' ORDER BY t.id"
+        ))?;
+        let mut rows = stmt.query([project])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let reviews = crate::agents::Engine::ALL
+                .into_iter()
+                .filter_map(|engine| {
+                    let metrics = data.metrics.get(&(engine.key().into(), id))?;
+                    (!metrics.quality.rounds.is_empty())
+                        .then_some((engine.key(), &metrics.quality.rounds))
+                })
+                .collect::<Vec<_>>();
+            let rounds = ordered_rounds(reviews.iter().flat_map(|(_, rounds)| rounds.iter()));
+            let known = rounds.iter().filter(|r| r.origins.is_some()).count();
+            for (engine, _) in reviews {
+                let (arms, mixed) = engines.entry(engine.into()).or_default();
+                if known > 0 && known < rounds.len() {
+                    *mixed += 1;
+                    continue;
+                }
+                if row.get::<_, bool>(2)? {
+                    continue;
+                }
+                if let Some(mut sample) =
+                    ticket_sample(&data.metrics, id, "review", engine, row.get(1)?)
+                {
+                    (sample.later, sample.origins) = later_problems(&rounds);
+                    arms.entry((known > 0).then_some(MARKED))
+                        .or_default()
+                        .samples
+                        .push(sample);
+                }
+            }
+        }
+        if engines
+            .values()
+            .any(|(arms, _)| arms.contains_key(&Some(MARKED)))
+        {
+            for (engine, (mut arms, mixed)) in engines {
+                arms.entry(Some(MARKED)).or_default().name = "com marcas".into();
+                data.project.origins.insert(
+                    engine,
+                    SuiteSection {
+                        section: Section::compare(arms),
+                        mixed,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// NS-108: the comparison of the corrections, only in a project where some round went back: the
     /// done tickets with a rejected round, by whether all of those rounds were delivered, or none.
     /// Its `stage` is the consumption of the corrections, by the engine that made them. As in
@@ -613,5 +682,6 @@ fn ticket_sample(
             .severity()
             .and_then(|(s, partial)| (!partial).then_some(s)),
         interventions: activity.interventions.map(|n| n as i64),
+        ..Default::default()
     })
 }

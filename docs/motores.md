@@ -121,7 +121,7 @@ etapa. Uma mensagem após o prompt inicial ou uma interrupção conta como inter
   `turn_id`, e `turn_aborted` com motivo `interrupted`. Instruções injetadas em
   `response_item` e execuções automáticas ficam de fora.
 
-O nick lê os primeiros 4 KiB do arquivo de Review. Cada revisão efetiva acrescenta uma
+O nick lê até 1 MiB do arquivo de Review. Cada revisão efetiva acrescenta uma
 entrada ao comentário `nick-review`. Revisões antigas podem ser estimadas pelos turnos
 do operador, o que pode incluir perguntas. Uma gravidade desconhecida aparece como
 “sem dados”. As métricas ficam na máquina, sem texto da conversa ou dos problemas.
@@ -132,6 +132,50 @@ inteiro a partir de 3. O consumo soma entrada nova, cache reaproveitado e saída
 O alerta compara o valor com a mediana de outros tickets concluídos da mesma etapa,
 projeto e motor. O retrabalho usa as rodadas do motor de Review e exige pelo menos
 duas. Dados parciais, mediana zero ou histórico insuficiente impedem o alerta.
+
+### Origem dos problemas
+
+A partir da segunda rodada, o Review marca cada problema novo logo após a gravidade.
+Por exemplo, `- (alta) (escapou) ...` indica que o defeito já existia na rodada anterior.
+A marca `(correção)` indica que uma alteração posterior introduziu o defeito. Um problema
+já relatado e ainda pendente fica sem marca.
+
+No ticket, `u` mostra a contagem por rodada e a taxa de escape. Se dois problemas escaparam
+e três vieram de correções, a taxa é 40% (2 de 5). Problemas sem marca aparecem à parte.
+Sem problemas marcados, a taxa fica sem dados. A primeira rodada fica fora da taxa.
+
+No projeto, `u` compara por motor os tickets concluídos com registros de origem em todas
+as rodadas e os que não têm nenhum registro. Os mistos aparecem à parte. Uma aprovação
+de primeira conta no grupo com marcas e tem zero problemas posteriores. Compare a mediana
+de problemas depois da primeira rodada, as rodadas e o consumo até a conclusão. Como o
+Review agora agrupa ocorrências por classe, os totais por gravidade podem cair só pelo
+formato do relatório. O veredito exige oito tickets em cada grupo.
+
+## Modelo e esforço por etapa
+
+Na configuração do projeto (`c`), preencha os campos de modelo e esforço que quiser fixar.
+Um exemplo de configuração em `.nick/nick.conf` é
+
+```text
+STAGE_MODELS="review:codex=gpt-6.3-astra"
+STAGE_EFFORTS="review:codex=high; review:claude=high"
+```
+
+Separe as entradas com `;`. Use uma vez por campo cada combinação de etapa (`po`,
+`tech_leader`, `development`, `review`) e motor (`claude`, `codex`). Ambos aceitam no
+formulário `low`, `medium`, `high`, `xhigh` e `max`. O Codex também aceita `minimal` e
+`ultra`. O motor confere a disponibilidade do modelo e do nível escolhido. Uma entrada
+inválida impede salvar, abrir e retomar agentes de qualquer etapa até a correção.
+
+O nick resolve cada campo separadamente. Primeiro usa o valor preenchido na variante
+aceita, depois o da etapa e, se ambos estiverem vazios, o padrão do motor. O padrão
+sorteado, a recusa e o vínculo de sessão usam a configuração da etapa. A retomada e a
+troca de jail releem a configuração atual e mantêm os campos preenchidos da variante.
+
+O cabeçalho mostra os parâmetros enviados que cabem sem cortar o aviso da jail.
+O painel do agente parado mostra a última
+abertura, com “padrão do motor” para campos vazios e “sem registro” para agentes antigos.
+Mudanças dentro da conversa com `/model` não aparecem no painel e se perdem na retomada.
 
 ## Testar uma variante
 
@@ -148,9 +192,10 @@ ALTERNATE="true"
 
 Use `claude` ou `codex` e separe as etapas por vírgulas, sem espaços.
 As etapas disponíveis são `po`, `tech_leader`, `development` e `review`.
-Deixe modelo ou esforço vazio para manter o padrão do motor. Para substituir
+Deixe modelo ou esforço vazio para herdar a configuração da etapa. Para substituir
 o prompt de um tipo, copie o template correspondente para a mesma pasta,
 por exemplo `development.md`, e edite a cópia. Confira a prévia antes de abrir.
+Um template próprio não recebe automaticamente as novas instruções dos templates do nick.
 A pasta fica fora do Git. Para pausar os sorteios dessa variante, use
 `ALTERNATE="false"`.
 
